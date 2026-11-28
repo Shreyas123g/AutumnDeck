@@ -106,25 +106,28 @@ use windows_core::BOOL;
 use windows_numerics::Vector2;
 
 use crate::config::{
-    read_windows_taskbar_pins, save_config, to_wide, AppConfig, AppShortcut, CleanTopBarEdge,
-    CleanTopBarStyle, DockClockEngine, DockClockWheelAction, DockDividerStyle, DockIndicatorStyle,
-    DockRunningLabelMode, DockSlotCardStyle, HudTelemetryContent, HudWingMode, HudWingShape,
-    MacDockEdge, MacDockHideMode, StartBadgeStyle, TaskbarTheme, TrayAudioMeterStyle,
+    pick_dock_icon_file, read_windows_taskbar_pins, save_config, to_wide, AppConfig, AppShortcut,
+    CleanTopBarEdge, CleanTopBarStyle, DockClockEngine, DockClockWheelAction, DockDividerStyle,
+    DockIndicatorStyle, DockRunningLabelMode, DockSlotCardStyle, HudTelemetryContent, HudWingMode,
+    HudWingShape, MacDockEdge, MacDockHideMode, StartBadgeStyle, TaskbarTheme, TrayAudioMeterStyle,
     TrayBatteryMeterStyle, TrayNetMeterStyle, MAX_PINNED_APPS,
 };
-use crate::desktop_widgets::{launch_app_path, load_app_bitmap_for_path, wic_src_to_d2d};
+use crate::desktop_widgets::{
+    launch_app_path, load_app_bitmap_for_path, load_custom_icon_file_pbgra,
+    trim_transparent_icon_pbgra, wic_src_to_d2d,
+};
 use crate::dock_themes::{
     bind_active_dock_backdrop_full, bind_active_dock_backdrop_wp, chamfer_geo,
-    clean_acrylic_tint_abgr_for_cfg, dock_spec, draw_clean_top_bar, draw_d2d_text,
-    draw_dock_clock_module,
-    draw_dock_divider_styled, draw_dock_indicator_styled, draw_dock_shelf_and_art_with_ripple,
-    draw_dock_slot_fx_styled, draw_dock_tooltip, draw_top_bar_popover,
-    draw_unified_floating_tray_capsule, is_ambient_animated_cfg, layout_clean_top_bar,
-    layout_top_bar_popover, resolve_shelf_spec, resolve_widget_spec, rgba as dt_rgba,
-    top_bar_popover_dims, unpack_rgb, uses_inside_tile_pill_indicator, CleanTopBarItem,
-    CleanTopBarRenderInfo, CleanTopBarSlot, DockArtLayer, DockBackdropCtx, DockLayoutKind,
-    DockShelfShape, DockVisualSpec, TaskbarWidgetId, TopBarPopoverHit, TopBarPopoverInfo,
-    TopBarPopoverKind, TopBarPopoverLayout,
+    clean_acrylic_tint_abgr_for_cfg, dock_spec, draw_clean_top_bar, draw_custom_pill_backdrop,
+    draw_d2d_text, draw_dock_clock_module, draw_dock_divider_styled, draw_dock_indicator_styled,
+    draw_dock_shelf_and_art_with_ripple, draw_dock_slot_fx_styled, draw_dock_tooltip,
+    draw_top_bar_popover, draw_unified_floating_tray_capsule, effective_dock_surface_luma,
+    ensure_readable_ink, is_ambient_animated_cfg, layout_clean_top_bar, layout_top_bar_popover,
+    resolve_shelf_spec, resolve_widget_spec, rgb_luma, rgba as dt_rgba, top_bar_popover_dims,
+    unpack_rgb, uses_inside_tile_pill_indicator, CleanTopBarItem, CleanTopBarRenderInfo,
+    CleanTopBarSlot, DockArtLayer, DockBackdropCtx, DockLayoutKind, DockShelfShape,
+    DockVisualSpec, TaskbarWidgetId, TopBarPopoverHit, TopBarPopoverInfo, TopBarPopoverKind,
+    TopBarPopoverLayout,
 };
 use crate::liquid_backdrop::{
     AcrylicPillRect, BackdropBlurStyle, LiquidBackdropContext, LiquidBackdropWindow,
@@ -179,8 +182,10 @@ const IDM_CLEAN_TOPBAR_FULL: usize = 4174;
 const IDM_CLEAN_TOPBAR_FLOAT: usize = 4175;
 const IDM_CLEAN_TOPBAR_DESK_ONLY: usize = 4176;
 const IDM_DOCK_ICON_SIZE_BASE: usize = 4180;
-const DOCK_ICON_SIZE_PRESETS: [u8; 6] = [24, 30, 36, 40, 44, 48];
+const DOCK_ICON_SIZE_PRESETS: [u8; 8] = [24, 32, 36, 44, 48, 64, 80, 96];
 const IDM_DOCK_SYNC_WIN_PINS: usize = 4133;
+const IDM_DOCK_CHANGE_ICON: usize = 4135;
+const IDM_DOCK_RESET_ICON: usize = 4136;
 
 const IDM_WINX_APPS: usize = 4140;
 const IDM_WINX_POWER: usize = 4141;
@@ -1558,6 +1563,7 @@ impl DockMonitorPane {
 
 struct DockIconReq {
     cache_key: String,
+    custom_icon_path: String,
     app_name: String,
     app_path: String,
     target_exe: String,
@@ -3720,47 +3726,26 @@ impl MacDockEngine {
         let u = pane.dpi_u;
         let (spec, is_vertical, base_sz, shelf_cross, edge_gap, hud_wing_h) =
             dock_cross_metrics(cfg, u);
+        let user_gap = (cfg.w_shelf.icon_gap_px.min(24) as f32) * u;
         let gap = if cfg.tb_theme.is_clean_minimal() {
-            match cfg.tb_theme {
-                TaskbarTheme::Os26LiquidGlassLight | TaskbarTheme::Os26LiquidGlassDark => {
-                    (5.5 * u).max(4.5)
-                }
-                TaskbarTheme::OneUiLightChips | TaskbarTheme::OneUiDarkChips => (6.0 * u).max(5.0),
-                TaskbarTheme::MatterTilesLight
-                | TaskbarTheme::MatterTilesDark
-                | TaskbarTheme::SquircleFrosted
-                | TaskbarTheme::PillsDetached
-                | TaskbarTheme::RosePineTiles
-                | TaskbarTheme::CatppuccinTiles => (6.0 * u).max(5.0),
-                TaskbarTheme::BubblesDark | TaskbarTheme::BubblesLight => (7.0 * u).max(6.0),
-                _ => (6.5 * u).max(5.0),
-            }
+            user_gap
         } else {
             match spec.layout {
-                DockLayoutKind::IndependentOrbs => (11.0 * u).max(8.0),
-                DockLayoutKind::FullEdgeTaskbar => (5.0 * u).max(4.0),
-                DockLayoutKind::InlineMorphRail => (6.0 * u).max(4.0),
-                DockLayoutKind::HudConsoleDeck => (9.0 * u).max(6.0),
-                DockLayoutKind::MultiIslandBar => (7.0 * u).max(5.0),
-                DockLayoutKind::FishEyeShelf => (8.0 * u).max(5.0),
+                DockLayoutKind::IndependentOrbs => (user_gap + 4.0 * u).max(2.0 * u),
+                DockLayoutKind::HudConsoleDeck => (user_gap + 2.0 * u).max(1.0 * u),
+                _ => user_gap,
             }
         };
-        let pad_span = if matches!(
-            cfg.tb_theme,
-            TaskbarTheme::Os26LiquidGlassLight | TaskbarTheme::Os26LiquidGlassDark
-        ) {
-            8.0 * u
-        } else {
-            match spec.layout {
-                DockLayoutKind::IndependentOrbs => 10.0 * u,
-                DockLayoutKind::FullEdgeTaskbar => 8.0 * u,
-                _ => 12.0 * u,
-            }
+        let frame_pad = (cfg.w_shelf.frame_pad_px.min(20) as f32) * u;
+        let pad_span = match spec.layout {
+            DockLayoutKind::IndependentOrbs => frame_pad + 4.0 * u,
+            DockLayoutKind::FullEdgeTaskbar => frame_pad + 3.0 * u,
+            _ => (frame_pad + 2.5 * u).max(2.0 * u),
         };
         let right_pad_span = if spec.layout == DockLayoutKind::FullEdgeTaskbar {
             2.0 * u
         } else if spec.layout == DockLayoutKind::HudConsoleDeck {
-            16.0 * u
+            (frame_pad + 10.0 * u).max(8.0 * u)
         } else {
             pad_span
         };
@@ -7108,6 +7093,32 @@ impl MacDockEngine {
                     add_menu_item(hmenu, IDM_DOCK_OPEN_LOC, "Open file location");
                 }
 
+                let custom_icon_mkey = canonical_match_key(name, &effective_target, &resolved);
+                let w0_aumid = windows.first().map(|w| w.aumid.as_str()).unwrap_or("");
+                let w0_exe = windows.first().map(|w| w.exe_path.as_str()).unwrap_or("");
+                let custom_icon_candidates: [&str; 6] = [
+                    launch_target,
+                    effective_target.as_str(),
+                    resolved.as_str(),
+                    w0_aumid,
+                    w0_exe,
+                    custom_icon_mkey.as_str(),
+                ];
+                let has_custom_icon = custom_icon_candidates
+                    .iter()
+                    .any(|&k| cfg.get_dock_custom_icon(k).is_some());
+                let custom_icon_store_key = if !custom_icon_mkey.is_empty() {
+                    custom_icon_mkey.clone()
+                } else if !effective_target.is_empty() {
+                    effective_target.clone()
+                } else if !w0_aumid.is_empty() {
+                    w0_aumid.to_string()
+                } else if !w0_exe.is_empty() {
+                    w0_exe.to_string()
+                } else {
+                    name.to_string()
+                };
+
                 let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
                 add_menu_item(
                     hmenu,
@@ -7118,6 +7129,10 @@ impl MacDockEngine {
                         "Pin to Taskbar"
                     },
                 );
+                add_menu_item(hmenu, IDM_DOCK_CHANGE_ICON, "Change Icon...");
+                if has_custom_icon {
+                    add_menu_item(hmenu, IDM_DOCK_RESET_ICON, "Reset Custom Icon");
+                }
                 if has_disk_file || !effective_target.is_empty() {
                     add_menu_item(hmenu, IDM_DOCK_START_PIN, start_label);
                 }
@@ -7220,6 +7235,32 @@ impl MacDockEngine {
                                 show_native_shell_context_menu(menu_hw, &shell_disk_path, pt, cfg.mac_dock_edge, menu_mon);
                             }
                         }
+                        IDM_DOCK_CHANGE_ICON => {
+                            if let Some(picked) = pick_dock_icon_file(menu_hw) {
+                                let picked_str = picked.to_string_lossy().to_string();
+                                for &cand in &custom_icon_candidates {
+                                    if !cand.trim().is_empty() {
+                                        cfg.clear_dock_custom_icon(cand);
+                                    }
+                                }
+                                cfg.set_dock_custom_icon(&custom_icon_store_key, &picked_str);
+                                self.icon_cache.clear();
+                                self.icon_in_flight.clear();
+                                save_config(cfg);
+                                action = MacDockAction::ConfigUpdated;
+                            }
+                        }
+                        IDM_DOCK_RESET_ICON => {
+                            for &cand in &custom_icon_candidates {
+                                if !cand.trim().is_empty() {
+                                    cfg.clear_dock_custom_icon(cand);
+                                }
+                            }
+                            self.icon_cache.clear();
+                            self.icon_in_flight.clear();
+                            save_config(cfg);
+                            action = MacDockAction::ConfigUpdated;
+                        }
                         IDM_DOCK_PIN_TOGGLE => {
                             if is_pinned {
                                 let low = launch_target.to_ascii_lowercase();
@@ -7287,7 +7328,7 @@ impl MacDockEngine {
             .contains(&cmd)
         {
             let px = DOCK_ICON_SIZE_PRESETS[cmd - IDM_DOCK_ICON_SIZE_BASE];
-            cfg.mac_dock_icon_size = px.clamp(24, 48);
+            cfg.mac_dock_icon_size = px.clamp(24, 96);
             save_config(cfg);
             self.dirty_windows = true;
             self.mark_dirty_paint();
@@ -7398,11 +7439,38 @@ impl MacDockEngine {
         Some(MacDockAction::ConfigUpdated)
     }
 
-    fn resolve_icon_bitmap(&mut self, slot_idx: usize) -> Option<ID2D1Bitmap> {
+    fn resolve_icon_bitmap(&mut self, slot_idx: usize, cfg: &AppConfig) -> Option<ID2D1Bitmap> {
         let Some(slot) = self.slots.get(slot_idx).cloned() else {
             return None;
         };
-        let cache_key = match &slot {
+        let target_exe = match &slot {
+            DockSlotKind::PinnedApp { path, .. } if !path.is_empty() => {
+                self.resolve_shortcut_target(path)
+            }
+            _ => String::new(),
+        };
+        let custom_icon_path = match &slot {
+            DockSlotKind::PinnedApp { name, path, windows, .. } => {
+                let mkey = canonical_match_key(name, path, &target_exe);
+                let w0_aumid = windows.first().map(|w| w.aumid.as_str()).unwrap_or("");
+                let w0_exe = windows.first().map(|w| w.exe_path.as_str()).unwrap_or("");
+                resolve_custom_icon_for_candidates(
+                    cfg,
+                    &[path.as_str(), target_exe.as_str(), w0_aumid, w0_exe, mkey.as_str()],
+                )
+            }
+            DockSlotKind::RunningApp { name, exe_path, windows, .. } => {
+                let mkey = canonical_match_key(name, exe_path, exe_path);
+                let w0_aumid = windows.first().map(|w| w.aumid.as_str()).unwrap_or("");
+                let w0_exe = windows.first().map(|w| w.exe_path.as_str()).unwrap_or("");
+                resolve_custom_icon_for_candidates(
+                    cfg,
+                    &[w0_aumid, exe_path.as_str(), w0_exe, mkey.as_str()],
+                )
+            }
+            _ => String::new(),
+        };
+        let base_cache_key = match &slot {
             DockSlotKind::PinnedApp { path, windows, .. } => {
                 if !path.is_empty() {
                     format!("p:{}", path.to_ascii_lowercase())
@@ -7429,6 +7497,11 @@ impl MacDockEngine {
             }
             _ => return None,
         };
+        let cache_key = if custom_icon_path.is_empty() {
+            base_cache_key
+        } else {
+            format!("{}|ci:{}", base_cache_key, custom_icon_path.to_ascii_lowercase())
+        };
 
         if let Some(cached) = self.icon_cache.get(&cache_key) {
             return cached.clone();
@@ -7437,13 +7510,6 @@ impl MacDockEngine {
             self.icon_cache.clear();
             self.icon_in_flight.clear();
         }
-
-        let target_exe = match &slot {
-            DockSlotKind::PinnedApp { path, .. } if !path.is_empty() => {
-                self.resolve_shortcut_target(path)
-            }
-            _ => String::new(),
-        };
 
         // Non-blocking async path: never stall the UI thread on SHCreateItemFromParsingName /
         // IShellItemImageFactory / WM_GETICON when an app is launching for the first time!
@@ -7454,6 +7520,7 @@ impl MacDockEngine {
                         let w0 = windows.first();
                         Some(DockIconReq {
                             cache_key: cache_key.clone(),
+                            custom_icon_path: custom_icon_path.clone(),
                             app_name: name.clone(),
                             app_path: path.clone(),
                             target_exe: target_exe.clone(),
@@ -7468,6 +7535,7 @@ impl MacDockEngine {
                         let w0 = windows.first();
                         Some(DockIconReq {
                             cache_key: cache_key.clone(),
+                            custom_icon_path: custom_icon_path.clone(),
                             app_name: name.clone(),
                             app_path: String::new(),
                             target_exe: String::new(),
@@ -7490,18 +7558,20 @@ impl MacDockEngine {
                 }
             }
             // Optional 0ms non-blocking instant placeholder from kernel class HICON (zero IPC/disk I/O)
-            if let (Some(wic), Some(rt)) = (self.wic.as_ref(), self.dc_rt.as_ref()) {
-                let w0 = match &slot {
-                    DockSlotKind::PinnedApp { windows, .. }
-                    | DockSlotKind::RunningApp { windows, .. } => windows.first(),
-                    _ => None,
-                };
-                if let Some(w) = w0 {
-                    unsafe {
-                        let hico_raw = GetClassLongPtrW(w.hwnd, GCLP_HICON);
-                        if hico_raw != 0 {
-                            if let Some(bmp) = hicon_to_d2d(wic, rt, HICON(hico_raw as *mut c_void)) {
-                                return Some(bmp);
+            if custom_icon_path.is_empty() {
+                if let (Some(wic), Some(rt)) = (self.wic.as_ref(), self.dc_rt.as_ref()) {
+                    let w0 = match &slot {
+                        DockSlotKind::PinnedApp { windows, .. }
+                        | DockSlotKind::RunningApp { windows, .. } => windows.first(),
+                        _ => None,
+                    };
+                    if let Some(w) = w0 {
+                        unsafe {
+                            let hico_raw = GetClassLongPtrW(w.hwnd, GCLP_HICON);
+                            if hico_raw != 0 {
+                                if let Some(bmp) = hicon_to_d2d(wic, rt, HICON(hico_raw as *mut c_void)) {
+                                    return Some(bmp);
+                                }
                             }
                         }
                     }
@@ -7516,6 +7586,27 @@ impl MacDockEngine {
         };
 
         let bmp = unsafe {
+            if !custom_icon_path.is_empty() {
+                if let Some((w, h, px)) = load_custom_icon_file_pbgra(wic, &custom_icon_path) {
+                    let props = D2D1_BITMAP_PROPERTIES {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                    };
+                    if let Ok(b) = rt.CreateBitmap(
+                        D2D_SIZE_U { width: w, height: h },
+                        Some(px.as_ptr() as *const c_void),
+                        w * 4,
+                        &props,
+                    ) {
+                        self.icon_cache.insert(cache_key, Some(b.clone()));
+                        return Some(b);
+                    }
+                }
+            }
             match &slot {
                 DockSlotKind::PinnedApp { name, path, windows, .. } => {
                     let mkey = canonical_match_key(name, path, &target_exe);
@@ -8432,7 +8523,7 @@ impl MacDockEngine {
         };
 
         let bitmaps: Vec<Option<ID2D1Bitmap>> = (0..self.slots.len())
-            .map(|i| self.resolve_icon_bitmap(i))
+            .map(|i| self.resolve_icon_bitmap(i, cfg))
             .collect();
         let pal = effective_taskbar_palette(cfg);
 
@@ -8776,6 +8867,131 @@ impl MacDockEngine {
 
             let (util_theme, util_spec) = resolve_widget_spec(cfg, TaskbarWidgetId::Utilities);
             let (_, tray_spec) = resolve_widget_spec(cfg, TaskbarWidgetId::SystemTray);
+            let wp_edge_rgb =
+                crate::theme::resolve_wallpaper_profile(cfg).edge_zone_rgb(cfg.mac_dock_edge);
+
+            // Dedicated custom background pill wrapping right-side tray icons (`^`, Wi-Fi, Volume, Battery)
+            // on unified-shelf docks (e.g. OS26 Liquid Glass Light, macOS Glass, etc.) when user sets `w_tray.custom_bg_rgb`.
+            let has_custom_tray_pill =
+                pane.unified_tray_rect_local.is_none() && cfg.w_tray.custom_bg_rgb.is_some();
+            if let Some(tray_bg_rgb) = cfg.w_tray.custom_bg_rgb {
+                if pane.unified_tray_rect_local.is_none() {
+                    let mut tray_union: Option<D2D_RECT_F> = None;
+                    let mut tray_hov = false;
+                    for it in &pane.layout {
+                        if let Some(sl) = self.slots.get(it.slot_idx) {
+                            if matches!(
+                                sl,
+                                DockSlotKind::HiddenTrayChevron | DockSlotKind::TrayStatusCluster
+                            ) {
+                                if pane.hovered_idx == Some(it.slot_idx) {
+                                    tray_hov = true;
+                                }
+                                tray_union = Some(match tray_union {
+                                    Some(acc) => D2D_RECT_F {
+                                        left: acc.left.min(it.slot_rect.left),
+                                        top: acc.top.min(it.slot_rect.top),
+                                        right: acc.right.max(it.slot_rect.right),
+                                        bottom: acc.bottom.max(it.slot_rect.bottom),
+                                    },
+                                    None => it.slot_rect,
+                                });
+                            }
+                        }
+                    }
+                    if let Some(ur) = tray_union {
+                        let mid_y = (ur.top + ur.bottom) * 0.5;
+                        let ur_h = (ur.bottom - ur.top).max(16.0 * u);
+                        let ph = if is_vertical {
+                            ur_h
+                        } else {
+                            (ur_h * 0.80).clamp(24.0 * u, ur_h)
+                        };
+                        let pill_r = D2D_RECT_F {
+                            left: ur.left - 2.0 * u,
+                            top: mid_y - ph * 0.5,
+                            right: ur.right + 2.0 * u,
+                            bottom: mid_y + ph * 0.5,
+                        };
+                        let rad = ((pill_r.bottom - pill_r.top).min(pill_r.right - pill_r.left)
+                            * 0.42)
+                            .clamp(6.0 * u, 16.0 * u);
+                        draw_custom_pill_backdrop(
+                            rt,
+                            &br,
+                            pill_r,
+                            rad,
+                            tray_bg_rgb,
+                            0.88,
+                            tray_hov,
+                            false,
+                            u,
+                        );
+                    }
+                }
+            }
+
+            // Auto-contrast protection for shelf text, right-side tray glyphs, and utility glyphs:
+            // dark charcoal glyphs NEVER disappear over dark wallpapers / low glass opacity, and
+            // light glyphs NEVER disappear over bright custom pill backgrounds!
+            let shelf_bg_luma = effective_dock_surface_luma(
+                cfg,
+                &spec,
+                cfg.w_shelf.custom_bg_rgb,
+                wp_edge_rgb,
+                false,
+            );
+            let tray_bg_luma = effective_dock_surface_luma(
+                cfg,
+                &tray_spec,
+                cfg.w_tray.custom_bg_rgb.or(cfg.w_shelf.custom_bg_rgb),
+                wp_edge_rgb,
+                has_custom_tray_pill || (pane.unified_tray_rect_local.is_some() && cfg.w_tray.custom_bg_rgb.is_some()),
+            );
+            let util_bg_luma = effective_dock_surface_luma(
+                cfg,
+                &util_spec,
+                cfg.w_util.custom_bg_rgb.or(cfg.w_shelf.custom_bg_rgb),
+                wp_edge_rgb,
+                cfg.w_util.custom_bg_rgb.is_some(),
+            );
+            let (shelf_fg, _) = if let Some(rgb) = cfg.w_apps.custom_font_rgb {
+                let c = unpack_rgb(rgb);
+                (c, c)
+            } else {
+                ensure_readable_ink(pal.text_primary, pal.text_muted, shelf_bg_luma, false)
+            };
+            let (tray_fg, tray_muted) = if let Some(rgb) = cfg.w_tray.custom_icon_rgb {
+                let c = unpack_rgb(rgb);
+                (c, c)
+            } else {
+                ensure_readable_ink(pal.text_primary, pal.text_muted, tray_bg_luma, false)
+            };
+            let tray_accent = if let Some(rgb) = cfg.w_tray.custom_icon_rgb {
+                unpack_rgb(rgb)
+            } else if cfg.w_tray.custom_accent_rgb.is_some() {
+                tray_spec.dot_active
+            } else {
+                ensure_readable_ink(tray_spec.dot_active, tray_spec.dot_active, tray_bg_luma, false).0
+            };
+            let (util_fg, _) = if let Some(rgb) = cfg.w_util.custom_icon_rgb {
+                let c = unpack_rgb(rgb);
+                (c, c)
+            } else {
+                ensure_readable_ink(pal.text_primary, pal.text_muted, util_bg_luma, false)
+            };
+            let util_dark_ink = if cfg.w_util.custom_icon_rgb.is_some() {
+                rgb_luma(util_fg) < 0.45
+            } else if cfg.w_util.custom_bg_rgb.is_some() {
+                util_bg_luma > 0.54
+            } else {
+                match util_theme {
+                    TaskbarTheme::OneUiLightChips => true,
+                    TaskbarTheme::OneUiDarkChips => false,
+                    _ => rgb_luma(util_fg) < 0.45,
+                }
+            };
+
             let draw_start_plate = (util_spec.shape != DockShelfShape::FloatingZero
                 && !util_theme.is_clean_minimal())
                 || util_theme == TaskbarTheme::InvisibleGhostDock;
@@ -8897,9 +9113,9 @@ impl MacDockEngine {
                     if alpha > 0.04 && !text.is_empty() {
                         if let Some(ref tfl) = self.tf_left {
                             br.SetColor(&rgba(
-                                pal.text_primary.0,
-                                pal.text_primary.1,
-                                pal.text_primary.2,
+                                shelf_fg.0,
+                                shelf_fg.1,
+                                shelf_fg.2,
                                 alpha * if item.is_active || is_hov { 0.98 } else { 0.88 },
                             ));
                             let tr = D2D_RECT_F {
@@ -8932,7 +9148,7 @@ impl MacDockEngine {
                             rt,
                             &br,
                             start_dest,
-                            util_spec.dot_active,
+                            cfg.w_util.custom_icon_rgb.map(unpack_rgb).unwrap_or(util_spec.dot_active),
                             util_spec.art == DockArtLayer::PhosphorCrt,
                             cfg.w_util.start_style,
                             draw_start_plate,
@@ -8941,11 +9157,11 @@ impl MacDockEngine {
                         draw_inline_text(&item.inline_text, item.inline_alpha);
                     }
                     DockSlotKind::SearchButton => {
-                        draw_search_badge(rt, &br, dest, pal.text_primary, util_spec.dot_active, u);
+                        draw_search_badge(rt, &br, dest, util_fg, util_spec.dot_active, u);
                         draw_inline_text(&item.inline_text, item.inline_alpha);
                     }
                     DockSlotKind::TaskViewButton => {
-                        draw_taskview_badge(rt, &br, dest, pal.text_primary, util_spec.dot_active, u);
+                        draw_taskview_badge(rt, &br, dest, util_fg, util_spec.dot_active, u);
                         draw_inline_text(&item.inline_text, item.inline_alpha);
                     }
                     DockSlotKind::HiddenTrayChevron => {
@@ -8953,8 +9169,8 @@ impl MacDockEngine {
                             rt,
                             &br,
                             item.slot_rect,
-                            pal.text_primary,
-                            util_spec.dot_active,
+                            tray_fg,
+                            tray_accent,
                             is_hov,
                             cfg.mac_dock_edge,
                             u,
@@ -8980,9 +9196,9 @@ impl MacDockEngine {
                             self.tray_bat_charging,
                             show_osd,
                             is_hov,
-                            pal.text_primary,
-                            pal.text_muted,
-                            tray_spec.dot_active,
+                            tray_fg,
+                            tray_muted,
+                            tray_accent,
                             cfg,
                             &self.tray_anim,
                             self.dock_anim_phase,
@@ -9004,7 +9220,7 @@ impl MacDockEngine {
                             &br,
                         );
                         if let Some(ref tfl) = self.tf_left {
-                            br.SetColor(&rgba(pal.text_primary.0, pal.text_primary.1, pal.text_primary.2, 0.94));
+                            br.SetColor(&rgba(shelf_fg.0, shelf_fg.1, shelf_fg.2, 0.94));
                             let tr = D2D_RECT_F {
                                 left: item.slot_rect.left + 21.0 * u,
                                 top: item.slot_rect.top,
@@ -9026,12 +9242,7 @@ impl MacDockEngine {
                         } else {
                             dest
                         };
-                        let trash_dark_ink = match util_theme {
-                            TaskbarTheme::OneUiLightChips => true,
-                            TaskbarTheme::OneUiDarkChips => false,
-                            _ => util_spec.light_mode_paper,
-                        };
-                        draw_trash_badge(rt, &br, t_dest, *items > 0, trash_dark_ink, u);
+                        draw_trash_badge(rt, &br, t_dest, *items > 0, util_dark_ink, u);
                         draw_inline_text(&item.inline_text, item.inline_alpha);
                     }
                     DockSlotKind::StudioLauncher => {
@@ -9046,18 +9257,13 @@ impl MacDockEngine {
                         } else {
                             dest
                         };
-                        let studio_dark_ink = match util_theme {
-                            TaskbarTheme::OneUiLightChips => true,
-                            TaskbarTheme::OneUiDarkChips => false,
-                            _ => util_spec.light_mode_paper,
-                        };
                         draw_studio_badge(
                             rt,
                             &br,
                             st_dest,
-                            pal.accent,
+                            cfg.w_util.custom_icon_rgb.map(unpack_rgb).unwrap_or(pal.accent),
                             draw_util_plate,
-                            studio_dark_ink,
+                            util_dark_ink,
                             u,
                         );
                         draw_inline_text(&item.inline_text, item.inline_alpha);
@@ -9122,12 +9328,13 @@ impl MacDockEngine {
                     }
                     DockSlotKind::PinnedApp { .. } | DockSlotKind::RunningApp { .. } => {
                         if cfg.w_apps.show_icons {
+                            let inset_frac = (cfg.w_apps.icon_inset_pct.min(22) as f32) / 100.0;
                             let pad_i = if clean_padded {
-                                sz * 0.175
+                                sz * (inset_frac + 0.025).min(0.24)
                             } else if cfg.tb_theme.is_clean_minimal() {
-                                sz * 0.10
+                                sz * inset_frac
                             } else {
-                                sz * 0.08
+                                sz * (inset_frac * 0.92)
                             };
                             let (sx_o, sy_o) = if inside_pill_ind && item.dot_count > 0 {
                                 (ico_shift_x, ico_shift_y)
@@ -9263,6 +9470,7 @@ impl MacDockEngine {
                                 shelf_r,
                                 cfg.mac_dock_edge,
                                 cfg.tb_theme,
+                                cfg.w_apps.custom_font_rgb,
                                 cw as f32,
                                 ch as f32,
                                 u,
@@ -9286,6 +9494,7 @@ impl MacDockEngine {
         shelf_r: D2D_RECT_F,
         edge: MacDockEdge,
         theme: TaskbarTheme,
+        custom_fg: Option<u32>,
         cw: f32,
         ch: f32,
         u: f32,
@@ -9356,7 +9565,7 @@ impl MacDockEngine {
                 }
             }
         };
-        draw_dock_tooltip(rt, br, tf, theme, &item.label, tip_rect, u);
+        draw_dock_tooltip(rt, br, tf, theme, &item.label, tip_rect, custom_fg, u);
     }
 }
 
@@ -10227,6 +10436,17 @@ unsafe fn load_window_bitmap(
     None
 }
 
+fn resolve_custom_icon_for_candidates(cfg: &AppConfig, candidates: &[&str]) -> String {
+    for &c in candidates {
+        if let Some(p) = cfg.get_dock_custom_icon(c) {
+            if !p.is_empty() && Path::new(p).exists() {
+                return p.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
 unsafe fn wic_src_to_pbgra(
     wic: &IWICImagingFactory,
     src: &IWICBitmapSource,
@@ -10250,7 +10470,7 @@ unsafe fn wic_src_to_pbgra(
     let stride = w * 4;
     let mut buf = vec![0u8; (stride * h) as usize];
     converter.CopyPixels(std::ptr::null(), stride, &mut buf).ok()?;
-    Some((w, h, buf))
+    Some(trim_transparent_icon_pbgra(w, h, buf))
 }
 
 unsafe fn shell_path_to_pbgra(
@@ -10326,6 +10546,12 @@ unsafe fn decode_dock_icon_pbgra(
     wic: &IWICImagingFactory,
     req: &DockIconReq,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    // 0. User-chosen custom icon override (.ico/.png/.jpg/.bmp/.webp/.exe)
+    if !req.custom_icon_path.is_empty() {
+        if let Some(px) = load_custom_icon_file_pbgra(wic, &req.custom_icon_path) {
+            return Some(px);
+        }
+    }
     // 1. Official Store/UWP AppsFolder logo via AUMID
     if !req.aumid.is_empty() {
         let uri = format!("shell:AppsFolder\\{}", req.aumid);
@@ -10631,7 +10857,7 @@ fn dock_safe_max_scale(
             (1.0 + delta * 0.35).clamp(1.0, 1.30)
         }
     };
-    let max_visual_ico = (mon_cross * 0.20).min(88.0 * u).max(base_sz);
+    let max_visual_ico = (mon_cross * 0.24).min(144.0 * u).max(base_sz);
     let cross_cap = (max_visual_ico / base_sz.max(1.0)).clamp(1.0, 1.85);
     raw_scale.min(cross_cap)
 }
@@ -10698,24 +10924,26 @@ fn compress_wide_app_slots_for_span(
 fn dock_cross_metrics(cfg: &AppConfig, u: f32) -> (DockVisualSpec, bool, f32, f32, f32, f32) {
     let spec = resolve_shelf_spec(cfg);
     let is_vertical = matches!(cfg.mac_dock_edge, MacDockEdge::Left | MacDockEdge::Right);
-    let base_sz = (cfg.mac_dock_icon_size as f32).clamp(24.0, 48.0) * u;
+    let base_sz = (cfg.mac_dock_icon_size as f32).clamp(24.0, 96.0) * u;
+    let frame_pad = (cfg.w_shelf.frame_pad_px.min(20) as f32) * u;
+    let edge_margin = (cfg.w_shelf.edge_margin_px.min(32) as f32) * u;
     let shelf_cross = if matches!(
         cfg.tb_theme,
         TaskbarTheme::Os26LiquidGlassLight | TaskbarTheme::Os26LiquidGlassDark
     ) {
-        base_sz + (base_sz * 0.22).max(10.0 * u)
+        base_sz + (frame_pad * 2.0 + 2.0 * u)
     } else {
         match spec.layout {
-            DockLayoutKind::FullEdgeTaskbar => (base_sz + 10.0 * u).max(40.0 * u),
-            DockLayoutKind::HudConsoleDeck => base_sz + 18.0 * u,
-            DockLayoutKind::IndependentOrbs => base_sz + 20.0 * u,
-            _ => base_sz + 14.0 * u,
+            DockLayoutKind::FullEdgeTaskbar => (base_sz + frame_pad * 2.0).max(36.0 * u),
+            DockLayoutKind::HudConsoleDeck => base_sz + (frame_pad * 2.0 + 8.0 * u),
+            DockLayoutKind::IndependentOrbs => base_sz + (frame_pad * 2.0 + 12.0 * u),
+            _ => base_sz + (frame_pad * 2.0 + 2.0 * u),
         }
     };
     let edge_gap = match spec.layout {
         DockLayoutKind::FullEdgeTaskbar => 0.0,
-        DockLayoutKind::IndependentOrbs => 10.0 * u,
-        _ => 6.0 * u,
+        DockLayoutKind::IndependentOrbs => edge_margin + 4.0 * u,
+        _ => edge_margin,
     };
     let want_hud_wing = !is_vertical
         && cfg.w_hud.show_telemetry
@@ -12171,15 +12399,17 @@ unsafe fn append_dock_icon_size_submenu(parent: HMENU, cfg: &AppConfig) {
     let Ok(sub) = CreatePopupMenu() else {
         return;
     };
-    let cur = cfg.mac_dock_icon_size.clamp(24, 48);
+    let cur = cfg.mac_dock_icon_size.clamp(24, 96);
     for (idx, &px) in DOCK_ICON_SIZE_PRESETS.iter().enumerate() {
         let label = match px {
             24 => "Mini (24 px)",
-            30 => "Compact (30 px)",
+            32 => "Compact (32 px)",
             36 => "Medium (36 px)",
-            40 => "Standard (40 px)",
             44 => "Large (44 px)",
-            48 => "macOS Max (48 px)",
+            48 => "macOS (48 px)",
+            64 => "XL (64 px)",
+            80 => "XXL (80 px)",
+            96 => "Ultra Max (96 px)",
             _ => "Custom",
         };
         add_checked_item(sub, IDM_DOCK_ICON_SIZE_BASE + idx, label, cur == px);
@@ -15503,20 +15733,30 @@ mod tests {
         cfg.mac_dock_mag_pct = 155;
         cfg.w_apps.label_font_size_px = 18;
 
-        // Oversized legacy values clamp strictly to authentic macOS 48px max in dock_cross_metrics
+        // Oversized legacy values clamp strictly to 96px max in dock_cross_metrics (and 96px itself renders full 96px!)
         let mut over_cfg = cfg.clone();
         over_cfg.mac_dock_icon_size = 96;
+        let (_, _, base_96, _, _, _) = dock_cross_metrics(&over_cfg, 1.0);
+        assert!((base_96 - 96.0).abs() < 0.01);
+        over_cfg.mac_dock_icon_size = 140;
         let (_, _, over_base, _, _, _) = dock_cross_metrics(&over_cfg, 1.0);
-        assert!((over_base - 48.0).abs() < 0.01);
+        assert!((over_base - 96.0).abs() < 0.01);
 
         let (spec, is_vert, base_sz, shelf_cross, edge_gap, _wing) = dock_cross_metrics(&cfg, 1.0);
         assert!(!is_vert);
         assert!((base_sz - 48.0).abs() < 0.01);
         assert!(
-            shelf_cross >= base_sz + 10.0 && shelf_cross <= 64.0,
-            "OS26 48px shelf_cross must match sleek macOS proportions: {}",
+            shelf_cross >= base_sz + 8.0 && shelf_cross <= 64.0,
+            "OS26 48px shelf_cross must match tight sleek proportions: {}",
             shelf_cross
         );
+        // Padding & edge-offset sliders tighten shelf_cross & edge_gap smoothly down to 0 px!
+        let mut tight_cfg = cfg.clone();
+        tight_cfg.w_shelf.frame_pad_px = 0;
+        tight_cfg.w_shelf.edge_margin_px = 0;
+        let (_, _, _, tight_cross, tight_gap, _) = dock_cross_metrics(&tight_cfg, 1.0);
+        assert!(tight_cross < shelf_cross, "frame_pad_px=0 must reduce dock pill frame padding");
+        assert!(tight_gap.abs() < 0.01, "edge_margin_px=0 must pull floating dock flush to screen edge");
         assert!(edge_gap >= 0.0);
 
         // Magnification slider: 100..=102% turns magnification OFF (1.0) on ALL themes; 116% and 155% scale smoothly even at 48px on 720p/1080p!

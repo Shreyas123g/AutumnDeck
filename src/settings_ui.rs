@@ -60,7 +60,8 @@ use crate::config::{
     apps_style_label, apps_style_subtitle, apps_styles_in_folder, cc_style_badge, cc_style_horology,
     cc_style_label, cc_style_subtitle, cc_styles_in_folder, default_dock_pinned, discover_video_wallpapers, discover_wallpapers_fast_local,
     is_portable_mode, is_startup_enabled, is_static_image_wallpaper_path, open_app_data_folder,
-    open_kofi_support_page, portable_data_dir_display, read_win_taskbar_prefs, set_startup_enabled, vitals_style_badge, vitals_style_horology,
+    open_kofi_support_page, pick_custom_rgb_color, portable_data_dir_display,
+    read_win_taskbar_prefs, set_startup_enabled, vitals_style_badge, vitals_style_horology,
     vitals_style_label, vitals_style_subtitle, vitals_styles_in_folder, AppConfig, AppShortcut,
     AppsThemeFolder, CanvasStylePreset, CcThemeFolder, CleanTopBarEdge, CleanTopBarStyle,
     ClockAlign, ClockElemId, ClockElemTransform, ClockStyle, ClockThemeFolder, DockArtLayer,
@@ -519,6 +520,159 @@ enum SliderKind {
     MacDockShelfOpacity,
     MacDockCardOpacity,
     MacDockLabelFontSize,
+    MacDockFramePad,
+    MacDockIconGap,
+    MacDockEdgeMargin,
+}
+
+const DOCK_MODULE_COLOR_SWATCHES: [u32; 10] = [
+    0xFFFFFF, // Pure White
+    0xE6EEF8, // Liquid Frost
+    0xB8C6DC, // Cool Silver
+    0x334155, // Slate Glass
+    0x11151E, // Deep Obsidian
+    0x05070B, // Jet Black
+    0xF5A63E, // Autumn Amber
+    0x3B82F6, // Sky Blue
+    0x10B981, // Emerald Mint
+    0xF43F5E, // Vibrant Coral
+];
+
+/// Filters all 90 taskbar & dock themes by name, subtitle, badge, or folder name (multi-token case-insensitive).
+pub fn filter_taskbar_themes(query: &str) -> Vec<TaskbarTheme> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return TaskbarTheme::ALL.to_vec();
+    }
+    TaskbarTheme::ALL
+        .iter()
+        .copied()
+        .filter(|&th| {
+            let folder_lbl = TaskbarThemeFolder::CURATED
+                .iter()
+                .find(|&&f| TaskbarTheme::in_folder(f).contains(&th))
+                .map(|f| f.label().to_ascii_lowercase())
+                .unwrap_or_default();
+            let hay = format!(
+                "{} {} {} {}",
+                th.label().to_ascii_lowercase(),
+                th.subtitle().to_ascii_lowercase(),
+                th.badge().to_ascii_lowercase(),
+                folder_lbl
+            );
+            tokens.iter().all(|tok| hay.contains(tok.as_str()))
+        })
+        .collect()
+}
+
+/// Filters all curated desktop suites by name, tagline, id, or category title.
+pub fn filter_suites(query: &str) -> Vec<(usize, &'static SuitePreset)> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return SUITES.iter().enumerate().collect();
+    }
+    SUITES
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            let hay = format!(
+                "{} {} {} {} {}",
+                s.name.to_ascii_lowercase(),
+                s.tagline.to_ascii_lowercase(),
+                s.id.to_ascii_lowercase(),
+                s.category.folder_title().to_ascii_lowercase(),
+                s.tb_theme.label().to_ascii_lowercase()
+            );
+            tokens.iter().all(|tok| hay.contains(tok.as_str()))
+        })
+        .collect()
+}
+
+fn dock_module_color_slot_info(
+    tab: TaskbarWidgetTab,
+    fg_mode: bool,
+    cfg: &AppConfig,
+) -> (&'static str, bool, Option<u32>) {
+    match tab {
+        TaskbarWidgetTab::ShelfFrame => ("Shelf Bg", false, cfg.w_shelf.custom_bg_rgb),
+        TaskbarWidgetTab::AppDock => {
+            if fg_mode {
+                ("Font Color", true, cfg.w_apps.custom_font_rgb)
+            } else {
+                ("Tile Bg", true, cfg.w_apps.custom_card_bg_rgb)
+            }
+        }
+        TaskbarWidgetTab::Clock => {
+            if fg_mode {
+                ("Clock Bg", true, cfg.w_clock.custom_bg_rgb)
+            } else {
+                ("Font Color", true, cfg.w_clock.custom_text_rgb)
+            }
+        }
+        TaskbarWidgetTab::SystemTray => {
+            if fg_mode {
+                ("Icon Color", true, cfg.w_tray.custom_icon_rgb)
+            } else {
+                ("Tray Bg", true, cfg.w_tray.custom_bg_rgb)
+            }
+        }
+        TaskbarWidgetTab::HudWing => ("Shelf Bg", false, cfg.w_shelf.custom_bg_rgb),
+        TaskbarWidgetTab::Utilities => {
+            if fg_mode {
+                ("Icon Color", true, cfg.w_util.custom_icon_rgb)
+            } else {
+                ("Tile Bg", true, cfg.w_util.custom_bg_rgb)
+            }
+        }
+    }
+}
+
+fn set_dock_module_color(
+    tab: TaskbarWidgetTab,
+    fg_mode: bool,
+    cfg: &mut AppConfig,
+    val: Option<u32>,
+) {
+    match tab {
+        TaskbarWidgetTab::ShelfFrame => cfg.w_shelf.custom_bg_rgb = val,
+        TaskbarWidgetTab::AppDock => {
+            if fg_mode {
+                cfg.w_apps.custom_font_rgb = val;
+            } else {
+                cfg.w_apps.custom_card_bg_rgb = val;
+            }
+        }
+        TaskbarWidgetTab::Clock => {
+            if fg_mode {
+                cfg.w_clock.custom_bg_rgb = val;
+            } else {
+                cfg.w_clock.custom_text_rgb = val;
+            }
+        }
+        TaskbarWidgetTab::SystemTray => {
+            if fg_mode {
+                cfg.w_tray.custom_icon_rgb = val;
+            } else {
+                cfg.w_tray.custom_bg_rgb = val;
+            }
+        }
+        TaskbarWidgetTab::HudWing => cfg.w_shelf.custom_bg_rgb = val,
+        TaskbarWidgetTab::Utilities => {
+            if fg_mode {
+                cfg.w_util.custom_icon_rgb = val;
+            } else {
+                cfg.w_util.custom_bg_rgb = val;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1385,6 +1539,18 @@ enum HitZone {
     TbWidgetCycleTheme,
     TbWidgetResetAll,
     ToggleNativeTbElem(u8),
+    SearchTaskbarFocus,
+    ClearSearchTaskbar,
+    SearchSuiteFocus,
+    ClearSearchSuite,
+    DockModColorToggleTarget,
+    DockModColorSwatch(usize),
+    DockModColorPick,
+    DockModColorReset,
+    NativeTbColorToggleTarget,
+    NativeTbColorSwatch(usize),
+    NativeTbColorPick,
+    NativeTbColorReset,
 
     // Desktop Widgets Gallery & Theme Browser
     ToggleWidgetsMaster,
@@ -1864,6 +2030,12 @@ pub struct SettingsController {
     tb_fx_page: usize,
     pub dock_custom_tab: DockCustomTab,
     tb_widget_tab: TaskbarWidgetTab,
+    dock_mod_color_fg: bool,
+    native_tb_color_tray: bool,
+    tb_search_query: String,
+    tb_search_focused: bool,
+    suite_search_query: String,
+    suite_search_focused: bool,
     tb_anim_phase: f32,
     tb_mouse_logic: Option<(f32, f32)>,
     tb_preview_sims: Option<Box<[VizSnapshot; TaskbarTheme::ALL.len()]>>,
@@ -2132,6 +2304,12 @@ impl SettingsController {
             tb_fx_page: 0,
             dock_custom_tab: DockCustomTab::LayoutHide,
             tb_widget_tab: TaskbarWidgetTab::ShelfFrame,
+            dock_mod_color_fg: false,
+            native_tb_color_tray: false,
+            tb_search_query: String::new(),
+            tb_search_focused: false,
+            suite_search_query: String::new(),
+            suite_search_focused: false,
             tb_anim_phase: 0.0,
             tb_mouse_logic: None,
             tb_preview_sims: None,
@@ -2292,10 +2470,26 @@ impl SettingsController {
         dir
     }
 
+    fn active_taskbar_themes(&self) -> Vec<TaskbarTheme> {
+        if self.tb_search_query.trim().is_empty() {
+            TaskbarTheme::in_folder(self.tb_folder).to_vec()
+        } else {
+            filter_taskbar_themes(&self.tb_search_query)
+        }
+    }
+
+    fn active_suites(&self) -> Vec<(usize, &'static SuitePreset)> {
+        if self.suite_search_query.trim().is_empty() {
+            suites_in_category(self.suite_cat)
+        } else {
+            filter_suites(&self.suite_search_query)
+        }
+    }
+
     fn apply_mouse_wheel_delta(&mut self, delta: i16) -> bool {
         if self.active_tab == StudioTab::Taskbar && self.taskbar_page == TaskbarPage::Themes {
             let step = self.consume_wheel_step(delta, 180);
-            let list = TaskbarTheme::in_folder(self.tb_folder);
+            let list = self.active_taskbar_themes();
             let max_page = list.len().saturating_sub(1) / 6;
             if step < 0 && self.tb_theme_page < max_page {
                 self.tb_theme_page += 1;
@@ -2447,7 +2641,7 @@ impl SettingsController {
             && self.suite_gallery_page == SuiteGalleryPage::Collection
         {
             let step = self.consume_wheel_step(delta, 180);
-            let list = suites_in_category(self.suite_cat);
+            let list = self.active_suites();
             let max_page = list.len().saturating_sub(1) / 6;
             if step < 0 && self.suite_page < max_page {
                 self.suite_page += 1;
@@ -3095,7 +3289,7 @@ impl SettingsController {
         };
 
         if self.active_tab == StudioTab::Taskbar && self.taskbar_page == TaskbarPage::Themes {
-            let list = TaskbarTheme::in_folder(self.tb_folder);
+            let list = self.active_taskbar_themes();
             let max_page = list.len().saturating_sub(1) / 6;
             let page = self.tb_theme_page.min(max_page);
             let sims = self
@@ -3211,6 +3405,11 @@ impl SettingsController {
         let live_bands = self.preview_bands;
         let mpos = self.tb_mouse_logic;
         let u = self.u;
+        let active_themes = if self.taskbar_page == TaskbarPage::Themes {
+            self.active_taskbar_themes()
+        } else {
+            Vec::new()
+        };
         let sims = self
             .tb_preview_sims
             .get_or_insert_with(|| Box::new([VizSnapshot::default(); TaskbarTheme::ALL.len()]));
@@ -3276,7 +3475,7 @@ impl SettingsController {
                 }
             }
             TaskbarPage::Themes => {
-                let list = TaskbarTheme::in_folder(self.tb_folder);
+                let list = &active_themes;
                 let max_page = list.len().saturating_sub(1) / 6;
                 let page = self.tb_theme_page.min(max_page);
                 for (i, &theme) in list.iter().skip(page * 6).take(6).enumerate() {
@@ -3864,6 +4063,75 @@ impl SettingsController {
                         }
                         _ => {}
                     }
+                } else if self.active_tab == StudioTab::Taskbar
+                    && matches!(self.taskbar_page, TaskbarPage::Folders | TaskbarPage::Themes)
+                    && self.tb_search_focused
+                {
+                    match wparam.0 {
+                        VK_ESCAPE_CODE => {
+                            if !self.tb_search_query.is_empty() {
+                                self.tb_search_query.clear();
+                                self.tb_theme_page = 0;
+                            } else {
+                                self.tb_search_focused = false;
+                            }
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                            return Some((LRESULT(0), SettingsCommand::None));
+                        }
+                        VK_RETURN_CODE => {
+                            self.tb_search_focused = false;
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                            return Some((LRESULT(0), SettingsCommand::None));
+                        }
+                        VK_BACK_CODE => {
+                            if self.tb_search_query.pop().is_some() {
+                                self.tb_theme_page = 0;
+                                unsafe {
+                                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                                }
+                            }
+                            return Some((LRESULT(0), SettingsCommand::None));
+                        }
+                        _ => {}
+                    }
+                } else if self.active_tab == StudioTab::SuiteGallery
+                    && self.suite_search_focused
+                {
+                    match wparam.0 {
+                        VK_ESCAPE_CODE => {
+                            if !self.suite_search_query.is_empty() {
+                                self.suite_search_query.clear();
+                                self.suite_page = 0;
+                            } else {
+                                self.suite_search_focused = false;
+                            }
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                            return Some((LRESULT(0), SettingsCommand::None));
+                        }
+                        VK_RETURN_CODE => {
+                            self.suite_search_focused = false;
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                            return Some((LRESULT(0), SettingsCommand::None));
+                        }
+                        VK_BACK_CODE => {
+                            if self.suite_search_query.pop().is_some() {
+                                self.suite_page = 0;
+                                unsafe {
+                                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                                }
+                            }
+                            return Some((LRESULT(0), SettingsCommand::None));
+                        }
+                        _ => {}
+                    }
                 } else if self.active_tab == StudioTab::DesktopWidgets
                     && self.widget_page == WidgetPage::PickInstalledApp
                     && self.app_search_focused
@@ -3988,6 +4256,45 @@ impl SettingsController {
                                 if s.chars().count() < 20 {
                                     s.push(c);
                                     self.applied_flash = false;
+                                }
+                            }
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                        }
+                    }
+                    return Some((LRESULT(0), SettingsCommand::None));
+                } else if self.active_tab == StudioTab::Taskbar
+                    && matches!(self.taskbar_page, TaskbarPage::Folders | TaskbarPage::Themes)
+                    && self.tb_search_focused
+                {
+                    let ch = (wparam.0 & 0xFFFF) as u16;
+                    if ch >= 32 && ch != 127 {
+                        if let Some(c) = char::from_u32(ch as u32) {
+                            if self.tb_search_query.chars().count() < 36 {
+                                self.tb_search_query.push(c);
+                                self.tb_theme_page = 0;
+                                if self.taskbar_page == TaskbarPage::Folders {
+                                    self.taskbar_page = TaskbarPage::Themes;
+                                }
+                            }
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                        }
+                    }
+                    return Some((LRESULT(0), SettingsCommand::None));
+                } else if self.active_tab == StudioTab::SuiteGallery
+                    && self.suite_search_focused
+                {
+                    let ch = (wparam.0 & 0xFFFF) as u16;
+                    if ch >= 32 && ch != 127 {
+                        if let Some(c) = char::from_u32(ch as u32) {
+                            if self.suite_search_query.chars().count() < 36 {
+                                self.suite_search_query.push(c);
+                                self.suite_page = 0;
+                                if self.suite_gallery_page == SuiteGalleryPage::Folders {
+                                    self.suite_gallery_page = SuiteGalleryPage::Collection;
                                 }
                             }
                             unsafe {
@@ -4175,6 +4482,12 @@ impl SettingsController {
                 if !matches!(zone, HitZone::SearchInstalledFocus | HitZone::ClearSearchInstalled) {
                     self.app_search_focused = false;
                 }
+                if !matches!(zone, HitZone::SearchTaskbarFocus | HitZone::ClearSearchTaskbar) {
+                    self.tb_search_focused = false;
+                }
+                if !matches!(zone, HitZone::SearchSuiteFocus | HitZone::ClearSearchSuite) {
+                    self.suite_search_focused = false;
+                }
 
                 match zone {
                     HitZone::TitleDrag => {
@@ -4274,6 +4587,9 @@ impl SettingsController {
                             | SliderKind::MacDockShelfOpacity
                             | SliderKind::MacDockCardOpacity
                             | SliderKind::MacDockLabelFontSize
+                            | SliderKind::MacDockFramePad
+                            | SliderKind::MacDockIconGap
+                            | SliderKind::MacDockEdgeMargin
                     ) {
                         SettingsCommand::MacDockUpdated
                     } else if matches!(
@@ -5210,6 +5526,9 @@ impl SettingsController {
             | SliderKind::MacDockShelfOpacity
             | SliderKind::MacDockCardOpacity
             | SliderKind::MacDockLabelFontSize => (232.0, 640.0),
+            SliderKind::MacDockFramePad => (154.0, 314.0),
+            SliderKind::MacDockIconGap => (498.0, 658.0),
+            SliderKind::MacDockEdgeMargin => (468.0, 672.0),
             SliderKind::TbVizOpacity => (154.0, 314.0),
             SliderKind::TbVizHue => (154.0, 628.0),
             SliderKind::DtScale | SliderKind::HoroGlare => (136.0, 318.0),
@@ -5291,10 +5610,37 @@ impl SettingsController {
             return None;
         }
         if kind == SliderKind::MacDockIconSize {
-            let new_sz = (24.0 + t * 24.0).round() as u8;
+            let new_sz = (24.0 + t * 72.0).round() as u8;
             if new_sz != cfg.mac_dock_icon_size {
                 cfg.mac_dock_icon_size = new_sz;
                 self.draft_cfg.mac_dock_icon_size = new_sz;
+                return Some(SettingsCommand::MacDockPreview);
+            }
+            return None;
+        }
+        if kind == SliderKind::MacDockFramePad {
+            let new_pad = (t * 20.0).round() as u8;
+            if new_pad != cfg.w_shelf.frame_pad_px {
+                cfg.w_shelf.frame_pad_px = new_pad;
+                self.draft_cfg.w_shelf.frame_pad_px = new_pad;
+                return Some(SettingsCommand::MacDockPreview);
+            }
+            return None;
+        }
+        if kind == SliderKind::MacDockIconGap {
+            let new_gap = (t * 24.0).round() as u8;
+            if new_gap != cfg.w_shelf.icon_gap_px {
+                cfg.w_shelf.icon_gap_px = new_gap;
+                self.draft_cfg.w_shelf.icon_gap_px = new_gap;
+                return Some(SettingsCommand::MacDockPreview);
+            }
+            return None;
+        }
+        if kind == SliderKind::MacDockEdgeMargin {
+            let new_edge = (t * 32.0).round() as u8;
+            if new_edge != cfg.w_shelf.edge_margin_px {
+                cfg.w_shelf.edge_margin_px = new_edge;
+                self.draft_cfg.w_shelf.edge_margin_px = new_edge;
                 return Some(SettingsCommand::MacDockPreview);
             }
             return None;
@@ -5621,7 +5967,10 @@ impl SettingsController {
             | SliderKind::MacDockMagPct
             | SliderKind::MacDockShelfOpacity
             | SliderKind::MacDockCardOpacity
-            | SliderKind::MacDockLabelFontSize => {}
+            | SliderKind::MacDockLabelFontSize
+            | SliderKind::MacDockFramePad
+            | SliderKind::MacDockIconGap
+            | SliderKind::MacDockEdgeMargin => {}
         }
         None
     }
@@ -5655,6 +6004,12 @@ impl SettingsController {
                 | HitZone::FontCategoryBtn(_)
                 | HitZone::SearchFontFocus
                 | HitZone::ClearSearchFont
+                | HitZone::SearchTaskbarFocus
+                | HitZone::ClearSearchTaskbar
+                | HitZone::SearchSuiteFocus
+                | HitZone::ClearSearchSuite
+                | HitZone::DockModColorToggleTarget
+                | HitZone::NativeTbColorToggleTarget
                 | HitZone::ScrollFontUp
                 | HitZone::ScrollFontDown
                 | HitZone::OpenAppsFolders
@@ -5840,10 +6195,14 @@ impl SettingsController {
 
             // Taskbar Tab actions
             HitZone::OpenTaskbarFolders => {
+                self.tb_search_query.clear();
+                self.tb_search_focused = false;
                 self.taskbar_page = TaskbarPage::Folders;
                 SettingsCommand::None
             }
             HitZone::OpenTaskbarFolder(folder) => {
+                self.tb_search_query.clear();
+                self.tb_search_focused = false;
                 self.tb_folder = folder;
                 self.tb_theme_page = TaskbarTheme::in_folder(folder)
                     .iter()
@@ -5853,6 +6212,16 @@ impl SettingsController {
                 self.taskbar_page = TaskbarPage::Themes;
                 SettingsCommand::None
             }
+            HitZone::SearchTaskbarFocus => {
+                self.tb_search_focused = true;
+                SettingsCommand::None
+            }
+            HitZone::ClearSearchTaskbar => {
+                self.tb_search_query.clear();
+                self.tb_theme_page = 0;
+                self.tb_search_focused = true;
+                SettingsCommand::None
+            }
             HitZone::ScrollTaskbarThemesPrev => {
                 if self.tb_theme_page > 0 {
                     self.tb_theme_page -= 1;
@@ -5860,7 +6229,7 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::ScrollTaskbarThemesNext => {
-                let list = TaskbarTheme::in_folder(self.tb_folder);
+                let list = self.active_taskbar_themes();
                 let max_page = list.len().saturating_sub(1) / 6;
                 if self.tb_theme_page < max_page {
                     self.tb_theme_page += 1;
@@ -6240,7 +6609,92 @@ impl SettingsController {
             }
             HitZone::TbWidgetTabBtn(tab) => {
                 self.tb_widget_tab = tab;
+                self.dock_mod_color_fg = false;
                 SettingsCommand::None
+            }
+            HitZone::DockModColorToggleTarget => {
+                let active_tab = active_dock_module_tab(self.tb_widget_tab, cfg);
+                let (_, has_toggle, _) =
+                    dock_module_color_slot_info(active_tab, self.dock_mod_color_fg, cfg);
+                if has_toggle {
+                    self.dock_mod_color_fg = !self.dock_mod_color_fg;
+                }
+                SettingsCommand::None
+            }
+            HitZone::DockModColorSwatch(idx) => {
+                if let Some(&rgb) = DOCK_MODULE_COLOR_SWATCHES.get(idx) {
+                    let active_tab = active_dock_module_tab(self.tb_widget_tab, cfg);
+                    set_dock_module_color(active_tab, self.dock_mod_color_fg, cfg, Some(rgb));
+                    self.draft_cfg = cfg.clone();
+                    SettingsCommand::MacDockUpdated
+                } else {
+                    SettingsCommand::None
+                }
+            }
+            HitZone::DockModColorPick => {
+                let active_tab = active_dock_module_tab(self.tb_widget_tab, cfg);
+                let (_, _, cur) =
+                    dock_module_color_slot_info(active_tab, self.dock_mod_color_fg, cfg);
+                if let Some(picked) = pick_custom_rgb_color(self.hwnd, cur.unwrap_or(0xF5A63E)) {
+                    set_dock_module_color(active_tab, self.dock_mod_color_fg, cfg, Some(picked));
+                    self.draft_cfg = cfg.clone();
+                    SettingsCommand::MacDockUpdated
+                } else {
+                    SettingsCommand::None
+                }
+            }
+            HitZone::DockModColorReset => {
+                let active_tab = active_dock_module_tab(self.tb_widget_tab, cfg);
+                set_dock_module_color(active_tab, self.dock_mod_color_fg, cfg, None);
+                self.draft_cfg = cfg.clone();
+                SettingsCommand::MacDockUpdated
+            }
+            HitZone::NativeTbColorToggleTarget => {
+                self.native_tb_color_tray = !self.native_tb_color_tray;
+                SettingsCommand::None
+            }
+            HitZone::NativeTbColorSwatch(idx) => {
+                if let Some(&rgb) = DOCK_MODULE_COLOR_SWATCHES.get(idx) {
+                    if self.native_tb_color_tray {
+                        cfg.tb_custom_tray_bg_rgb = Some(rgb);
+                        self.draft_cfg.tb_custom_tray_bg_rgb = Some(rgb);
+                    } else {
+                        cfg.tb_custom_bg_rgb = Some(rgb);
+                        self.draft_cfg.tb_custom_bg_rgb = Some(rgb);
+                    }
+                    SettingsCommand::StyleUpdated
+                } else {
+                    SettingsCommand::None
+                }
+            }
+            HitZone::NativeTbColorPick => {
+                let cur = if self.native_tb_color_tray {
+                    cfg.tb_custom_tray_bg_rgb
+                } else {
+                    cfg.tb_custom_bg_rgb
+                };
+                if let Some(picked) = pick_custom_rgb_color(self.hwnd, cur.unwrap_or(0x181C26)) {
+                    if self.native_tb_color_tray {
+                        cfg.tb_custom_tray_bg_rgb = Some(picked);
+                        self.draft_cfg.tb_custom_tray_bg_rgb = Some(picked);
+                    } else {
+                        cfg.tb_custom_bg_rgb = Some(picked);
+                        self.draft_cfg.tb_custom_bg_rgb = Some(picked);
+                    }
+                    SettingsCommand::StyleUpdated
+                } else {
+                    SettingsCommand::None
+                }
+            }
+            HitZone::NativeTbColorReset => {
+                if self.native_tb_color_tray {
+                    cfg.tb_custom_tray_bg_rgb = None;
+                    self.draft_cfg.tb_custom_tray_bg_rgb = None;
+                } else {
+                    cfg.tb_custom_bg_rgb = None;
+                    self.draft_cfg.tb_custom_bg_rgb = None;
+                }
+                SettingsCommand::StyleUpdated
             }
             HitZone::TbWidgetResetAll => {
                 cfg.reset_dock_widget_overrides();
@@ -8771,13 +9225,27 @@ impl SettingsController {
                 SettingsCommand::WallpaperConfigUpdated
             }
             HitZone::OpenSuiteFolders => {
+                self.suite_search_query.clear();
+                self.suite_search_focused = false;
                 self.suite_gallery_page = SuiteGalleryPage::Folders;
                 SettingsCommand::None
             }
             HitZone::OpenSuiteFolder(cat) => {
+                self.suite_search_query.clear();
+                self.suite_search_focused = false;
                 self.suite_cat = cat;
                 self.suite_page = 0;
                 self.suite_gallery_page = SuiteGalleryPage::Collection;
+                SettingsCommand::None
+            }
+            HitZone::SearchSuiteFocus => {
+                self.suite_search_focused = true;
+                SettingsCommand::None
+            }
+            HitZone::ClearSearchSuite => {
+                self.suite_search_query.clear();
+                self.suite_page = 0;
+                self.suite_search_focused = true;
                 SettingsCommand::None
             }
             HitZone::ScrollSuitesPrev => {
@@ -8787,7 +9255,7 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::ScrollSuitesNext => {
-                let list = suites_in_category(self.suite_cat);
+                let list = self.active_suites();
                 let max_page = list.len().saturating_sub(1) / 6;
                 if self.suite_page < max_page {
                     self.suite_page += 1;
@@ -9032,13 +9500,19 @@ impl SettingsController {
         match self.active_tab {
             StudioTab::Taskbar => match self.taskbar_page {
                 TaskbarPage::Folders => {
-                    if in_rect(x, y, 296.0, 94.0, 420.0, 124.0) {
+                    if !self.tb_search_query.is_empty() && in_rect(x, y, 398.0, 94.0, 422.0, 124.0) {
+                        return HitZone::ClearSearchTaskbar;
+                    }
+                    if in_rect(x, y, 208.0, 94.0, 422.0, 124.0) {
+                        return HitZone::SearchTaskbarFocus;
+                    }
+                    if in_rect(x, y, 428.0, 94.0, 524.0, 124.0) {
                         return HitZone::OpenTaskbarFolder(TaskbarThemeFolder::All);
                     }
-                    if in_rect(x, y, 428.0, 94.0, 594.0, 124.0) {
+                    if in_rect(x, y, 530.0, 94.0, 620.0, 124.0) {
                         return HitZone::ToggleWallpaperQuick;
                     }
-                    if in_rect(x, y, 602.0, 94.0, 734.0, 124.0) {
+                    if in_rect(x, y, 626.0, 94.0, 734.0, 124.0) {
                         return HitZone::OpenCustomizeTaskbar;
                     }
                     for (i, &folder) in TaskbarThemeFolder::CURATED.iter().enumerate() {
@@ -9069,19 +9543,25 @@ impl SettingsController {
                     }
                 }
                 TaskbarPage::Themes => {
-                    if in_rect(x, y, 26.0, 94.0, 126.0, 124.0) {
+                    if in_rect(x, y, 26.0, 94.0, 114.0, 124.0) {
                         return HitZone::OpenTaskbarFolders;
                     }
-                    let list = TaskbarTheme::in_folder(self.tb_folder);
+                    if !self.tb_search_query.is_empty() && in_rect(x, y, 428.0, 94.0, 452.0, 124.0) {
+                        return HitZone::ClearSearchTaskbar;
+                    }
+                    if in_rect(x, y, 258.0, 94.0, 452.0, 124.0) {
+                        return HitZone::SearchTaskbarFocus;
+                    }
+                    let list = self.active_taskbar_themes();
                     if list.len() > 6 {
-                        if in_rect(x, y, 332.0, 96.0, 358.0, 122.0) {
+                        if in_rect(x, y, 458.0, 96.0, 482.0, 122.0) {
                             return HitZone::ScrollTaskbarThemesPrev;
                         }
-                        if in_rect(x, y, 394.0, 96.0, 420.0, 122.0) {
+                        if in_rect(x, y, 520.0, 96.0, 544.0, 122.0) {
                             return HitZone::ScrollTaskbarThemesNext;
                         }
                     }
-                    if in_rect(x, y, 428.0, 94.0, 594.0, 124.0) {
+                    if in_rect(x, y, 550.0, 94.0, 626.0, 124.0) {
                         if self.draft_cfg.tb_theme.uses_virtual_dock() {
                             if self.draft_cfg.is_dock_bar_on() {
                                 return HitZone::ToggleCleanTopBar;
@@ -9090,7 +9570,7 @@ impl SettingsController {
                         }
                         return HitZone::ToggleWallpaperQuick;
                     }
-                    if in_rect(x, y, 602.0, 94.0, 734.0, 124.0) {
+                    if in_rect(x, y, 632.0, 94.0, 734.0, 124.0) {
                         return HitZone::OpenCustomizeTaskbar;
                     }
                     let max_page = list.len().saturating_sub(1) / 6;
@@ -9147,6 +9627,9 @@ impl SettingsController {
                         }
                         match self.dock_custom_tab {
                             DockCustomTab::LayoutHide => {
+                                if in_rect(x, y, 460.0, 262.0, 680.0, 285.0) {
+                                    return HitZone::Slider(SliderKind::MacDockEdgeMargin);
+                                }
                                 for (i, edge) in [
                                     MacDockEdge::Bottom,
                                     MacDockEdge::Top,
@@ -9216,14 +9699,20 @@ impl SettingsController {
                                 .enumerate()
                                 {
                                     let px0 = 164.0 + (i as f32) * 141.0;
-                                    if in_rect(x, y, px0, 460.0, px0 + 133.0, 492.0) {
+                                    if in_rect(x, y, px0, 460.0, px0 + 133.0, 488.0) {
                                         return HitZone::SetDockLabelMode(mode);
                                     }
                                 }
-                                if in_rect(x, y, 40.0, 508.0, 372.0, 552.0) {
+                                if in_rect(x, y, 146.0, 496.0, 322.0, 522.0) {
+                                    return HitZone::Slider(SliderKind::MacDockFramePad);
+                                }
+                                if in_rect(x, y, 490.0, 496.0, 666.0, 522.0) {
+                                    return HitZone::Slider(SliderKind::MacDockIconGap);
+                                }
+                                if in_rect(x, y, 40.0, 528.0, 372.0, 564.0) {
                                     return HitZone::ToggleAmberRim;
                                 }
-                                if in_rect(x, y, 388.0, 508.0, 720.0, 552.0) {
+                                if in_rect(x, y, 388.0, 528.0, 720.0, 564.0) {
                                     return HitZone::ToggleMatchWallpaper(MatchTarget::Taskbar);
                                 }
                             }
@@ -9291,10 +9780,25 @@ impl SettingsController {
                                         return HitZone::TbWidgetElemToggle(elem_id);
                                     }
                                 }
-                                if in_rect(x, y, 38.0, 498.0, 452.0, 548.0) {
+                                if in_rect(x, y, 38.0, 474.0, 146.0, 506.0) {
+                                    return HitZone::DockModColorToggleTarget;
+                                }
+                                for idx in 0..DOCK_MODULE_COLOR_SWATCHES.len() {
+                                    let cx = 172.0 + (idx as f32) * 36.0;
+                                    if in_rect(x, y, cx - 15.0, 474.0, cx + 15.0, 506.0) {
+                                        return HitZone::DockModColorSwatch(idx);
+                                    }
+                                }
+                                if in_rect(x, y, 534.0, 474.0, 634.0, 506.0) {
+                                    return HitZone::DockModColorPick;
+                                }
+                                if in_rect(x, y, 642.0, 474.0, 722.0, 506.0) {
+                                    return HitZone::DockModColorReset;
+                                }
+                                if in_rect(x, y, 38.0, 516.0, 452.0, 560.0) {
                                     return HitZone::TbWidgetCycleTheme;
                                 }
-                                if in_rect(x, y, 460.0, 498.0, 722.0, 548.0) {
+                                if in_rect(x, y, 460.0, 516.0, 722.0, 560.0) {
                                     return HitZone::BtnRescanDockPinned;
                                 }
                             }
@@ -9439,13 +9943,30 @@ impl SettingsController {
                         }
                     }
 
-                    if in_rect(x, y, 26.0, 492.0, 372.0, 530.0) {
+                    // Custom Main Pill / Right Tray Background Color Strip (490..528)
+                    if in_rect(x, y, 34.0, 494.0, 148.0, 524.0) {
+                        return HitZone::NativeTbColorToggleTarget;
+                    }
+                    for idx in 0..DOCK_MODULE_COLOR_SWATCHES.len() {
+                        let cx = 174.0 + (idx as f32) * 36.0;
+                        if in_rect(x, y, cx - 15.0, 494.0, cx + 15.0, 524.0) {
+                            return HitZone::NativeTbColorSwatch(idx);
+                        }
+                    }
+                    if in_rect(x, y, 536.0, 494.0, 636.0, 524.0) {
+                        return HitZone::NativeTbColorPick;
+                    }
+                    if in_rect(x, y, 644.0, 494.0, 726.0, 524.0) {
+                        return HitZone::NativeTbColorReset;
+                    }
+
+                    if in_rect(x, y, 26.0, 536.0, 138.0, 574.0) {
                         return HitZone::ToggleAlignCenter;
                     }
-                    if in_rect(x, y, 388.0, 492.0, 734.0, 530.0) {
+                    if in_rect(x, y, 144.0, 536.0, 260.0, 574.0) {
                         return HitZone::ToggleTaskView;
                     }
-                    if in_rect(x, y, 26.0, 536.0, 372.0, 574.0) {
+                    if in_rect(x, y, 266.0, 536.0, 382.0, 574.0) {
                         return HitZone::ToggleWidgets;
                     }
                     if in_rect(x, y, 388.0, 536.0, 734.0, 574.0) {
@@ -11325,6 +11846,12 @@ impl SettingsController {
             StudioTab::SuiteGallery => {
                 match self.suite_gallery_page {
                     SuiteGalleryPage::Folders => {
+                        if !self.suite_search_query.is_empty() && in_rect(x, y, 546.0, 94.0, 570.0, 124.0) {
+                            return HitZone::ClearSearchSuite;
+                        }
+                        if in_rect(x, y, 336.0, 94.0, 570.0, 124.0) {
+                            return HitZone::SearchSuiteFocus;
+                        }
                         if in_rect(x, y, 578.0, 94.0, 734.0, 124.0) {
                             return HitZone::OpenSuiteFolder(SuiteCategory::All);
                         }
@@ -11339,7 +11866,13 @@ impl SettingsController {
                         if in_rect(x, y, 26.0, 94.0, 126.0, 124.0) {
                             return HitZone::OpenSuiteFolders;
                         }
-                        let list = suites_in_category(self.suite_cat);
+                        if !self.suite_search_query.is_empty() && in_rect(x, y, 594.0, 94.0, 618.0, 124.0) {
+                            return HitZone::ClearSearchSuite;
+                        }
+                        if in_rect(x, y, 392.0, 94.0, 618.0, 124.0) {
+                            return HitZone::SearchSuiteFocus;
+                        }
+                        let list = self.active_suites();
                         let max_page = list.len().saturating_sub(1) / 6;
                         if max_page > 0 {
                             if in_rect(x, y, 626.0, 96.0, 654.0, 124.0) {
@@ -12811,6 +13344,257 @@ impl SettingsController {
         draw_txt(rt, "Restore & Exit", &r.tf_btn, btn2_rr.rect, if q_hov { &r.dark_ink } else { &r.cream });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_inline_search_box(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        r: &PaintResources,
+        u: f32,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        query: &str,
+        focused: bool,
+        placeholder: &str,
+        focus_zone: HitZone,
+        clear_zone: HitZone,
+    ) {
+        let rr = rrect(x0, y0, x1, y1, 8.0, u);
+        let hov = self.hovered == focus_zone || self.hovered == clear_zone;
+        rt.FillRoundedRectangle(
+            &rr,
+            if focused {
+                &r.card_active
+            } else if hov {
+                &r.card_hover
+            } else {
+                &r.card_bg
+            },
+        );
+        rt.DrawRoundedRectangle(
+            &rr,
+            if focused || hov { &r.sun_gold } else { &r.card_border },
+            if focused { 1.3 * u } else { 1.0 * u },
+            None,
+        );
+        let text_right = if query.is_empty() { x1 - 8.0 } else { x1 - 26.0 };
+        if query.is_empty() {
+            let ph = if focused {
+                "| Type theme name...".to_string()
+            } else {
+                placeholder.to_string()
+            };
+            draw_txt(
+                rt,
+                &ph,
+                &r.tf_sub,
+                rect_f(x0 + 10.0, y0, text_right, y1, u),
+                if focused { &r.sun_gold } else { &r.muted_txt },
+            );
+        } else {
+            let disp = if focused {
+                format!("{}|", query)
+            } else {
+                query.to_string()
+            };
+            draw_txt(
+                rt,
+                &disp,
+                &r.tf_badge,
+                rect_f(x0 + 10.0, y0, text_right, y1, u),
+                &r.cream,
+            );
+            let clr_hov = self.hovered == clear_zone;
+            let clr_rr = rrect(x1 - 24.0, y0 + 3.0, x1 - 3.0, y1 - 3.0, 5.0, u);
+            if clr_hov {
+                rt.FillRoundedRectangle(&clr_rr, &r.card_hover);
+            }
+            draw_txt(
+                rt,
+                "×",
+                &r.tf_title,
+                clr_rr.rect,
+                if clr_hov { &r.sun_gold } else { &r.warm_sub },
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_color_picker_strip(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        r: &PaintResources,
+        u: f32,
+        y0: f32,
+        y1: f32,
+        target_x0: f32,
+        target_x1: f32,
+        swatch_x0: f32,
+        pick_x0: f32,
+        pick_x1: f32,
+        rst_x0: f32,
+        rst_x1: f32,
+        target_lbl: &str,
+        can_toggle_target: bool,
+        cur_rgb: Option<u32>,
+        toggle_hz: HitZone,
+        swatch_hz: fn(usize) -> HitZone,
+        pick_hz: HitZone,
+        reset_hz: HitZone,
+    ) {
+        let cy = (y0 + y1) * 0.5;
+        let t_rr = rrect(target_x0, y0, target_x1, y1, 7.0, u);
+        let t_hov = can_toggle_target && self.hovered == toggle_hz;
+        rt.FillRoundedRectangle(
+            &t_rr,
+            if t_hov {
+                &r.card_hover
+            } else if cur_rgb.is_some() {
+                &r.card_active
+            } else {
+                &r.card_bg
+            },
+        );
+        rt.DrawRoundedRectangle(
+            &t_rr,
+            if t_hov || cur_rgb.is_some() {
+                &r.sun_gold
+            } else {
+                &r.card_border
+            },
+            1.0 * u,
+            None,
+        );
+        let t_txt = if can_toggle_target {
+            format!("{} ⇄", target_lbl)
+        } else {
+            target_lbl.to_string()
+        };
+        draw_txt(
+            rt,
+            &t_txt,
+            &r.tf_badge,
+            t_rr.rect,
+            if t_hov || cur_rgb.is_some() {
+                &r.sun_gold
+            } else {
+                &r.cream
+            },
+        );
+
+        for (idx, &sw_rgb) in DOCK_MODULE_COLOR_SWATCHES.iter().enumerate() {
+            let cx = swatch_x0 + (idx as f32) * 36.0;
+            let sel = cur_rgb.map(|v| (v & 0x00FF_FFFF) == sw_rgb).unwrap_or(false);
+            let hov = self.hovered == swatch_hz(idx);
+            let (sr, sg, sb) = u32_to_rgb(sw_rgb);
+            if let Some(ref sw_br) = solid(rt, rgb_u8(sr, sg, sb, 1.0)) {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: cx * u, Y: cy * u },
+                        radiusX: (if sel || hov { 9.8 } else { 8.4 }) * u,
+                        radiusY: (if sel || hov { 9.8 } else { 8.4 }) * u,
+                    },
+                    sw_br,
+                );
+            }
+            rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: cx * u, Y: cy * u },
+                    radiusX: (if sel || hov { 11.4 } else { 8.8 }) * u,
+                    radiusY: (if sel || hov { 11.4 } else { 8.8 }) * u,
+                },
+                if sel {
+                    &r.cream
+                } else if hov {
+                    &r.sun_gold
+                } else {
+                    &r.card_border
+                },
+                if sel || hov { 1.45 * u } else { 0.8 * u },
+                None,
+            );
+        }
+
+        let p_rr = rrect(pick_x0, y0, pick_x1, y1, 7.0, u);
+        let p_hov = self.hovered == pick_hz;
+        rt.FillRoundedRectangle(
+            &p_rr,
+            if p_hov {
+                &r.card_hover
+            } else if cur_rgb.is_some() {
+                &r.card_active
+            } else {
+                &r.card_bg
+            },
+        );
+        rt.DrawRoundedRectangle(
+            &p_rr,
+            if p_hov || cur_rgb.is_some() {
+                &r.sun_gold
+            } else {
+                &r.card_border
+            },
+            1.0 * u,
+            None,
+        );
+        if let Some(rgb) = cur_rgb {
+            let (cr, cg, cb) = u32_to_rgb(rgb);
+            if let Some(ref cbr) = solid(rt, rgb_u8(cr, cg, cb, 1.0)) {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: (pick_x0 + 13.0) * u, Y: cy * u },
+                        radiusX: 5.0 * u,
+                        radiusY: 5.0 * u,
+                    },
+                    cbr,
+                );
+            }
+            draw_txt(
+                rt,
+                &format!("#{:06X}", rgb & 0x00FF_FFFF),
+                &r.tf_badge,
+                rect_f(pick_x0 + 21.0, y0, pick_x1 - 4.0, y1, u),
+                &r.sun_gold,
+            );
+        } else {
+            draw_txt(
+                rt,
+                "Pick Color...",
+                &r.tf_badge,
+                p_rr.rect,
+                if p_hov { &r.sun_gold } else { &r.cream },
+            );
+        }
+
+        let r_rr = rrect(rst_x0, y0, rst_x1, y1, 7.0, u);
+        let r_hov = self.hovered == reset_hz;
+        rt.FillRoundedRectangle(&r_rr, if r_hov { &r.card_hover } else { &r.card_bg });
+        rt.DrawRoundedRectangle(
+            &r_rr,
+            if r_hov {
+                &r.sun_gold
+            } else if cur_rgb.is_some() {
+                &r.warm_sub
+            } else {
+                &r.card_border
+            },
+            1.0 * u,
+            None,
+        );
+        draw_txt(
+            rt,
+            "Theme",
+            &r.tf_badge,
+            r_rr.rect,
+            if cur_rgb.is_some() {
+                &r.cream
+            } else {
+                &r.muted_txt
+            },
+        );
+    }
+
     unsafe fn render_taskbar_tab(
         &self,
         rt: &ID2D1DCRenderTarget,
@@ -12822,17 +13606,17 @@ impl SettingsController {
         let preview_bands = effective_preview_bands(&self.preview_bands);
         match self.taskbar_page {
             TaskbarPage::Folders => {
-                draw_txt(rt, "TASKBAR THEME FOLDERS", &r.tf_sec, rect_f(28.0, 93.0, 290.0, 109.0, u), &r.sun_gold);
+                draw_txt(rt, "TASKBAR THEMES", &r.tf_sec, rect_f(28.0, 93.0, 204.0, 109.0, u), &r.sun_gold);
                 let folders_sub = if self.tap_fallback_active && !cfg.tb_theme.uses_virtual_dock() {
-                    "Glass blocked • Overlay FX on"
+                    "Overlay FX on"
                 } else {
-                    "Pick a folder • Customize → to fine-tune"
+                    "8 Folders • 90 Themes"
                 };
                 draw_txt(
                     rt,
                     folders_sub,
                     &r.tf_sub,
-                    rect_f(28.0, 108.0, 292.0, 126.0, u),
+                    rect_f(28.0, 108.0, 204.0, 126.0, u),
                     if self.tap_fallback_active && !cfg.tb_theme.uses_virtual_dock() {
                         &r.sun_gold
                     } else {
@@ -12840,19 +13624,34 @@ impl SettingsController {
                     },
                 );
 
-                let all_rr = rrect(296.0, 94.0, 420.0, 124.0, 8.0, u);
+                self.draw_inline_search_box(
+                    rt,
+                    r,
+                    u,
+                    208.0,
+                    94.0,
+                    422.0,
+                    124.0,
+                    &self.tb_search_query,
+                    self.tb_search_focused,
+                    "Search 90 themes...",
+                    HitZone::SearchTaskbarFocus,
+                    HitZone::ClearSearchTaskbar,
+                );
+
+                let all_rr = rrect(428.0, 94.0, 524.0, 124.0, 8.0, u);
                 let all_hov = self.hovered == HitZone::OpenTaskbarFolder(TaskbarThemeFolder::All);
                 rt.FillRoundedRectangle(&all_rr, if all_hov { &r.card_hover } else { &r.card_bg });
                 rt.DrawRoundedRectangle(&all_rr, if all_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
                 draw_txt(
                     rt,
-                    &format!("All Themes ({})", TaskbarTheme::ALL.len()),
+                    &format!("All ({})", TaskbarTheme::ALL.len()),
                     &r.tf_badge,
                     all_rr.rect,
                     if all_hov { &r.sun_gold } else { &r.cream },
                 );
 
-                let wp_rr = rrect(428.0, 94.0, 594.0, 124.0, 8.0, u);
+                let wp_rr = rrect(530.0, 94.0, 620.0, 124.0, 8.0, u);
                 let wp_on = cfg.wallpaper_enabled;
                 let wp_hov = self.hovered == HitZone::ToggleWallpaperQuick;
                 rt.FillRoundedRectangle(
@@ -12860,9 +13659,9 @@ impl SettingsController {
                     if wp_hov { &r.card_hover } else if wp_on { &r.amber_dim } else { &r.card_bg },
                 );
                 rt.DrawRoundedRectangle(&wp_rr, if wp_on || wp_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, if wp_on { "Live Wallpaper: ON" } else { "Test Live Wallpaper" }, &r.tf_badge, wp_rr.rect, if wp_on { &r.sun_gold } else { &r.cream });
+                draw_txt(rt, if wp_on { "Wall: ON" } else { "Wallpaper" }, &r.tf_badge, wp_rr.rect, if wp_on { &r.sun_gold } else { &r.cream });
 
-                let cust_rr = rrect(602.0, 94.0, 734.0, 124.0, 8.0, u);
+                let cust_rr = rrect(626.0, 94.0, 734.0, 124.0, 8.0, u);
                 let c_hov = self.hovered == HitZone::OpenCustomizeTaskbar;
                 rt.FillRoundedRectangle(&cust_rr, if c_hov { &r.sun_gold } else { &r.card_active });
                 rt.DrawRoundedRectangle(&cust_rr, &r.sun_gold, 1.0 * u, None);
@@ -12929,54 +13728,68 @@ impl SettingsController {
             }
 
             TaskbarPage::Themes => {
-                let back_rr = rrect(26.0, 94.0, 126.0, 124.0, 8.0, u);
+                let back_rr = rrect(26.0, 94.0, 114.0, 124.0, 8.0, u);
                 let bhov = self.hovered == HitZone::OpenTaskbarFolders;
                 rt.FillRoundedRectangle(&back_rr, if bhov { &r.card_hover } else { &r.card_bg });
                 rt.DrawRoundedRectangle(&back_rr, if bhov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "← Folders", &r.tf_btn, back_rr.rect, &r.cream);
+                draw_txt(rt, "← Folders", &r.tf_badge, back_rr.rect, &r.cream);
 
-                let list = TaskbarTheme::in_folder(self.tb_folder);
+                let list = self.active_taskbar_themes();
                 let max_page = list.len().saturating_sub(1) / 6;
                 let page = self.tb_theme_page.min(max_page);
-                let title_x1 = if max_page > 0 { 324.0 } else { 420.0 };
+                let searching = !self.tb_search_query.trim().is_empty();
 
-                draw_txt(rt, &self.tb_folder.label().to_uppercase(), &r.tf_sec, rect_f(138.0, 93.0, title_x1, 109.0, u), &r.sun_gold);
-                let sub_hint = if self.tap_fallback_active && !cfg.tb_theme.uses_virtual_dock() {
-                    "Overlay FX • Try Virtual Docks"
-                } else if max_page > 0 {
-                    "Click to apply • Hover for Customize"
+                let hdr_title = if searching {
+                    "SEARCH RESULTS".to_string()
                 } else {
-                    "Click to apply • Hover ACTIVE for Customize →"
+                    self.tb_folder.label().to_uppercase()
                 };
+                let sub_hint = if searching {
+                    format!("{} of {} match", list.len(), TaskbarTheme::ALL.len())
+                } else {
+                    format!("{} themes", list.len())
+                };
+                draw_txt(rt, &hdr_title, &r.tf_sec, rect_f(122.0, 93.0, 254.0, 109.0, u), &r.sun_gold);
                 draw_txt(
                     rt,
-                    sub_hint,
+                    &sub_hint,
                     &r.tf_sub,
-                    rect_f(138.0, 108.0, title_x1 + 6.0, 126.0, u),
-                    if self.tap_fallback_active && !cfg.tb_theme.uses_virtual_dock() {
-                        &r.sun_gold
-                    } else {
-                        &r.warm_sub
-                    },
+                    rect_f(122.0, 108.0, 254.0, 126.0, u),
+                    &r.warm_sub,
+                );
+
+                self.draw_inline_search_box(
+                    rt,
+                    r,
+                    u,
+                    258.0,
+                    94.0,
+                    452.0,
+                    124.0,
+                    &self.tb_search_query,
+                    self.tb_search_focused,
+                    "Search 90 themes...",
+                    HitZone::SearchTaskbarFocus,
+                    HitZone::ClearSearchTaskbar,
                 );
 
                 if max_page > 0 {
                     let p_hov = self.hovered == HitZone::ScrollTaskbarThemesPrev;
-                    let p_rr = rrect(332.0, 96.0, 358.0, 122.0, 7.0, u);
+                    let p_rr = rrect(458.0, 96.0, 482.0, 122.0, 7.0, u);
                     rt.FillRoundedRectangle(&p_rr, if p_hov { &r.card_hover } else { &r.card_bg });
                     rt.DrawRoundedRectangle(&p_rr, if p_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
                     draw_txt(rt, "◀", &r.tf_badge, p_rr.rect, if page > 0 { &r.sun_gold } else { &r.muted_txt });
 
-                    draw_txt(rt, &format!("{}/{}", page + 1, max_page + 1), &r.tf_badge, rect_f(358.0, 96.0, 394.0, 122.0, u), &r.cream);
+                    draw_txt(rt, &format!("{}/{}", page + 1, max_page + 1), &r.tf_badge, rect_f(482.0, 96.0, 520.0, 122.0, u), &r.cream);
 
                     let n_hov = self.hovered == HitZone::ScrollTaskbarThemesNext;
-                    let n_rr = rrect(394.0, 96.0, 420.0, 122.0, 7.0, u);
+                    let n_rr = rrect(520.0, 96.0, 544.0, 122.0, 7.0, u);
                     rt.FillRoundedRectangle(&n_rr, if n_hov { &r.card_hover } else { &r.card_bg });
                     rt.DrawRoundedRectangle(&n_rr, if n_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
                     draw_txt(rt, "▶", &r.tf_badge, n_rr.rect, if page < max_page { &r.sun_gold } else { &r.muted_txt });
                 }
 
-                let wp_rr = rrect(428.0, 94.0, 594.0, 124.0, 8.0, u);
+                let wp_rr = rrect(550.0, 94.0, 626.0, 124.0, 8.0, u);
                 if cfg.tb_theme.uses_virtual_dock() {
                     let bar_on = cfg.is_dock_bar_on();
                     let tb_on = bar_on && cfg.clean_top_bar_enabled;
@@ -12997,32 +13810,17 @@ impl SettingsController {
                         1.0 * u,
                         None,
                     );
-                    let dot_c = if tb_on {
-                        rgb_u8(102, 232, 146, 0.96)
-                    } else {
-                        rgb_u8(152, 124, 98, 0.45)
-                    };
-                    if let Some(ref db) = solid(rt, dot_c) {
-                        rt.FillEllipse(
-                            &D2D1_ELLIPSE {
-                                point: Vector2 { X: 441.0 * u, Y: 109.0 * u },
-                                radiusX: 3.0 * u,
-                                radiusY: 3.0 * u,
-                            },
-                            db,
-                        );
-                    }
                     draw_txt(
                         rt,
                         if !bar_on {
-                            "Top Bar (Bar OFF)"
+                            "Top: —"
                         } else if tb_on {
-                            "Top Bar: ON"
+                            "Top: ON"
                         } else {
-                            "Top Bar: OFF"
+                            "Top: OFF"
                         },
                         &r.tf_badge,
-                        rect_f(446.0, 94.0, 590.0, 124.0, u),
+                        wp_rr.rect,
                         if tb_on {
                             &r.sun_gold
                         } else if bar_on {
@@ -13046,18 +13844,38 @@ impl SettingsController {
                     );
                     draw_txt(
                         rt,
-                        if wp_on { "Live Wallpaper: ON" } else { "Test Live Wallpaper" },
+                        if wp_on { "Wall: ON" } else { "Wallpaper" },
                         &r.tf_badge,
                         wp_rr.rect,
                         if wp_on { &r.sun_gold } else { &r.cream },
                     );
                 }
 
-                let cust_rr = rrect(602.0, 94.0, 734.0, 124.0, 8.0, u);
+                let cust_rr = rrect(632.0, 94.0, 734.0, 124.0, 8.0, u);
                 let c_hov = self.hovered == HitZone::OpenCustomizeTaskbar;
                 rt.FillRoundedRectangle(&cust_rr, if c_hov { &r.sun_gold } else { &r.card_active });
                 rt.DrawRoundedRectangle(&cust_rr, &r.sun_gold, 1.0 * u, None);
-                draw_txt(rt, "Customize →", &r.tf_btn, cust_rr.rect, if c_hov { &r.dark_ink } else { &r.cream });
+                draw_txt(rt, "Customize →", &r.tf_badge, cust_rr.rect, if c_hov { &r.dark_ink } else { &r.cream });
+
+                if list.is_empty() {
+                    let empty_rr = rrect(26.0, 146.0, 734.0, 260.0, 12.0, u);
+                    rt.FillRoundedRectangle(&empty_rr, &r.card_bg);
+                    rt.DrawRoundedRectangle(&empty_rr, &r.card_border, 1.0 * u, None);
+                    draw_txt(
+                        rt,
+                        &format!("No themes match \"{}\"", self.tb_search_query.trim()),
+                        &r.tf_title,
+                        rect_f(44.0, 174.0, 716.0, 202.0, u),
+                        &r.cream,
+                    );
+                    draw_txt(
+                        rt,
+                        "Try searching by style name (e.g. OS26, Crystal, Liquid, Matter, Mac, Wood, Music) or click × to clear.",
+                        &r.tf_sub,
+                        rect_f(44.0, 204.0, 716.0, 232.0, u),
+                        &r.warm_sub,
+                    );
+                }
 
                 for (i, &theme) in list.iter().skip(page * 6).take(6).enumerate() {
                     let col = i % 2;
@@ -13240,6 +14058,21 @@ impl SettingsController {
                                 &r.tf_sec,
                                 rect_f(28.0, 266.0, 320.0, 282.0, u),
                                 &r.sun_gold,
+                            );
+                            let t_edge = (cfg.w_shelf.edge_margin_px.min(32) as f32 / 32.0).clamp(0.0, 1.0);
+                            draw_compact_slider(
+                                rt,
+                                r,
+                                u,
+                                "Edge Offset",
+                                360.0,
+                                468.0,
+                                672.0,
+                                274.0,
+                                t_edge,
+                                &format!("{} px", cfg.w_shelf.edge_margin_px.min(32)),
+                                self.dragging_slider == Some(SliderKind::MacDockEdgeMargin)
+                                    || self.hovered == HitZone::Slider(SliderKind::MacDockEdgeMargin),
                             );
                             let edges = [
                                 (MacDockEdge::Bottom, "Bottom Edge", "Horizontal bottom dock"),
@@ -13439,8 +14272,8 @@ impl SettingsController {
                                 );
                             }
 
-                            let cur_ico = cfg.mac_dock_icon_size.clamp(24, 48);
-                            let t_sz = ((cur_ico as f32 - 24.0) / 24.0).clamp(0.0, 1.0);
+                            let cur_ico = cfg.mac_dock_icon_size.clamp(24, 96);
+                            let t_sz = ((cur_ico as f32 - 24.0) / 72.0).clamp(0.0, 1.0);
                             draw_slider_row(
                                 rt,
                                 r,
@@ -13557,7 +14390,7 @@ impl SettingsController {
                                 rt,
                                 "App Name Display",
                                 &r.tf_title,
-                                rect_f(44.0, 460.0, 160.0, 492.0, u),
+                                rect_f(44.0, 460.0, 160.0, 488.0, u),
                                 &r.cream,
                             );
                             let label_modes = [
@@ -13568,7 +14401,7 @@ impl SettingsController {
                             ];
                             for (i, (mode, lbl)) in label_modes.into_iter().enumerate() {
                                 let px0 = 164.0 + (i as f32) * 141.0;
-                                let prr = rrect(px0, 460.0, px0 + 133.0, 492.0, 8.0, u);
+                                let prr = rrect(px0, 460.0, px0 + 133.0, 488.0, 8.0, u);
                                 let act = cfg.w_apps.label_mode == mode
                                     || (mode == DockRunningLabelMode::InheritTheme
                                         && cfg.w_apps.label_mode == DockRunningLabelMode::IconOnly);
@@ -13597,14 +14430,45 @@ impl SettingsController {
                                 }
                             }
 
+                            let t_fpad = (cfg.w_shelf.frame_pad_px.min(20) as f32 / 20.0).clamp(0.0, 1.0);
+                            draw_compact_slider(
+                                rt,
+                                r,
+                                u,
+                                "Frame Padding",
+                                44.0,
+                                154.0,
+                                314.0,
+                                509.0,
+                                t_fpad,
+                                &format!("{} px", cfg.w_shelf.frame_pad_px.min(20)),
+                                self.dragging_slider == Some(SliderKind::MacDockFramePad)
+                                    || self.hovered == HitZone::Slider(SliderKind::MacDockFramePad),
+                            );
+                            let t_gap = (cfg.w_shelf.icon_gap_px.min(24) as f32 / 24.0).clamp(0.0, 1.0);
+                            draw_compact_slider(
+                                rt,
+                                r,
+                                u,
+                                "Icon Spacing",
+                                388.0,
+                                498.0,
+                                658.0,
+                                509.0,
+                                t_gap,
+                                &format!("{} px", cfg.w_shelf.icon_gap_px.min(24)),
+                                self.dragging_slider == Some(SliderKind::MacDockIconGap)
+                                    || self.hovered == HitZone::Slider(SliderKind::MacDockIconGap),
+                            );
+
                             draw_compact_toggle(
                                 rt,
                                 r,
                                 u,
                                 40.0,
-                                508.0,
+                                528.0,
                                 372.0,
-                                552.0,
+                                564.0,
                                 "Crystal Glow Rim",
                                 cfg.amber_border,
                                 self.hovered == HitZone::ToggleAmberRim,
@@ -13614,9 +14478,9 @@ impl SettingsController {
                                 r,
                                 u,
                                 388.0,
-                                508.0,
+                                528.0,
                                 720.0,
-                                552.0,
+                                564.0,
                                 "Match Wallpaper Accent",
                                 cfg.tb_match_wallpaper,
                                 self.hovered == HitZone::ToggleMatchWallpaper(MatchTarget::Taskbar),
@@ -14003,13 +14867,30 @@ impl SettingsController {
                                 );
                             }
 
-                            draw_txt(
+                            let (col_lbl, col_toggleable, col_cur) =
+                                dock_module_color_slot_info(active_tab, self.dock_mod_color_fg, cfg);
+                            self.draw_color_picker_strip(
                                 rt,
-                                "MODULE PALETTE & PINNED APPS",
-                                &r.tf_sec,
-                                rect_f(38.0, 476.0, 420.0, 492.0, u),
-                                &r.sun_gold,
+                                r,
+                                u,
+                                474.0,
+                                506.0,
+                                38.0,
+                                146.0,
+                                172.0,
+                                534.0,
+                                634.0,
+                                642.0,
+                                722.0,
+                                col_lbl,
+                                col_toggleable,
+                                col_cur,
+                                HitZone::DockModColorToggleTarget,
+                                HitZone::DockModColorSwatch,
+                                HitZone::DockModColorPick,
+                                HitZone::DockModColorReset,
                             );
+
                             let mut pal_tmp = cfg.clone();
                             if let Some(th) = th_ovr {
                                 pal_tmp.tb_theme = th;
@@ -14026,7 +14907,7 @@ impl SettingsController {
                                 Some(th) => format!("Palette: {} (Click to cycle)", th.label()),
                                 None => "Palette: Inherit Active Theme (Click to mix)".to_string(),
                             };
-                            let th_rr = rrect(38.0, 498.0, 452.0, 548.0, 9.0, u);
+                            let th_rr = rrect(38.0, 516.0, 452.0, 560.0, 9.0, u);
                             let th_hov = self.hovered == HitZone::TbWidgetCycleTheme;
                             rt.FillRoundedRectangle(
                                 &th_rr,
@@ -14050,7 +14931,7 @@ impl SettingsController {
                             );
                             for (si, &scol) in mix_cols.iter().enumerate() {
                                 let cx = (56.0 + (si as f32) * 14.0) * u;
-                                let cy = 523.0 * u;
+                                let cy = 538.0 * u;
                                 let ell = D2D1_ELLIPSE {
                                     point: Vector2 { X: cx, Y: cy },
                                     radiusX: 5.2 * u,
@@ -14064,11 +14945,11 @@ impl SettingsController {
                                 rt,
                                 &th_lbl,
                                 &r.tf_badge,
-                                rect_f(114.0, 498.0, 444.0, 548.0, u),
+                                rect_f(114.0, 516.0, 444.0, 560.0, u),
                                 if th_ovr.is_some() { &r.sun_gold } else { &r.cream },
                             );
 
-                            let rescan_rr = rrect(460.0, 498.0, 722.0, 548.0, 9.0, u);
+                            let rescan_rr = rrect(460.0, 516.0, 722.0, 560.0, 9.0, u);
                             let rs_hov = self.hovered == HitZone::BtnRescanDockPinned;
                             rt.FillRoundedRectangle(
                                 &rescan_rr,
@@ -14084,10 +14965,10 @@ impl SettingsController {
                                 rt,
                                 "↻  Rescan Pinned Apps",
                                 &r.tf_badge,
-                                rect_f(472.0, 498.0, 668.0, 548.0, u),
+                                rect_f(472.0, 516.0, 668.0, 560.0, u),
                                 &r.cream,
                             );
-                            let cnt_rr = rrect(674.0, 511.0, 712.0, 535.0, 6.0, u);
+                            let cnt_rr = rrect(674.0, 526.0, 712.0, 550.0, 6.0, u);
                             if let Some(ref cbg) = solid(rt, rgb_u8(245, 166, 62, 0.22)) {
                                 rt.FillRoundedRectangle(&cnt_rr, cbg);
                             }
@@ -14613,21 +15494,84 @@ impl SettingsController {
                     );
                 }
 
-                // Bottom Windows Taskbar Toggles + Quick Settings Link (492..574)
-                let toggles = [
-                    (HitZone::ToggleAlignCenter, 26.0f32, 492.0f32, "Center Taskbar Icons", self.win_prefs.align_center),
-                    (HitZone::ToggleTaskView, 388.0, 492.0, "Show Task View Button", self.win_prefs.show_task_view),
-                    (HitZone::ToggleWidgets, 26.0, 536.0, "Show Widgets Button", self.win_prefs.show_widgets),
+                // Custom Main Pill / Right Tray Background Color Strip (490..528)
+                let col_card_rr = rrect(26.0, 490.0, 734.0, 528.0, 9.0, u);
+                rt.FillRoundedRectangle(&col_card_rr, &r.card_bg);
+                rt.DrawRoundedRectangle(&col_card_rr, &r.card_border, 1.0 * u, None);
+                let (ntb_lbl, ntb_cur) = if self.native_tb_color_tray {
+                    ("Right Tray", cfg.tb_custom_tray_bg_rgb)
+                } else {
+                    ("Main Pill", cfg.tb_custom_bg_rgb)
+                };
+                self.draw_color_picker_strip(
+                    rt,
+                    r,
+                    u,
+                    494.0,
+                    524.0,
+                    34.0,
+                    148.0,
+                    174.0,
+                    536.0,
+                    636.0,
+                    644.0,
+                    726.0,
+                    ntb_lbl,
+                    true,
+                    ntb_cur,
+                    HitZone::NativeTbColorToggleTarget,
+                    HitZone::NativeTbColorSwatch,
+                    HitZone::NativeTbColorPick,
+                    HitZone::NativeTbColorReset,
+                );
+
+                // Bottom Windows Taskbar Toggles + Quick Settings Link (536..574)
+                let compact_toggles = [
+                    (HitZone::ToggleAlignCenter, 26.0f32, 138.0f32, "Center", self.win_prefs.align_center),
+                    (HitZone::ToggleTaskView, 144.0, 260.0, "Task View", self.win_prefs.show_task_view),
+                    (HitZone::ToggleWidgets, 266.0, 382.0, "Widgets", self.win_prefs.show_widgets),
                 ];
-                for (zone, x0, y0, label, is_on) in toggles {
-                    let x1 = x0 + 346.0;
-                    let y1 = y0 + 38.0;
+                for (zone, x0, x1, label, is_on) in compact_toggles {
                     let hov = self.hovered == zone;
-                    let t_rr = rrect(x0, y0, x1, y1, 9.0, u);
-                    rt.FillRoundedRectangle(&t_rr, if hov { &r.card_hover } else { &r.card_bg });
-                    rt.DrawRoundedRectangle(&t_rr, &r.card_border, 1.0 * u, None);
-                    draw_txt(rt, label, &r.tf_title, rect_f(x0 + 16.0, y0, x1 - 70.0, y1, u), &r.cream);
-                    draw_switch_r(rt, r, x1 - 56.0, y0 + 8.0, u, is_on);
+                    let t_rr = rrect(x0, 536.0, x1, 574.0, 9.0, u);
+                    rt.FillRoundedRectangle(
+                        &t_rr,
+                        if hov {
+                            &r.card_hover
+                        } else if is_on {
+                            &r.card_active
+                        } else {
+                            &r.card_bg
+                        },
+                    );
+                    rt.DrawRoundedRectangle(
+                        &t_rr,
+                        if hov || is_on { &r.sun_gold } else { &r.card_border },
+                        1.0 * u,
+                        None,
+                    );
+                    let dot_c = if is_on {
+                        rgb_u8(102, 232, 146, 0.96)
+                    } else {
+                        rgb_u8(152, 124, 98, 0.45)
+                    };
+                    if let Some(ref db) = solid(rt, dot_c) {
+                        rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2 { X: (x0 + 13.0) * u, Y: 555.0 * u },
+                                radiusX: 3.2 * u,
+                                radiusY: 3.2 * u,
+                            },
+                            db,
+                        );
+                    }
+                    draw_txt(
+                        rt,
+                        label,
+                        &r.tf_badge,
+                        rect_f(x0 + 20.0, 536.0, x1 - 6.0, 574.0, u),
+                        if is_on { &r.sun_gold } else { &r.cream },
+                    );
                 }
                 let set_hov = self.hovered == HitZone::TabSettings;
                 let set_rr = rrect(388.0, 536.0, 734.0, 574.0, 9.0, u);
@@ -20980,20 +21924,35 @@ impl SettingsController {
     ) {
         match self.suite_gallery_page {
             SuiteGalleryPage::Folders => {
-                // Header: Collection Shelf Title + Browse All pill
+                // Header: Collection Shelf Title + Search + Browse All pill
                 draw_txt(
                     rt,
-                    &format!("SUITE COLLECTIONS • {} CURATED DESKTOPS", SUITES.len()),
+                    &format!("SUITE COLLECTIONS • {} SETUPS", SUITES.len()),
                     &r.tf_sec,
-                    rect_f(26.0, 93.0, 566.0, 109.0, u),
+                    rect_f(26.0, 93.0, 328.0, 109.0, u),
                     &r.sun_gold,
                 );
                 draw_txt(
                     rt,
-                    "Open any folder to browse bespoke desktop atmospheres & 1-click apply",
+                    "Pick a folder or search curated desktops",
                     &r.tf_sub,
-                    rect_f(26.0, 108.0, 566.0, 126.0, u),
+                    rect_f(26.0, 108.0, 328.0, 126.0, u),
                     &r.warm_sub,
+                );
+
+                self.draw_inline_search_box(
+                    rt,
+                    r,
+                    u,
+                    336.0,
+                    94.0,
+                    570.0,
+                    124.0,
+                    &self.suite_search_query,
+                    self.suite_search_focused,
+                    "Search suites...",
+                    HitZone::SearchSuiteFocus,
+                    HitZone::ClearSearchSuite,
                 );
 
                 let all_rr = rrect(578.0, 94.0, 734.0, 124.0, 8.0, u);
@@ -21083,23 +22042,48 @@ impl SettingsController {
                 );
                 draw_txt(rt, "← Folders", &r.tf_btn, back_rr.rect, &r.cream);
 
-                let list = suites_in_category(self.suite_cat);
+                let list = self.active_suites();
                 let max_page = list.len().saturating_sub(1) / 6;
                 let page = self.suite_page.min(max_page);
+                let s_searching = !self.suite_search_query.trim().is_empty();
 
                 draw_txt(
                     rt,
-                    &self.suite_cat.folder_title().to_uppercase(),
+                    &if s_searching {
+                        "SUITE SEARCH".to_string()
+                    } else {
+                        self.suite_cat.folder_title().to_uppercase()
+                    },
                     &r.tf_sec,
-                    rect_f(138.0, 93.0, 616.0, 109.0, u),
+                    rect_f(136.0, 93.0, 386.0, 109.0, u),
                     &r.sun_gold,
                 );
+                let s_sub = if s_searching {
+                    format!("{} of {} suites match", list.len(), SUITES.len())
+                } else {
+                    self.suite_cat.folder_subtitle().to_string()
+                };
                 draw_txt(
                     rt,
-                    self.suite_cat.folder_subtitle(),
+                    &s_sub,
                     &r.tf_sub,
-                    rect_f(138.0, 108.0, 616.0, 126.0, u),
+                    rect_f(136.0, 108.0, 386.0, 126.0, u),
                     &r.warm_sub,
+                );
+
+                self.draw_inline_search_box(
+                    rt,
+                    r,
+                    u,
+                    392.0,
+                    94.0,
+                    618.0,
+                    124.0,
+                    &self.suite_search_query,
+                    self.suite_search_focused,
+                    "Search suites...",
+                    HitZone::SearchSuiteFocus,
+                    HitZone::ClearSearchSuite,
                 );
 
                 // Pagination controls (626..734)
@@ -28427,12 +29411,17 @@ mod tests {
         assert!(sc.backbuf.ensure_size(760, 640));
         sc.draft_cfg = cfg.clone();
 
-        // 1. Top Menu Bar pill is visible & clickable in Taskbar Studio -> Themes across ALL folders (including All Themes)
+        // 1. Top Menu Bar pill & Theme Search box are visible & clickable in Taskbar Studio -> Themes across ALL folders
         sc.active_tab = StudioTab::Taskbar;
         sc.taskbar_page = TaskbarPage::Themes;
         sc.tb_folder = TaskbarThemeFolder::All;
         assert_eq!(
-            sc.hit_test(510.0, 109.0),
+            sc.hit_test(350.0, 109.0),
+            HitZone::SearchTaskbarFocus,
+            "Themes header must expose live Theme Search input box"
+        );
+        assert_eq!(
+            sc.hit_test(588.0, 109.0),
             HitZone::ToggleCleanTopBar,
             "All Themes header must expose Top Menu Bar ON/OFF toggle when Clean & Minimal theme is active"
         );
@@ -28468,13 +29457,13 @@ mod tests {
         assert_eq!(sc.hit_test(400.0, 436.0), HitZone::Slider(SliderKind::MacDockLabelFontSize));
         assert_eq!(sc.hit_test(512.0, 476.0), HitZone::SetDockLabelMode(DockRunningLabelMode::AllRunningApps));
 
-        // Drag Icon Size to ends -> strictly capped at authentic macOS 24..=48 px!
+        // Drag Icon Size to ends -> full 24..=96 px range!
         let _ = sc.update_slider_from_x(SliderKind::MacDockIconSize, 640.0, &mut cfg);
-        assert_eq!(cfg.mac_dock_icon_size, 48);
+        assert_eq!(cfg.mac_dock_icon_size, 96);
         let _ = sc.update_slider_from_x(SliderKind::MacDockIconSize, 232.0, &mut cfg);
         assert_eq!(cfg.mac_dock_icon_size, 24);
         let _ = sc.update_slider_from_x(SliderKind::MacDockIconSize, 436.0, &mut cfg);
-        assert!((35..=37).contains(&cfg.mac_dock_icon_size), "Expected ~36px, got {}", cfg.mac_dock_icon_size);
+        assert!((59..=61).contains(&cfg.mac_dock_icon_size), "Expected ~60px midpoint, got {}", cfg.mac_dock_icon_size);
 
         // Drag Dock Glass Opacity -> emits MacDockPreview for Virtual Dock!
         let cmd_op = sc.update_slider_from_x(SliderKind::TaskbarOpacity, 640.0, &mut cfg);
@@ -28626,6 +29615,291 @@ mod tests {
             HitZone::ToggleMatchWallpaper(MatchTarget::DateTime)
         );
         assert!(sc.render_d2d(&cfg), "Pen Canvas editor with Match WP header pill must render cleanly");
+
+        sc.release_idle_resources();
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn verify_v220_customization_auto_contrast_search_and_theme_preview_export() {
+        // 1. Auto-trim transparent icon margins (fixes miniscule 32x32 icon inside 256x256 canvas)
+        let mut raw = vec![0u8; 256 * 256 * 4];
+        for y in 112..144 {
+            for x in 112..144 {
+                let off = (y * 256 + x) * 4;
+                raw[off] = 40;
+                raw[off + 1] = 140;
+                raw[off + 2] = 255;
+                raw[off + 3] = 255;
+            }
+        }
+        let (tw, th, tbuf) = crate::desktop_widgets::trim_transparent_icon_pbgra(256, 256, raw);
+        assert_eq!(tw, th, "Trimmed icon canvas must stay square");
+        assert!(tw <= 40 && tw >= 32, "Expected tightly cropped ~34px icon, got {}x{}", tw, th);
+        let opaque_px = tbuf.chunks_exact(4).filter(|p| p[3] > 200).count();
+        assert_eq!(opaque_px, 32 * 32, "Every opaque icon pixel must be preserved");
+
+        // 2. Auto-contrast protection on OS26 Liquid Glass Light over pitch-black vs bright wallpaper
+        let mut os26_cfg = AppConfig::default();
+        os26_cfg.apply_taskbar_theme_preset(TaskbarTheme::Os26LiquidGlassLight);
+        let os26_spec = crate::dock_themes::dock_spec(TaskbarTheme::Os26LiquidGlassLight);
+        let dark_wp_luma = crate::dock_themes::effective_dock_surface_luma(
+            &os26_cfg,
+            &os26_spec,
+            None,
+            (8, 10, 14),
+            false,
+        );
+        assert!(dark_wp_luma < 0.46, "OS26 Light glass over black wallpaper must report dark composited luma (got {})", dark_wp_luma);
+        let (fixed_fg, _) = crate::dock_themes::ensure_readable_ink((22, 30, 46), (82, 92, 112), dark_wp_luma, false);
+        assert!(crate::dock_themes::rgb_luma(fixed_fg) > 0.90, "Auto-contrast must flip dark text to white over dark dock surface");
+
+        let light_wp_luma = crate::dock_themes::effective_dock_surface_luma(
+            &os26_cfg,
+            &os26_spec,
+            None,
+            (236, 240, 248),
+            false,
+        );
+        assert!(light_wp_luma > 0.65);
+        let (kept_fg, _) = crate::dock_themes::ensure_readable_ink((22, 30, 46), (82, 92, 112), light_wp_luma, false);
+        assert_eq!(kept_fg, (22, 30, 46), "Dark charcoal ink must be preserved on bright wallpapers");
+        let (user_fg, _) = crate::dock_themes::ensure_readable_ink((255, 80, 120), (200, 60, 90), dark_wp_luma, true);
+        assert_eq!(user_fg, (255, 80, 120), "Explicit user custom font color must never be overridden");
+
+        // 3. Autumn Crystal Light Mode right-side tray contrast guard
+        let mut crystal_cfg = AppConfig::default();
+        crystal_cfg.apply_taskbar_theme_preset(TaskbarTheme::AutumnCrystal);
+        assert!(
+            crate::taskbar_styler::should_apply_light_mode_tray_guard(&crystal_cfg, true, false),
+            "Autumn Crystal must protect black native tray glyphs in Windows Light Mode"
+        );
+        assert!(!crate::taskbar_styler::should_apply_light_mode_tray_guard(&crystal_cfg, false, false));
+        crystal_cfg.tb_custom_tray_bg_rgb = Some(0x1E293B);
+        assert!(
+            !crate::taskbar_styler::should_apply_light_mode_tray_guard(&crystal_cfg, true, false),
+            "Explicit custom right-tray background color must override automatic guard"
+        );
+
+        // 4. Theme Search & Suite Search across all 90 themes
+        let m_os26 = filter_taskbar_themes("os26");
+        assert!(m_os26.contains(&TaskbarTheme::Os26LiquidGlassLight));
+        assert!(m_os26.contains(&TaskbarTheme::Os26LiquidGlassDark));
+        let m_crystal = filter_taskbar_themes("autumn crystal");
+        assert!(m_crystal.contains(&TaskbarTheme::AutumnCrystal));
+        let m_all = filter_taskbar_themes("");
+        assert_eq!(m_all.len(), TaskbarTheme::ALL.len());
+        assert!(!filter_suites("mac").is_empty());
+
+        // 5. SettingsController UI: Padding/Spacing/Offset sliders, Custom Module Colors, Native Pill/Tray Colors, Theme Search
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let mut cfg = AppConfig::default();
+        cfg.apply_taskbar_theme_preset(TaskbarTheme::Os26LiquidGlassLight);
+        let mut sc = SettingsController::new(HINSTANCE::default());
+        sc.win_w = 760;
+        sc.win_h = 640;
+        sc.u = 1.0;
+        sc.ensure_graphics_init();
+        assert!(sc.backbuf.ensure_size(760, 640));
+        sc.draft_cfg = cfg.clone();
+
+        // Folders & Themes search hitboxes + rendering
+        sc.active_tab = StudioTab::Taskbar;
+        sc.taskbar_page = TaskbarPage::Folders;
+        assert_eq!(sc.hit_test(300.0, 109.0), HitZone::SearchTaskbarFocus);
+        assert!(sc.render_d2d(&cfg), "Taskbar Folders with live Theme Search must render cleanly");
+        sc.tb_search_query = "os26".to_string();
+        sc.taskbar_page = TaskbarPage::Themes;
+        assert_eq!(sc.active_taskbar_themes().len(), 2);
+        assert_eq!(sc.hit_test(440.0, 109.0), HitZone::ClearSearchTaskbar);
+        assert!(sc.render_d2d(&cfg), "Taskbar Themes search results must render cleanly");
+        sc.tb_search_query.clear();
+
+        // Dock Customize: Edge Offset + Frame Padding + Icon Spacing + Module Colors
+        sc.taskbar_page = TaskbarPage::Customize;
+        sc.dock_custom_tab = DockCustomTab::LayoutHide;
+        assert_eq!(sc.hit_test(560.0, 274.0), HitZone::Slider(SliderKind::MacDockEdgeMargin));
+        let _ = sc.update_slider_from_x(SliderKind::MacDockEdgeMargin, 468.0, &mut cfg);
+        assert_eq!(cfg.w_shelf.edge_margin_px, 0);
+        assert!(sc.render_d2d(&cfg));
+
+        sc.dock_custom_tab = DockCustomTab::SizeGlass;
+        assert_eq!(sc.hit_test(220.0, 509.0), HitZone::Slider(SliderKind::MacDockFramePad));
+        assert_eq!(sc.hit_test(560.0, 509.0), HitZone::Slider(SliderKind::MacDockIconGap));
+        let _ = sc.update_slider_from_x(SliderKind::MacDockFramePad, 154.0, &mut cfg);
+        assert_eq!(cfg.w_shelf.frame_pad_px, 0);
+        let _ = sc.update_slider_from_x(SliderKind::MacDockIconGap, 658.0, &mut cfg);
+        assert_eq!(cfg.w_shelf.icon_gap_px, 24);
+        assert!(sc.render_d2d(&cfg));
+
+        cfg.dock_bar_enabled = false;
+        sc.draft_cfg = cfg.clone();
+        sc.dock_custom_tab = DockCustomTab::Modules;
+        sc.tb_widget_tab = TaskbarWidgetTab::SystemTray;
+        assert_eq!(sc.hit_test(90.0, 490.0), HitZone::DockModColorToggleTarget);
+        assert_eq!(sc.hit_test(172.0, 490.0), HitZone::DockModColorSwatch(0));
+        let _ = sc.activate_zone(HitZone::DockModColorSwatch(6), &mut cfg);
+        assert_eq!(cfg.w_tray.custom_bg_rgb, Some(DOCK_MODULE_COLOR_SWATCHES[6]));
+        let _ = sc.activate_zone(HitZone::DockModColorToggleTarget, &mut cfg);
+        let _ = sc.activate_zone(HitZone::DockModColorSwatch(0), &mut cfg);
+        assert_eq!(cfg.w_tray.custom_icon_rgb, Some(DOCK_MODULE_COLOR_SWATCHES[0]));
+        assert!(sc.render_d2d(&cfg), "4. Dock Modules with custom color strip must render cleanly");
+
+        // Native Taskbar Customize (Autumn Crystal): Main Pill & Right Tray Color Swatches
+        cfg.apply_taskbar_theme_preset(TaskbarTheme::AutumnCrystal);
+        sc.draft_cfg = cfg.clone();
+        assert_eq!(sc.hit_test(90.0, 509.0), HitZone::NativeTbColorToggleTarget);
+        assert_eq!(sc.hit_test(174.0, 509.0), HitZone::NativeTbColorSwatch(0));
+        let _ = sc.activate_zone(HitZone::NativeTbColorSwatch(4), &mut cfg);
+        assert_eq!(cfg.tb_custom_bg_rgb, Some(DOCK_MODULE_COLOR_SWATCHES[4]));
+        let _ = sc.activate_zone(HitZone::NativeTbColorToggleTarget, &mut cfg);
+        let _ = sc.activate_zone(HitZone::NativeTbColorSwatch(1), &mut cfg);
+        assert_eq!(cfg.tb_custom_tray_bg_rgb, Some(DOCK_MODULE_COLOR_SWATCHES[1]));
+        assert!(sc.render_d2d(&cfg), "Native Taskbar Customize with Main Pill & Right Tray color strip must render cleanly");
+
+        // 6. Optional README Theme Preview Contact Sheet PNG Exporter (AUTUMN_EXPORT_README_PREVIEWS=1)
+        if std::env::var("AUTUMN_EXPORT_README_PREVIEWS").ok().as_deref() == Some("1") {
+            let export_sheet = |sc: &mut SettingsController, path: &str, heading: &str, themes: &[TaskbarTheme]| {
+                use windows::core::PCWSTR;
+                use windows::Win32::Graphics::Imaging::{
+                    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
+                    IWICImagingFactory, WICBitmapEncoderNoCache,
+                };
+                use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+                let cols = 4usize;
+                let rows = (themes.len() + cols - 1) / cols;
+                let card_w = 276.0f32;
+                let card_h = 108.0f32;
+                let gap = 14.0f32;
+                let pad = 22.0f32;
+                let header_h = 46.0f32;
+                let w = (pad * 2.0 + cols as f32 * card_w + (cols - 1) as f32 * gap).ceil() as i32;
+                let h = (pad * 2.0 + header_h + rows as f32 * card_h + (rows.saturating_sub(1)) as f32 * gap).ceil() as i32;
+                assert!(sc.backbuf.ensure_size(w, h));
+                let dc_rt = sc.dc_rt.as_ref().unwrap();
+                let d2d = sc.d2d_factory.as_ref().unwrap();
+                let r = sc.res.as_ref().unwrap();
+                let bind_rc = RECT { left: 0, top: 0, right: w, bottom: h };
+                let preview_bands = [0.22, 0.44, 0.72, 0.88, 0.64, 0.52, 0.78, 0.92, 0.68, 0.46, 0.34, 0.20];
+                let mut sample_cfg = AppConfig::default();
+                unsafe {
+                    dc_rt.BindDC(sc.backbuf.mem_dc, &bind_rc).unwrap();
+                    dc_rt.BeginDraw();
+                    dc_rt.Clear(Some(&D2D1_COLOR_F { r: 0.055, g: 0.058, b: 0.072, a: 1.0 }));
+                    draw_txt(
+                        dc_rt,
+                        heading,
+                        &r.tf_sec,
+                        rect_f(pad, 14.0, w as f32 - pad, 44.0, 1.0),
+                        &r.sun_gold,
+                    );
+                    for (idx, &th) in themes.iter().enumerate() {
+                        let c = idx % cols;
+                        let rw = idx / cols;
+                        let x0 = pad + c as f32 * (card_w + gap);
+                        let y0 = pad + header_h + rw as f32 * (card_h + gap);
+                        let rr = rrect(x0, y0, x0 + card_w, y0 + card_h, 11.0, 1.0);
+                        dc_rt.FillRoundedRectangle(&rr, &r.card_bg);
+                        dc_rt.DrawRoundedRectangle(&rr, &r.card_border, 1.0, None);
+                        sample_cfg.apply_taskbar_theme_preset(th);
+                        draw_taskbar_preview_card_with_viz(
+                            dc_rt,
+                            d2d,
+                            x0 + 8.0,
+                            y0 + 8.0,
+                            card_w - 16.0,
+                            62.0,
+                            1.0,
+                            th,
+                            &sample_cfg,
+                            &preview_bands,
+                            1.25,
+                            None,
+                        );
+                        draw_txt(
+                            dc_rt,
+                            th.label(),
+                            &r.tf_title,
+                            rect_f(x0 + 10.0, y0 + 73.0, x0 + card_w - 10.0, y0 + 91.0, 1.0),
+                            &r.cream,
+                        );
+                        draw_txt(
+                            dc_rt,
+                            th.badge(),
+                            &r.tf_sub,
+                            rect_f(x0 + 10.0, y0 + 89.0, x0 + card_w - 10.0, y0 + 105.0, 1.0),
+                            &r.warm_sub,
+                        );
+                    }
+                    dc_rt.EndDraw(None, None).unwrap();
+
+                    // Encode top-down 32bpp BGRA DIB to PNG via Windows Imaging Component (WIC)
+                    let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+                    let stream = wic.CreateStream().unwrap();
+                    let wpath = crate::config::to_wide(path);
+                    stream.InitializeFromFilename(PCWSTR(wpath.as_ptr()), 0x4000_0000).unwrap(); // GENERIC_WRITE
+                    let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).unwrap();
+                    encoder.Initialize(&stream, WICBitmapEncoderNoCache).unwrap();
+                    let mut frame_opt = None;
+                    encoder.CreateNewFrame(&mut frame_opt, std::ptr::null_mut()).unwrap();
+                    let frame = frame_opt.unwrap();
+                    frame.Initialize(None).unwrap();
+                    frame.SetSize(w as u32, h as u32).unwrap();
+                    let mut fmt = GUID_WICPixelFormat32bppBGRA;
+                    frame.SetPixelFormat(&mut fmt).unwrap();
+                    let stride = (w as u32) * 4;
+                    let total_bytes = (stride as usize) * (h as usize);
+                    let mut pixels = vec![255u8; total_bytes];
+                    let src = std::slice::from_raw_parts(sc.backbuf.bits as *const u8, total_bytes);
+                    pixels.copy_from_slice(src);
+                    // Force alpha=255 for opaque contact sheet background
+                    for px in pixels.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                    frame.WritePixels(h as u32, stride, &pixels).unwrap();
+                    frame.Commit().unwrap();
+                    encoder.Commit().unwrap();
+                }
+            };
+
+            let out_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join("screenshots");
+            let _ = std::fs::create_dir_all(&out_dir);
+            export_sheet(
+                &mut sc,
+                &out_dir.join("themes-clean-minimal.png").to_string_lossy(),
+                "AUTUMNDECK — CLEAN & MINIMAL DOCKS (ALL 20 THEMES)",
+                TaskbarTheme::in_folder(TaskbarThemeFolder::CleanMinimal),
+            );
+            let interactive_os: Vec<TaskbarTheme> = TaskbarTheme::in_folder(TaskbarThemeFolder::InteractiveDocks)
+                .iter()
+                .copied()
+                .take(10)
+                .chain(TaskbarTheme::in_folder(TaskbarThemeFolder::OsDocks).iter().copied().take(6))
+                .collect();
+            export_sheet(
+                &mut sc,
+                &out_dir.join("themes-interactive-os.png").to_string_lossy(),
+                "AUTUMNDECK — INTERACTIVE & OS DOCKS (16 FLAGSHIP PREVIEWS)",
+                &interactive_os,
+            );
+            let realistic_classic: Vec<TaskbarTheme> = TaskbarTheme::in_folder(TaskbarThemeFolder::LiveThemes)
+                .iter()
+                .copied()
+                .take(4)
+                .chain(TaskbarTheme::in_folder(TaskbarThemeFolder::RealisticMaterials).iter().copied().take(8))
+                .chain(TaskbarTheme::in_folder(TaskbarThemeFolder::MusicThemes).iter().copied().take(4))
+                .collect();
+            export_sheet(
+                &mut sc,
+                &out_dir.join("themes-realistic-classic.png").to_string_lossy(),
+                "AUTUMNDECK — CRYSTAL, REALISTIC PBR MATERIALS & MUSIC THEMES (16 FLAGSHIP PREVIEWS)",
+                &realistic_classic,
+            );
+        }
 
         sc.release_idle_resources();
         unsafe {

@@ -2975,6 +2975,166 @@ pub unsafe fn draw_fresnel_glass_rim_tinted(
     );
 }
 
+/// Relative perceptual luminance in `0.0..=1.0` (ITU-R BT.709).
+pub fn rgb_luma(c: (u8, u8, u8)) -> f32 {
+    (0.2126 * c.0 as f32 + 0.7152 * c.1 as f32 + 0.0722 * c.2 as f32) / 255.0
+}
+
+pub fn shade_rgb(c: (u8, u8, u8), delta: i16) -> (u8, u8, u8) {
+    (
+        (c.0 as i16 + delta).clamp(0, 255) as u8,
+        (c.1 as i16 + delta).clamp(0, 255) as u8,
+        (c.2 as i16 + delta).clamp(0, 255) as u8,
+    )
+}
+
+fn pack_rgb_u32(c: (u8, u8, u8)) -> u32 {
+    ((c.0 as u32) << 16) | ((c.1 as u32) << 8) | (c.2 as u32)
+}
+
+/// Computes the effective composited background luminance (`0.0..=1.0`) behind a dock
+/// shelf, right-side tray capsule, or clock capsule by blending its rendered fill RGB/alpha
+/// over the wallpaper edge color. Prevents dark-on-dark invisible glyphs (e.g. `OS26 Liquid Glass Light`
+/// over a dark/black wallpaper or low glass opacity) and light-on-light invisible glyphs.
+pub fn effective_dock_surface_luma(
+    cfg: &AppConfig,
+    spec: &DockVisualSpec,
+    custom_bg: Option<u32>,
+    wallpaper_rgb: (u8, u8, u8),
+    dedicated_pill: bool,
+) -> f32 {
+    let shelf_card_k = (cfg.w_shelf.glass_alpha_pct.min(100) as f32) / 100.0;
+    let glass_gate = (cfg.tint_alpha as f32 / 24.0).clamp(0.0, 1.0);
+    let (bg_rgb, eff_a) = if let Some(rgb) = custom_bg {
+        let c = unpack_rgb(rgb);
+        let a = if dedicated_pill {
+            0.86
+        } else if shelf_card_k <= 0.01 || glass_gate <= 0.01 {
+            0.0
+        } else {
+            (0.28 + 0.64 * shelf_card_k) * glass_gate
+        };
+        (c, a)
+    } else if spec.shape == DockShelfShape::FloatingZero || shelf_card_k <= 0.01 || glass_gate <= 0.01 {
+        (wallpaper_rgb, 0.0)
+    } else {
+        let is_clean_glass = matches!(
+            spec.art,
+            DockArtLayer::LiquidGlassRefract
+                | DockArtLayer::CleanFrost
+                | DockArtLayer::LuminosityBloom
+        ) || matches!(
+            cfg.tb_theme,
+            TaskbarTheme::Os26LiquidGlassLight | TaskbarTheme::Os26LiquidGlassDark
+        );
+        let a = if is_clean_glass {
+            let glass_curve = if shelf_card_k <= 0.20 {
+                let u0 = (shelf_card_k / 0.20).clamp(0.0, 1.0);
+                0.025 + 0.105 * u0
+            } else {
+                let u1 = ((shelf_card_k - 0.20) / 0.80).clamp(0.0, 1.0);
+                0.075 + 0.22 * u1 + 0.36 * u1 * u1
+            };
+            let t_user = (cfg.tint_alpha as f32 / 255.0).clamp(0.0, 1.0);
+            // Windows 11 DWM Acrylic + translucent D2D glass glaze blends ~0.72x nominal alpha
+            // over dark wallpapers without washing them out to opaque white.
+            (glass_curve * (0.72 + 0.38 * t_user) * 0.72 * glass_gate).clamp(0.0, 0.88)
+        } else {
+            (spec.bg_alpha_bias.clamp(0.22, 0.96) * shelf_card_k * glass_gate).clamp(0.0, 0.96)
+        };
+        let bg = if cfg.tb_match_wallpaper {
+            let prof = crate::theme::resolve_wallpaper_profile(cfg);
+            let (_, gm, _) = prof.glass_gradient_for_edge(cfg.mac_dock_edge, spec.light_mode_paper);
+            gm
+        } else if matches!(
+            cfg.tb_theme,
+            TaskbarTheme::Os26LiquidGlassLight | TaskbarTheme::Os26LiquidGlassDark
+        ) {
+            if spec.light_mode_paper {
+                (222, 230, 240)
+            } else {
+                (19, 25, 36)
+            }
+        } else {
+            spec.bg_mid
+        };
+        (bg, a)
+    };
+    let a = eff_a.clamp(0.0, 1.0);
+    let comp = (
+        (wallpaper_rgb.0 as f32 * (1.0 - a) + bg_rgb.0 as f32 * a).round().clamp(0.0, 255.0) as u8,
+        (wallpaper_rgb.1 as f32 * (1.0 - a) + bg_rgb.1 as f32 * a).round().clamp(0.0, 255.0) as u8,
+        (wallpaper_rgb.2 as f32 * (1.0 - a) + bg_rgb.2 as f32 * a).round().clamp(0.0, 255.0) as u8,
+    );
+    rgb_luma(comp)
+}
+
+/// Ensures foreground text/icon ink stays razor-sharp against `bg_luma` unless the user
+/// explicitly picked a custom foreground color.
+pub fn ensure_readable_ink(
+    fg: (u8, u8, u8),
+    muted: (u8, u8, u8),
+    bg_luma: f32,
+    user_explicit_fg: bool,
+) -> ((u8, u8, u8), (u8, u8, u8)) {
+    if user_explicit_fg {
+        return (fg, muted);
+    }
+    let fg_luma = rgb_luma(fg);
+    if bg_luma < 0.46 && fg_luma < 0.45 {
+        ((246, 250, 255), (196, 210, 232))
+    } else if bg_luma > 0.56 && fg_luma > 0.58 {
+        ((20, 28, 42), (72, 86, 108))
+    } else {
+        (fg, muted)
+    }
+}
+
+/// Draws a sleek custom-colored rounded pill / tile backdrop (vertical sheen gradient + hairline rim).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_custom_pill_backdrop(
+    rt: &ID2D1DCRenderTarget,
+    br: &ID2D1SolidColorBrush,
+    rect: D2D_RECT_F,
+    rad: f32,
+    rgb_u32: u32,
+    alpha: f32,
+    is_hovered: bool,
+    is_active: bool,
+    u: f32,
+) {
+    let a = alpha.clamp(0.0, 0.98);
+    if a <= 0.01 {
+        return;
+    }
+    let base = unpack_rgb(rgb_u32);
+    let top_c = shade_rgb(base, if is_hovered { 24 } else { 14 });
+    let bot_c = shade_rgb(base, -16);
+    let rr = D2D1_ROUNDED_RECT { rect, radiusX: rad, radiusY: rad };
+    let cx = (rect.left + rect.right) * 0.5;
+    let stops = [
+        D2D1_GRADIENT_STOP { position: 0.0, color: rgba(top_c.0, top_c.1, top_c.2, (a + 0.04).min(0.98)) },
+        D2D1_GRADIENT_STOP { position: 1.0, color: rgba(bot_c.0, bot_c.1, bot_c.2, a) },
+    ];
+    if let Some(g) = create_grad(rt, Vector2 { X: cx, Y: rect.top }, Vector2 { X: cx, Y: rect.bottom }, &stops) {
+        rt.FillRoundedRectangle(&rr, &g);
+    } else {
+        br.SetColor(&rgba(base.0, base.1, base.2, a));
+        rt.FillRoundedRectangle(&rr, br);
+    }
+    let is_light_fill = rgb_luma(base) > 0.52;
+    let rim_c = if is_light_fill { (0, 0, 0) } else { (255, 255, 255) };
+    let rim_a = if is_hovered || is_active {
+        if is_light_fill { 0.24 } else { 0.42 }
+    } else if is_light_fill {
+        0.14
+    } else {
+        0.22
+    };
+    br.SetColor(&rgba(rim_c.0, rim_c.1, rim_c.2, rim_a * a));
+    rt.DrawRoundedRectangle(&rr, br, 1.0 * u, None);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Os26KeycapCacheKey {
     rt_ptr: usize,
@@ -2988,6 +3148,7 @@ struct Os26KeycapCacheKey {
     u_tint: u8,
     card_pct: u8,
     wp_tint_key: u32,
+    custom_bg_key: u32,
 }
 
 struct Os26KeycapCacheEntry {
@@ -3036,6 +3197,7 @@ unsafe fn paint_os26_keycap_procedural_rt(
     has_blur: bool,
     u_tint: u8,
     wp_tint: Option<DockWallpaperTint>,
+    custom_bg_rgb: Option<u32>,
 ) {
     let w = (k_r.right - k_r.left).max(4.0);
     let h = (k_r.bottom - k_r.top).max(4.0);
@@ -3047,8 +3209,20 @@ unsafe fn paint_os26_keycap_procedural_rt(
         TaskbarTheme::Os26LiquidGlassDark
     };
 
-    // 3. Ultra-clear MacBook Liquid Glass optical body glaze (harmonizes with wallpaper when Match Wallpaper is ON!)
-    let body_stops = if is_light {
+    // 3. Ultra-clear MacBook Liquid Glass optical body glaze (honors custom tile RGB or wallpaper tint!)
+    let body_stops = if let Some(c_u32) = custom_bg_rgb {
+        let base = unpack_rgb(c_u32);
+        let c0 = shade_rgb(base, if is_hovered { 30 } else { 20 });
+        let c1 = base;
+        let c2 = shade_rgb(base, -20);
+        let a_hi = (if is_hovered { 0.88 } else { 0.78 }) * card_k;
+        let a_lo = (if is_hovered { 0.80 } else { 0.68 }) * card_k;
+        [
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba(c0.0, c0.1, c0.2, a_hi) },
+            D2D1_GRADIENT_STOP { position: 0.52, color: rgba(c1.0, c1.1, c1.2, a_lo) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba(c2.0, c2.1, c2.2, (a_hi * 0.94).min(0.96)) },
+        ]
+    } else if is_light {
         let raw_hi = if live_hw {
             if is_hovered { 0.34 } else { 0.24 }
         } else if has_blur {
@@ -3210,6 +3384,7 @@ pub unsafe fn draw_os26_liquid_glass_keycap(
     is_hovered: bool,
     is_active: bool,
     u: f32,
+    custom_bg_rgb: Option<u32>,
 ) {
     let card_k = active_dock_card_alpha();
     if card_k <= 0.01 {
@@ -3233,6 +3408,7 @@ pub unsafe fn draw_os26_liquid_glass_keycap(
     } else {
         0
     };
+    let custom_bg_key: u32 = custom_bg_rgb.map(|c| 0x8000_0000 | (c & 0x00FF_FFFF)).unwrap_or(0);
 
     if live_hw && w <= 220.0 && h <= 220.0 {
         let base_rt: &ID2D1RenderTarget = rt;
@@ -3248,6 +3424,7 @@ pub unsafe fn draw_os26_liquid_glass_keycap(
             u_tint,
             card_pct: (card_k * 100.0).round().clamp(0.0, 100.0) as u8,
             wp_tint_key,
+            custom_bg_key,
         };
         let hit = OS26_KEYCAP_CACHE.with(|c| {
             let mut store = c.try_borrow_mut().ok()?;
@@ -3307,6 +3484,7 @@ pub unsafe fn draw_os26_liquid_glass_keycap(
                         true,
                         u_tint,
                         wp_tint,
+                        custom_bg_rgb,
                     );
                     if crt_rt.EndDraw(None, None).is_ok() {
                         if let Ok(bmp) = crt.GetBitmap() {
@@ -3375,6 +3553,7 @@ pub unsafe fn draw_os26_liquid_glass_keycap(
         has_blur,
         u_tint,
         wp_tint,
+        custom_bg_rgb,
     );
 }
 
@@ -3409,9 +3588,10 @@ pub unsafe fn draw_unified_floating_tray_capsule(
     }
     let rim_vis = (shelf_card_k.powf(0.75) * glass_gate).clamp(0.0, 1.0);
 
-    let spec = dock_spec(theme);
+    let eff_theme = cfg.w_tray.theme_override.unwrap_or(theme);
+    let spec = dock_spec(eff_theme);
     let h = (rect.bottom - rect.top).max(16.0 * u);
-    let rad = match theme {
+    let rad = match eff_theme {
         TaskbarTheme::MatterTilesLight
         | TaskbarTheme::MatterTilesDark
         | TaskbarTheme::SquircleFrosted
@@ -3422,13 +3602,13 @@ pub unsafe fn draw_unified_floating_tray_capsule(
     let rr = D2D1_ROUNDED_RECT { rect, radiusX: rad, radiusY: rad };
     let cx = (rect.left + rect.right) * 0.5;
 
-    let is_ghost = theme == TaskbarTheme::BorderlessGhost;
+    let is_ghost = eff_theme == TaskbarTheme::BorderlessGhost && cfg.w_tray.custom_bg_rgb.is_none();
     if !is_ghost {
         draw_macos_soft_shadow_alpha(rt, br, rect, rad, false, spec.light_mode_paper, u, shelf_vis);
     }
 
     // Real Gaussian-blurred wallpaper inside frosted / glass / ghost unified capsules (only when opacity > 20%)!
-    let blur_a = match theme {
+    let blur_a = match eff_theme {
         TaskbarTheme::MatterTilesLight
         | TaskbarTheme::MatterTilesDark
         | TaskbarTheme::RosePineTiles
@@ -3443,7 +3623,7 @@ pub unsafe fn draw_unified_floating_tray_capsule(
         false
     };
 
-    let raw_bg_a: f32 = match theme {
+    let raw_bg_a: f32 = match eff_theme {
         TaskbarTheme::BorderlessGhost => if has_blur { 0.26 } else { 0.40 },
         TaskbarTheme::SquircleFrosted => if has_blur { 0.44 } else { 0.70 },
         TaskbarTheme::PillsDetached => if has_blur { 0.50 } else { 0.80 },
@@ -3453,8 +3633,12 @@ pub unsafe fn draw_unified_floating_tray_capsule(
         TaskbarTheme::MatterTilesDark | TaskbarTheme::RosePineTiles | TaskbarTheme::CatppuccinTiles => 0.92,
         _ => 0.82,
     };
-    let bg_a = (raw_bg_a * (0.06 + 0.94 * shelf_card_k * shelf_card_k.sqrt()) * glass_gate).clamp(0.015, 0.95);
-    let (gt, gm, gb) = if cfg.tb_match_wallpaper {
+    let mut bg_a = (raw_bg_a * (0.06 + 0.94 * shelf_card_k * shelf_card_k.sqrt()) * glass_gate).clamp(0.015, 0.95);
+    let (gt, gm, gb) = if let Some(c_rgb) = cfg.w_tray.custom_bg_rgb {
+        let c = unpack_rgb(c_rgb);
+        bg_a = bg_a.max(0.84 * shelf_vis).clamp(0.02, 0.96);
+        (shade_rgb(c, 16), c, shade_rgb(c, -16))
+    } else if cfg.tb_match_wallpaper {
         let prof = crate::theme::resolve_wallpaper_profile(cfg);
         prof.glass_gradient_for_edge(cfg.mac_dock_edge, spec.light_mode_paper)
     } else {
@@ -3722,7 +3906,10 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
             let def_pbr_a = spec.bg_alpha_bias.clamp(0.55, 0.98);
             let base_a = scale_dock_theme_alpha(cfg.tb_theme, def_pbr_a, cfg.tint_alpha, 0.12, 0.99)
                 * shelf_card_k;
-            let tint_override = if cfg.tb_match_wallpaper {
+            let tint_override = if let Some(c_rgb) = cfg.w_shelf.custom_bg_rgb {
+                let c = unpack_rgb(c_rgb);
+                Some((c_rgb, Some(pack_rgb_u32(shade_rgb(c, -22)))))
+            } else if cfg.tb_match_wallpaper {
                 Some((
                     crate::theme::rgb_to_u32(pal.glass_top),
                     Some(crate::theme::rgb_to_u32(pal.glass_bot)),
@@ -3883,7 +4070,7 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
         }
 
         let t_user = (cfg.tint_alpha as f32 / 255.0).clamp(0.0, 1.0);
-        let base_a = if is_clean_glass_art || is_os26_rail {
+        let mut base_a = if is_clean_glass_art || is_os26_rail {
             // Authentic macOS Sonoma / Sequoia / OS26 outer card opacity curve:
             //   0%       -> completely invisible (pure floating icons)
             //   1..20%   -> crystal transparent glass pane (0.03..0.13 — sharp wallpaper shows right through!)
@@ -3914,7 +4101,11 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
             };
             scale_dock_theme_alpha(cfg.tb_theme, def_a, cfg.tint_alpha, min_a, max_a) * shelf_vis
         };
-        let (gt, gm, gb) = if cfg.tb_match_wallpaper {
+        let (gt, gm, gb) = if let Some(c_rgb) = cfg.w_shelf.custom_bg_rgb {
+            let c = unpack_rgb(c_rgb);
+            base_a = base_a.max((0.28 + 0.62 * shelf_card_k) * glass_gate).clamp(0.02, 0.94);
+            (shade_rgb(c, 16), c, shade_rgb(c, -18))
+        } else if cfg.tb_match_wallpaper {
             let prof = crate::theme::resolve_wallpaper_profile(cfg);
             prof.glass_gradient_for_edge(cfg.mac_dock_edge, spec.light_mode_paper)
         } else if is_os26_rail {
@@ -6289,6 +6480,7 @@ pub unsafe fn draw_dock_slot_fx(
                     is_hovered,
                     is_active,
                     u,
+                    None,
                 );
                 if is_flashing {
                     let k_rr = D2D1_ROUNDED_RECT { rect: k_r, radiusX: rad, radiusY: rad };
@@ -6864,6 +7056,13 @@ pub unsafe fn draw_dock_slot_fx_styled(
     } else {
         DockSlotCardStyle::InheritTheme
     };
+    let custom_slot_bg: Option<u32> = match widget_id {
+        TaskbarWidgetId::AppDock => cfg.w_apps.custom_card_bg_rgb,
+        TaskbarWidgetId::Utilities => cfg.w_util.custom_bg_rgb,
+        TaskbarWidgetId::SystemTray => cfg.w_tray.custom_bg_rgb,
+        TaskbarWidgetId::Clock => cfg.w_clock.custom_bg_rgb,
+        _ => None,
+    };
 
     // Per-App Brand Glow aura only on carded slots; MinimalNone keeps icons truly clean at rest
     if card_style != DockSlotCardStyle::MinimalNone {
@@ -6914,6 +7113,20 @@ pub unsafe fn draw_dock_slot_fx_styled(
             if card_k <= 0.01 {
                 return;
             }
+            if let Some(c_rgb) = custom_slot_bg {
+                draw_custom_pill_backdrop(
+                    rt,
+                    br,
+                    slot_rect,
+                    11.0 * u,
+                    c_rgb,
+                    (if is_hovered { 0.90 } else { 0.80 }) * card_k,
+                    is_hovered,
+                    is_active,
+                    u,
+                );
+                return;
+            }
             let rr = D2D1_ROUNDED_RECT {
                 rect: slot_rect,
                 radiusX: 11.0 * u,
@@ -6933,9 +7146,17 @@ pub unsafe fn draw_dock_slot_fx_styled(
             }
             if let Some(f) = d2d {
                 if let Some(geo) = chamfer_geo(f, slot_rect, 6.0 * u) {
-                    let glow = brand_rgb.unwrap_or(spec.dot_glow);
-                    br.SetColor(&rgba(glow.0, glow.1, glow.2, (if is_hovered { 0.24 } else { 0.08 }) * card_k));
+                    let fill_c = custom_slot_bg.map(unpack_rgb).unwrap_or_else(|| brand_rgb.unwrap_or(spec.dot_glow));
+                    let fill_a = if custom_slot_bg.is_some() {
+                        if is_hovered { 0.90 } else { 0.78 }
+                    } else if is_hovered {
+                        0.24
+                    } else {
+                        0.08
+                    };
+                    br.SetColor(&rgba(fill_c.0, fill_c.1, fill_c.2, fill_a * card_k));
                     rt.FillGeometry(&geo, br, None);
+                    let glow = brand_rgb.unwrap_or(spec.dot_glow);
                     br.SetColor(&rgba(glow.0, glow.1, glow.2, (if is_hovered || is_active { 0.92 } else { 0.34 }) * card_k));
                     rt.DrawGeometry(&geo, br, 1.15 * u, None);
                 }
@@ -6943,12 +7164,50 @@ pub unsafe fn draw_dock_slot_fx_styled(
             return;
         }
         DockSlotCardStyle::FloatingOrb => {
+            if let Some(c_rgb) = custom_slot_bg {
+                let card_k = active_dock_card_alpha();
+                if card_k > 0.01 {
+                    let r_orb = sz * 0.50;
+                    let orb_r = D2D_RECT_F {
+                        left: icon_cx - r_orb,
+                        top: icon_cy - r_orb,
+                        right: icon_cx + r_orb,
+                        bottom: icon_cy + r_orb,
+                    };
+                    draw_custom_pill_backdrop(
+                        rt,
+                        br,
+                        orb_r,
+                        r_orb,
+                        c_rgb,
+                        (if is_hovered { 0.94 } else { 0.84 }) * card_k,
+                        is_hovered,
+                        is_active,
+                        u,
+                    );
+                }
+                return;
+            }
             draw_standalone_orb_node(rt, d2d, br, icon_cx, icon_cy, sz, eff_theme, is_hovered, anim_phase, idx, u);
             return;
         }
         DockSlotCardStyle::FlatTile => {
             let card_k = active_dock_card_alpha();
             if card_k <= 0.01 {
+                return;
+            }
+            if let Some(c_rgb) = custom_slot_bg {
+                draw_custom_pill_backdrop(
+                    rt,
+                    br,
+                    slot_rect,
+                    3.0 * u,
+                    c_rgb,
+                    (if is_hovered { 0.92 } else { 0.80 }) * card_k,
+                    is_hovered,
+                    is_active,
+                    u,
+                );
                 return;
             }
             let rr = D2D1_ROUNDED_RECT { rect: slot_rect, radiusX: 3.0 * u, radiusY: 3.0 * u };
@@ -6959,7 +7218,80 @@ pub unsafe fn draw_dock_slot_fx_styled(
             rt.DrawRoundedRectangle(&rr, br, 1.0 * u, None);
             return;
         }
-        DockSlotCardStyle::InheritTheme => {}
+        DockSlotCardStyle::InheritTheme => {
+            if let Some(c_rgb) = custom_slot_bg {
+                // Dedicated tray & clock capsules are drawn cleanly by their own module painters
+                if matches!(widget_id, TaskbarWidgetId::SystemTray | TaskbarWidgetId::Clock) {
+                    return;
+                }
+                let card_k = active_dock_card_alpha();
+                if card_k <= 0.01 {
+                    return;
+                }
+                let slot_w = (slot_rect.right - slot_rect.left).max(0.0);
+                let slot_h = (slot_rect.bottom - slot_rect.top).max(0.0);
+                let is_compact = slot_w <= sz * 1.28 && slot_h <= sz * 1.38;
+                if is_compact
+                    && matches!(
+                        eff_theme,
+                        TaskbarTheme::Os26LiquidGlassLight | TaskbarTheme::Os26LiquidGlassDark
+                    )
+                {
+                    let is_light = eff_theme == TaskbarTheme::Os26LiquidGlassLight;
+                    let kr = sz * 0.50;
+                    let rad = kr * 0.56;
+                    let k_r = D2D_RECT_F {
+                        left: icon_cx - kr,
+                        top: icon_cy - kr,
+                        right: icon_cx + kr,
+                        bottom: icon_cy + kr,
+                    };
+                    draw_os26_liquid_glass_keycap(
+                        rt,
+                        d2d,
+                        br,
+                        k_r,
+                        rad,
+                        is_light,
+                        is_hovered,
+                        is_active,
+                        u,
+                        Some(c_rgb),
+                    );
+                    return;
+                }
+                let (tile_r, rad) = if is_compact {
+                    let kr = sz * 0.50;
+                    let tr = D2D_RECT_F {
+                        left: icon_cx - kr,
+                        top: icon_cy - kr,
+                        right: icon_cx + kr,
+                        bottom: icon_cy + kr,
+                    };
+                    let r = match eff_theme {
+                        TaskbarTheme::BubblesDark | TaskbarTheme::BubblesLight => kr,
+                        TaskbarTheme::AerisGlassLight => 2.0 * u,
+                        _ => (kr * 0.54).clamp(5.0 * u, 18.0 * u),
+                    };
+                    (tr, r)
+                } else {
+                    let min_s = slot_w.min(slot_h);
+                    (slot_rect, (min_s * 0.34).clamp(5.0 * u, 16.0 * u))
+                };
+                draw_custom_pill_backdrop(
+                    rt,
+                    br,
+                    tile_r,
+                    rad,
+                    c_rgb,
+                    (if is_hovered || is_active { 0.94 } else { 0.84 }) * card_k,
+                    is_hovered,
+                    is_active,
+                    u,
+                );
+                return;
+            }
+        }
     }
 
     draw_dock_slot_fx(
@@ -7146,9 +7478,10 @@ pub unsafe fn draw_dock_clock_module(
         return;
     }
     let (eff_theme, spec) = resolve_widget_spec(cfg, TaskbarWidgetId::Clock);
-    let mut txt_pri = cfg.w_clock.custom_text_rgb.map(unpack_rgb).unwrap_or(pal.text_primary);
-    let mut txt_acc = cfg.w_clock.custom_accent_rgb.map(unpack_rgb).unwrap_or(spec.dot_active);
-    let mut txt_mut = pal.text_muted;
+    let shelf_spec = resolve_shelf_spec(cfg);
+    let wp_edge = crate::theme::resolve_wallpaper_profile(cfg).edge_zone_rgb(cfg.mac_dock_edge);
+    let explicit_fg_u32 = cfg.w_clock.custom_text_rgb.or(cfg.w_apps.custom_font_rgb);
+    let has_custom_bg = cfg.w_clock.custom_bg_rgb.is_some();
 
     let engine = match cfg.w_clock.engine {
         DockClockEngine::InheritTheme => match eff_theme {
@@ -7159,33 +7492,62 @@ pub unsafe fn draw_dock_clock_module(
         other => other,
     };
 
-    // Guard legibility on bright/light-surface docks (EditorialPaper, CarraraMarble, SilkLinen):
-    // if a bright white/cream custom_text_rgb override is applied over a light dock surface,
-    // fall back to the dock palette's dark ink text/accent unless the clock draws its own dark tube/CRT backing.
-    let dock_bg_lum = (pal.glass_top.0 as u32 * 299
-        + pal.glass_top.1 as u32 * 587
-        + pal.glass_top.2 as u32 * 114)
-        / 1000;
-    let is_one_ui_clock_pill = matches!(
-        eff_theme,
-        TaskbarTheme::OneUiLightChips | TaskbarTheme::OneUiDarkChips
-    ) && matches!(
-        engine,
-        DockClockEngine::StackedDigital | DockClockEngine::InheritTheme | DockClockEngine::SingleLinePill
-    );
+    let is_one_ui_clock_pill = !has_custom_bg
+        && matches!(
+            eff_theme,
+            TaskbarTheme::OneUiLightChips | TaskbarTheme::OneUiDarkChips
+        )
+        && matches!(
+            engine,
+            DockClockEngine::StackedDigital | DockClockEngine::InheritTheme | DockClockEngine::SingleLinePill
+        );
     let is_self_dark_clock = matches!(
         engine,
         DockClockEngine::NixieTubeGlow | DockClockEngine::TerminalMatrix
     ) || is_one_ui_clock_pill;
-    if dock_bg_lum > 155 && !is_self_dark_clock {
-        let pri_lum = (txt_pri.0 as u32 * 299 + txt_pri.1 as u32 * 587 + txt_pri.2 as u32 * 114) / 1000;
-        if pri_lum > 165 {
-            txt_pri = pal.text_primary;
-        }
-        let acc_lum = (txt_acc.0 as u32 * 299 + txt_acc.1 as u32 * 587 + txt_acc.2 as u32 * 114) / 1000;
-        if acc_lum > 185 {
-            txt_acc = spec.dot_active;
-        }
+
+    // Optional dedicated custom background pill for the Clock module
+    if let Some(bg_rgb) = cfg.w_clock.custom_bg_rgb {
+        let mid_y = (slot_rect.top + slot_rect.bottom) * 0.5;
+        let slot_h = (slot_rect.bottom - slot_rect.top).max(12.0 * u);
+        let ph = (slot_h * 0.80).clamp(24.0 * u, slot_h);
+        let pill_r = D2D_RECT_F {
+            left: slot_rect.left + 1.5 * u,
+            top: mid_y - ph * 0.5,
+            right: slot_rect.right - 1.5 * u,
+            bottom: mid_y + ph * 0.5,
+        };
+        let rad = (ph * 0.36).clamp(6.0 * u, 16.0 * u);
+        draw_custom_pill_backdrop(rt, br, pill_r, rad, bg_rgb, 0.88, false, false, u);
+    }
+
+    let bg_luma = effective_dock_surface_luma(
+        cfg,
+        &shelf_spec,
+        cfg.w_clock.custom_bg_rgb.or(cfg.w_shelf.custom_bg_rgb),
+        wp_edge,
+        has_custom_bg,
+    );
+    let (raw_pri, raw_mut) = if let Some(rgb) = explicit_fg_u32 {
+        let c = unpack_rgb(rgb);
+        let m = if rgb_luma(c) > 0.50 {
+            shade_rgb(c, -28)
+        } else {
+            shade_rgb(c, 32)
+        };
+        (c, m)
+    } else {
+        (pal.text_primary, pal.text_muted)
+    };
+    let (mut txt_pri, mut txt_mut) = if is_self_dark_clock {
+        (raw_pri, raw_mut)
+    } else {
+        ensure_readable_ink(raw_pri, raw_mut, bg_luma, explicit_fg_u32.is_some())
+    };
+    let mut txt_acc = cfg.w_clock.custom_accent_rgb.map(unpack_rgb).unwrap_or(spec.dot_active);
+    if !is_self_dark_clock && cfg.w_clock.custom_accent_rgb.is_none() {
+        let (safe_acc, _) = ensure_readable_ink(txt_acc, txt_acc, bg_luma, false);
+        txt_acc = safe_acc;
     }
     if is_one_ui_clock_pill {
         // Signature One UI 8.5 vibrant gradient clock pill badge (compact vertical rhythm!)
@@ -7438,6 +7800,7 @@ pub unsafe fn draw_dock_tooltip(
     theme: TaskbarTheme,
     label: &str,
     tip_rect: D2D_RECT_F,
+    custom_fg: Option<u32>,
     u: f32,
 ) {
     let spec = dock_spec(theme);
@@ -7450,7 +7813,12 @@ pub unsafe fn draw_dock_tooltip(
     rt.FillRoundedRectangle(&rr, br);
     br.SetColor(&rgba(spec.tip_border.0, spec.tip_border.1, spec.tip_border.2, spec.tip_border.3));
     rt.DrawRoundedRectangle(&rr, br, 1.0 * u, None);
-    br.SetColor(&rgba(spec.tip_fg.0, spec.tip_fg.1, spec.tip_fg.2, spec.tip_fg.3));
+    if let Some(rgb) = custom_fg {
+        let c = unpack_rgb(rgb);
+        br.SetColor(&rgba(c.0, c.1, c.2, 0.98));
+    } else {
+        br.SetColor(&rgba(spec.tip_fg.0, spec.tip_fg.1, spec.tip_fg.2, spec.tip_fg.3));
+    }
     draw_d2d_text(rt, label, tf, &tip_rect, br);
 }
 
@@ -9653,7 +10021,9 @@ pub fn clean_acrylic_tint_abgr_for_cfg(
     let spec = dock_spec(cfg.tb_theme);
     let base = clean_acrylic_tint_abgr_with_alpha(cfg.tb_theme, for_top_bar, tint_alpha);
     let base_a = ((base >> 24) & 0xFF) as f32;
-    let (cr, cg, cb) = if cfg.tb_match_wallpaper {
+    let (cr, cg, cb) = if !for_top_bar && cfg.w_shelf.custom_bg_rgb.is_some() {
+        unpack_rgb(cfg.w_shelf.custom_bg_rgb.unwrap())
+    } else if cfg.tb_match_wallpaper {
         let prof = crate::theme::resolve_wallpaper_profile(cfg);
         let edge = if for_top_bar {
             crate::config::MacDockEdge::Top

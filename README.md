@@ -44,9 +44,30 @@
 
 ---
 
+## Theme Previews (90 Taskbar & Dock Themes)
+
+Browse and filter all **90 themes** instantly in-app using the built-in **Live Theme Search** bar in Taskbar Studio and Suite Gallery.
+
+<p align="center">
+  <img src="assets/screenshots/themes-clean-minimal.png" alt="AutumnDeck Clean & Minimal Docks — All 20 Themes" width="100%" /><br/>
+  <sub><b>Clean &amp; Minimal Docks (All 20 Themes)</b> — OS26 Liquid Glass Light/Dark, Matter Tiles, One UI Chips, Bubbles, Pills &amp; Frosted Squircles</sub>
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/themes-interactive-os.png" alt="AutumnDeck Interactive & OS Docks" width="100%" /><br/>
+  <sub><b>Interactive &amp; OS Docks</b> — macOS Glass, Cyberpunk HUD, Vaporwave, Kumiko Wood, Aero Glass &amp; Dynamic Island</sub>
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/themes-realistic-classic.png" alt="AutumnDeck Crystal, PBR Materials & Music Themes" width="100%" /><br/>
+  <sub><b>Autumn Crystal, Realistic PBR Materials &amp; Music Themes</b> — Native Windows 11 glass pills, machined metals, wood &amp; live audio FX</sub>
+</p>
+
+---
+
 ## Features
-- **Native Windows 11 Taskbar Styler:** Blur, Acrylic, Clear, Split Pill, and Katana Smoked Glass via lightweight XAML TAP composition.
-- **Interactive & PBR Realistic Docks:** 90 curated themes including **20 Clean & Minimal** macOS Liquid Glass / Windhawk themes (Paired Top Menu Bar with Control Center & Calendar Popovers, easy **Top Menu Bar: ON/OFF** toggle in Themes & Dock context menus, Desktop-Only mode, Smart Titlebar Dodge, Pure Bottom Dock) plus **32–96 px Dock Icon Scaling**, **10–20 px Inline App Label Font Scaling**, **32 pinned apps** with drag-and-drop pinning & drag-to-reorder, locale-independent **Show Hidden Icons (`^`)**, and 12 baked PBR surface materials.
+- **Native Windows 11 Taskbar Styler:** Blur, Acrylic, Clear, Split Pill, Unified Pill, and **Autumn Crystal** via lightweight XAML TAP composition, with **custom Main Pill & Right Tray background color pickers** and automatic Light/Dark mode system-tray contrast protection.
+- **Interactive & PBR Realistic Docks:** 90 curated themes with **Live Theme Search**, including **20 Clean & Minimal** macOS Liquid Glass / Windhawk themes (Paired Top Menu Bar with Control Center & Calendar Popovers, Desktop-Only mode, Smart Titlebar Dodge, Pure Bottom Dock), **24–96 px Dock Icon Scaling**, **auto-trimmed crisp shell icons**, **custom per-item dock icons** (`Right-Click → Change Icon...`), **Frame Padding / Icon Spacing / Edge Offset sliders**, **per-module custom background, tile, right-tray & font colors** with auto-contrast protection, **32 pinned apps** with drag-and-drop pinning & reorder, locale-independent **Show Hidden Icons (`^`)**, and 12 baked PBR surface materials.
 - **Modular Desktop Widgets + Pen & Canvas 2.0:**
   - Clock & Script Date
   - Dynamic Island Capsule Music Player & Turntable with Live Visualizer
@@ -56,7 +77,7 @@
   - **10 Photorealistic Haute Horlogerie Themes** across all 19 widgets with distinct physical silhouettes, machined bezels, dial textures, and per-part material overrides
   - Full per-element Move, Scale, Rotate, Font Picker, **Reset Style vs Discard**, and Live Chameleon wallpaper color matching
 - **Live Wallpaper Engine & Performance Mode:** Hardware-accelerated DXGI Flip-Model SwapChain (triple-buffered with non-low-latency B-frame lookahead, **Auto / 60 / 30 FPS** cap, and async Chameleon GPU readback) for `.mp4`/`.mkv`/`.webm` video loops and `.png`/`.jpg`/`.webp` static wallpapers, background non-blocking telemetry worker, offscreen widget caching, and **Performance Mode (`Smooth` / `Balanced Auto-Eco` / `Eco`)**.
-- **72 Curated Suites & True Portable Mode:** 8 curated Suite Gallery folders (including **18 Photorealistic Horology** flagship setups) with 1-click switching, **Export / Import Setup (`.autumn`)**, and **True Portable Mode** (`portable.txt` / `--portable` storing everything inside `.\Data\`) under App Settings (`⚙`).
+- **72 Curated Suites & True Portable Mode:** 8 curated Suite Gallery folders (including **18 Photorealistic Horology** flagship setups) with live Suite Search, 1-click switching, **Export / Import Setup (`.autumn`)**, and **True Portable Mode** (`portable.txt` / `--portable` storing everything inside `.\Data\`) under App Settings (`⚙`).
 
 ---
 
@@ -82,9 +103,9 @@
 > Official digitally signed store edition is also available via **[Option 1: Microsoft Store](https://apps.microsoft.com/detail/9P6NTH74WSMD)**.
 
 1. Download from **[GitHub Releases](https://github.com/Shreyas123g/AutumnDeck/releases)**:
-   - **Portable Edition:** `AutumnDeck-2.1.0-Portable.zip` (extract anywhere and run `AutumnDeck.exe` — includes `portable.txt` to store settings inside `.\Data\`).
-   - **Installer:** `AutumnDeck-Setup-2.1.0.exe`
-   - **MSIX Package:** `AutumnDeck_2.1.0.0_x64.msix`
+   - **Portable Edition:** `AutumnDeck-2.2.0-Portable.zip` (extract anywhere and run `AutumnDeck.exe` — includes `portable.txt` to store settings inside `.\Data\`).
+   - **Installer:** `AutumnDeck-Setup-2.2.0.exe`
+   - **MSIX Package:** `AutumnDeck_2.2.0.0_x64.msix`
 2. Right-click the **AutumnDeck** tray icon (or press `Ctrl + Alt + T`) to open **AutumnDeck Studio**.
 3. Open **`⚙` App Settings** in the top-right header to toggle **Launch at Windows Login** or **Export / Import Setup**.
 

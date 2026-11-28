@@ -62,7 +62,7 @@ Delete this file (or move it away) if you prefer storing config under %APPDATA%\
     Set-Content -Path (Join-Path $stageDir "portable.txt") -Value $portableMarker -Encoding UTF8
 
     $readme = @"
-AutumnDeck v2.1.0 (True Portable Edition)
+AutumnDeck v2.2.0 (True Portable Edition)
 =========================================
 
 Requirements:
@@ -72,7 +72,7 @@ Requirements:
 Quick Start:
 1. Extract all files in this folder together (keep AutumnDeck.exe, AutumnXamlTap.dll,
    and portable.txt in the same directory).
-2. Right-click AutumnDeck-2.1.0-Portable.zip -> Properties -> check 'Unblock' before extracting.
+2. Right-click AutumnDeck-2.2.0-Portable.zip -> Properties -> check 'Unblock' before extracting.
 3. Double-click AutumnDeck.exe.
    - True Portable Mode is active by default via portable.txt: all config, backups, themes,
      wallpapers, and diagnostics are saved inside .\Data\ beside AutumnDeck.exe.
@@ -88,14 +88,14 @@ Helpful Commands:
 "@
     Set-Content -Path (Join-Path $stageDir "README.txt") -Value $readme -Encoding UTF8
 
-    $zipPath = Join-Path $distDir "AutumnDeck-2.1.0-Portable.zip"
+    $zipPath = Join-Path $distDir "AutumnDeck-2.2.0-Portable.zip"
     if (Test-Path $zipPath) {
         Remove-Item $zipPath -Force
     }
     Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
     Remove-Item $stageDir -Recurse -Force
 
-    $setupExe = Join-Path $distDir "AutumnDeck-Setup-2.1.0.exe"
+    $setupExe = Join-Path $distDir "AutumnDeck-Setup-2.2.0.exe"
     Write-Host ""
     Write-Host "PACKAGE_OK"
     Write-Host "  Installer: $setupExe ($((Get-Item $setupExe).Length) bytes)"

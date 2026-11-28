@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use windows::core::{w, Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, PROPERTYKEY, RECT, WPARAM};
 use windows::Win32::Storage::FileSystem::{
     MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
@@ -20,8 +20,8 @@ use windows::Win32::System::Registry::{
     REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
-    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    ChooseColorW, GetOpenFileNameW, GetSaveFileNameW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
+    OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::PropertiesSystem::{
@@ -4296,6 +4296,12 @@ pub struct AppConfig {
     pub mac_dock_dots: bool,
     pub dock_sync_win_pins: bool,
     pub mac_dock_pinned: Vec<AppShortcut>,
+    /// Per-app custom dock icon overrides: `(canonical_key_or_path, icon_file_path)`.
+    pub dock_custom_icons: Vec<(String, String)>,
+
+    // Native Taskbar custom pill/tray background colors (e.g., Autumn Crystal / Split Pills)
+    pub tb_custom_bg_rgb: Option<u32>,
+    pub tb_custom_tray_bg_rgb: Option<u32>,
 
     // Phase 5b: Clean & Minimal macOS / Windhawk Bar & Status Menu Bar
     /// When true (`Bar: ON`), bottom dock uses pure macOS-style layout (no clock/tray clutter)
@@ -5405,6 +5411,14 @@ pub struct DockShelfFrameConfig {
     pub art_override: Option<DockArtLayer>,
     pub glass_alpha_pct: u8,
     pub rim_alpha_pct: u8,
+    /// Padding between icons and the outer dock pill/shelf frame (`0..=20 px`, default `4`).
+    pub frame_pad_px: u8,
+    /// Spacing gap between adjacent dock icons (`0..=24 px`, default `5`).
+    pub icon_gap_px: u8,
+    /// Screen edge elevation offset (`0..=32 px`, default `6`).
+    pub edge_margin_px: u8,
+    /// Optional custom RGB background tint for the main dock shelf / frame.
+    pub custom_bg_rgb: Option<u32>,
     pub show_plate: bool,
     pub show_rim: bool,
     pub show_art: bool,
@@ -5419,6 +5433,10 @@ impl Default for DockShelfFrameConfig {
             art_override: None,
             glass_alpha_pct: 100,
             rim_alpha_pct: 100,
+            frame_pad_px: 4,
+            icon_gap_px: 5,
+            edge_margin_px: 6,
+            custom_bg_rgb: None,
             show_plate: true,
             show_rim: true,
             show_art: true,
@@ -5434,6 +5452,7 @@ impl DockShelfFrameConfig {
 }
 
 pub const MAX_PINNED_APPS: usize = 32;
+pub const MAX_DOCK_CUSTOM_ICONS: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DockAppWidgetConfig {
@@ -5446,6 +5465,12 @@ pub struct DockAppWidgetConfig {
     pub label_font_size_px: u8,
     pub per_app_brand_glow: bool,
     pub custom_glow_rgb: Option<u32>,
+    /// Inner icon inset inside slot tile/keycap (`0..=22%`, default `7`).
+    pub icon_inset_pct: u8,
+    /// Optional custom RGB background tint for individual app slot cards/tiles.
+    pub custom_card_bg_rgb: Option<u32>,
+    /// Optional custom RGB font color for dock app names & tooltips.
+    pub custom_font_rgb: Option<u32>,
     pub show_window_count_badge: bool,
     pub middle_click_action: u8,
     pub wheel_action: u8,
@@ -5468,6 +5493,9 @@ impl Default for DockAppWidgetConfig {
             label_font_size_px: 12,
             per_app_brand_glow: false,
             custom_glow_rgb: None,
+            icon_inset_pct: 7,
+            custom_card_bg_rgb: None,
+            custom_font_rgb: None,
             show_window_count_badge: false,
             middle_click_action: 0,
             wheel_action: 0,
@@ -5498,6 +5526,8 @@ pub struct DockClockWidgetConfig {
     pub show_weekday: bool,
     pub custom_accent_rgb: Option<u32>,
     pub custom_text_rgb: Option<u32>,
+    /// Optional custom RGB background pill behind the dock clock module.
+    pub custom_bg_rgb: Option<u32>,
     pub font_scale_pct: u8,
     pub tz_offset_half_hours: i8,
     pub wheel_action: DockClockWheelAction,
@@ -5515,6 +5545,7 @@ impl Default for DockClockWidgetConfig {
             show_weekday: true,
             custom_accent_rgb: None,
             custom_text_rgb: None,
+            custom_bg_rgb: None,
             font_scale_pct: 100,
             tz_offset_half_hours: 0,
             wheel_action: DockClockWheelAction::AdjustVolume,
@@ -5538,6 +5569,10 @@ pub struct DockTrayWidgetConfig {
     pub show_osd_on_scroll: bool,
     pub wheel_step_pct: u8,
     pub custom_accent_rgb: Option<u32>,
+    /// Optional custom RGB background pill behind right-side system tray icons (Wi-Fi, Volume, Battery, `^`).
+    pub custom_bg_rgb: Option<u32>,
+    /// Optional custom RGB foreground color for right-side system tray icons.
+    pub custom_icon_rgb: Option<u32>,
     pub show_net: bool,
     pub show_audio: bool,
     pub show_battery: bool,
@@ -5553,6 +5588,8 @@ impl Default for DockTrayWidgetConfig {
             show_osd_on_scroll: true,
             wheel_step_pct: 2,
             custom_accent_rgb: None,
+            custom_bg_rgb: None,
+            custom_icon_rgb: None,
             show_net: true,
             show_audio: true,
             show_battery: true,
@@ -5624,6 +5661,8 @@ impl DockHudWidgetConfig {
 pub struct DockUtilityWidgetConfig {
     pub theme_override: Option<TaskbarTheme>,
     pub start_style: StartBadgeStyle,
+    pub custom_bg_rgb: Option<u32>,
+    pub custom_icon_rgb: Option<u32>,
     pub show_start: bool,
     pub show_search: bool,
     pub show_taskview: bool,
@@ -5637,6 +5676,8 @@ impl Default for DockUtilityWidgetConfig {
         Self {
             theme_override: None,
             start_style: StartBadgeStyle::InheritTheme,
+            custom_bg_rgb: None,
+            custom_icon_rgb: None,
             show_start: true,
             show_search: true,
             show_taskview: true,
@@ -5862,6 +5903,9 @@ impl Default for AppConfig {
             mac_dock_dots: true,
             dock_sync_win_pins: true,
             mac_dock_pinned: default_dock_pinned(),
+            dock_custom_icons: Vec::new(),
+            tb_custom_bg_rgb: None,
+            tb_custom_tray_bg_rgb: None,
 
             dock_bar_enabled: true,
             clean_top_bar_enabled: true,
@@ -6039,6 +6083,44 @@ impl AppConfig {
         self.w_tray = DockTrayWidgetConfig::default();
         self.w_hud = DockHudWidgetConfig::default();
         self.w_util = DockUtilityWidgetConfig::default();
+        self.tb_custom_bg_rgb = None;
+        self.tb_custom_tray_bg_rgb = None;
+    }
+
+    pub fn set_dock_custom_icon(&mut self, key: &str, icon_path: &str) {
+        let k = key.trim().to_ascii_lowercase();
+        let p = icon_path.trim().to_string();
+        if k.is_empty() || p.is_empty() {
+            return;
+        }
+        if let Some(entry) = self
+            .dock_custom_icons
+            .iter_mut()
+            .find(|(ek, _)| ek.eq_ignore_ascii_case(&k))
+        {
+            entry.1 = p;
+        } else if self.dock_custom_icons.len() < MAX_DOCK_CUSTOM_ICONS {
+            self.dock_custom_icons.push((k, p));
+        }
+    }
+
+    pub fn clear_dock_custom_icon(&mut self, key: &str) -> bool {
+        let k = key.trim();
+        let before = self.dock_custom_icons.len();
+        self.dock_custom_icons
+            .retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
+        self.dock_custom_icons.len() != before
+    }
+
+    pub fn get_dock_custom_icon(&self, key: &str) -> Option<&str> {
+        let k = key.trim();
+        if k.is_empty() {
+            return None;
+        }
+        self.dock_custom_icons
+            .iter()
+            .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
+            .map(|(_, p)| p.as_str())
     }
 
     #[inline]
@@ -7517,6 +7599,77 @@ pub fn pick_import_setup_file(owner: HWND) -> Option<PathBuf> {
     None
 }
 
+/// Opens a native Windows Open dialog for picking a custom dock icon (`.ico`, `.png`, `.jpg`, `.bmp`, `.webp`, `.exe`).
+pub fn pick_dock_icon_file(owner: HWND) -> Option<PathBuf> {
+    let mut buf = vec![0u16; 520];
+    let filter = to_wide(
+        "Icon & Image Files (*.ico;*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.exe)\0*.ico;*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.exe\0All Files (*.*)\0*.*\0",
+    );
+    let title = to_wide("Choose Custom Dock Icon");
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
+    if ok {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        if !s.is_empty() {
+            return Some(PathBuf::from(s));
+        }
+    }
+    None
+}
+
+/// Opens the native Windows RGB Color Picker dialog and returns `0xRRGGBB` if confirmed.
+pub fn pick_custom_rgb_color(owner: HWND, initial_rgb: u32) -> Option<u32> {
+    let init_r = (initial_rgb >> 16) & 0xFF;
+    let init_g = (initial_rgb >> 8) & 0xFF;
+    let init_b = initial_rgb & 0xFF;
+    let mut cust: [COLORREF; 16] = [
+        COLORREF(0x00FFFFFF),
+        COLORREF(0x00F5F0EC),
+        COLORREF(0x00302824),
+        COLORREF(0x00100D0B),
+        COLORREF(0x0048ACF5),
+        COLORREF(0x00F6A85E),
+        COLORREF(0x0084C08C),
+        COLORREF(0x00526DF2),
+        COLORREF(0x00F5A292),
+        COLORREF(0x00D4EA5E),
+        COLORREF(0x00F8D8C8),
+        COLORREF(0x0024201C),
+        COLORREF(0x00203048),
+        COLORREF(0x00402038),
+        COLORREF(0x00204038),
+        COLORREF(0x00181818),
+    ];
+    let mut cc = CHOOSECOLORW {
+        lStructSize: size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: owner,
+        rgbResult: COLORREF((init_b << 16) | (init_g << 8) | init_r),
+        lpCustColors: cust.as_mut_ptr(),
+        Flags: CC_FULLOPEN | CC_RGBINIT,
+        ..Default::default()
+    };
+    let ok = unsafe { ChooseColorW(&mut cc).as_bool() };
+    if ok {
+        let cr = cc.rgbResult.0;
+        let r = cr & 0xFF;
+        let g = (cr >> 8) & 0xFF;
+        let b = (cr >> 16) & 0xFF;
+        Some((r << 16) | (g << 8) | b)
+    } else {
+        None
+    }
+}
+
 /// Canonical URL for optional one-time developer tips on Ko-fi.
 pub const KOFI_SUPPORT_URL: &str = "https://ko-fi.com/autumndeck";
 
@@ -7558,6 +7711,9 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
     let mut dock_pin_count: Option<usize> = None;
     let mut dock_pin_slots: Vec<(String, String)> =
         vec![(String::new(), String::new()); MAX_PINNED_APPS];
+    let mut dock_custom_icon_count: Option<usize> = None;
+    let mut dock_custom_icon_slots: Vec<(String, String)> =
+        vec![(String::new(), String::new()); MAX_DOCK_CUSTOM_ICONS];
     let mut legacy_slots: [(String, String); 3] = Default::default();
     let mut saw_legacy = false;
     let mut saw_per_widget_match = false;
@@ -7868,10 +8024,12 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                 "mac_dock_enabled" => cfg.mac_dock_enabled = parse_bool(val),
                 "mac_dock_edge" => cfg.mac_dock_edge = MacDockEdge::from_str(val),
                 "mac_dock_hide" => cfg.mac_dock_hide = MacDockHideMode::from_str(val),
-                "mac_dock_icon_size" => if let Ok(v) = val.parse::<u8>() { cfg.mac_dock_icon_size = v.clamp(24, 48); },
+                "mac_dock_icon_size" => if let Ok(v) = val.parse::<u8>() { cfg.mac_dock_icon_size = v.clamp(24, 96); },
                 "mac_dock_mag_pct" => if let Ok(v) = val.parse::<u8>() { cfg.mac_dock_mag_pct = v.clamp(100, 185); },
                 "mac_dock_bounce" => cfg.mac_dock_bounce = parse_bool(val),
                 "mac_dock_dots" => cfg.mac_dock_dots = parse_bool(val),
+                "tb_custom_bg" => cfg.tb_custom_bg_rgb = parse_hex_rgb(val),
+                "tb_custom_tray_bg" => cfg.tb_custom_tray_bg_rgb = parse_hex_rgb(val),
                 "dock_bar_enabled" => {
                     cfg.dock_bar_enabled = parse_bool(val);
                     saw_dock_bar_enabled = true;
@@ -7889,6 +8047,11 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                         dock_pin_count = Some(n.min(MAX_PINNED_APPS));
                     }
                 }
+                "dock_custom_icon_count" => {
+                    if let Ok(n) = val.parse::<usize>() {
+                        dock_custom_icon_count = Some(n.min(MAX_DOCK_CUSTOM_ICONS));
+                    }
+                }
                 // Phase 6: Modular Per-Widget Hyper-Customization keys
                 "w_shelf_theme" => cfg.w_shelf.theme_override = TaskbarTheme::from_opt_str(val),
                 "w_shelf_layout" => cfg.w_shelf.layout_override = DockLayoutKind::from_opt_str(val),
@@ -7896,6 +8059,10 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                 "w_shelf_art" => cfg.w_shelf.art_override = DockArtLayer::from_opt_str(val),
                 "w_shelf_glass_pct" => if let Ok(v) = val.parse::<u8>() { cfg.w_shelf.glass_alpha_pct = v.clamp(0, 100); },
                 "w_shelf_rim_pct" => if let Ok(v) = val.parse::<u8>() { cfg.w_shelf.rim_alpha_pct = v.clamp(0, 100); },
+                "w_shelf_frame_pad" => if let Ok(v) = val.parse::<u8>() { cfg.w_shelf.frame_pad_px = v.clamp(0, 20); },
+                "w_shelf_icon_gap" => if let Ok(v) = val.parse::<u8>() { cfg.w_shelf.icon_gap_px = v.clamp(0, 24); },
+                "w_shelf_edge_margin" => if let Ok(v) = val.parse::<u8>() { cfg.w_shelf.edge_margin_px = v.clamp(0, 32); },
+                "w_shelf_custom_bg" => cfg.w_shelf.custom_bg_rgb = parse_hex_rgb(val),
                 "w_shelf_show_plate" => cfg.w_shelf.show_plate = parse_bool(val),
                 "w_shelf_show_rim" => cfg.w_shelf.show_rim = parse_bool(val),
                 "w_shelf_show_art" => cfg.w_shelf.show_art = parse_bool(val),
@@ -7908,6 +8075,9 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                 "w_apps_label_font_size" => if let Ok(v) = val.parse::<u8>() { cfg.w_apps.label_font_size_px = v.clamp(10, 20); },
                 "w_apps_brand_glow" => cfg.w_apps.per_app_brand_glow = parse_bool(val),
                 "w_apps_custom_glow" => cfg.w_apps.custom_glow_rgb = parse_hex_rgb(val),
+                "w_apps_icon_inset" => if let Ok(v) = val.parse::<u8>() { cfg.w_apps.icon_inset_pct = v.clamp(0, 22); },
+                "w_apps_custom_card_bg" => cfg.w_apps.custom_card_bg_rgb = parse_hex_rgb(val),
+                "w_apps_custom_font" => cfg.w_apps.custom_font_rgb = parse_hex_rgb(val),
                 "w_apps_count_badge" => cfg.w_apps.show_window_count_badge = parse_bool(val),
                 "w_apps_mclick" => if let Ok(v) = val.parse::<u8>() { cfg.w_apps.middle_click_action = v.min(2); },
                 "w_apps_wheel" => if let Ok(v) = val.parse::<u8>() { cfg.w_apps.wheel_action = v.min(1); },
@@ -7933,6 +8103,7 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                 "w_clock_weekday" => cfg.w_clock.show_weekday = parse_bool(val),
                 "w_clock_accent" => cfg.w_clock.custom_accent_rgb = parse_hex_rgb(val),
                 "w_clock_text" => cfg.w_clock.custom_text_rgb = parse_hex_rgb(val),
+                "w_clock_custom_bg" => cfg.w_clock.custom_bg_rgb = parse_hex_rgb(val),
                 "w_clock_scale_pct" => if let Ok(v) = val.parse::<u8>() { cfg.w_clock.font_scale_pct = v.clamp(75, 135); },
                 "w_clock_tz_half_hr" => if let Ok(v) = val.parse::<i8>() { cfg.w_clock.tz_offset_half_hours = v.clamp(-24, 28); },
                 "w_clock_wheel" => cfg.w_clock.wheel_action = DockClockWheelAction::from_str(val),
@@ -7944,6 +8115,8 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                 "w_tray_osd" => cfg.w_tray.show_osd_on_scroll = parse_bool(val),
                 "w_tray_wheel_step" => if let Ok(v) = val.parse::<u8>() { cfg.w_tray.wheel_step_pct = v.clamp(1, 10); },
                 "w_tray_accent" => cfg.w_tray.custom_accent_rgb = parse_hex_rgb(val),
+                "w_tray_custom_bg" => cfg.w_tray.custom_bg_rgb = parse_hex_rgb(val),
+                "w_tray_custom_icon" => cfg.w_tray.custom_icon_rgb = parse_hex_rgb(val),
                 "w_tray_show_net" => cfg.w_tray.show_net = parse_bool(val),
                 "w_tray_show_audio" => cfg.w_tray.show_audio = parse_bool(val),
                 "w_tray_show_battery" => cfg.w_tray.show_battery = parse_bool(val),
@@ -7961,6 +8134,8 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
 
                 "w_util_theme" => cfg.w_util.theme_override = TaskbarTheme::from_opt_str(val),
                 "w_util_start_style" => cfg.w_util.start_style = StartBadgeStyle::from_str(val),
+                "w_util_custom_bg" => cfg.w_util.custom_bg_rgb = parse_hex_rgb(val),
+                "w_util_custom_icon" => cfg.w_util.custom_icon_rgb = parse_hex_rgb(val),
                 "w_util_show_start" => cfg.w_util.show_start = parse_bool(val),
                 "w_util_show_search" => cfg.w_util.show_search = parse_bool(val),
                 "w_util_show_taskview" => cfg.w_util.show_taskview = parse_bool(val),
@@ -7981,6 +8156,18 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                                     match field {
                                         "name" => dock_pin_slots[idx].0 = val.to_string(),
                                         "path" => dock_pin_slots[idx].1 = val.to_string(),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(rest) = key.strip_prefix("dock_custom_icon_") {
+                        if let Some((idx_str, field)) = rest.split_once('_') {
+                            if let Ok(idx) = idx_str.parse::<usize>() {
+                                if idx < dock_custom_icon_slots.len() {
+                                    match field {
+                                        "key" => dock_custom_icon_slots[idx].0 = val.to_string(),
+                                        "path" => dock_custom_icon_slots[idx].1 = val.to_string(),
                                         _ => {}
                                     }
                                 }
@@ -8237,6 +8424,14 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                     offset_x: 0,
                     offset_y: 0,
                 });
+            }
+        }
+    }
+    if let Some(icnt) = dock_custom_icon_count {
+        cfg.dock_custom_icons.clear();
+        for (k, p) in dock_custom_icon_slots.into_iter().take(icnt) {
+            if !k.is_empty() && !p.is_empty() {
+                cfg.set_dock_custom_icon(&k, &p);
             }
         }
     }
@@ -8579,6 +8774,15 @@ pub fn serialize_config_ini(cfg: &AppConfig) -> String {
         Some(rgb) => format!("0x{:06X}", rgb & 0x00FF_FFFF),
         None => "none".to_string(),
     };
+    out.push_str(&format!("tb_custom_bg={}\n", opt_hex(cfg.tb_custom_bg_rgb)));
+    out.push_str(&format!("tb_custom_tray_bg={}\n", opt_hex(cfg.tb_custom_tray_bg_rgb)));
+    let icnt = cfg.dock_custom_icons.len().min(MAX_DOCK_CUSTOM_ICONS);
+    out.push_str(&format!("dock_custom_icon_count={}\n", icnt));
+    for (i, (k, p)) in cfg.dock_custom_icons.iter().take(icnt).enumerate() {
+        out.push_str(&format!("dock_custom_icon_{}_key={}\n", i, clean(k)));
+        out.push_str(&format!("dock_custom_icon_{}_path={}\n", i, clean(p)));
+    }
+
     out.push_str("\n[widget.shelf]\n");
     out.push_str(&format!("w_shelf_theme={}\n", TaskbarTheme::opt_to_str(cfg.w_shelf.theme_override)));
     out.push_str(&format!("w_shelf_layout={}\n", cfg.w_shelf.layout_override.map(|x| x.as_str()).unwrap_or("inherit")));
@@ -8586,6 +8790,10 @@ pub fn serialize_config_ini(cfg: &AppConfig) -> String {
     out.push_str(&format!("w_shelf_art={}\n", cfg.w_shelf.art_override.map(|x| x.as_str()).unwrap_or("inherit")));
     out.push_str(&format!("w_shelf_glass_pct={}\n", cfg.w_shelf.glass_alpha_pct));
     out.push_str(&format!("w_shelf_rim_pct={}\n", cfg.w_shelf.rim_alpha_pct));
+    out.push_str(&format!("w_shelf_frame_pad={}\n", cfg.w_shelf.frame_pad_px.min(20)));
+    out.push_str(&format!("w_shelf_icon_gap={}\n", cfg.w_shelf.icon_gap_px.min(24)));
+    out.push_str(&format!("w_shelf_edge_margin={}\n", cfg.w_shelf.edge_margin_px.min(32)));
+    out.push_str(&format!("w_shelf_custom_bg={}\n", opt_hex(cfg.w_shelf.custom_bg_rgb)));
     out.push_str(&format!("w_shelf_show_plate={}\n", b(cfg.w_shelf.show_plate)));
     out.push_str(&format!("w_shelf_show_rim={}\n", b(cfg.w_shelf.show_rim)));
     out.push_str(&format!("w_shelf_show_art={}\n", b(cfg.w_shelf.show_art)));
@@ -8599,6 +8807,9 @@ pub fn serialize_config_ini(cfg: &AppConfig) -> String {
     out.push_str(&format!("w_apps_label_font_size={}\n", cfg.w_apps.label_font_size_px.clamp(10, 20)));
     out.push_str(&format!("w_apps_brand_glow={}\n", b(cfg.w_apps.per_app_brand_glow)));
     out.push_str(&format!("w_apps_custom_glow={}\n", opt_hex(cfg.w_apps.custom_glow_rgb)));
+    out.push_str(&format!("w_apps_icon_inset={}\n", cfg.w_apps.icon_inset_pct.min(22)));
+    out.push_str(&format!("w_apps_custom_card_bg={}\n", opt_hex(cfg.w_apps.custom_card_bg_rgb)));
+    out.push_str(&format!("w_apps_custom_font={}\n", opt_hex(cfg.w_apps.custom_font_rgb)));
     out.push_str(&format!("w_apps_count_badge={}\n", b(cfg.w_apps.show_window_count_badge)));
     out.push_str(&format!("w_apps_mclick={}\n", cfg.w_apps.middle_click_action));
     out.push_str(&format!("w_apps_wheel={}\n", cfg.w_apps.wheel_action));
@@ -8625,6 +8836,7 @@ pub fn serialize_config_ini(cfg: &AppConfig) -> String {
     out.push_str(&format!("w_clock_weekday={}\n", b(cfg.w_clock.show_weekday)));
     out.push_str(&format!("w_clock_accent={}\n", opt_hex(cfg.w_clock.custom_accent_rgb)));
     out.push_str(&format!("w_clock_text={}\n", opt_hex(cfg.w_clock.custom_text_rgb)));
+    out.push_str(&format!("w_clock_custom_bg={}\n", opt_hex(cfg.w_clock.custom_bg_rgb)));
     out.push_str(&format!("w_clock_scale_pct={}\n", cfg.w_clock.font_scale_pct));
     out.push_str(&format!("w_clock_tz_half_hr={}\n", cfg.w_clock.tz_offset_half_hours));
     out.push_str(&format!("w_clock_wheel={}\n", cfg.w_clock.wheel_action.as_str()));
@@ -8637,6 +8849,8 @@ pub fn serialize_config_ini(cfg: &AppConfig) -> String {
     out.push_str(&format!("w_tray_osd={}\n", b(cfg.w_tray.show_osd_on_scroll)));
     out.push_str(&format!("w_tray_wheel_step={}\n", cfg.w_tray.wheel_step_pct));
     out.push_str(&format!("w_tray_accent={}\n", opt_hex(cfg.w_tray.custom_accent_rgb)));
+    out.push_str(&format!("w_tray_custom_bg={}\n", opt_hex(cfg.w_tray.custom_bg_rgb)));
+    out.push_str(&format!("w_tray_custom_icon={}\n", opt_hex(cfg.w_tray.custom_icon_rgb)));
     out.push_str(&format!("w_tray_show_net={}\n", b(cfg.w_tray.show_net)));
     out.push_str(&format!("w_tray_show_audio={}\n", b(cfg.w_tray.show_audio)));
     out.push_str(&format!("w_tray_show_battery={}\n", b(cfg.w_tray.show_battery)));
@@ -8656,6 +8870,8 @@ pub fn serialize_config_ini(cfg: &AppConfig) -> String {
     out.push_str("\n[widget.utilities]\n");
     out.push_str(&format!("w_util_theme={}\n", TaskbarTheme::opt_to_str(cfg.w_util.theme_override)));
     out.push_str(&format!("w_util_start_style={}\n", cfg.w_util.start_style.as_str()));
+    out.push_str(&format!("w_util_custom_bg={}\n", opt_hex(cfg.w_util.custom_bg_rgb)));
+    out.push_str(&format!("w_util_custom_icon={}\n", opt_hex(cfg.w_util.custom_icon_rgb)));
     out.push_str(&format!("w_util_show_start={}\n", b(cfg.w_util.show_start)));
     out.push_str(&format!("w_util_show_search={}\n", b(cfg.w_util.show_search)));
     out.push_str(&format!("w_util_show_taskview={}\n", b(cfg.w_util.show_taskview)));
@@ -9794,13 +10010,17 @@ ext_elem_0_4=0,0,100,0,0x778899,100,1
         assert_eq!(parsed.mac_dock_pinned[31].name, "App 31");
         assert_eq!(parsed.wallpaper_path, cfg.wallpaper_path);
 
-        // Clamp guard verification for macOS icon size (24..=48), shelf/card opacity (0..=100), and label font size (10..=20)
-        let clamp_ini = "[Taskbar]\nmac_dock_icon_size=140\nw_apps_label_font_size=28\nw_apps_card_opacity=220\nw_shelf_glass_pct=150\n";
+        // Clamp guard verification for dock icon size (24..=96), shelf/card opacity (0..=100), padding/spacing, and label font size (10..=20)
+        let clamp_ini = "[Taskbar]\nmac_dock_icon_size=140\nw_apps_label_font_size=28\nw_apps_card_opacity=220\nw_shelf_glass_pct=150\nw_shelf_frame_pad=50\nw_shelf_icon_gap=50\nw_shelf_edge_margin=99\nw_apps_icon_inset=99\n";
         let (clamped_hi, _, _, _) = parse_config_body(clamp_ini, true);
-        assert_eq!(clamped_hi.mac_dock_icon_size, 48);
+        assert_eq!(clamped_hi.mac_dock_icon_size, 96);
         assert_eq!(clamped_hi.w_apps.label_font_size_px, 20);
         assert_eq!(clamped_hi.w_apps.card_opacity_pct, 100);
         assert_eq!(clamped_hi.w_shelf.glass_alpha_pct, 100);
+        assert_eq!(clamped_hi.w_shelf.frame_pad_px, 20);
+        assert_eq!(clamped_hi.w_shelf.icon_gap_px, 24);
+        assert_eq!(clamped_hi.w_shelf.edge_margin_px, 32);
+        assert_eq!(clamped_hi.w_apps.icon_inset_pct, 22);
         let clamp_lo_ini = "[Taskbar]\nmac_dock_icon_size=12\nw_apps_label_font_size=4\nw_apps_card_opacity=45\nw_shelf_glass_pct=0\nmac_dock_enabled=1\nmac_dock_hide=smart\n";
         let (clamped_lo, _, _, _) = parse_config_body(clamp_lo_ini, true);
         assert_eq!(clamped_lo.mac_dock_icon_size, 24);

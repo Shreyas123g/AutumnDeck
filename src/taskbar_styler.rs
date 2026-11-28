@@ -2587,6 +2587,8 @@ struct StyleSig {
     tb_show_fx: bool,
     accent: (u8, u8, u8),
     accent_deep: (u8, u8, u8),
+    tb_custom_bg_rgb: Option<u32>,
+    tb_custom_tray_bg_rgb: Option<u32>,
     tap_connected: bool,
     sys_light: bool,
 }
@@ -2606,7 +2608,7 @@ struct TrayOverlayState {
     last_icons: Vec<RECT>,
     last_blur_rects: Vec<RECT>,
     last_blur_rounded: Option<bool>,
-    last_blur_accent_key: Option<(u8, u8, u8, u8)>,
+    last_blur_accent_key: Option<(u8, u8, u8, u8, u32, u32)>,
     last_glass_win_rect: RECT,
     last_style_sig: Option<StyleSig>,
     last_pill_mode: Option<PillMode>,
@@ -3703,6 +3705,8 @@ impl TaskbarStyler {
             tb_show_fx: cfg.tb_show_fx,
             accent: pal.accent,
             accent_deep: pal.accent_deep,
+            tb_custom_bg_rgb: cfg.tb_custom_bg_rgb,
+            tb_custom_tray_bg_rgb: cfg.tb_custom_tray_bg_rgb,
             tap_connected: self.tap_connected,
             sys_light,
         };
@@ -4157,7 +4161,13 @@ impl TrayOverlayState {
         // Light-surface Clean & Minimal themes use luminous pearl frost in Light Mode and
         // automatically protect white system-tray text on pill 1+ when Windows is in Dark Mode.
         let is_light_theme = cfg.tb_theme.is_light_surface();
-        let (blur_abgr, tray_blur_abgr, accent_tag): (u32, u32, u8) = if is_light_theme {
+        let pack_custom_blur = |rgb_u32: u32, alpha: u8| -> u32 {
+            let r = ((rgb_u32 >> 16) & 0xFF) as u32;
+            let g = ((rgb_u32 >> 8) & 0xFF) as u32;
+            let b = (rgb_u32 & 0xFF) as u32;
+            ((alpha as u32) << 24) | (b << 16) | (g << 8) | r
+        };
+        let (mut blur_abgr, mut tray_blur_abgr, accent_tag): (u32, u32, u8) = if is_light_theme {
             match cfg.surface_mode {
                 SurfaceMode::ClearTint => (0, 0, 0),
                 _ => {
@@ -4188,14 +4198,34 @@ impl TrayOverlayState {
                 }
                 SurfaceMode::ClearTint => (0, 0),
             };
-            (c, c, tag)
+            let tray_c = if sys_light && c != 0 {
+                // Light-mode tray guard: warm pearl frost behind Windows' black native tray glyphs
+                let a_tray = ((cfg.tint_alpha as u32 / 2).clamp(48, 128)) << 24;
+                a_tray | (234 << 16) | (240 << 8) | 244
+            } else {
+                c
+            };
+            (c, tray_c, if sys_light { tag + 10 } else { tag })
         };
+        if let Some(rgb) = cfg.tb_custom_bg_rgb {
+            let a = (cfg.tint_alpha / 2).clamp(36, 132);
+            blur_abgr = pack_custom_blur(rgb, a);
+            if cfg.tb_custom_tray_bg_rgb.is_none() {
+                tray_blur_abgr = blur_abgr;
+            }
+        }
+        if let Some(rgb) = cfg.tb_custom_tray_bg_rgb {
+            let a = (cfg.tint_alpha / 2).clamp(44, 140);
+            tray_blur_abgr = pack_custom_blur(rgb, a);
+        }
         let blur_alpha_byte = (blur_abgr >> 24) as u8;
         let accent_key = (
             cfg.surface_mode as u8,
             accent_tag,
             blur_alpha_byte,
             active_count as u8,
+            blur_abgr,
+            tray_blur_abgr,
         );
         if (pool_grew || self.last_blur_accent_key != Some(accent_key)) && blur_abgr != 0 {
             for (idx, &hw) in self.blur_hwnds[..active_count].iter().enumerate() {
@@ -4709,6 +4739,84 @@ unsafe fn create_chamfer_geo(
     Some(geo)
 }
 
+/// Returns `true` when Windows is in Light Mode (black native system-tray icons) and the active
+/// native taskbar theme uses a dark surface (such as `Autumn Crystal`), so the right-edge tray zone
+/// gets a warm pearl-frost contrast backing unless the user explicitly set a custom tray pill color.
+pub fn should_apply_light_mode_tray_guard(
+    cfg: &AppConfig,
+    sys_light: bool,
+    is_preview: bool,
+) -> bool {
+    !is_preview
+        && sys_light
+        && !cfg.tb_theme.is_light_surface()
+        && cfg.tb_custom_tray_bg_rgb.is_none()
+}
+
+unsafe fn draw_custom_or_guarded_tray_zone_subpill(
+    rt: &ID2D1RenderTarget,
+    l: f32,
+    t: f32,
+    r: f32,
+    b: f32,
+    rad: f32,
+    u: f32,
+    above_taskbar: bool,
+    sys_light: bool,
+    cfg: &AppConfig,
+) {
+    let w = r - l;
+    let h = b - t;
+    if w < 260.0 * u || h < 18.0 * u {
+        return;
+    }
+    let light_guard = should_apply_light_mode_tray_guard(cfg, sys_light, false)
+        && cfg.tb_custom_bg_rgb.is_none();
+    let tray_rgb = match cfg.tb_custom_tray_bg_rgb {
+        Some(rgb) => rgb,
+        None if light_guard => 0xECE8E2,
+        None => return,
+    };
+    let inset = (3.0 * u).min(h * 0.14);
+    let tray_w = (232.0 * u).min(w * 0.34).max(120.0 * u);
+    let sub_r = D2D_RECT_F {
+        left: (r - tray_w - inset).max(l + inset),
+        top: t + inset,
+        right: (r - inset).max(l + inset + 24.0 * u),
+        bottom: (b - inset).max(t + inset + 12.0 * u),
+    };
+    let sub_h = (sub_r.bottom - sub_r.top).max(8.0);
+    let sub_rad = if rad > 1.0 {
+        (rad - inset * 0.6).clamp(6.0 * u, sub_h * 0.48)
+    } else {
+        (sub_h * 0.34).clamp(6.0 * u, 14.0 * u)
+    };
+    let rr = D2D1_ROUNDED_RECT {
+        rect: sub_r,
+        radiusX: sub_rad,
+        radiusY: sub_rad,
+    };
+    let base = crate::theme::u32_to_rgb(tray_rgb);
+    let top_c = crate::dock_themes::shade_rgb(base, 14);
+    let bot_c = crate::dock_themes::shade_rgb(base, -14);
+    let a: f32 = if above_taskbar { 0.16 } else if cfg.tb_custom_tray_bg_rgb.is_some() { 0.90 } else { 0.84 };
+    let stops = [
+        D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(top_c.0, top_c.1, top_c.2, (a + 0.04).min(0.96)) },
+        D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(bot_c.0, bot_c.1, bot_c.2, a) },
+    ];
+    if let Some(br) = create_grad(rt, Vector2 { X: sub_r.left, Y: sub_r.top }, Vector2 { X: sub_r.left, Y: sub_r.bottom }, &stops) {
+        rt.FillRoundedRectangle(&rr, &br);
+    }
+    let rim_col = if crate::dock_themes::rgb_luma(base) > 0.52 {
+        rgba_u8(0, 0, 0, 0.14 * a)
+    } else {
+        rgba_u8(255, 255, 255, 0.24 * a)
+    };
+    if let Ok(rbr) = rt.CreateSolidColorBrush(&rim_col, None) {
+        rt.DrawRoundedRectangle(&rr, &rbr, 0.95 * u, None);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_capsule_backdrop(
     rt: &ID2D1RenderTarget,
@@ -4830,11 +4938,48 @@ unsafe fn draw_capsule_backdrop(
             normal
         }
     };
-    // Protect white native Windows tray clock/icons when using a Light theme on Windows Dark Mode
+    // Protect white native Windows tray clock/icons when using a Light theme on Windows Dark Mode,
+    // and symmetrically protect black native Windows tray clock/icons when using a Dark theme
+    // (like Autumn Crystal) on Windows Light Mode!
     let dark_mode_tray_guard = !is_preview
         && !sys_light
         && cfg.tb_theme.is_light_surface()
         && (cap_idx >= 1 || cfg.pill_mode != PillMode::SplitPills);
+    let light_mode_tray_guard =
+        should_apply_light_mode_tray_guard(cfg, sys_light, is_preview) && cap_idx >= 1;
+
+    // User custom background color override for main taskbar pill (`cap_idx == 0`) or right tray pill (`cap_idx >= 1`)
+    let custom_pill_rgb = if cap_idx >= 1 {
+        cfg.tb_custom_tray_bg_rgb.or(cfg.tb_custom_bg_rgb)
+    } else {
+        cfg.tb_custom_bg_rgb
+    };
+    if let Some(c_rgb) = custom_pill_rgb {
+        let a = bespoke_alpha(effective_alpha.max(0.76).min(0.95));
+        let base = crate::theme::u32_to_rgb(c_rgb);
+        let top_c = crate::dock_themes::shade_rgb(base, 14);
+        let bot_c = crate::dock_themes::shade_rgb(base, -16);
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(top_c.0, top_c.1, top_c.2, (a + 0.04).min(0.98)) },
+            D2D1_GRADIENT_STOP { position: 0.55, color: rgba_u8(base.0, base.1, base.2, a) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(bot_c.0, bot_c.1, bot_c.2, (a * 0.94).max(0.05)) },
+        ];
+        if let Some(br) = create_grad(rt, Vector2 { X: l, Y: t }, Vector2 { X: l, Y: b }, &stops) {
+            rt.FillRoundedRectangle(&rr, &br);
+        }
+        return;
+    }
+    if light_mode_tray_guard {
+        let a = bespoke_alpha(fill_alpha.max(0.78).min(0.92));
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(246, 242, 236, (a + 0.03).min(0.96)) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(226, 222, 216, a) },
+        ];
+        if let Some(br) = create_grad(rt, Vector2 { X: l, Y: t }, Vector2 { X: l, Y: b }, &stops) {
+            rt.FillRoundedRectangle(&rr, &br);
+        }
+        return;
+    }
 
     match cfg.tb_theme {
         // 1 & 2. OS26 Liquid Glass (Issue #1 Image #1): ultra-clear thin outer rail framing glass keycaps
@@ -6183,6 +6328,11 @@ unsafe fn draw_glass_surface(
             );
             let pads = collect_local_pads(l, t, r, b);
             draw_clean_icon_pads(dc_rt, d2d, cfg.tb_theme, &pads, u, above_taskbar, false, None);
+            if !is_vertical {
+                draw_custom_or_guarded_tray_zone_subpill(
+                    dc_rt, l, t, r, b, 0.0, u, above_taskbar, sys_light, cfg,
+                );
+            }
         }
         if cfg.tb_show_fx {
             draw_taskbar_viz_in_rect_themed(
@@ -6240,6 +6390,11 @@ unsafe fn draw_glass_surface(
                 );
                 let pads = collect_local_pads(l, t, r, b);
                 draw_clean_icon_pads(dc_rt, d2d, cfg.tb_theme, &pads, u, above_taskbar, false, None);
+                if !is_vertical && cap_idx == 0 && screen_pills.len() == 1 {
+                    draw_custom_or_guarded_tray_zone_subpill(
+                        dc_rt, l, t, r, b, rad, u, above_taskbar, sys_light, cfg,
+                    );
+                }
             }
             if cfg.tb_show_fx {
                 draw_taskbar_viz_in_rect_themed(
@@ -9967,6 +10122,8 @@ mod tests {
             tb_show_fx: cfg.tb_show_fx,
             accent: pal.accent,
             accent_deep: pal.accent_deep,
+            tb_custom_bg_rgb: cfg.tb_custom_bg_rgb,
+            tb_custom_tray_bg_rgb: cfg.tb_custom_tray_bg_rgb,
             tap_connected: false,
             sys_light: false,
         };

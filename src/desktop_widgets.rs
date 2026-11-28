@@ -1007,6 +1007,116 @@ pub(crate) fn apply_duotone_tint_pbgra(buf: &mut [u8], tint: ((u8, u8, u8), (u8,
     }
 }
 
+/// Crops excessive transparent dead-space from extracted shell/custom icons (such as Windows
+/// `IShellItemImageFactory::GetImage(256, 256)` returning a tiny 32x32 or 48x48 icon centered
+/// inside a 256x256 transparent canvas) and centers the art in a crisp square buffer with a
+/// subtle 3% breathing margin. Zero-allocation fast path when the icon already fills >= 86%.
+pub fn trim_transparent_icon_pbgra(w: u32, h: u32, buf: Vec<u8>) -> (u32, u32, Vec<u8>) {
+    let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    if w < 8 || h < 8 || buf.len() < expected {
+        return (w, h, buf);
+    }
+    let mut min_x = w;
+    let mut max_x = 0u32;
+    let mut min_y = h;
+    let mut max_y = 0u32;
+    let wu = w as usize;
+    for y in 0..h {
+        let row = (y as usize) * wu * 4;
+        for x in 0..w {
+            let a = buf[row + (x as usize) * 4 + 3];
+            if a > 14 {
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+        }
+    }
+    if min_x > max_x || min_y > max_y {
+        return (w, h, buf);
+    }
+    let bw = max_x - min_x + 1;
+    let bh = max_y - min_y + 1;
+    let content_side = bw.max(bh);
+    let max_dim = w.max(h);
+    if content_side.saturating_mul(100) >= max_dim.saturating_mul(86) && w == h {
+        return (w, h, buf);
+    }
+    let dst_side = (((content_side as f32) * 1.06).ceil() as u32).clamp(content_side, 512);
+    let mut out = vec![0u8; (dst_side as usize) * (dst_side as usize) * 4];
+    let ox = (dst_side - bw) / 2;
+    let oy = (dst_side - bh) / 2;
+    let dst_u = dst_side as usize;
+    for row_i in 0..bh {
+        let sy = (min_y + row_i) as usize;
+        let dy = (oy + row_i) as usize;
+        let src_off = (sy * wu + min_x as usize) * 4;
+        let dst_off = (dy * dst_u + ox as usize) * 4;
+        let bytes = (bw as usize) * 4;
+        out[dst_off..dst_off + bytes].copy_from_slice(&buf[src_off..src_off + bytes]);
+    }
+    (dst_side, dst_side, out)
+}
+
+/// Decodes a user-selected custom dock icon file (`.ico`, `.png`, `.jpg`, `.bmp`, `.webp`, or
+/// `.exe`/`.lnk`). For multi-frame `.ico` files, automatically chooses the largest crisp frame
+/// and trims excessive transparent margins.
+pub unsafe fn load_custom_icon_file_pbgra(
+    wic: &IWICImagingFactory,
+    icon_path: &str,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let p = Path::new(icon_path.trim());
+    if !p.exists() {
+        return None;
+    }
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "exe" | "lnk" | "dll") {
+        return load_shell_item_pixels(wic, icon_path);
+    }
+    let wide = to_wide(&p.to_string_lossy());
+    let decoder = wic
+        .CreateDecoderFromFilename(
+            PCWSTR(wide.as_ptr()),
+            None,
+            windows::Win32::Foundation::GENERIC_READ,
+            WICDecodeMetadataCacheOnDemand,
+        )
+        .ok()?;
+    let frame_count = decoder.GetFrameCount().unwrap_or(1).max(1);
+    let mut best_idx = 0u32;
+    let mut best_area = 0u64;
+    for idx in 0..frame_count {
+        if let Ok(fr) = decoder.GetFrame(idx) {
+            let mut fw = 0u32;
+            let mut fh = 0u32;
+            if fr.GetSize(&mut fw, &mut fh).is_ok() {
+                let area = (fw as u64) * (fh as u64);
+                if area >= best_area {
+                    best_area = area;
+                    best_idx = idx;
+                }
+            }
+        }
+    }
+    let frame = decoder.GetFrame(best_idx).ok()?;
+    let src: IWICBitmapSource = frame.into();
+    let (w, h, buf) = wic_src_to_pbgra_pixels(wic, &src)?;
+    Some(trim_transparent_icon_pbgra(w, h, buf))
+}
+
 unsafe fn wic_src_to_pbgra_pixels(
     wic: &IWICImagingFactory,
     src: &IWICBitmapSource,
@@ -1118,13 +1228,12 @@ pub unsafe fn wic_src_to_d2d_tinted(
             WICBitmapPaletteTypeCustom,
         )
         .ok()?;
-    let Some(tint) = tint else {
-        return rt.CreateBitmapFromWicBitmap(&converter, None).ok();
-    };
-
     let mut w = 0u32;
     let mut h = 0u32;
     if converter.GetSize(&mut w, &mut h).is_err() || w == 0 || h == 0 {
+        return rt.CreateBitmapFromWicBitmap(&converter, None).ok();
+    }
+    if tint.is_none() && (w != h || w > 512) {
         return rt.CreateBitmapFromWicBitmap(&converter, None).ok();
     }
     let stride = w * 4;
@@ -1132,7 +1241,14 @@ pub unsafe fn wic_src_to_d2d_tinted(
     if converter.CopyPixels(std::ptr::null(), stride, &mut buf).is_err() {
         return rt.CreateBitmapFromWicBitmap(&converter, None).ok();
     }
-    apply_duotone_tint_pbgra(&mut buf, tint);
+    let (tw, th, mut tbuf) = if w == h && w <= 512 {
+        trim_transparent_icon_pbgra(w, h, buf)
+    } else {
+        (w, h, buf)
+    };
+    if let Some(t) = tint {
+        apply_duotone_tint_pbgra(&mut tbuf, t);
+    }
     let props = D2D1_BITMAP_PROPERTIES {
         pixelFormat: D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1142,9 +1258,9 @@ pub unsafe fn wic_src_to_d2d_tinted(
         dpiY: 96.0,
     };
     rt.CreateBitmap(
-        D2D_SIZE_U { width: w, height: h },
-        Some(buf.as_ptr() as *const c_void),
-        stride,
+        D2D_SIZE_U { width: tw, height: th },
+        Some(tbuf.as_ptr() as *const c_void),
+        tw * 4,
         &props,
     )
     .ok()
@@ -1197,6 +1313,7 @@ unsafe fn load_shell_item_pixels(
         .and_then(|wb| {
             let src: IWICBitmapSource = wb.into();
             wic_src_to_pbgra_pixels(wic, &src)
+                .map(|(w, h, buf)| trim_transparent_icon_pbgra(w, h, buf))
         });
     let _ = DeleteObject(HGDIOBJ(hbm.0));
     out

@@ -3163,7 +3163,7 @@ struct Os26KeycapCacheStore {
     entries: Vec<Os26KeycapCacheEntry>,
 }
 
-const MAX_OS26_KEYCAP_CACHE: usize = 64;
+const MAX_OS26_KEYCAP_CACHE: usize = 32;
 
 thread_local! {
     static OS26_KEYCAP_CACHE: RefCell<Os26KeycapCacheStore> = const {
@@ -3414,9 +3414,9 @@ pub unsafe fn draw_os26_liquid_glass_keycap(
         let base_rt: &ID2D1RenderTarget = rt;
         let key = Os26KeycapCacheKey {
             rt_ptr: base_rt.as_raw() as usize,
-            w_q: ((w.round() as i32 + 1) & !1).clamp(16, 224),
-            h_q: ((h.round() as i32 + 1) & !1).clamp(16, 224),
-            rad_q: (rad.round() as i32).clamp(2, 64),
+            w_q: ((w.round() as i32 + 2) & !3).clamp(16, 224),
+            h_q: ((h.round() as i32 + 2) & !3).clamp(16, 224),
+            rad_q: ((rad.round() as i32 + 1) & !1).clamp(2, 64),
             is_light,
             is_hovered,
             is_active,

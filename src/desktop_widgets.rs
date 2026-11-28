@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
     D2D1_COMBINE_MODE_EXCLUDE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE,
     D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
     D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
     D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
@@ -50,8 +50,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICBitmapUseAlpha,
-    WICDecodeMetadataCacheOnDemand,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    WICBitmapUseAlpha, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows::Win32::System::Com::{
@@ -1048,10 +1048,14 @@ pub fn trim_transparent_icon_pbgra(w: u32, h: u32, buf: Vec<u8>) -> (u32, u32, V
     let bh = max_y - min_y + 1;
     let content_side = bw.max(bh);
     let max_dim = w.max(h);
-    if content_side.saturating_mul(100) >= max_dim.saturating_mul(86) && w == h {
+    const MAX_ICON_SIDE: u32 = 256;
+    if content_side.saturating_mul(100) >= max_dim.saturating_mul(86)
+        && w == h
+        && max_dim <= MAX_ICON_SIDE
+    {
         return (w, h, buf);
     }
-    let dst_side = (((content_side as f32) * 1.06).ceil() as u32).clamp(content_side, 512);
+    let dst_side = (((content_side as f32) * 1.06).ceil() as u32).max(content_side).max(1);
     let mut out = vec![0u8; (dst_side as usize) * (dst_side as usize) * 4];
     let ox = (dst_side - bw) / 2;
     let oy = (dst_side - bh) / 2;
@@ -1064,12 +1068,43 @@ pub fn trim_transparent_icon_pbgra(w: u32, h: u32, buf: Vec<u8>) -> (u32, u32, V
         let bytes = (bw as usize) * 4;
         out[dst_off..dst_off + bytes].copy_from_slice(&buf[src_off..src_off + bytes]);
     }
-    (dst_side, dst_side, out)
+    if dst_side <= MAX_ICON_SIDE {
+        return (dst_side, dst_side, out);
+    }
+    // Downscale oversized custom icon canvases cleanly to 256x256 so large PNGs never panic
+    // or waste GPU texture memory.
+    let target = MAX_ICON_SIDE;
+    let mut scaled = vec![0u8; (target as usize) * (target as usize) * 4];
+    let ratio = dst_side as f32 / target as f32;
+    for ty in 0..target {
+        let fy = ((ty as f32) + 0.5) * ratio - 0.5;
+        let y0 = (fy.floor().max(0.0) as u32).min(dst_side - 1);
+        let y1 = (y0 + 1).min(dst_side - 1);
+        let wy = (fy - y0 as f32).clamp(0.0, 1.0);
+        for tx in 0..target {
+            let fx = ((tx as f32) + 0.5) * ratio - 0.5;
+            let x0 = (fx.floor().max(0.0) as u32).min(dst_side - 1);
+            let x1 = (x0 + 1).min(dst_side - 1);
+            let wx = (fx - x0 as f32).clamp(0.0, 1.0);
+            let i00 = ((y0 * dst_side + x0) * 4) as usize;
+            let i10 = ((y0 * dst_side + x1) * 4) as usize;
+            let i01 = ((y1 * dst_side + x0) * 4) as usize;
+            let i11 = ((y1 * dst_side + x1) * 4) as usize;
+            let di = ((ty * target + tx) * 4) as usize;
+            for c in 0..4 {
+                let top = out[i00 + c] as f32 * (1.0 - wx) + out[i10 + c] as f32 * wx;
+                let bot = out[i01 + c] as f32 * (1.0 - wx) + out[i11 + c] as f32 * wx;
+                scaled[di + c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    (target, target, scaled)
 }
 
 /// Decodes a user-selected custom dock icon file (`.ico`, `.png`, `.jpg`, `.bmp`, `.webp`, or
-/// `.exe`/`.lnk`). For multi-frame `.ico` files, automatically chooses the largest crisp frame
-/// and trims excessive transparent margins.
+/// `.exe`/`.lnk`). For multi-frame `.ico` files, automatically chooses the largest crisp frame,
+/// downscales oversized images (>256px) via WIC Fant scaler before pixel copy, and trims
+/// excessive transparent margins.
 pub unsafe fn load_custom_icon_file_pbgra(
     wic: &IWICImagingFactory,
     icon_path: &str,
@@ -1112,7 +1147,28 @@ pub unsafe fn load_custom_icon_file_pbgra(
         }
     }
     let frame = decoder.GetFrame(best_idx).ok()?;
-    let src: IWICBitmapSource = frame.into();
+    let mut fw = 0u32;
+    let mut fh = 0u32;
+    let src: IWICBitmapSource = if frame.GetSize(&mut fw, &mut fh).is_ok() && fw.max(fh) > 256 {
+        let max_side = fw.max(fh) as f32;
+        let sw = ((fw as f32 * 256.0 / max_side).round() as u32).clamp(1, 256);
+        let sh = ((fh as f32 * 256.0 / max_side).round() as u32).clamp(1, 256);
+        if let Ok(scaler) = wic.CreateBitmapScaler() {
+            let raw_src: IWICBitmapSource = frame.clone().into();
+            if scaler
+                .Initialize(&raw_src, sw, sh, WICBitmapInterpolationModeFant)
+                .is_ok()
+            {
+                scaler.into()
+            } else {
+                frame.into()
+            }
+        } else {
+            frame.into()
+        }
+    } else {
+        frame.into()
+    };
     let (w, h, buf) = wic_src_to_pbgra_pixels(wic, &src)?;
     Some(trim_transparent_icon_pbgra(w, h, buf))
 }
@@ -1703,7 +1759,18 @@ pub struct WidgetFgCacheSlot {
 }
 
 impl WidgetFgCacheSlot {
+    fn evict_compat_rt_caches(&self) {
+        if let Some(ref crt) = self.compat_rt {
+            let crt_rt: &ID2D1RenderTarget = crt;
+            crate::realistic_pbr::evict_rt(crt_rt);
+            crate::horology_pbr::evict_rt(crt_rt);
+            crate::taskbar_styler::evict_styler_rt(crt_rt);
+            crate::dock_themes::evict_luxury_hud_rt(crt_rt);
+        }
+    }
+
     pub fn clear(&mut self) {
+        self.evict_compat_rt_caches();
         self.key = 0;
         self.rt_ptr = 0;
         self.pad = 0.0;
@@ -1805,6 +1872,7 @@ impl WidgetFgCacheSlot {
             || self.pix_h != req_ph;
 
         if need_new_compat {
+            self.evict_compat_rt_caches();
             self.bmp = None;
             self.compat_rt = None;
             let sz = D2D_SIZE_F {
@@ -2892,9 +2960,11 @@ unsafe fn clock_fg_key(
     h.mix_str(now.weekday_name);
     h.mix_u64(now.hour as u64);
     h.mix_u64(now.minute as u64);
-    let sec_val = if include_seconds
-        && (cfg.dt_style != ClockStyle::FlipMech || cfg.dt_show_seconds || cfg.dt_show_orb)
-    {
+    let style_draws_seconds = cfg.dt_show_seconds
+        || cfg.dt_show_orb
+        || matches!(cfg.dt_style, ClockStyle::ChronoDial | ClockStyle::OrbitalEclipse)
+        || cfg.dt_style.horology_theme().is_some();
+    let sec_val = if include_seconds && style_draws_seconds {
         now.second
     } else {
         0
@@ -12619,7 +12689,7 @@ pub fn widgets_want_viz_tick(
 
 fn create_widgets_dc_rt(f: &ID2D1Factory) -> Option<ID2D1DCRenderTarget> {
     let props = D2D1_RENDER_TARGET_PROPERTIES {
-        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
         pixelFormat: D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
             alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -12705,22 +12775,35 @@ impl DesktopWidgets {
             .unwrap_or_default()
         };
 
-        let (dcomp, dcomp_status) = match DCompSwapSurface::new(hwnd) {
-            Ok(dc) => {
-                crate::diagnostics::record_event("DCOMP", "hardware_swapchain_active");
-                (Some(dc), "dcomp".to_string())
+        let (dcomp, dcomp_status) = if initial_cfg.widgets_enabled {
+            match DCompSwapSurface::new(hwnd) {
+                Ok(dc) => {
+                    crate::diagnostics::record_event("DCOMP", "hardware_swapchain_active");
+                    (Some(dc), "dcomp".to_string())
+                }
+                Err((stage, hr)) => {
+                    let status = format!("gdi:{}:0x{:08X}", stage, hr as u32);
+                    crate::diagnostics::record_event("DCOMP", &status);
+                    (None, status)
+                }
             }
-            Err((stage, hr)) => {
-                let status = format!("gdi:{}:0x{:08X}", stage, hr as u32);
-                crate::diagnostics::record_event("DCOMP", &status);
-                (None, status)
-            }
+        } else {
+            // Lazy DComp/D3D11 init: avoid allocating ~95 MB GPU device + ~25 driver threads at
+            // boot when desktop widgets are disabled.
+            (None, "lazy".to_string())
         };
         let mut d2d_factory = d2d_factory;
         let dc_rt = if let Some(ref dc) = dcomp {
             // CRITICAL: Share the exact ID2D1Factory that owns DCompSwapSurface's ID2D1DeviceContext
             // so geometries/stroke styles/layers never trigger D2DERR_WRONG_FACTORY (0x88990012).
             d2d_factory = Some(dc.d2d_factory());
+            if !desktop_host.0.is_null() {
+                unsafe {
+                    let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, desktop_host.0 as isize);
+                }
+            }
+            None
+        } else if dcomp_status == "lazy" {
             if !desktop_host.0.is_null() {
                 unsafe {
                     let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, desktop_host.0 as isize);
@@ -13994,6 +14077,12 @@ impl DesktopWidgets {
             crate::dock_themes::evict_luxury_hud_rt(dcomp.render_target());
             dcomp.release_buffers();
         }
+        // Drop the full D3D11/DComp device (~95 MB + ~25 driver threads) when widgets are
+        // disabled or hidden behind maximized apps; it recreates lazily in ~15ms on demand.
+        if self.dcomp.is_some() {
+            self.dcomp = None;
+            self.dcomp_status = "lazy".to_string();
+        }
         self.dcomp_win_rect = None;
         if let Some(ref rt) = self.dc_rt {
             crate::realistic_pbr::evict_rt(rt);
@@ -14002,6 +14091,57 @@ impl DesktopWidgets {
             crate::dock_themes::evict_luxury_hud_rt(rt);
         }
         self.dc_rt = None;
+    }
+
+    fn ensure_dcomp_if_lazy(&mut self) {
+        if self.dcomp.is_some() || self.dcomp_status != "lazy" || self.hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            let prev_owner = self.desktop_host;
+            let _ = SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, 0);
+            match DCompSwapSurface::new(self.hwnd) {
+                Ok(dc) => {
+                    self.d2d_factory = Some(dc.d2d_factory());
+                    self.dcomp = Some(dc);
+                    self.dcomp_status = "dcomp".to_string();
+                    if !prev_owner.0.is_null() {
+                        let _ = SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, prev_owner.0 as isize);
+                    }
+                }
+                Err((stage, hr)) => {
+                    let status = format!("gdi_lazy:{}:0x{:08X}", stage, hr as u32);
+                    crate::diagnostics::record_event("DCOMP", &status);
+                    self.dcomp_status = status;
+                    let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+                        .map(HINSTANCE::from)
+                        .unwrap_or_default();
+                    let owner_opt = if !prev_owner.0.is_null() { Some(prev_owner) } else { None };
+                    let old_hwnd = self.hwnd;
+                    let _ = SetWindowLongPtrW(old_hwnd, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(old_hwnd);
+                    self.hwnd = CreateWindowExW(
+                        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                        w!("AutumnDesktopWidgetsWnd"),
+                        w!("Autumn Desktop Widgets"),
+                        WS_POPUP,
+                        0,
+                        0,
+                        2,
+                        2,
+                        owner_opt,
+                        None,
+                        Some(hinst),
+                        None,
+                    )
+                    .unwrap_or_default();
+                    let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self as *mut _ as isize);
+                    self.d2d_factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok();
+                    self.dc_rt = self.d2d_factory.as_ref().and_then(create_widgets_dc_rt);
+                    self.ensure_above_desktop();
+                }
+            }
+        }
     }
 
     pub fn set_visible(&mut self, visible: bool) {
@@ -14435,6 +14575,7 @@ impl DesktopWidgets {
             return;
         };
 
+        self.ensure_dcomp_if_lazy();
         let use_dcomp = self.dcomp.is_some();
         let rt_owned: ID2D1RenderTarget = if use_dcomp {
             let ok = self
@@ -16556,7 +16697,7 @@ mod fg_cache_tests {
             let d2d: ID2D1Factory =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).expect("D2D factory");
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -16901,5 +17042,30 @@ mod fg_cache_tests {
             assert!(cache.apps.bmp.is_none() && cache.vitals.bmp.is_none() && cache.cc.bmp.is_none());
             CoUninitialize();
         }
+    }
+
+    #[test]
+    fn trim_transparent_icon_pbgra_handles_oversized_png_without_panic() {
+        // Regression for Bug 3: a >512px PNG with transparent margin previously panicked in
+        // `.clamp(content_side, 512)` (min > max), killing DockIconWorker permanently.
+        let w = 1024u32;
+        let h = 1024u32;
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        // Draw an opaque 640x640 colored icon centered inside 1024x1024 transparent canvas
+        for y in 192..832 {
+            for x in 192..832 {
+                let i = ((y * w + x) * 4) as usize;
+                buf[i] = 220;
+                buf[i + 1] = 140;
+                buf[i + 2] = 60;
+                buf[i + 3] = 255;
+            }
+        }
+        let (ow, oh, out) = trim_transparent_icon_pbgra(w, h, buf);
+        assert_eq!(ow, oh, "Trimmed icon must be square");
+        assert!(ow <= 256 && ow >= 64, "Oversized icon must downscale cleanly to <=256px (got {})", ow);
+        assert_eq!(out.len(), (ow as usize) * (oh as usize) * 4);
+        let center_i = (((oh / 2) * ow + (ow / 2)) * 4) as usize;
+        assert!(out[center_i + 3] > 200, "Center icon pixels must remain opaque after downscale");
     }
 }

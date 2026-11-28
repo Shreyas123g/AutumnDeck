@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_ROUNDED_RECT,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_ROUNDED_RECT,
     D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -79,7 +79,7 @@ use windows::Win32::UI::Shell::{
     IShellItem, IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName,
     SHEmptyRecycleBinW, SHGetFileInfoW, SHQueryRecycleBinW, ShellExecuteExW, ShellExecuteW,
     ShellLink, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, CMF_EXPLORE, CMF_NORMAL, GCS_VERBW,
-    HDROP, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SEE_MASK_UNICODE, SHELLEXECUTEINFOW,
+    HDROP, SEE_MASK_INVOKEIDLIST, SEE_MASK_UNICODE, SHELLEXECUTEINFOW,
     SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES, SHQUERYRBINFO,
     SIGDN_NORMALDISPLAY, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SLGP_RAWPATH,
 };
@@ -95,9 +95,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SwitchToThisWindow, TrackPopupMenu, UpdateLayeredWindow, ASFW_ANY, GCLP_HICON, GCLP_HICONSM,
     GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HICON, HMENU, HWND_TOPMOST, ICON_BIG, ICON_SMALL2,
     IDC_ARROW, IDC_HAND, MENUITEMINFOW, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MIIM_ID, MIIM_STRING, SC_CLOSE, SC_RESTORE,
-    SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MIIM_ID, MIIM_STRING, SC_CLOSE, SC_MAXIMIZE,
+    SC_MINIMIZE, SC_RESTORE,
+    SMTO_ABORTIFHUNG, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TPM_TOPALIGN, ULW_ALPHA,
     WM_APP, WM_CLOSE, WM_GETICON, WM_NULL, WM_SYSCOMMAND, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
@@ -652,7 +654,7 @@ impl DockThumbPopup {
         if self.dc_rt.is_none() {
             if let Some(ref d2d) = self.d2d {
                 let props = D2D1_RENDER_TARGET_PROPERTIES {
-                    r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                     pixelFormat: D2D1_PIXEL_FORMAT {
                         format: DXGI_FORMAT_B8G8R8A8_UNORM,
                         alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -1598,9 +1600,13 @@ impl DockIconWorker {
             )
             .ok();
             while let Ok(req) = req_rx.recv() {
-                let pbgra = wic_opt
-                    .as_ref()
-                    .and_then(|wic| decode_dock_icon_pbgra(wic, &req));
+                let pbgra = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    wic_opt
+                        .as_ref()
+                        .and_then(|wic| decode_dock_icon_pbgra(wic, &req))
+                }))
+                .ok()
+                .flatten();
                 if res_tx
                     .send(DockIconDecoded {
                         cache_key: req.cache_key,
@@ -1755,6 +1761,7 @@ pub struct MacDockEngine {
     liquid_ctx: LiquidBackdropContext,
     top_popover: TopBarPopoverState,
     icon_cache: HashMap<String, Option<ID2D1Bitmap>>,
+    icon_placeholder_cache: HashMap<String, Option<ID2D1Bitmap>>,
     icon_in_flight: HashSet<String>,
     icon_worker: Option<DockIconWorker>,
     icon_notify_hwnd: HWND,
@@ -2101,6 +2108,7 @@ impl MacDockEngine {
             liquid_ctx: LiquidBackdropContext::new(),
             top_popover: TopBarPopoverState::new(),
             icon_cache: HashMap::new(),
+            icon_placeholder_cache: HashMap::new(),
             icon_in_flight: HashSet::new(),
             icon_worker: None,
             icon_notify_hwnd: HWND::default(),
@@ -2362,7 +2370,15 @@ impl MacDockEngine {
                 if GetMonitorInfoW(hmon, &mut mi).as_bool() {
                     mon_rc = mi.rcMonitor;
                 }
-                let chosen = track_dock_popup(dhw, menu, POINT { x: cx, y: cy }, req.edge, mon_rc);
+                let chosen = crate::glass_menu::track_hmenu_as_glass(
+                    self.hinst,
+                    dhw,
+                    menu,
+                    POINT { x: cx, y: cy },
+                    req.edge,
+                    mon_rc,
+                    crate::glass_menu::GlassMenuTheme::default(),
+                );
                 let _ = DestroyMenu(menu);
                 match chosen {
                     1 => {
@@ -2414,6 +2430,7 @@ impl MacDockEngine {
         };
         for item in decoded {
             self.icon_in_flight.remove(&item.cache_key);
+            self.icon_placeholder_cache.remove(&item.cache_key);
             let bmp = item.pbgra.and_then(|(w, h, buf)| {
                 self.dc_rt.as_ref().and_then(|rt| unsafe {
                     rt.CreateBitmap(
@@ -2440,10 +2457,39 @@ impl MacDockEngine {
 
     pub fn clear_icon_cache(&mut self) {
         self.icon_cache.clear();
+        self.icon_placeholder_cache.clear();
         self.icon_in_flight.clear();
         self.lnk_target_cache.clear();
         self.proc_cache.clear();
         self.hwnd_aumid_cache.clear();
+    }
+
+    fn evict_icon_cache_for_app(&mut self, candidates: &[&str]) {
+        let needles: Vec<String> = candidates
+            .iter()
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| !c.is_empty())
+            .collect();
+        if needles.is_empty() {
+            return;
+        }
+        let matches_app = |k: &String| -> bool {
+            let kl = k.to_ascii_lowercase();
+            let base = kl.split("|ci:").next().unwrap_or(kl.as_str());
+            let stripped = base
+                .strip_prefix("p:")
+                .or_else(|| base.strip_prefix("a:"))
+                .or_else(|| base.strip_prefix("e:"))
+                .unwrap_or(base);
+            needles.iter().any(|n| {
+                stripped == n.as_str()
+                    || kl.contains(n.as_str())
+                    || (n.len() >= 4 && stripped.contains(n.as_str()))
+            })
+        };
+        self.icon_cache.retain(|k, _| !matches_app(k));
+        self.icon_placeholder_cache.retain(|k, _| !matches_app(k));
+        self.icon_in_flight.retain(|k| !matches_app(k));
     }
 
     pub fn mark_dirty_paint(&mut self) {
@@ -2881,7 +2927,7 @@ impl MacDockEngine {
             if self.dc_rt.is_none() {
                 if let Some(ref d2d) = self.d2d {
                     let props = D2D1_RENDER_TARGET_PROPERTIES {
-                        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                        r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                         pixelFormat: D2D1_PIXEL_FORMAT {
                             format: DXGI_FORMAT_B8G8R8A8_UNORM,
                             alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -5282,8 +5328,8 @@ impl MacDockEngine {
                         if next_to != drag.to_pin_idx {
                             drag.to_pin_idx = next_to;
                             self.panes[pi].dirty_paint = true;
+                            self.tick(cfg);
                         }
-                        self.tick(cfg);
                     }
                 }
             }
@@ -6456,6 +6502,37 @@ impl MacDockEngine {
         MacDockAction::None
     }
 
+    fn glass_menu_theme(&self, cfg: &AppConfig) -> crate::glass_menu::GlassMenuTheme {
+        let pal = effective_taskbar_palette(cfg);
+        let luma = pal.glass_top.0 as u32 * 299
+            + pal.glass_top.1 as u32 * 587
+            + pal.glass_top.2 as u32 * 114;
+        let is_light = luma > 155_000;
+        crate::glass_menu::GlassMenuTheme {
+            is_light,
+            accent_rgb: pal.accent,
+        }
+    }
+
+    unsafe fn track_glass_hmenu(
+        &self,
+        menu_hw: HWND,
+        hmenu: HMENU,
+        pt: POINT,
+        cfg: &AppConfig,
+        menu_mon: RECT,
+    ) -> usize {
+        crate::glass_menu::track_hmenu_as_glass(
+            self.hinst,
+            menu_hw,
+            hmenu,
+            pt,
+            cfg.mac_dock_edge,
+            menu_mon,
+            self.glass_menu_theme(cfg),
+        )
+    }
+
     fn show_start_winx_menu(&mut self, pt: POINT, cfg: &mut AppConfig) -> MacDockAction {
         self.menu_open = true;
         let (menu_hw, menu_mon) = (self.menu_hwnd(), self.menu_mon_rect());
@@ -6492,7 +6569,7 @@ impl MacDockEngine {
                 add_menu_item(hmenu, IDM_DOCK_SETTINGS, "Customize Dock Theme...");
                 add_menu_item(hmenu, IDM_DOCK_EXIT_DOCK, "Switch to Standard Taskbar Theme");
 
-                let cmd = track_dock_popup(menu_hw, hmenu, pt, cfg.mac_dock_edge, menu_mon);
+                let cmd = self.track_glass_hmenu(menu_hw, hmenu, pt, cfg, menu_mon);
                 let _ = DestroyMenu(hmenu);
                 if let Some(w_act) = self.handle_widget_menu_cmd(cmd, cfg) {
                     action = w_act;
@@ -6653,7 +6730,7 @@ impl MacDockEngine {
                 add_menu_item(hmenu, IDM_DOCK_WIN_TB_SETTINGS, "Windows Taskbar Settings...");
                 add_menu_item(hmenu, IDM_DOCK_EXIT_DOCK, "Switch to Standard Taskbar Theme");
 
-                let cmd = track_dock_popup(menu_hw, hmenu, pt, cfg.mac_dock_edge, menu_mon);
+                let cmd = self.track_glass_hmenu(menu_hw, hmenu, pt, cfg, menu_mon);
                 let _ = DestroyMenu(hmenu);
                 if let Some(w_act) = self.handle_widget_menu_cmd(cmd, cfg) {
                     action = w_act;
@@ -6804,7 +6881,7 @@ impl MacDockEngine {
                 add_menu_item(hmenu, IDM_DOCK_TASKMGR, "Task Manager");
                 add_menu_item(hmenu, IDM_DOCK_SETTINGS, "Customize Dock Theme...");
                 add_menu_item(hmenu, IDM_DOCK_EXIT_DOCK, "Switch to Standard Taskbar Theme");
-                let cmd = track_dock_popup(menu_hw, hmenu, pt, cfg.mac_dock_edge, menu_mon);
+                let cmd = self.track_glass_hmenu(menu_hw, hmenu, pt, cfg, menu_mon);
                 let _ = DestroyMenu(hmenu);
                 if let Some(w_act) = self.handle_widget_menu_cmd(cmd, cfg) {
                     action = w_act;
@@ -6884,7 +6961,7 @@ impl MacDockEngine {
                 add_menu_item(hmenu, IDM_DOCK_SYNC_WIN_PINS, "Sync Pins from Windows Taskbar");
                 add_menu_item(hmenu, IDM_DOCK_SETTINGS, "Customize Dock Theme...");
                 add_menu_item(hmenu, IDM_DOCK_EXIT_DOCK, "Switch to Standard Taskbar Theme");
-                let cmd = track_dock_popup(menu_hw, hmenu, pt, cfg.mac_dock_edge, menu_mon);
+                let cmd = self.track_glass_hmenu(menu_hw, hmenu, pt, cfg, menu_mon);
                 let _ = DestroyMenu(hmenu);
                 if let Some(w_act) = self.handle_widget_menu_cmd(cmd, cfg) {
                     action = w_act;
@@ -6961,7 +7038,7 @@ impl MacDockEngine {
                 add_menu_item(hmenu, IDM_DOCK_TASKMGR, "Task Manager");
                 add_menu_item(hmenu, IDM_DOCK_SETTINGS, "Customize Dock Theme...");
                 add_menu_item(hmenu, IDM_DOCK_EXIT_DOCK, "Switch to Standard Taskbar Theme");
-                let cmd = track_dock_popup(menu_hw, hmenu, pt, cfg.mac_dock_edge, menu_mon);
+                let cmd = self.track_glass_hmenu(menu_hw, hmenu, pt, cfg, menu_mon);
                 let _ = DestroyMenu(hmenu);
                 if let Some(w_act) = self.handle_widget_menu_cmd(cmd, cfg) {
                     action = w_act;
@@ -7017,36 +7094,33 @@ impl MacDockEngine {
         let mut action = MacDockAction::None;
         let mut keep_focus = false;
 
-        let effective_target = if !launch_target.is_empty()
-            && !launch_target.to_ascii_lowercase().contains("\\windowsapps\\")
-        {
-            launch_target.to_string()
-        } else if let Some(w) = windows.first().filter(|w| !w.aumid.is_empty()) {
-            format!("shell:AppsFolder\\{}", w.aumid)
-        } else if !launch_target.is_empty() {
-            launch_target.to_string()
-        } else if let Some(w) = windows.first() {
-            w.exe_path.clone()
+        let resolved_initial = if !launch_target.is_empty() {
+            self.resolve_shortcut_target(launch_target)
         } else {
             String::new()
         };
-        let resolved = if !effective_target.is_empty() {
+        let w0_aumid = windows.first().map(|w| w.aumid.as_str()).unwrap_or("");
+        let w0_exe = windows.first().map(|w| w.exe_path.as_str()).unwrap_or("");
+        let start_lnk = find_start_menu_shortcut_for_app(name);
+        let targets = resolve_app_menu_targets(
+            launch_target,
+            &resolved_initial,
+            w0_exe,
+            w0_aumid,
+            start_lnk.as_deref(),
+        );
+        let effective_target = targets.launch_target.clone();
+        let resolved = if !effective_target.is_empty()
+            && !effective_target.to_ascii_lowercase().starts_with("shell:appsfolder\\")
+        {
             self.resolve_shortcut_target(&effective_target)
         } else {
-            String::new()
+            resolved_initial.clone()
         };
-        // Prefer resolved disk .exe/.lnk for native Windows shell verbs (Pin to Start, Run as Admin, Open Location, Properties)
-        let shell_disk_path = if !resolved.is_empty() && Path::new(&resolved).exists() {
-            resolved.clone()
-        } else if !effective_target.is_empty() && Path::new(&effective_target).exists() {
-            effective_target.clone()
-        } else if let Some(w) = windows.first().filter(|w| !w.exe_path.is_empty() && Path::new(&w.exe_path).exists()) {
-            w.exe_path.clone()
-        } else {
-            String::new()
-        };
-        let has_disk_file = !shell_disk_file_empty(&shell_disk_path);
-        let start_label = if is_in_start_programs(name) {
+        let has_admin = targets.admin_target.is_some();
+        let has_open_loc = targets.open_loc_target.is_some();
+        let has_shell_item = !targets.shell_item_target.is_empty();
+        let start_label = if targets.start_shortcut_exists {
             "Unpin from Start Menu"
         } else {
             "Pin to Start"
@@ -7055,6 +7129,11 @@ impl MacDockEngine {
         unsafe {
             let prev_fg = force_foreground_for_menu(menu_hw);
             if let Ok(hmenu) = CreatePopupMenu() {
+                // Subtle glass header showing the app name
+                let hdr_w = to_wide(name);
+                let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, PCWSTR(hdr_w.as_ptr()));
+                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
                 if !windows.is_empty() {
                     if windows.len() > 1 {
                         for (wi, w) in windows.iter().take(8).enumerate() {
@@ -7088,14 +7167,14 @@ impl MacDockEngine {
                     add_menu_item(hmenu, IDM_DOCK_NEW_INST, &format!("Open {}", name));
                 }
 
-                if has_disk_file {
+                if has_admin {
                     add_menu_item(hmenu, IDM_DOCK_RUN_ADMIN, "Run as administrator");
+                }
+                if has_open_loc {
                     add_menu_item(hmenu, IDM_DOCK_OPEN_LOC, "Open file location");
                 }
 
                 let custom_icon_mkey = canonical_match_key(name, &effective_target, &resolved);
-                let w0_aumid = windows.first().map(|w| w.aumid.as_str()).unwrap_or("");
-                let w0_exe = windows.first().map(|w| w.exe_path.as_str()).unwrap_or("");
                 let custom_icon_candidates: [&str; 6] = [
                     launch_target,
                     effective_target.as_str(),
@@ -7133,10 +7212,10 @@ impl MacDockEngine {
                 if has_custom_icon {
                     add_menu_item(hmenu, IDM_DOCK_RESET_ICON, "Reset Custom Icon");
                 }
-                if has_disk_file || !effective_target.is_empty() {
+                if has_shell_item || !effective_target.is_empty() {
                     add_menu_item(hmenu, IDM_DOCK_START_PIN, start_label);
                 }
-                if has_disk_file {
+                if has_shell_item {
                     add_menu_item(hmenu, IDM_DOCK_PROPERTIES, "Properties");
                     add_menu_item(hmenu, IDM_DOCK_MORE_SHELL, "More Windows Options...");
                 }
@@ -7149,7 +7228,7 @@ impl MacDockEngine {
                 add_menu_item(hmenu, IDM_DOCK_SETTINGS, "Customize Dock Theme...");
                 add_menu_item(hmenu, IDM_DOCK_EXIT_DOCK, "Switch to Standard Taskbar Theme");
 
-                let cmd = track_dock_popup(menu_hw, hmenu, pt, cfg.mac_dock_edge, menu_mon);
+                let cmd = self.track_glass_hmenu(menu_hw, hmenu, pt, cfg, menu_mon);
                 let _ = DestroyMenu(hmenu);
 
                 if let Some(w_act) = self.handle_widget_menu_cmd(cmd, cfg) {
@@ -7181,19 +7260,35 @@ impl MacDockEngine {
                         IDM_DOCK_MAX_RESTORE => {
                             if let Some(w) = windows.first() {
                                 keep_focus = true;
-                                if w.is_iconic {
-                                    let _ = ShowWindow(w.hwnd, SW_RESTORE);
-                                } else if IsZoomed(w.hwnd).as_bool() {
-                                    let _ = ShowWindow(w.hwnd, SW_RESTORE);
+                                if w.is_iconic || IsZoomed(w.hwnd).as_bool() {
+                                    let _ = ShowWindowAsync(w.hwnd, SW_RESTORE);
+                                    let _ = PostMessageW(
+                                        Some(w.hwnd),
+                                        WM_SYSCOMMAND,
+                                        WPARAM(SC_RESTORE as usize),
+                                        LPARAM(0),
+                                    );
                                 } else {
-                                    let _ = ShowWindow(w.hwnd, SW_MAXIMIZE);
+                                    let _ = ShowWindowAsync(w.hwnd, SW_MAXIMIZE);
+                                    let _ = PostMessageW(
+                                        Some(w.hwnd),
+                                        WM_SYSCOMMAND,
+                                        WPARAM(SC_MAXIMIZE as usize),
+                                        LPARAM(0),
+                                    );
                                 }
                                 bring_window_to_front(w.hwnd);
                             }
                         }
                         IDM_DOCK_MINIMIZE => {
                             for w in windows {
-                                let _ = ShowWindow(w.hwnd, SW_MINIMIZE);
+                                let _ = ShowWindowAsync(w.hwnd, SW_MINIMIZE);
+                                let _ = PostMessageW(
+                                    Some(w.hwnd),
+                                    WM_SYSCOMMAND,
+                                    WPARAM(SC_MINIMIZE as usize),
+                                    LPARAM(0),
+                                );
                             }
                         }
                         IDM_DOCK_CLOSE_WIN => {
@@ -7202,37 +7297,47 @@ impl MacDockEngine {
                             }
                         }
                         IDM_DOCK_RUN_ADMIN => {
-                            if has_disk_file {
+                            if let Some(ref adm) = targets.admin_target {
                                 keep_focus = true;
-                                run_as_admin(&shell_disk_path);
+                                run_as_admin(adm);
                             }
                         }
                         IDM_DOCK_OPEN_LOC => {
-                            if has_disk_file {
+                            if let Some(ref loc) = targets.open_loc_target {
                                 keep_focus = true;
-                                open_file_location(&shell_disk_path);
+                                open_file_location(loc);
                             }
                         }
                         IDM_DOCK_START_PIN => {
-                            let ok_shell = if has_disk_file {
-                                invoke_shell_start_verb(menu_hw, &shell_disk_path)
+                            let ok_shell = if has_shell_item {
+                                invoke_shell_start_verb(HWND::default(), &targets.shell_item_target)
                             } else {
                                 false
                             };
                             if !ok_shell && !effective_target.is_empty() {
-                                toggle_start_programs_shortcut(name, &effective_target);
+                                toggle_start_programs_shortcut(
+                                    name,
+                                    &effective_target,
+                                    start_lnk.as_deref(),
+                                );
                             }
                         }
                         IDM_DOCK_PROPERTIES => {
-                            if has_disk_file {
+                            if has_shell_item {
                                 keep_focus = true;
-                                show_properties_dialog(menu_hw, &shell_disk_path);
+                                show_properties_dialog(&targets.shell_item_target);
                             }
                         }
                         IDM_DOCK_MORE_SHELL => {
-                            if has_disk_file {
+                            if has_shell_item {
                                 keep_focus = true;
-                                show_native_shell_context_menu(menu_hw, &shell_disk_path, pt, cfg.mac_dock_edge, menu_mon);
+                                show_native_shell_context_menu(
+                                    menu_hw,
+                                    &targets.shell_item_target,
+                                    pt,
+                                    cfg.mac_dock_edge,
+                                    menu_mon,
+                                );
                             }
                         }
                         IDM_DOCK_CHANGE_ICON => {
@@ -7244,8 +7349,7 @@ impl MacDockEngine {
                                     }
                                 }
                                 cfg.set_dock_custom_icon(&custom_icon_store_key, &picked_str);
-                                self.icon_cache.clear();
-                                self.icon_in_flight.clear();
+                                self.evict_icon_cache_for_app(&custom_icon_candidates);
                                 save_config(cfg);
                                 action = MacDockAction::ConfigUpdated;
                             }
@@ -7256,8 +7360,7 @@ impl MacDockEngine {
                                     cfg.clear_dock_custom_icon(cand);
                                 }
                             }
-                            self.icon_cache.clear();
-                            self.icon_in_flight.clear();
+                            self.evict_icon_cache_for_app(&custom_icon_candidates);
                             save_config(cfg);
                             action = MacDockAction::ConfigUpdated;
                         }
@@ -7266,14 +7369,14 @@ impl MacDockEngine {
                                 let low = launch_target.to_ascii_lowercase();
                                 cfg.mac_dock_pinned
                                     .retain(|a| a.path.to_ascii_lowercase() != low);
-                            } else if !effective_target.is_empty()
+                            } else if !targets.pin_target.is_empty()
                                 && cfg.mac_dock_pinned.len() < MAX_PINNED_APPS
                             {
-                                let low = effective_target.to_ascii_lowercase();
+                                let low = targets.pin_target.to_ascii_lowercase();
                                 if !cfg.mac_dock_pinned.iter().any(|a| a.path.to_ascii_lowercase() == low) {
                                     cfg.mac_dock_pinned.push(AppShortcut {
                                         name: name.to_string(),
-                                        path: effective_target,
+                                        path: targets.pin_target.clone(),
                                         offset_x: 0,
                                         offset_y: 0,
                                     });
@@ -7552,13 +7655,33 @@ impl MacDockEngine {
                     let worker = self.icon_worker.get_or_insert_with(|| {
                         DockIconWorker::spawn(self.icon_notify_hwnd, self.icon_notify_msg)
                     });
-                    if worker.req_tx.send(req).is_ok() {
-                        self.icon_in_flight.insert(cache_key.clone());
+                    match worker.req_tx.send(req) {
+                        Ok(()) => {
+                            self.icon_in_flight.insert(cache_key.clone());
+                        }
+                        Err(send_err) => {
+                            // Auto-respawn the icon worker if it ever exited so dock icons never
+                            // get permanently stuck as grey fallback squares.
+                            self.icon_in_flight.clear();
+                            let fresh = DockIconWorker::spawn(self.icon_notify_hwnd, self.icon_notify_msg);
+                            let retry_ok = fresh.req_tx.send(send_err.0).is_ok();
+                            self.icon_worker = Some(fresh);
+                            if retry_ok {
+                                self.icon_in_flight.insert(cache_key.clone());
+                            }
+                        }
                     }
                 }
             }
-            // Optional 0ms non-blocking instant placeholder from kernel class HICON (zero IPC/disk I/O)
+            // Optional 0ms non-blocking instant placeholder from kernel class HICON (cached per key
+            // so we never allocate fresh WIC + ID2D1Bitmap objects on every dock paint frame).
             if custom_icon_path.is_empty() {
+                if let Some(ph) = self.icon_placeholder_cache.get(&cache_key) {
+                    return ph.clone();
+                }
+                if self.icon_placeholder_cache.len() >= 32 {
+                    self.icon_placeholder_cache.clear();
+                }
                 if let (Some(wic), Some(rt)) = (self.wic.as_ref(), self.dc_rt.as_ref()) {
                     let w0 = match &slot {
                         DockSlotKind::PinnedApp { windows, .. }
@@ -7566,14 +7689,16 @@ impl MacDockEngine {
                         _ => None,
                     };
                     if let Some(w) = w0 {
-                        unsafe {
+                        let ph_bmp = unsafe {
                             let hico_raw = GetClassLongPtrW(w.hwnd, GCLP_HICON);
                             if hico_raw != 0 {
-                                if let Some(bmp) = hicon_to_d2d(wic, rt, HICON(hico_raw as *mut c_void)) {
-                                    return Some(bmp);
-                                }
+                                hicon_to_d2d(wic, rt, HICON(hico_raw as *mut c_void))
+                            } else {
+                                None
                             }
-                        }
+                        };
+                        self.icon_placeholder_cache.insert(cache_key, ph_bmp.clone());
+                        return ph_bmp;
                     }
                 }
             }
@@ -8554,6 +8679,7 @@ impl MacDockEngine {
             self.solid_brush = None;
             self.dc_rt = None;
             self.icon_cache.clear();
+            self.icon_placeholder_cache.clear();
             return;
         }
 
@@ -9567,10 +9693,6 @@ impl MacDockEngine {
         };
         draw_dock_tooltip(rt, br, tf, theme, &item.label, tip_rect, custom_fg, u);
     }
-}
-
-fn shell_disk_file_empty(s: &str) -> bool {
-    s.trim().is_empty()
 }
 
 fn resolve_slot_brand_rgb(slot: &DockSlotKind, cfg: &AppConfig) -> Option<(u8, u8, u8)> {
@@ -11387,7 +11509,23 @@ unsafe fn sync_rehide_tray_window(tray: HWND, was_tray_hidden: bool) {
         return;
     }
     if was_tray_hidden && !TRAY_OVERFLOW_ABORT.load(std::sync::atomic::Ordering::SeqCst) {
-        let _ = ShowWindow(tray, SW_HIDE);
+        // Use SetWindowPos(..., SWP_HIDEWINDOW | SWP_NOSENDCHANGING) instead of ShowWindow(SW_HIDE)
+        // so Explorer's AppBar manager never mutates rcWork or triggers maximized-window reflows.
+        let _ = SetWindowPos(
+            tray,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE
+                | SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOOWNERZORDER
+                | SWP_NOSENDCHANGING
+                | SWP_HIDEWINDOW,
+        );
         let _ = SendMessageTimeoutW(tray, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 50, None);
         for _ in 0..10 {
             if !IsWindowVisible(tray).as_bool() {
@@ -11408,6 +11546,22 @@ pub const WM_APP_TRAY_OVERFLOW_DONE: u32 = WM_APP + 34;
 static TRAY_OVERFLOW_LAST_CLICK_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 const TRAY_OVERFLOW_DEBOUNCE_MS: u64 = 450;
+
+/// Returns `true` while a Show Hidden Icons (`^`) summon is active or within `1200ms` of a `^`
+/// click, so `WM_APP_TRAY` can ignore any stray Win+B / UIA click on AutumnDeck's own tray icon.
+pub fn is_tray_overflow_suppressing_tray_click() -> bool {
+    if TRAY_OVERFLOW_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+        || TRAY_OVERFLOW_SUMMONING.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return true;
+    }
+    let prev_ms = TRAY_OVERFLOW_LAST_CLICK_MS.load(std::sync::atomic::Ordering::SeqCst);
+    if prev_ms == 0 {
+        return false;
+    }
+    let now_ms = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    now_ms.saturating_sub(prev_ms) < 1200
+}
 
 fn should_accept_tray_overflow_click(now_ms: u64, prev_ms: u64) -> bool {
     prev_ms == 0 || now_ms.saturating_sub(prev_ms) >= TRAY_OVERFLOW_DEBOUNCE_MS
@@ -11542,6 +11696,9 @@ fn score_tray_chevron_candidate(
         "battery",
         "trayclock",
         "trayshowdesktop",
+        "autumndeck",
+        "autumn",
+        "taskbarhider",
     ];
     let is_excluded = EXCLUDED_TOKENS
         .iter()
@@ -11755,9 +11912,35 @@ unsafe fn trigger_tray_chevron_win_b(tray: HWND) -> HWND {
         }
     }
 
-    // Only press Enter when focus verifiably landed on Explorer's taskbar/tray so we never
-    // send a stray Enter keystroke into the user's active application.
+    // Only press Enter when focus verifiably landed on Explorer's overflow chevron button
+    // (NEVER when Win+B landed on AutumnDeck's own system tray icon or another app's icon!).
     if focused_tray {
+        let focused_is_safe_chevron = (|| -> bool {
+            let Ok(uia) =
+                CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            else {
+                return false;
+            };
+            let Ok(el) = uia.GetFocusedElement() else {
+                return false;
+            };
+            let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+            let aid = el
+                .CurrentAutomationId()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let cls = el
+                .CurrentClassName()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let has_tog = el
+                .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                .is_ok();
+            score_tray_chevron_candidate(&aid, &cls, &name, has_tog, true) > 0
+        })();
+        if !focused_is_safe_chevron {
+            return HWND::default();
+        }
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         send_single_key(VK_RETURN.0);
         for _ in 0..14 {
@@ -11774,13 +11957,27 @@ unsafe fn trigger_tray_chevron_win_b(tray: HWND) -> HWND {
     HWND::default()
 }
 
-/// Wakes a hidden `Shell_TrayWnd` clipped to a `0x0` region (zero pixels drawn, no `WS_EX_LAYERED`
-/// white-bar corruption) and synchronizes Explorer's UI thread via `WM_NULL` before UIA/input.
+/// Wakes a hidden `Shell_TrayWnd` clipped to a `0x0` region using `SWP_NOSENDCHANGING` so
+/// Explorer's AppBar manager NEVER shrinks `rcWork` or shoves/resizes maximized applications.
 unsafe fn wake_hidden_tray_for_overflow(tray: HWND) {
     let _ = AllowSetForegroundWindow(ASFW_ANY);
     set_tray_region_hidden(tray, true);
     let _ = DwmFlush();
-    let _ = ShowWindow(tray, SW_SHOWNA);
+    let _ = SetWindowPos(
+        tray,
+        None,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOACTIVATE
+            | SWP_NOMOVE
+            | SWP_NOSIZE
+            | SWP_NOZORDER
+            | SWP_NOOWNERZORDER
+            | SWP_NOSENDCHANGING
+            | SWP_SHOWWINDOW,
+    );
     set_tray_region_hidden(tray, true);
     let _ = SendMessageTimeoutW(
         tray,
@@ -12157,13 +12354,244 @@ unsafe fn open_file_location(target: &str) {
     );
 }
 
-unsafe fn show_properties_dialog(hwnd: HWND, target: &str) {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AppMenuTargets {
+    launch_target: String,
+    pin_target: String,
+    shell_item_target: String,
+    open_loc_target: Option<String>,
+    admin_target: Option<String>,
+    start_shortcut_exists: bool,
+}
+
+fn is_browser_proxy_or_host_exe(path: &str) -> bool {
+    let fname = Path::new(path.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        fname.as_str(),
+        "msedge_proxy.exe"
+            | "chrome_proxy.exe"
+            | "brave_proxy.exe"
+            | "vivaldi_proxy.exe"
+            | "opera_proxy.exe"
+            | "applicationframehost.exe"
+            | "wwahost.exe"
+    )
+}
+
+fn is_uwp_or_pwa_aumid(aumid: &str) -> bool {
+    let t = aumid.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    low.contains("_crx_")
+        || low.contains('!')
+        || low.starts_with("msedge.")
+        || low.starts_with("chrome.")
+}
+
+fn resolve_app_menu_targets(
+    launch_target: &str,
+    resolved_lnk: &str,
+    w0_exe: &str,
+    w0_aumid: &str,
+    start_lnk: Option<&Path>,
+) -> AppMenuTargets {
+    let lt = launch_target.trim();
+    let res = resolved_lnk.trim();
+    let exe = w0_exe.trim();
+    let aumid = w0_aumid.trim();
+    let lt_low = lt.to_ascii_lowercase();
+    let exe_low = exe.to_ascii_lowercase();
+
+    let start_lnk_str = start_lnk
+        .filter(|p| p.exists())
+        .map(|p| p.to_string_lossy().to_string());
+
+    let is_apps_folder = lt_low.starts_with("shell:appsfolder\\");
+    let is_windows_apps = lt_low.contains("\\windowsapps\\") || exe_low.contains("\\windowsapps\\");
+    let is_proxy = is_browser_proxy_or_host_exe(lt) || is_browser_proxy_or_host_exe(exe);
+    let is_pwa_or_uwp = is_apps_folder
+        || is_windows_apps
+        || is_proxy
+        || is_uwp_or_pwa_aumid(aumid);
+
+    let apps_folder_str = if is_apps_folder {
+        Some(lt.to_string())
+    } else if !aumid.is_empty() {
+        Some(format!("shell:AppsFolder\\{}", aumid))
+    } else {
+        None
+    };
+
+    let launch_best = if is_pwa_or_uwp {
+        if lt_low.ends_with(".lnk") && Path::new(lt).exists() {
+            lt.to_string()
+        } else if let Some(ref af) = apps_folder_str {
+            af.clone()
+        } else if let Some(ref sl) = start_lnk_str {
+            sl.clone()
+        } else if !lt.is_empty() {
+            lt.to_string()
+        } else {
+            exe.to_string()
+        }
+    } else if !lt.is_empty() {
+        lt.to_string()
+    } else if !exe.is_empty() {
+        exe.to_string()
+    } else if let Some(ref af) = apps_folder_str {
+        af.clone()
+    } else {
+        String::new()
+    };
+
+    let pin_target = if is_pwa_or_uwp {
+        if let Some(ref sl) = start_lnk_str {
+            if lt_low.ends_with(".lnk") && Path::new(lt).exists() {
+                lt.to_string()
+            } else if let Some(ref af) = apps_folder_str {
+                af.clone()
+            } else {
+                sl.clone()
+            }
+        } else {
+            launch_best.clone()
+        }
+    } else {
+        launch_best.clone()
+    };
+
+    // Real disk file suitable for Explorer `/select` or elevation (never WindowsApps or proxy stubs)
+    let real_disk_file = |p: &str| -> bool {
+        let t = p.trim();
+        if t.is_empty() {
+            return false;
+        }
+        let low = t.to_ascii_lowercase();
+        !low.starts_with("shell:")
+            && !low.contains("\\windowsapps\\")
+            && !is_browser_proxy_or_host_exe(t)
+            && Path::new(t).exists()
+    };
+
+    let shell_item_target = if is_pwa_or_uwp {
+        if lt_low.ends_with(".lnk") && Path::new(lt).exists() {
+            lt.to_string()
+        } else if let Some(ref sl) = start_lnk_str {
+            sl.clone()
+        } else if let Some(ref af) = apps_folder_str {
+            af.clone()
+        } else if real_disk_file(res) {
+            res.to_string()
+        } else {
+            String::new()
+        }
+    } else if real_disk_file(lt) {
+        lt.to_string()
+    } else if real_disk_file(res) {
+        res.to_string()
+    } else if real_disk_file(exe) {
+        exe.to_string()
+    } else if let Some(ref sl) = start_lnk_str {
+        sl.clone()
+    } else if let Some(ref af) = apps_folder_str {
+        af.clone()
+    } else {
+        String::new()
+    };
+
+    let open_loc_target = if is_pwa_or_uwp {
+        if lt_low.ends_with(".lnk") && Path::new(lt).exists() {
+            Some(lt.to_string())
+        } else {
+            start_lnk_str.clone()
+        }
+    } else if real_disk_file(res) {
+        Some(res.to_string())
+    } else if real_disk_file(lt) {
+        Some(lt.to_string())
+    } else if real_disk_file(exe) {
+        Some(exe.to_string())
+    } else {
+        start_lnk_str.clone()
+    };
+
+    let is_elevatable_ext = |p: &str| -> bool {
+        matches!(
+            Path::new(p)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .as_deref(),
+            Some("exe" | "lnk" | "bat" | "cmd" | "msc" | "msi")
+        )
+    };
+    let admin_target = if is_pwa_or_uwp {
+        None
+    } else if real_disk_file(res) && is_elevatable_ext(res) {
+        Some(res.to_string())
+    } else if real_disk_file(lt) && is_elevatable_ext(lt) {
+        Some(lt.to_string())
+    } else if real_disk_file(exe) && is_elevatable_ext(exe) {
+        Some(exe.to_string())
+    } else {
+        None
+    };
+
+    AppMenuTargets {
+        launch_target: launch_best,
+        pin_target,
+        shell_item_target,
+        open_loc_target,
+        admin_target,
+        start_shortcut_exists: start_lnk_str.is_some(),
+    }
+}
+
+unsafe fn show_properties_dialog(target: &str) {
+    let t = target.trim();
+    if t.is_empty() {
+        return;
+    }
+    if t.to_ascii_lowercase().starts_with("shell:appsfolder\\") {
+        let wpath = to_wide(t);
+        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wpath.as_ptr()), None) {
+            if let Ok(cm) = item.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject) {
+                if let Ok(hmenu) = CreatePopupMenu() {
+                    let _ = cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE);
+                    let verb_a = b"properties\0";
+                    let verb_w = to_wide("properties");
+                    let ici = CMINVOKECOMMANDINFOEX {
+                        cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                        fMask: SEE_MASK_UNICODE,
+                        hwnd: HWND::default(),
+                        lpVerb: PCSTR(verb_a.as_ptr()),
+                        lpVerbW: PCWSTR(verb_w.as_ptr()),
+                        nShow: SW_SHOWNORMAL.0,
+                        ..Default::default()
+                    };
+                    let _ = cm.InvokeCommand(
+                        &ici as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO,
+                    );
+                    let _ = DestroyMenu(hmenu);
+                    return;
+                }
+            }
+        }
+    }
     let verb = to_wide("properties");
-    let file = to_wide(target);
+    let file = to_wide(t);
+    // Do NOT pass SEE_MASK_FLAG_NO_UI or a topmost toolwindow HWND so Windows always displays
+    // the native Properties sheet visibly in front of normal windows.
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI,
-        hwnd,
+        fMask: SEE_MASK_INVOKEIDLIST,
+        hwnd: HWND::default(),
         lpVerb: PCWSTR(verb.as_ptr()),
         lpFile: PCWSTR(file.as_ptr()),
         nShow: SW_SHOWNORMAL.0,
@@ -12315,13 +12743,61 @@ fn start_programs_lnk_path(name: &str) -> Option<std::path::PathBuf> {
     )
 }
 
-fn is_in_start_programs(name: &str) -> bool {
-    start_programs_lnk_path(name)
-        .map(|p| p.exists())
-        .unwrap_or(false)
+fn find_start_menu_shortcut_for_app(name: &str) -> Option<std::path::PathBuf> {
+    let clean: String = name
+        .chars()
+        .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let want_file = format!("{}.lnk", trimmed).to_ascii_lowercase();
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        roots.push(std::path::PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Some(progdata) = std::env::var_os("ProgramData") {
+        roots.push(std::path::PathBuf::from(progdata).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    for root in &roots {
+        let direct = root.join(format!("{}.lnk", trimmed));
+        if direct.exists() {
+            return Some(direct);
+        }
+        // Check 1-level subfolders (e.g., Chrome Apps, Edge Apps, Microsoft, Accessories)
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.is_file() {
+                    if p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase() == want_file)
+                    {
+                        return Some(p);
+                    }
+                } else if p.is_dir() {
+                    let sub = p.join(format!("{}.lnk", trimmed));
+                    if sub.exists() {
+                        return Some(sub);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
-fn toggle_start_programs_shortcut(name: &str, target: &str) {
+fn toggle_start_programs_shortcut(
+    name: &str,
+    target: &str,
+    existing_lnk: Option<&Path>,
+) {
+    if let Some(ex) = existing_lnk {
+        if ex.exists() && std::fs::remove_file(ex).is_ok() {
+            return;
+        }
+    }
     let Some(lnk_path) = start_programs_lnk_path(name) else {
         return;
     };
@@ -12331,8 +12807,15 @@ fn toggle_start_programs_shortcut(name: &str, target: &str) {
     }
     unsafe {
         if let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) {
-            let w_tgt = to_wide(target);
-            let _ = link.SetPath(PCWSTR(w_tgt.as_ptr()));
+            if target.to_ascii_lowercase().starts_with("shell:appsfolder\\") {
+                let w_exp = to_wide("explorer.exe");
+                let w_args = to_wide(target);
+                let _ = link.SetPath(PCWSTR(w_exp.as_ptr()));
+                let _ = link.SetArguments(PCWSTR(w_args.as_ptr()));
+            } else {
+                let w_tgt = to_wide(target);
+                let _ = link.SetPath(PCWSTR(w_tgt.as_ptr()));
+            }
             if let Ok(pf) = link.cast::<IPersistFile>() {
                 if let Some(s) = lnk_path.to_str() {
                     let w_lnk = to_wide(s);
@@ -16035,6 +16518,71 @@ mod tests {
         assert_eq!(
             dock_tray_battery_shimmer_flags(true, false, false, Some(15)),
             (false, true)
+        );
+    }
+
+    #[test]
+    fn app_menu_targets_handle_pwa_uwp_and_win32_cleanly() {
+        // 1. Browser PWA (e.g., Gemini via Edge proxy) prefers shell:AppsFolder AUMID over naked msedge_proxy.exe
+        // and hides broken "Run as administrator"
+        let pwa = resolve_app_menu_targets(
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge_proxy.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge_proxy.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge_proxy.exe",
+            "MSEdge._crx_ddfnpmnamnaccaknhgcnglfcnhgljgdd",
+            None,
+        );
+        assert_eq!(
+            pwa.launch_target,
+            "shell:AppsFolder\\MSEdge._crx_ddfnpmnamnaccaknhgcnglfcnhgljgdd"
+        );
+        assert_eq!(pwa.pin_target, pwa.launch_target);
+        assert_eq!(pwa.shell_item_target, pwa.launch_target);
+        assert!(pwa.admin_target.is_none(), "PWAs must not show broken Run as administrator");
+        assert!(pwa.open_loc_target.is_none(), "PWAs without .lnk must not open msedge_proxy.exe");
+
+        // 2. Store/UWP app inside WindowsApps prefers shell:AppsFolder AUMID
+        let uwp = resolve_app_menu_targets(
+            r"C:\Program Files\WindowsApps\5319275A.WhatsAppDesktop_2.24.0_x64\WhatsApp.exe",
+            "",
+            r"C:\Program Files\WindowsApps\5319275A.WhatsAppDesktop_2.24.0_x64\WhatsApp.exe",
+            "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App",
+            None,
+        );
+        assert_eq!(
+            uwp.launch_target,
+            "shell:AppsFolder\\5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"
+        );
+        assert!(uwp.admin_target.is_none());
+        assert!(uwp.open_loc_target.is_none());
+
+        // 3. Standard Win32 executable on disk supports all actions (using real notepad.exe)
+        let notepad = r"C:\Windows\System32\notepad.exe";
+        if Path::new(notepad).exists() {
+            let win32 = resolve_app_menu_targets(notepad, notepad, notepad, "", None);
+            assert_eq!(win32.launch_target, notepad);
+            assert_eq!(win32.admin_target.as_deref(), Some(notepad));
+            assert_eq!(win32.open_loc_target.as_deref(), Some(notepad));
+            assert_eq!(win32.shell_item_target, notepad);
+        }
+    }
+
+    #[test]
+    fn tray_chevron_candidate_excludes_autumndeck_own_tray_icon() {
+        // Regression for Bug 5: AutumnDeck's own system tray icon must NEVER score as the
+        // Show Hidden Icons chevron (even inside TrayNotifyWnd with cls="Button").
+        assert_eq!(
+            score_tray_chevron_candidate("", "Button", "AutumnDeck Desktop Suite", false, true),
+            0
+        );
+        assert_eq!(
+            score_tray_chevron_candidate("SystemTrayIcon", "SystemTray.NormalButton", "AutumnDeck", true, true),
+            0
+        );
+        // Genuine Windows 11/10 overflow chevron must still score high
+        assert!(
+            score_tray_chevron_candidate("SystemTrayIcon", "SystemTray.ChevronIconView", "Show hidden icons", true, true)
+                >= 80
         );
     }
 }

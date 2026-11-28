@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1LinearGradientBrush, ID2D1PathGeometry, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
     D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::Dwm::{
@@ -58,8 +58,9 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
     TreeScope_Element, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_ClassNamePropertyId,
-    UIA_ControlTypePropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_NamePropertyId,
+    UIA_SplitButtonControlTypeId,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -2416,7 +2417,7 @@ impl UiaWorker {
                 // Coalesce burst requests within a single deferred frame (35ms window) per taskbar HWND
                 // so Explorer's UIA subtree is only walked once per layout change burst.
                 let mut batch: Vec<UiaJob> = vec![first_job];
-                let coalesce_deadline = Instant::now() + Duration::from_millis(35);
+                let coalesce_deadline = Instant::now() + Duration::from_millis(18);
                 loop {
                     let rem = coalesce_deadline.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
@@ -2545,18 +2546,37 @@ fn build_uia_context() -> Option<(IUIAutomation, IUIAutomationCondition, IUIAuto
                 &VARIANT::from(UIA_ButtonControlTypeId.0),
             )
             .ok()?;
+        // Also match SplitButton / CheckBox controls (used by Start/TaskView/Widgets on
+        // Windhawk Vertical Taskbar, ExplorerPatcher, and Win11 XAML ToggleButtons).
+        let combined_cond = uia
+            .CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_SplitButtonControlTypeId.0),
+            )
+            .ok()
+            .and_then(|split_c| uia.CreateOrCondition(&btn_cond, &split_c).ok())
+            .and_then(|or1| {
+                uia.CreatePropertyCondition(
+                    UIA_ControlTypePropertyId,
+                    &VARIANT::from(UIA_CheckBoxControlTypeId.0),
+                )
+                .ok()
+                .and_then(|chk_c| uia.CreateOrCondition(&or1, &chk_c).ok())
+            })
+            .unwrap_or(btn_cond);
         let cache = uia.CreateCacheRequest().ok()?;
         let _ = cache.AddProperty(UIA_BoundingRectanglePropertyId);
         let _ = cache.AddProperty(UIA_AutomationIdPropertyId);
         let _ = cache.AddProperty(UIA_ClassNamePropertyId);
+        let _ = cache.AddProperty(UIA_NamePropertyId);
         let _ = cache.SetTreeScope(TreeScope_Element);
-        Some((uia, btn_cond, cache))
+        Some((uia, combined_cond, cache))
     }
 }
 
 fn create_dc_render_target(factory: &ID2D1Factory) -> Option<ID2D1DCRenderTarget> {
     let props = D2D1_RENDER_TARGET_PROPERTIES {
-        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
         pixelFormat: D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
             alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -3511,7 +3531,7 @@ impl TaskbarStyler {
             {
                 let cooldown_ok = ov
                     .last_uia_req_time
-                    .map(|t| now.duration_since(t) >= Duration::from_millis(320))
+                    .map(|t| now.duration_since(t) >= Duration::from_millis(80))
                     .unwrap_or(true);
                 if cooldown_ok {
                     ov.last_uia_req_time = Some(now);
@@ -6465,6 +6485,41 @@ fn clamp_rect_inside(r: RECT, bounds: RECT) -> Option<RECT> {
     }
 }
 
+pub(crate) fn is_taskbar_app_uia_control(aid: &str, cls: &str, name: &str) -> bool {
+    let aid_t = aid.trim();
+    let cls_t = cls.trim();
+    let name_t = name.trim();
+    if aid_t == "StartButton"
+        || aid_t.eq_ignore_ascii_case("Start")
+        || aid_t.contains("StartButton")
+        || aid_t == "TaskViewButton"
+        || aid_t == "SearchButton"
+        || aid_t == "WidgetsButton"
+        || aid_t == "CopilotButton"
+        || aid_t == "OverflowButton"
+        || aid_t.starts_with("Appid:")
+        || aid_t.contains("Search")
+        || aid_t.contains("Overflow")
+        || cls_t.contains("TaskListButton")
+        || cls_t.contains("Taskbar.ExperienceToggleButton")
+        || cls_t.contains("StartButton")
+        || cls_t.eq_ignore_ascii_case("Start")
+        || cls_t.contains("Widgets")
+        || cls_t.contains("Overflow")
+    {
+        return true;
+    }
+    // Windhawk Vertical Taskbar / ExplorerPatcher / StartAllBack / classic Win32 Start buttons
+    // sometimes expose AutomationId="" with ClassName="ToggleButton"/"Button" and Name="Start".
+    let is_start_name = name_t.eq_ignore_ascii_case("Start")
+        || name_t.eq_ignore_ascii_case("Start menu")
+        || name_t.eq_ignore_ascii_case("Windows Start");
+    if is_start_name && !is_tray_uia_control(aid_t, cls_t) {
+        return true;
+    }
+    false
+}
+
 fn measure_pills_cached(
     uia: &IUIAutomation,
     btn_cond: &IUIAutomationCondition,
@@ -6520,22 +6575,10 @@ fn measure_pills_cached(
 
         let aid = unsafe { el.CachedAutomationId().map(|b| b.to_string()).unwrap_or_default() };
         let cls = unsafe { el.CachedClassName().map(|b| b.to_string()).unwrap_or_default() };
+        let name = unsafe { el.CachedName().map(|b| b.to_string()).unwrap_or_default() };
 
-        let is_app_item = aid == "StartButton"
-            || aid == "TaskViewButton"
-            || aid == "SearchButton"
-            || aid == "WidgetsButton"
-            || aid == "CopilotButton"
-            || aid == "OverflowButton"
-            || aid.starts_with("Appid:")
-            || aid.contains("Search")
-            || aid.contains("Overflow")
-            || cls.contains("TaskListButton")
-            || cls.contains("Taskbar.ExperienceToggleButton")
-            || cls.contains("Widgets")
-            || cls.contains("Overflow");
-
-        let is_tray_item = is_tray_uia_control(&aid, &cls);
+        let is_app_item = is_taskbar_app_uia_control(&aid, &cls, &name);
+        let is_tray_item = !is_app_item && is_tray_uia_control(&aid, &cls);
 
         if is_app_item {
             app_bounds = Some(merge_rect(app_bounds, r));
@@ -6547,10 +6590,22 @@ fn measure_pills_cached(
         }
     }
 
-    // Fallback/supplement via Win32 child `TrayNotifyWnd` & `TrayClockWClass`: ensures vertical
-    // taskbars (ExplorerPatcher / Windhawk / StartAllBack / classic tray) always include the full
-    // language indicator, battery %, and clock inside the Unified / Split pill capsule.
+    // Fallback/supplement via Win32 child `Start` & `TrayNotifyWnd`: ensures vertical & classic
+    // taskbars (Windhawk / ExplorerPatcher / StartAllBack) ALWAYS wrap the full Start button at
+    // the top/left and the full language/battery/clock cluster at the bottom/right without clipping.
     unsafe {
+        if let Ok(start_hw) = FindWindowExW(Some(hwnd), None, w!("Start"), PCWSTR::null()) {
+            if !start_hw.0.is_null() && IsWindowVisible(start_hw).as_bool() {
+                let mut sr = RECT::default();
+                if GetWindowRect(start_hw, &mut sr).is_ok() {
+                    if let Some(cr) = clamp_rect_inside(sr, bar_rect) {
+                        if cr.right > cr.left + 4 && cr.bottom > cr.top + 4 {
+                            app_bounds = Some(merge_rect(app_bounds, cr));
+                        }
+                    }
+                }
+            }
+        }
         if let Ok(notify_hw) = FindWindowExW(Some(hwnd), None, w!("TrayNotifyWnd"), PCWSTR::null())
         {
             if !notify_hw.0.is_null() && IsWindowVisible(notify_hw).as_bool() {
@@ -6611,7 +6666,13 @@ fn measure_pills_cached(
     }
 
     let inset_cross = adaptive_cross_inset(bar_rect, u);
-    let pad_main = (5.5 * u).round().max(3.0) as i32;
+    let pad_main = if is_vertical {
+        // Extra main-axis padding on vertical capsules so rounded endcaps clear the Start icon
+        // at the top and the clock digits at the bottom cleanly without rim clipping.
+        (8.0 * u).round().max(5.0) as i32
+    } else {
+        (5.5 * u).round().max(3.0) as i32
+    };
     let min_gap = (12.0 * u).round().max(6.0) as i32;
 
     let pills = if is_vertical {
@@ -10208,5 +10269,20 @@ mod tests {
             resolve_tap_staging_cache_dir(msix_sibling, None, Some(profile), Some(local)),
             PathBuf::from(r"C:\Users\Demo\.autumndeck\TapCache")
         );
+    }
+
+    #[test]
+    fn vertical_start_button_uia_matches_all_taskbar_variants() {
+        // Regression for Bug 1: vertical taskbars (Win11 / Windhawk / ExplorerPatcher / StartAllBack)
+        // must always capture Start in app_bounds so the pill rim never slices through Start.
+        assert!(is_taskbar_app_uia_control("StartButton", "ToggleButton", "Start"));
+        assert!(is_taskbar_app_uia_control("Start", "Button", "Start"));
+        assert!(is_taskbar_app_uia_control("", "ToggleButton", "Start"));
+        assert!(is_taskbar_app_uia_control("", "Start", "Start"));
+        assert!(is_taskbar_app_uia_control("TaskViewButton", "ToggleButton", "Task View"));
+        assert!(is_taskbar_app_uia_control("Appid: Microsoft.Windows.Explorer", "TaskListButton", "File Explorer"));
+        // System tray controls must NOT be misclassified as app items
+        assert!(!is_taskbar_app_uia_control("SystemTrayIcon", "SystemTray.ChevronIconView", "Show hidden icons"));
+        assert!(!is_taskbar_app_uia_control("ClockButton", "SystemTray.ClockButton", "12:00"));
     }
 }

@@ -5,6 +5,7 @@ mod dcomp_surface;
 mod desktop_widgets;
 mod diagnostics;
 mod dock_themes;
+mod glass_menu;
 mod horology_pbr;
 mod horology_widgets;
 mod liquid_backdrop;
@@ -57,16 +58,16 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetClassNameW,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowThreadProcessId,
-    IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SendMessageTimeoutW, SetForegroundWindow, SetTimer, SetWindowPos,
-    TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, GWL_STYLE, HICON, HMENU, HWND_TOP, ICONINFO,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SMTO_ABORTIFHUNG, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
-    WS_CHILD, WS_EX_TOOLWINDOW, WS_POPUP,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetAncestor,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW,
+    GetWindowThreadProcessId, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SendMessageTimeoutW, SetForegroundWindow, SetTimer,
+    SetWindowPos, TrackPopupMenu, TranslateMessage, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, HICON, HMENU,
+    HWND_TOP, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SMTO_ABORTIFHUNG,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSEXW, WS_CHILD, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use config::{
@@ -158,6 +159,7 @@ const IDM_TRAY_QUIT: usize = 3009;
 
 const EVENT_OBJECT_SHOW: u32 = 0x8002;
 const EVENT_OBJECT_HIDE: u32 = 0x8003;
+const EVENT_OBJECT_REORDER: u32 = 0x8004;
 const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
 const EVENT_SYSTEM_MOVESIZEEND: u32 = 0x000B;
@@ -552,7 +554,7 @@ fn main() {
     let hook_show = unsafe {
         SetWinEventHook(
             EVENT_OBJECT_SHOW,
-            EVENT_OBJECT_HIDE,
+            EVENT_OBJECT_REORDER,
             None,
             Some(win_event_proc),
             0,
@@ -821,6 +823,9 @@ unsafe extern "system" fn win_event_proc(
     let eval_needed = state.config.mode == TaskbarMode::SmartMaximize
         || (state.config.mac_dock_enabled && state.config.mac_dock_hide == MacDockHideMode::SmartAutoHide)
         || (state.config.wallpaper_enabled && state.config.wallpaper_pause_maximized);
+    let native_pill_active = !state.config.mac_dock_enabled
+        && (!state.hider.is_hidden || state.hider.peek_visible)
+        && matches!(state.config.pill_mode, PillMode::SplitPills | PillMode::UnifiedPill);
 
     let post_dock_sync = || {
         if !DOCK_SYNC_QUEUED.swap(true, Ordering::AcqRel) {
@@ -885,7 +890,7 @@ unsafe extern "system" fn win_event_proc(
             if state.config.mac_dock_enabled {
                 post_dock_sync();
             }
-            if eval_needed {
+            if eval_needed || native_pill_active {
                 post_sched_eval();
             }
         }
@@ -900,7 +905,17 @@ unsafe extern "system" fn win_event_proc(
             if state.config.mac_dock_enabled {
                 post_dock_sync();
             }
-            if eval_needed {
+            if eval_needed || native_pill_active {
+                post_sched_eval();
+            }
+        }
+        return;
+    }
+
+    if event == EVENT_OBJECT_REORDER {
+        if native_pill_active {
+            let tray_hw = state.styler.tracked_tray_hwnd();
+            if !tray_hw.0.is_null() && (hwnd == tray_hw || GetAncestor(hwnd, GA_ROOT) == tray_hw) {
                 post_sched_eval();
             }
         }
@@ -917,7 +932,7 @@ unsafe extern "system" fn win_event_proc(
         let on_tray = !state.config.mac_dock_enabled
             && (!state.hider.is_hidden || state.hider.peek_visible)
             && !tray_hw.0.is_null()
-            && hwnd == tray_hw;
+            && (hwnd == tray_hw || GetAncestor(hwnd, GA_ROOT) == tray_hw);
         if on_tray {
             if !in_mode_switch_settle {
                 post_sched_eval();
@@ -1502,9 +1517,13 @@ unsafe extern "system" fn global_wnd_proc(
         }
         WM_APP_TRAY_OVERFLOW_DONE => {
             if !state.shutting_down && state.config.mac_dock_enabled {
-                state.last_dock_reserves.clear();
                 let dock_reserves = state.mac_dock.desired_work_area_reserves(&state.config);
-                let mut wa_changed = state.hider.settle_hidden(dock_reserves.is_empty());
+                // Only touch Shell_TrayWnd or rcWork if Explorer actually drifted (never trigger
+                // spurious workarea changes or maximized-window refits after closing `^` overflow!).
+                let mut wa_changed = false;
+                if TaskbarHider::is_main_taskbar_visible() {
+                    wa_changed |= state.hider.settle_hidden(dock_reserves.is_empty());
+                }
                 if !dock_reserves.is_empty() {
                     wa_changed |= TaskbarHider::apply_dock_work_area(&dock_reserves);
                     state.last_dock_reserves = dock_reserves;
@@ -1638,7 +1657,7 @@ unsafe extern "system" fn global_wnd_proc(
                                 let now = Instant::now();
                                 if state
                                     .last_eval_recheck
-                                    .map(|t| now.duration_since(t) >= Duration::from_millis(2000))
+                                    .map(|t| now.duration_since(t) >= Duration::from_millis(150))
                                     .unwrap_or(true)
                                 {
                                     state.last_eval_recheck = Some(now);
@@ -2032,8 +2051,10 @@ unsafe extern "system" fn global_wnd_proc(
             let mouse_msg = (lparam.0 & 0xFFFF) as u32;
             match mouse_msg {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                    sync_studio_live(state);
-                    state.settings.open(&state.config, state.hider.is_hidden);
+                    if !mac_dock::is_tray_overflow_suppressing_tray_click() {
+                        sync_studio_live(state);
+                        state.settings.open(&state.config, state.hider.is_hidden);
+                    }
                 }
                 WM_RBUTTONUP => {
                     show_tray_menu(state);
@@ -2071,12 +2092,12 @@ unsafe extern "system" fn global_wnd_proc(
 }
 
 fn schedule_pill_rechecks(hwnd: HWND) {
-    // Throttle background UIA pill remeasures to a single coalesced deferred frame
-    // instead of firing three staggered subtree scans into Explorer.
+    // Coalesce rapid taskbar icon reorder/open/close bursts into a snappy 60ms UIA remeasure
+    // so pill capsules track icon layout changes smoothly without hammering Explorer.
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER_PILL_RECHECK_2);
         let _ = KillTimer(Some(hwnd), TIMER_PILL_RECHECK_3);
-        let _ = SetTimer(Some(hwnd), TIMER_PILL_RECHECK_1, 220, None);
+        let _ = SetTimer(Some(hwnd), TIMER_PILL_RECHECK_1, 60, None);
     }
 }
 
@@ -2749,16 +2770,20 @@ fn compute_viz_timer_ms(
         return 0;
     }
     let active_ms = AppConfig::anim_frame_ms_for(anim_fps);
+    let widgets_active_non_idle = widgets_fx && !widgets_ambient_idle;
     if widgets_60fps
         || tb_audio
         || tb_decay
         || widgets_audio
         || widgets_fx_30fps
-        || widgets_fx
+        || widgets_active_non_idle
         || tb_ambient
-        || widgets_ambient_idle
     {
         active_ms
+    } else if widgets_ambient_idle {
+        // Gentle idle ambient motion (snow/water/tourbillon with no cursor hover or audio):
+        // throttle cleanly to ~15-30 FPS instead of burning full 60-120 FPS GPU while idle.
+        (active_ms * 2).clamp(33, 66)
     } else if settings_fast {
         active_ms.max(16)
     } else if settings_anim {
@@ -3346,6 +3371,15 @@ fn restore_on_exit(state: &mut AppState) {
     }
     remove_tray_icon(state.hidden_hwnd);
     write_status_snapshot("EXIT", state);
+    // Taskbar, work area, config, and tray icon are now 100% restored: arm a 3-second
+    // fail-safe watchdog before COM/MediaFoundation/D3D11 teardown so a wedged GPU driver
+    // (e.g. stuck MFShutdown / DXVA IRP) can never leave a headless multi-GB zombie process.
+    let _ = std::thread::Builder::new()
+        .name("autumn-exit-watchdog".to_string())
+        .spawn(|| {
+            std::thread::sleep(Duration::from_secs(3));
+            std::process::exit(0);
+        });
     state.settings.cleanup();
     state.mac_dock.cleanup();
     state.widgets.cleanup();
@@ -3612,9 +3646,14 @@ mod tests {
             compute_viz_timer_ms(90, false, false, true, false, false, false, false, false, false, false, false),
             11
         );
+        // Ambient-only idle motion (no hover/drag/audio) throttles cleanly to 33..=66ms (~15-30 FPS)
         assert_eq!(
             compute_viz_timer_ms(120, false, false, false, false, false, false, false, true, false, true, false),
-            8
+            33
+        );
+        assert_eq!(
+            compute_viz_timer_ms(30, false, false, false, false, false, false, false, true, false, true, false),
+            66
         );
         // Fullscreen game mode silences visualizer timer completely (0ms)
         assert_eq!(

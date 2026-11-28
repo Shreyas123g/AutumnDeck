@@ -21,12 +21,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap, ID2D1BitmapBrush, ID2D1Factory, ID2D1Geometry, ID2D1Layer,
+    ID2D1Bitmap, ID2D1BitmapBrush, ID2D1Factory,
     ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RadialGradientBrush, ID2D1RenderTarget,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
     D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_BITMAP_PROPERTIES, D2D1_BRUSH_PROPERTIES, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
+    D2D1_GAMMA_2_2,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
     D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
@@ -965,7 +965,6 @@ fn dial_finish_pixels(finish: HorologyDialFinish) -> &'static [u8] {
 struct RtHorologyCache {
     bitmaps: [Option<ID2D1Bitmap>; HorologyDialFinish::COUNT],
     brushes: [Option<ID2D1BitmapBrush>; HorologyDialFinish::COUNT],
-    layer: Option<ID2D1Layer>,
     last_used: u64,
 }
 
@@ -974,7 +973,6 @@ impl RtHorologyCache {
         Self {
             bitmaps: std::array::from_fn(|_| None),
             brushes: std::array::from_fn(|_| None),
-            layer: None,
             last_used: stamp,
         }
     }
@@ -1118,23 +1116,6 @@ unsafe fn get_or_create_dial_brush(
         store.touch_or_insert(key).brushes[idx] = Some(brush.clone());
     });
     Some(brush)
-}
-
-unsafe fn get_or_create_layer(rt: &ID2D1RenderTarget) -> Option<ID2D1Layer> {
-    let key = rt.as_raw() as usize;
-    let cached = RT_HORO_CACHE.with(|c| {
-        let mut store = c.borrow_mut();
-        store.touch_get(key).and_then(|e| e.layer.clone())
-    });
-    if cached.is_some() {
-        return cached;
-    }
-    let layer = rt.CreateLayer(None).ok()?;
-    RT_HORO_CACHE.with(|c| {
-        let mut store = c.borrow_mut();
-        store.touch_or_insert(key).layer = Some(layer.clone());
-    });
-    Some(layer)
 }
 
 // ============================================================================
@@ -2359,25 +2340,7 @@ pub unsafe fn draw_sapphire_ar_glare(
     ) else {
         return;
     };
-    if let (Some(factory), Some(layer)) = (d2d, get_or_create_layer(rt)) {
-        if let Ok(clip_geo) = factory.CreateRoundedRectangleGeometry(&rr) {
-            let clip_base: ID2D1Geometry = clip_geo.into();
-            let lp = D2D1_LAYER_PARAMETERS {
-                contentBounds: rr.rect,
-                geometricMask: std::mem::ManuallyDrop::new(Some(clip_base)),
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: Matrix3x2::identity(),
-                opacity: 1.0,
-                opacityBrush: std::mem::ManuallyDrop::new(None),
-                layerOptions: D2D1_LAYER_OPTIONS_NONE,
-            };
-            rt.PushLayer(&lp, &layer);
-            rt.FillRoundedRectangle(&rr, &grad);
-            rt.PopLayer();
-            let _ = std::mem::ManuallyDrop::into_inner(lp.geometricMask);
-            return;
-        }
-    }
+    let _ = d2d;
     rt.FillRoundedRectangle(&rr, &grad);
 }
 

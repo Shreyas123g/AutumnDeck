@@ -1671,7 +1671,6 @@ impl VideoWallpaperEngine {
         if want_enabled
             && !is_static_image_wallpaper_path(&cfg.wallpaper_path)
             && cfg.wallpaper_pause_maximized
-            && cfg.wallpaper_trim_memory
             && covered_by_maximized
             && self.engine.is_none()
         {
@@ -1697,20 +1696,15 @@ impl VideoWallpaperEngine {
 
     fn show_video_poster_backdrop(&mut self, video_path: &str) {
         self.ensure_window();
+        // Always display static video posters on the lightweight 24-bpp GDI `backdrop_hwnd` (~7 MB)
+        // instead of initializing a heavyweight D3D11/DXGI device (~80 MB) while the desktop is covered.
         if !self.swap_chain_has_frame && self.backdrop_dib.is_none() {
             let (sw, sh) = self.swap_dims();
             if let Some(bgra) = decode_wallpaper_thumbnail_bgra(video_path, sw, sh) {
                 if is_non_blank_bgra(&bgra, sw, sh) {
-                    if !matches!(
-                        self.present_bgra_to_swap_chain(&bgra, sw, sh),
-                        PresentOutcome::Failed
-                    ) {
-                        self.backdrop_dib = None;
-                        self.trim_gpu_memory();
-                        return;
-                    }
                     self.destroy_video_surface();
                     self.backdrop_dib = StaticDib::from_bgra_top_down(sw, sh, &bgra);
+                    self.has_presented_frame = self.backdrop_dib.is_some();
                 }
             }
         }
@@ -1912,14 +1906,43 @@ impl VideoWallpaperEngine {
 
     fn present_static_bgra_frame(&mut self, bgra: Vec<u8>, dw: u32, dh: u32) {
         self.ensure_window();
+        // Render static images directly onto the lightweight 24-bpp GDI `StaticDib` (`backdrop_hwnd`,
+        // ~7 MB RAM, 0 D3D11 device, 0 extra driver threads, 0% GPU). Reclaim any leftover video
+        // D3D11/DXGI surface immediately so static wallpapers never pin an ~80 MB GPU driver heap.
+        self.destroy_video_surface();
+        self.dxgi_mgr = None;
+        self.clear_sample_textures();
+        self.trim_gpu_memory();
+        self.d3d_device = None;
+        self.device_has_video_support = false;
+        self.decode_mode = VideoDecodeMode::Unknown;
+
+        if let Some(dib) = StaticDib::from_bgra_top_down(dw, dh, &bgra) {
+            self.backdrop_dib = Some(dib);
+            self.has_presented_frame = true;
+            self.pending_static_frame = None;
+            self.static_load_state = StaticLoadState::Ready;
+            self.place_behind_icons();
+            self.paint_backdrop_now();
+            if !self.worker_split_ready {
+                self.static_needs_represent = true;
+                self.static_retry_ticks = 0;
+                self.set_static_retry_timer(true);
+            } else {
+                self.static_needs_represent = false;
+                self.set_static_retry_timer(false);
+            }
+            crate::config::trim_process_working_set();
+            return;
+        }
+
+        // Rare fallback if GDI DIB creation failed under extreme handle pressure: try DXGI Flip-Model.
         match self.present_bgra_to_swap_chain(&bgra, dw, dh) {
             PresentOutcome::Presented => {
                 self.backdrop_dib = None;
                 self.paint_backdrop_now();
                 self.static_load_state = StaticLoadState::Ready;
                 if !self.worker_split_ready {
-                    // Progman hasn't finished splitting WorkerW yet: keep pixels until WorkerW
-                    // appears so we can re-seat & re-present cleanly behind layered SHELLDLL_DefView.
                     self.static_needs_represent = true;
                     self.pending_static_frame = Some(PendingStaticFrame { bgra, w: dw, h: dh });
                     self.static_retry_ticks = 0;
@@ -1932,8 +1955,6 @@ impl VideoWallpaperEngine {
                 }
             }
             PresentOutcome::Occluded => {
-                // Desktop is currently covered (e.g. maximized app) so DXGI Flip-Model returned
-                // DXGI_STATUS_OCCLUDED: hold frame briefly and commit on first unoccluded tick.
                 self.backdrop_dib = None;
                 self.paint_backdrop_now();
                 self.static_load_state = StaticLoadState::Ready;
@@ -1943,21 +1964,13 @@ impl VideoWallpaperEngine {
                 self.set_static_retry_timer(true);
             }
             PresentOutcome::Failed => {
-                // DXGI unavailable/failed: tear down `video_hwnd` completely so it can never cover
-                // the layered GDI fallback surface, then paint `StaticDib` onto `self.hwnd`.
                 self.destroy_video_surface();
-                self.backdrop_dib = StaticDib::from_bgra_top_down(dw, dh, &bgra);
-                self.has_presented_frame = self.backdrop_dib.is_some();
+                self.backdrop_dib = None;
+                self.has_presented_frame = false;
                 self.static_needs_represent = false;
                 self.pending_static_frame = None;
                 self.set_static_retry_timer(false);
-                if self.backdrop_dib.is_some() {
-                    self.static_load_state = StaticLoadState::Ready;
-                    self.place_behind_icons();
-                    self.paint_backdrop_now();
-                } else {
-                    self.static_load_state = StaticLoadState::Failed;
-                }
+                self.static_load_state = StaticLoadState::Failed;
             }
         }
     }
@@ -2032,6 +2045,16 @@ impl VideoWallpaperEngine {
         self.static_retry_ticks = self.static_retry_ticks.saturating_add(1);
         if !self.worker_split_ready {
             self.place_behind_icons();
+        }
+        // Lightweight GDI StaticDib path: once Progman has split WorkerW, repaint and stop timer.
+        if self.backdrop_dib.is_some() && self.pending_static_frame.is_none() {
+            self.paint_backdrop_now();
+            if self.worker_split_ready || self.static_retry_ticks >= 40 {
+                self.static_needs_represent = !self.worker_split_ready;
+                self.set_static_retry_timer(false);
+                self.post_state_notify();
+            }
+            return;
         }
         // Lightweight occlusion probe before uploading anything to GPU.
         if self.static_needs_represent && self.worker_split_ready {
@@ -3133,9 +3156,10 @@ impl VideoWallpaperEngine {
                 &MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
                 DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32,
             );
-            // Use standard Media Engine mode (0) so Media Foundation keeps its full hardware
-            // DXVA B-frame lookahead buffer for smooth, zero-stutter prerecorded MP4 playback.
-            // (Memory when covered by maximized windows is reclaimed cleanly by our 8s cover timer.)
+            // Use standard Media Engine mode (0) so Media Foundation decodes prerecorded MP4/WebM
+            // videos cleanly via DXVA hardware decode with zero stalls; periodic `trim_gpu_memory()`
+            // on loop boundaries & every 240 frames + full pipeline reclaim while covered prevents
+            // DXVA driver heap accumulation.
             let eng_opt: Option<IMFMediaEngine> = {
                 let _mf = MfCallGuard::enter();
                 CoCreateInstance::<_, IMFMediaEngineClassFactory>(
@@ -3214,6 +3238,7 @@ impl VideoWallpaperEngine {
         }
         self._cb = None;
         self.clear_sample_textures();
+        self.dxgi_mgr = None;
         self.cached_crop = None;
         self.native_video_size = (0, 0);
         self.end_poll_ticks = 0;
@@ -3400,20 +3425,20 @@ impl VideoWallpaperEngine {
                         self.pending_resume_sec = cur_t;
                     }
                 }
-                if has_frozen_swapchain {
-                    // Fast Win11-safe path: drop ONLY IMFMediaEngine decoder/demuxer (~300-500 MB)
-                    // while keeping the Flip-Model DXGI SwapChain & `video_hwnd` alive on screen
-                    // with its exact last rendered frame — zero GPU readback stall & zero blanking!
+                // Prefer capturing the exact frozen frame into our lightweight 24-bpp GDI
+                // `backdrop_dib` (~7 MB) and tearing down the entire D3D11/DXVA/MF pipeline while
+                // covered so Intel/AMD/NVIDIA DXVA heaps (~350–450 MB) are 100% reclaimed and
+                // never leak across repeated pause/resume cycles. Fall back to keeping the swapchain
+                // if frame capture is unavailable.
+                if self.backdrop_dib.is_none() {
+                    let _ = self.capture_current_frame_to_backdrop(&eng);
+                }
+                if self.backdrop_dib.is_some() {
+                    drop(eng);
+                    self.release_video_pipeline_keep_backdrop();
+                } else if has_frozen_swapchain {
                     drop(eng);
                     self.release_media_engine_keep_swapchain();
-                } else {
-                    if self.backdrop_dib.is_none() {
-                        let _ = self.capture_current_frame_to_backdrop(&eng);
-                    }
-                    if self.backdrop_dib.is_some() {
-                        drop(eng);
-                        self.release_video_pipeline_keep_backdrop();
-                    }
                 }
             }
         } else if !should_pause {
@@ -3563,6 +3588,7 @@ impl VideoWallpaperEngine {
                         if eng.IsEnded().as_bool() {
                             let _ = eng.SetCurrentTime(0.0);
                             let _ = eng.Play();
+                            self.trim_gpu_memory();
                         }
                     }
                     return;
@@ -3635,7 +3661,7 @@ impl VideoWallpaperEngine {
                     }
                 }
             }
-            if !self.trimmed_initial {
+            if !self.trimmed_initial || (self.frame_count > 0 && self.frame_count % 240 == 0) {
                 self.trimmed_initial = true;
                 self.trim_gpu_memory();
             }
@@ -3986,6 +4012,7 @@ unsafe extern "system" fn wp_wnd_proc(
                     let _ = eng.SetCurrentTime(0.0);
                     let _ = eng.Play();
                 }
+                wp.trim_gpu_memory();
             } else if ev == MF_MEDIA_ENGINE_EVENT_LOADEDDATA.0 {
                 if wp.enabled && !wp.paused_by_cover {
                     if let Some(eng) = wp.engine.clone() {

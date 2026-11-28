@@ -993,19 +993,26 @@ impl TaskbarHider {
                         || (frame.left - w.left).abs() > 3
                         || (frame.right - w.right).abs() > 3;
                     if still_differs {
-                        let bl = (frame.left - win_rc.left).clamp(0, 16);
-                        let bt = (frame.top - win_rc.top).clamp(0, 16);
-                        let br = (win_rc.right - frame.right).clamp(0, 16);
-                        let bb = (win_rc.bottom - frame.bottom).clamp(0, 16);
-                        let _ = SetWindowPos(
-                            hwnd,
-                            None,
-                            w.left - bl,
-                            w.top - bt,
-                            (w.right - w.left) + bl + br,
-                            (w.bottom - w.top) + bt + bb,
-                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                        );
+                        // Clamp extended-frame invisible border margins tightly (<= 10px) so
+                        // custom-titlebar Electron/Chromium maximized windows (e.g. VS Code /
+                        // Antigravity) are never pushed off-edge by transient DWM frame deltas.
+                        let bl = (frame.left - win_rc.left).clamp(0, 10);
+                        let bt = (frame.top - win_rc.top).clamp(0, 10);
+                        let br = (win_rc.right - frame.right).clamp(0, 10);
+                        let bb = (win_rc.bottom - frame.bottom).clamp(0, 10);
+                        let target_w = (w.right - w.left) + bl + br;
+                        let target_h = (w.bottom - w.top) + bt + bb;
+                        if target_w >= 320 && target_h >= 240 {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                None,
+                                w.left - bl,
+                                w.top - bt,
+                                target_w,
+                                target_h,
+                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                            );
+                        }
                     }
                 }
             }

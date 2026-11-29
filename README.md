@@ -12,7 +12,8 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/showcase-alpine-glass.jpg" alt="AutumnDeck Alpine Glass Suite on Windows 11" width="100%" />
+  <img src="assets/screenshots/showcase-alpine-glass.jpg" alt="AutumnDeck Alpine Glass Suite on Windows 11" width="100%" /><br/>
+  <strong>▶ <a href="https://github.com/Shreyas123g/AutumnDeck/blob/main/assets/screenshots/autumndeck-demo.mp4">Watch 13-Second Live Showcase Video (MP4)</a></strong>
 </p>
 
 ---

@@ -339,7 +339,13 @@ fn build_support_report(cfg: &AppConfig, game_mode_active: bool) -> String {
     out.push('\n');
 
     out.push_str("[Components]\n");
-    out.push_str("watchdog_mode=builtin_self_watchdog\n");
+    let watchdog_exe = exe_dir.join("AutumnWatchdog.exe");
+    let watchdog_mode = if watchdog_exe.exists() {
+        "autumn_watchdog_helper"
+    } else {
+        "builtin_self_watchdog"
+    };
+    out.push_str(&format!("watchdog_mode={}\n", watchdog_mode));
     let tap_path = exe_dir.join("AutumnXamlTap.dll");
     let tap_bytes = fs::metadata(&tap_path).map(|m| m.len()).unwrap_or(0);
     let tap_acl = match has_app_package_rx_acl(&tap_path) {
@@ -439,6 +445,10 @@ fn build_support_report(cfg: &AppConfig, game_mode_active: bool) -> String {
     out
 }
 
+pub(crate) fn format_explorer_select_raw_arg(path: &Path) -> String {
+    format!("/select,\"{}\"", path.to_string_lossy())
+}
+
 /// Writes a sanitized Support Bundle `.txt` file into `dest_dir` (defaults to
 /// `%APPDATA%\AutumnDeck\Diagnostics`). Optionally highlights the file in File Explorer.
 pub fn export_support_bundle_to(
@@ -452,17 +462,18 @@ pub fn export_support_bundle_to(
     let out_path = dest_dir.join(file_name);
     let report = build_support_report(cfg, game_mode_active);
     fs::write(&out_path, report.as_bytes()).map_err(|e| format!("write failed: {}", e))?;
-    record_event("EXPORT_LOGS", &out_path.to_string_lossy());
+    let reveal_path = crate::taskbar_styler::resolve_physical_path(&out_path);
+    record_event("EXPORT_LOGS", &reveal_path.to_string_lossy());
 
     if reveal_in_explorer {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = std::process::Command::new("explorer.exe")
-            .arg(format!("/select,{}", out_path.to_string_lossy()))
+            .raw_arg(format_explorer_select_raw_arg(&reveal_path))
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
-    Ok(out_path)
+    Ok(reveal_path)
 }
 
 pub fn export_support_bundle(
@@ -485,6 +496,16 @@ mod tests {
         assert!(!clean.to_ascii_lowercase().contains("alicedev"));
         assert!(clean.contains(r"C:\Users\<USER>\Videos\rain.mp4"));
         assert!(clean.contains("C:/Users/<USER>/AppData/Roaming"));
+    }
+
+    #[test]
+    fn explorer_select_raw_arg_quotes_spaces_without_mangling_switch() {
+        let p = Path::new(r"C:\Users\Alice Dev\Downloads\AutumnDeck 2.1.1 Portable\Data\Diagnostics\AutumnDeck_Support_20261129.txt");
+        let arg = format_explorer_select_raw_arg(p);
+        assert_eq!(
+            arg,
+            r#"/select,"C:\Users\Alice Dev\Downloads\AutumnDeck 2.1.1 Portable\Data\Diagnostics\AutumnDeck_Support_20261129.txt""#
+        );
     }
 
     #[test]

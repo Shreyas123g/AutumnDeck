@@ -1049,6 +1049,86 @@ pub fn trim_transparent_icon_pbgra(w: u32, h: u32, buf: Vec<u8>) -> (u32, u32, V
     let content_side = bw.max(bh);
     let max_dim = w.max(h);
     const MAX_ICON_SIDE: u32 = 256;
+
+    // Detect Windows Shell's 256x256 "tiny icon inside a translucent grey/glass box" output
+    // (returned by IShellItemImageFactory / SHIL_JUMBO for legacy 32x32 or 48x48 Win32 icons):
+    // when the outer 10% border ring has NO opaque pixels (max alpha < 135) while the actual
+    // opaque icon core (alpha >= 165) occupies <= 55% of the canvas, strip the outer Shell
+    // plate and crop tightly around the icon core so it renders full-bleed at 24..96px!
+    if w >= 96
+        && h >= 96
+        && content_side.saturating_mul(100) >= max_dim.saturating_mul(80)
+    {
+        let ring = (max_dim / 10).max(4);
+        let mut outer_max_a = 0u8;
+        let mut core_min_x = w;
+        let mut core_max_x = 0u32;
+        let mut core_min_y = h;
+        let mut core_max_y = 0u32;
+        for y in 0..h {
+            let row = (y as usize) * wu * 4;
+            let in_y_ring = y < ring || y >= h - ring;
+            for x in 0..w {
+                let a = buf[row + (x as usize) * 4 + 3];
+                if in_y_ring || x < ring || x >= w - ring {
+                    if a > outer_max_a {
+                        outer_max_a = a;
+                    }
+                }
+                if a >= 165 {
+                    if x < core_min_x {
+                        core_min_x = x;
+                    }
+                    if x > core_max_x {
+                        core_max_x = x;
+                    }
+                    if y < core_min_y {
+                        core_min_y = y;
+                    }
+                    if y > core_max_y {
+                        core_max_y = y;
+                    }
+                }
+            }
+        }
+        if outer_max_a < 135 && core_min_x <= core_max_x && core_min_y <= core_max_y {
+            let core_bw = core_max_x - core_min_x + 1;
+            let core_bh = core_max_y - core_min_y + 1;
+            let core_side = core_bw.max(core_bh);
+            if core_side >= 12 && core_side.saturating_mul(100) <= max_dim.saturating_mul(58) {
+                // Keep soft anti-aliased edge up to 4px around the opaque core, excluding outer plate
+                let pad = 4u32;
+                let rx0 = core_min_x.saturating_sub(pad);
+                let rx1 = (core_max_x + pad).min(w - 1);
+                let ry0 = core_min_y.saturating_sub(pad);
+                let ry1 = (core_max_y + pad).min(h - 1);
+                let mut t_min_x = core_min_x;
+                let mut t_max_x = core_max_x;
+                let mut t_min_y = core_min_y;
+                let mut t_max_y = core_max_y;
+                let edge_thresh = outer_max_a.saturating_add(24).max(90);
+                for y in ry0..=ry1 {
+                    let row = (y as usize) * wu * 4;
+                    for x in rx0..=rx1 {
+                        if buf[row + (x as usize) * 4 + 3] >= edge_thresh {
+                            t_min_x = t_min_x.min(x);
+                            t_max_x = t_max_x.max(x);
+                            t_min_y = t_min_y.min(y);
+                            t_max_y = t_max_y.max(y);
+                        }
+                    }
+                }
+                min_x = t_min_x;
+                max_x = t_max_x;
+                min_y = t_min_y;
+                max_y = t_max_y;
+            }
+        }
+    }
+
+    let bw = max_x - min_x + 1;
+    let bh = max_y - min_y + 1;
+    let content_side = bw.max(bh);
     if content_side.saturating_mul(100) >= max_dim.saturating_mul(86)
         && w == h
         && max_dim <= MAX_ICON_SIDE
@@ -17067,5 +17147,45 @@ mod fg_cache_tests {
         assert_eq!(out.len(), (ow as usize) * (oh as usize) * 4);
         let center_i = (((oh / 2) * ow + (ow / 2)) * 4) as usize;
         assert!(out[center_i + 3] > 200, "Center icon pixels must remain opaque after downscale");
+    }
+
+    #[test]
+    fn trim_transparent_icon_pbgra_strips_shell_translucent_box_around_tiny_icon() {
+        // Regression for Issue #1 Feature Request 2 (ColorConsole / legacy Win32 icons):
+        // Windows IShellItemImageFactory / SHIL_JUMBO draws a 256x256 translucent plate (a~60)
+        // surrounding a tiny 32x32 opaque icon in the center.
+        let w = 256u32;
+        let h = 256u32;
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        // Translucent 240x240 Shell plate (alpha = 64)
+        for y in 8..248 {
+            for x in 8..248 {
+                let i = ((y * w + x) * 4) as usize;
+                buf[i] = 50;
+                buf[i + 1] = 50;
+                buf[i + 2] = 50;
+                buf[i + 3] = 64;
+            }
+        }
+        // Tiny 32x32 opaque app glyph in the center (112..144)
+        for y in 112..144 {
+            for x in 112..144 {
+                let i = ((y * w + x) * 4) as usize;
+                buf[i] = 240;
+                buf[i + 1] = 120;
+                buf[i + 2] = 40;
+                buf[i + 3] = 255;
+            }
+        }
+        let (ow, oh, out) = trim_transparent_icon_pbgra(w, h, buf);
+        assert_eq!(ow, oh, "Trimmed boxed icon must be square");
+        assert!(
+            ow <= 48 && ow >= 32,
+            "Translucent 256x256 Shell box must be stripped tightly around the 32x32 core (got {}x{})",
+            ow,
+            oh
+        );
+        let center_i = (((oh / 2) * ow + (ow / 2)) * 4) as usize;
+        assert_eq!(out[center_i + 3], 255, "Core icon must remain opaque");
     }
 }

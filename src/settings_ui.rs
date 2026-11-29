@@ -1794,6 +1794,7 @@ enum HitZone {
     SetDockLabelMode(DockRunningLabelMode),
     ToggleMacDockBounce,
     ToggleMacDockDots,
+    ToggleSuperDockMode,
     ToggleDockBar,
     ToggleCleanTopBar,
     CycleCleanTopBarEdge,
@@ -3329,7 +3330,7 @@ impl SettingsController {
             && self.active_tab == StudioTab::Taskbar
             && (matches!(self.taskbar_page, TaskbarPage::Folders | TaskbarPage::Themes)
                 || (self.taskbar_page == TaskbarPage::Customize
-                    && self.draft_cfg.tb_theme.uses_virtual_dock()))
+                    && self.draft_cfg.mac_dock_enabled))
     }
 
     pub fn is_widgets_anim_visible(&self) -> bool {
@@ -3892,7 +3893,7 @@ impl SettingsController {
                 }
             }
             TaskbarPage::Customize => {
-                if self.draft_cfg.tb_theme.uses_virtual_dock() {
+                if self.draft_cfg.mac_dock_enabled {
                     step_one(
                         sims,
                         self.draft_cfg.tb_theme,
@@ -5094,7 +5095,7 @@ impl SettingsController {
                         let _ = InvalidateRect(Some(self.hwnd), None, false);
                     }
                     let cmd = if kind == SliderKind::TaskbarOpacity
-                        && cfg.tb_theme.uses_virtual_dock()
+                        && cfg.mac_dock_enabled
                     {
                         SettingsCommand::MacDockUpdated
                     } else if matches!(
@@ -6095,7 +6096,7 @@ impl SettingsController {
             if new_alpha != cfg.tint_alpha {
                 cfg.tint_alpha = new_alpha;
                 self.draft_cfg.tint_alpha = new_alpha;
-                return Some(if cfg.tb_theme.uses_virtual_dock() {
+                return Some(if cfg.mac_dock_enabled {
                     SettingsCommand::MacDockPreview
                 } else {
                     SettingsCommand::StylePreview
@@ -7085,6 +7086,14 @@ impl SettingsController {
                 self.draft_cfg.mac_dock_edge = cfg.mac_dock_edge;
                 self.draft_cfg.clean_top_bar_edge = cfg.clean_top_bar_edge;
                 SettingsCommand::MacDockUpdated
+            }
+            HitZone::ToggleSuperDockMode => {
+                if !cfg.tb_theme.supports_super_dock() {
+                    return SettingsCommand::None;
+                }
+                cfg.set_super_dock_mode(!cfg.mac_dock_enabled);
+                self.draft_cfg = cfg.clone();
+                SettingsCommand::StyleUpdated
             }
             HitZone::ToggleDockBar => {
                 cfg.dock_bar_enabled = !cfg.dock_bar_enabled;
@@ -10123,7 +10132,7 @@ impl SettingsController {
                     if in_rect(x, y, 26.0, 584.0, 186.0, 622.0) {
                         return HitZone::BtnExportDiagnostics;
                     }
-                    if self.draft_cfg.tb_theme.uses_virtual_dock() && self.draft_cfg.is_dock_bar_on() {
+                    if self.draft_cfg.mac_dock_enabled && self.draft_cfg.is_dock_bar_on() {
                         if in_rect(x, y, 194.0, 584.0, 266.0, 622.0) {
                             return HitZone::ToggleCleanTopBar;
                         }
@@ -10161,7 +10170,7 @@ impl SettingsController {
                         }
                     }
                     if in_rect(x, y, 550.0, 94.0, 626.0, 124.0) {
-                        if self.draft_cfg.tb_theme.uses_virtual_dock() {
+                        if self.draft_cfg.mac_dock_enabled {
                             if self.draft_cfg.is_dock_bar_on() {
                                 return HitZone::ToggleCleanTopBar;
                             }
@@ -10187,7 +10196,7 @@ impl SettingsController {
                         return HitZone::BtnExportDiagnostics;
                     }
                     if (self.tb_folder == TaskbarThemeFolder::CleanMinimal
-                        || self.draft_cfg.tb_theme.uses_virtual_dock())
+                        || self.draft_cfg.mac_dock_enabled)
                         && self.draft_cfg.is_dock_bar_on()
                     {
                         if in_rect(x, y, 194.0, 584.0, 266.0, 622.0) {
@@ -10208,9 +10217,14 @@ impl SettingsController {
                     }
                 }
                 TaskbarPage::Customize => {
-                    if self.draft_cfg.tb_theme.uses_virtual_dock() {
+                    if self.draft_cfg.mac_dock_enabled {
                         if in_rect(x, y, 26.0, 94.0, 126.0, 126.0) {
                             return HitZone::BtnBackTaskbarThemes;
+                        }
+                        if self.draft_cfg.tb_theme.supports_super_dock()
+                            && in_rect(x, y, 374.0, 96.0, 496.0, 124.0)
+                        {
+                            return HitZone::ToggleSuperDockMode;
                         }
                         if in_rect(x, y, 504.0, 96.0, 626.0, 124.0) {
                             return HitZone::ToggleDockBar;
@@ -10317,19 +10331,24 @@ impl SettingsController {
                             }
                             DockCustomTab::TopBar => {
                                 if self.draft_cfg.is_dock_bar_on() {
-                                    if in_rect(x, y, 26.0, 266.0, 734.0, 336.0) {
+                                    if in_rect(x, y, 26.0, 266.0, 734.0, 328.0) {
                                         return HitZone::ToggleCleanTopBar;
                                     }
-                                    if in_rect(x, y, 26.0, 366.0, 197.0, 436.0) {
+                                    if in_rect(x, y, 26.0, 352.0, 256.0, 410.0) {
                                         return HitZone::SetCleanTopBarEdge(CleanTopBarEdge::Top);
                                     }
-                                    if in_rect(x, y, 205.0, 366.0, 376.0, 436.0) {
+                                    if in_rect(x, y, 265.0, 352.0, 495.0, 410.0) {
                                         return HitZone::SetCleanTopBarEdge(CleanTopBarEdge::Bottom);
                                     }
-                                    if in_rect(x, y, 384.0, 366.0, 555.0, 436.0) {
+                                    if in_rect(x, y, 504.0, 352.0, 734.0, 410.0) {
+                                        return HitZone::SetCleanTopBarEdge(
+                                            CleanTopBarEdge::BottomStacked,
+                                        );
+                                    }
+                                    if in_rect(x, y, 26.0, 434.0, 375.0, 474.0) {
                                         return HitZone::SetCleanTopBarDesktopOnly(false);
                                     }
-                                    if in_rect(x, y, 563.0, 366.0, 734.0, 436.0) {
+                                    if in_rect(x, y, 385.0, 434.0, 734.0, 474.0) {
                                         return HitZone::SetCleanTopBarDesktopOnly(true);
                                     }
                                     for (i, sty) in [
@@ -10341,7 +10360,7 @@ impl SettingsController {
                                     .enumerate()
                                     {
                                         let sx0 = 26.0 + (i as f32) * 239.0;
-                                        if in_rect(x, y, sx0, 468.0, sx0 + 230.0, 548.0) {
+                                        if in_rect(x, y, sx0, 498.0, sx0 + 230.0, 562.0) {
                                             return HitZone::SetCleanTopBarStyle(sty);
                                         }
                                     }
@@ -10407,6 +10426,9 @@ impl SettingsController {
                             return HitZone::BtnBackTaskbarThemes;
                         }
                         if in_rect(x, y, 568.0, 98.0, 734.0, 132.0) {
+                            if self.draft_cfg.tb_theme.supports_super_dock() {
+                                return HitZone::ToggleSuperDockMode;
+                            }
                             return HitZone::ToggleWallpaperQuick;
                         }
                         for idx in 0..3usize {
@@ -10576,7 +10598,7 @@ impl SettingsController {
                         return HitZone::BtnExportDiagnostics;
                     }
                     if in_rect(x, y, 194.0, 584.0, 354.0, 622.0) {
-                        if self.draft_cfg.tb_theme.uses_virtual_dock() {
+                        if self.draft_cfg.mac_dock_enabled {
                             return HitZone::ToggleWallpaperQuick;
                         }
                         return HitZone::BtnBackTaskbarThemes;
@@ -12850,7 +12872,7 @@ impl SettingsController {
                 &r.sun_gold
             } else {
                 match self.active_tab {
-                    StudioTab::Taskbar => if self.taskbar_hidden || (self.tap_fallback_active && !cfg.tb_theme.uses_virtual_dock()) { &r.sun_gold } else { &r.sage },
+                    StudioTab::Taskbar => if self.taskbar_hidden || (self.tap_fallback_active && !cfg.mac_dock_enabled) { &r.sun_gold } else { &r.sage },
                     StudioTab::DesktopWidgets => if self.draft_cfg.widgets_enabled { &r.sage } else { &r.muted_txt },
                     StudioTab::Wallpaper => match classify_wallpaper_status(&self.wallpaper_status) {
                         WallpaperStatusKind::Active => &r.sage,
@@ -12875,7 +12897,7 @@ impl SettingsController {
             } else {
                 match self.active_tab {
                 StudioTab::Taskbar => {
-                    if cfg.tb_theme.uses_virtual_dock() {
+                    if cfg.mac_dock_enabled {
                         format!("{} • {}", cfg.tb_theme.label(), cfg.mac_dock_edge.label())
                     } else if self.taskbar_hidden {
                         format!("Hidden • {}", cfg.mode.short_label())
@@ -13990,8 +14012,8 @@ impl SettingsController {
 
         if (self.taskbar_page == TaskbarPage::Themes
             && (self.tb_folder == TaskbarThemeFolder::CleanMinimal
-                || cfg.tb_theme.uses_virtual_dock()))
-            || (self.taskbar_page == TaskbarPage::Folders && cfg.tb_theme.uses_virtual_dock())
+                || cfg.mac_dock_enabled))
+            || (self.taskbar_page == TaskbarPage::Folders && cfg.mac_dock_enabled)
         {
             let bar_on = cfg.is_dock_bar_on();
             let tb_on = bar_on && cfg.clean_top_bar_enabled;
@@ -14053,10 +14075,10 @@ impl SettingsController {
             );
             draw_txt(
                 rt,
-                if cfg.clean_top_bar_edge == crate::config::CleanTopBarEdge::Top {
-                    "Up▲"
-                } else {
-                    "Dn▼"
+                match cfg.clean_top_bar_edge {
+                    crate::config::CleanTopBarEdge::Top => "Up▲",
+                    crate::config::CleanTopBarEdge::Bottom => "Dn▼",
+                    crate::config::CleanTopBarEdge::BottomStacked => "Sub▼",
                 },
                 &r.tf_badge,
                 pos_rr.rect,
@@ -14394,7 +14416,7 @@ impl SettingsController {
         match self.taskbar_page {
             TaskbarPage::Folders => {
                 draw_txt(rt, "TASKBAR THEMES", &r.tf_sec, rect_f(28.0, 93.0, 204.0, 109.0, u), &r.sun_gold);
-                let folders_sub = if self.tap_fallback_active && !cfg.tb_theme.uses_virtual_dock() {
+                let folders_sub = if self.tap_fallback_active && !cfg.mac_dock_enabled {
                     "Overlay FX on"
                 } else {
                     "8 Folders • 90 Themes"
@@ -14404,7 +14426,7 @@ impl SettingsController {
                     folders_sub,
                     &r.tf_sub,
                     rect_f(28.0, 108.0, 204.0, 126.0, u),
-                    if self.tap_fallback_active && !cfg.tb_theme.uses_virtual_dock() {
+                    if self.tap_fallback_active && !cfg.mac_dock_enabled {
                         &r.sun_gold
                     } else {
                         &r.warm_sub
@@ -14577,7 +14599,7 @@ impl SettingsController {
                 }
 
                 let wp_rr = rrect(550.0, 94.0, 626.0, 124.0, 8.0, u);
-                if cfg.tb_theme.uses_virtual_dock() {
+                if cfg.mac_dock_enabled {
                     let bar_on = cfg.is_dock_bar_on();
                     let tb_on = bar_on && cfg.clean_top_bar_enabled;
                     let tb_hov = bar_on && self.hovered == HitZone::ToggleCleanTopBar;
@@ -14717,21 +14739,53 @@ impl SettingsController {
             }
 
             TaskbarPage::Customize => {
-                if cfg.tb_theme.uses_virtual_dock() {
-                    // Clean Header (94..126): [← Themes]  Theme Title  [Top Bar: ON/OFF]  [Reset Style]
+                if cfg.mac_dock_enabled {
+                    // Clean Header (94..126): [← Themes]  Theme Title  [Super-Dock: ON]?  [Bar: ON/OFF]  [Reset Style]
                     let back_rr = rrect(26.0, 94.0, 126.0, 126.0, 8.0, u);
                     let bhov = self.hovered == HitZone::BtnBackTaskbarThemes;
                     rt.FillRoundedRectangle(&back_rr, if bhov { &r.card_hover } else { &r.card_bg });
                     rt.DrawRoundedRectangle(&back_rr, if bhov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
                     draw_txt(rt, "← Themes", &r.tf_btn, back_rr.rect, &r.cream);
 
+                    let title_x1 = if cfg.tb_theme.supports_super_dock() {
+                        366.0
+                    } else {
+                        496.0
+                    };
                     draw_txt(
                         rt,
                         cfg.tb_theme.label(),
                         &r.tf_title,
-                        rect_f(138.0, 94.0, 496.0, 126.0, u),
+                        rect_f(138.0, 94.0, title_x1, 126.0, u),
                         &r.cream,
                     );
+
+                    if cfg.tb_theme.supports_super_dock() {
+                        let sd_hov = self.hovered == HitZone::ToggleSuperDockMode;
+                        let sd_rr = rrect(374.0, 96.0, 496.0, 124.0, 8.0, u);
+                        rt.FillRoundedRectangle(
+                            &sd_rr,
+                            if sd_hov { &r.card_hover } else { &r.card_active },
+                        );
+                        rt.DrawRoundedRectangle(&sd_rr, &r.sun_gold, 1.15 * u, None);
+                        if let Some(ref db) = solid(rt, rgb_u8(102, 232, 146, 0.96)) {
+                            rt.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: Vector2 { X: 386.0 * u, Y: 110.0 * u },
+                                    radiusX: 3.0 * u,
+                                    radiusY: 3.0 * u,
+                                },
+                                db,
+                            );
+                        }
+                        draw_txt(
+                            rt,
+                            "Super-Dock: ON",
+                            &r.tf_badge,
+                            rect_f(393.0, 96.0, 492.0, 124.0, u),
+                            &r.sun_gold,
+                        );
+                    }
 
                     let bar_on = cfg.is_dock_bar_on();
                     let bar_hov = self.hovered == HitZone::ToggleDockBar;
@@ -15278,7 +15332,7 @@ impl SettingsController {
                             let bar_on = cfg.is_dock_bar_on();
                             let tb_on = bar_on && cfg.clean_top_bar_enabled;
                             let hero_hov = bar_on && self.hovered == HitZone::ToggleCleanTopBar;
-                            let hero_rr = rrect(26.0, 266.0, 734.0, 336.0, 12.0, u);
+                            let hero_rr = rrect(26.0, 266.0, 734.0, 328.0, 12.0, u);
                             rt.FillRoundedRectangle(
                                 &hero_rr,
                                 if hero_hov {
@@ -15299,7 +15353,7 @@ impl SettingsController {
                                 rt,
                                 "Top Bar",
                                 &r.tf_title,
-                                rect_f(44.0, 276.0, 620.0, 300.0, u),
+                                rect_f(44.0, 273.0, 620.0, 296.0, u),
                                 if tb_on {
                                     &r.sun_gold
                                 } else if bar_on {
@@ -15311,34 +15365,26 @@ impl SettingsController {
                             draw_txt(
                                 rt,
                                 if !bar_on {
-                                    "Locked (Bar is OFF) • All-in-one dock mode (clock, tray & ^ on dock). Turn Bar ON first."
+                                    "All-in-One Dock active (Clock, Battery, Tray & ^ on dock). Click 'Bar: OFF' above to enable Top Bar."
                                 } else if tb_on {
-                                    "Enabled • Top Menu Bar active with clean macOS bottom dock"
+                                    "Enabled • Status Menu Bar active (clock, battery, Wi-Fi & audio)"
                                 } else {
-                                    "Disabled • Top Menu Bar hidden; clean bottom dock with only Show Hidden Icons (^)"
+                                    "Hidden • Clean dock (^ only). Click 'Bar: ON' above -> OFF to move Clock & Battery onto the dock."
                                 },
                                 &r.tf_sub,
-                                rect_f(44.0, 302.0, 646.0, 326.0, u),
+                                rect_f(44.0, 297.0, 646.0, 320.0, u),
                                 if bar_on { &r.warm_sub } else { &r.muted_txt },
                             );
-                            draw_switch_r(rt, r, 666.0, 290.0, u, tb_on);
+                            draw_switch_r(rt, r, 666.0, 286.0, u, tb_on);
 
                             draw_txt(
                                 rt,
                                 "MENU BAR POSITION",
                                 &r.tf_sec,
-                                rect_f(28.0, 346.0, 360.0, 362.0, u),
+                                rect_f(28.0, 336.0, 420.0, 349.0, u),
                                 if bar_on { &r.sun_gold } else { &r.muted_txt },
                             );
-                            draw_txt(
-                                rt,
-                                "WINDOW VISIBILITY",
-                                &r.tf_sec,
-                                rect_f(386.0, 346.0, 720.0, 362.0, u),
-                                if bar_on { &r.sun_gold } else { &r.muted_txt },
-                            );
-
-                            let pos_vis_cards = [
+                            let pos_cards = [
                                 (
                                     26.0f32,
                                     "Top of Screen",
@@ -15347,29 +15393,22 @@ impl SettingsController {
                                     HitZone::SetCleanTopBarEdge(CleanTopBarEdge::Top),
                                 ),
                                 (
-                                    205.0,
-                                    "Bottom of Screen",
+                                    265.0,
+                                    "Bottom (Swap)",
                                     "Auto-swaps dock to top",
                                     cfg.clean_top_bar_edge == CleanTopBarEdge::Bottom,
                                     HitZone::SetCleanTopBarEdge(CleanTopBarEdge::Bottom),
                                 ),
                                 (
-                                    384.0,
-                                    "Show in Apps",
-                                    "Smart titlebar dodge",
-                                    !cfg.clean_top_bar_desktop_only,
-                                    HitZone::SetCleanTopBarDesktopOnly(false),
-                                ),
-                                (
-                                    563.0,
-                                    "Desktop Only",
-                                    "Hides when app focused",
-                                    cfg.clean_top_bar_desktop_only,
-                                    HitZone::SetCleanTopBarDesktopOnly(true),
+                                    504.0,
+                                    "Locked Below Dock",
+                                    "Stacks & auto-hides under dock",
+                                    cfg.clean_top_bar_edge == CleanTopBarEdge::BottomStacked,
+                                    HitZone::SetCleanTopBarEdge(CleanTopBarEdge::BottomStacked),
                                 ),
                             ];
-                            for (cx0, title, desc, act, hz) in pos_vis_cards {
-                                let crr = rrect(cx0, 366.0, cx0 + 171.0, 436.0, 10.0, u);
+                            for (cx0, title, desc, act, hz) in pos_cards {
+                                let crr = rrect(cx0, 352.0, cx0 + 230.0, 410.0, 10.0, u);
                                 let hov = bar_on && self.hovered == hz;
                                 rt.FillRoundedRectangle(
                                     &crr,
@@ -15397,7 +15436,7 @@ impl SettingsController {
                                     rt,
                                     title,
                                     &r.tf_title,
-                                    rect_f(cx0 + 12.0, 376.0, cx0 + 160.0, 399.0, u),
+                                    rect_f(cx0 + 12.0, 360.0, cx0 + 218.0, 382.0, u),
                                     if act && tb_on {
                                         &r.sun_gold
                                     } else if tb_on {
@@ -15410,8 +15449,71 @@ impl SettingsController {
                                     rt,
                                     desc,
                                     &r.tf_sub,
-                                    rect_f(cx0 + 12.0, 401.0, cx0 + 160.0, 424.0, u),
+                                    rect_f(cx0 + 12.0, 383.0, cx0 + 218.0, 403.0, u),
                                     if bar_on { &r.warm_sub } else { &r.muted_txt },
+                                );
+                            }
+
+                            draw_txt(
+                                rt,
+                                "WINDOW VISIBILITY",
+                                &r.tf_sec,
+                                rect_f(28.0, 418.0, 420.0, 431.0, u),
+                                if bar_on { &r.sun_gold } else { &r.muted_txt },
+                            );
+                            let vis_cards = [
+                                (
+                                    26.0f32,
+                                    375.0f32,
+                                    "Show in Apps  •  Smart titlebar dodge",
+                                    !cfg.clean_top_bar_desktop_only,
+                                    HitZone::SetCleanTopBarDesktopOnly(false),
+                                ),
+                                (
+                                    385.0,
+                                    734.0,
+                                    "Desktop Only  •  Hides when app focused",
+                                    cfg.clean_top_bar_desktop_only,
+                                    HitZone::SetCleanTopBarDesktopOnly(true),
+                                ),
+                            ];
+                            for (cx0, cx1, title, act, hz) in vis_cards {
+                                let crr = rrect(cx0, 434.0, cx1, 474.0, 9.0, u);
+                                let hov = bar_on && self.hovered == hz;
+                                rt.FillRoundedRectangle(
+                                    &crr,
+                                    if act && tb_on {
+                                        &r.card_active
+                                    } else if hov {
+                                        &r.card_hover
+                                    } else {
+                                        &r.card_bg
+                                    },
+                                );
+                                rt.DrawRoundedRectangle(
+                                    &crr,
+                                    if (act && tb_on) || hov {
+                                        &r.sun_gold
+                                    } else if act && bar_on {
+                                        &r.warm_sub
+                                    } else {
+                                        &r.card_border
+                                    },
+                                    if act && bar_on { 1.3 * u } else { 1.0 * u },
+                                    None,
+                                );
+                                draw_txt(
+                                    rt,
+                                    title,
+                                    &r.tf_badge,
+                                    rect_f(cx0 + 14.0, 434.0, cx1 - 12.0, 474.0, u),
+                                    if act && tb_on {
+                                        &r.sun_gold
+                                    } else if tb_on {
+                                        &r.cream
+                                    } else {
+                                        &r.muted_txt
+                                    },
                                 );
                             }
 
@@ -15419,7 +15521,7 @@ impl SettingsController {
                                 rt,
                                 "MENU BAR SILHOUETTE STYLE",
                                 &r.tf_sec,
-                                rect_f(28.0, 448.0, 420.0, 464.0, u),
+                                rect_f(28.0, 482.0, 420.0, 495.0, u),
                                 if bar_on { &r.sun_gold } else { &r.muted_txt },
                             );
                             let styles = [
@@ -15441,7 +15543,7 @@ impl SettingsController {
                             ];
                             for (i, (sty, title, desc)) in styles.into_iter().enumerate() {
                                 let sx0 = 26.0 + (i as f32) * 239.0;
-                                let srr = rrect(sx0, 468.0, sx0 + 230.0, 548.0, 10.0, u);
+                                let srr = rrect(sx0, 498.0, sx0 + 230.0, 562.0, 10.0, u);
                                 let act = cfg.clean_top_bar_style == sty;
                                 let hov = bar_on && self.hovered == HitZone::SetCleanTopBarStyle(sty);
                                 rt.FillRoundedRectangle(
@@ -15470,7 +15572,7 @@ impl SettingsController {
                                     rt,
                                     title,
                                     &r.tf_title,
-                                    rect_f(sx0 + 14.0, 482.0, sx0 + 216.0, 506.0, u),
+                                    rect_f(sx0 + 14.0, 507.0, sx0 + 216.0, 530.0, u),
                                     if act && tb_on {
                                         &r.sun_gold
                                     } else if tb_on {
@@ -15483,7 +15585,7 @@ impl SettingsController {
                                     rt,
                                     desc,
                                     &r.tf_sub,
-                                    rect_f(sx0 + 14.0, 509.0, sx0 + 216.0, 534.0, u),
+                                    rect_f(sx0 + 14.0, 532.0, sx0 + 216.0, 554.0, u),
                                     if bar_on { &r.warm_sub } else { &r.muted_txt },
                                 );
                             }
@@ -15819,25 +15921,41 @@ impl SettingsController {
                     }
 
                     let wp_rr = rrect(568.0, 98.0, 734.0, 132.0, 8.0, u);
-                    let wp_on = cfg.wallpaper_enabled;
-                    let wp_hov = self.hovered == HitZone::ToggleWallpaperQuick;
-                    rt.FillRoundedRectangle(
-                        &wp_rr,
-                        if wp_hov { &r.card_hover } else if wp_on { &r.amber_dim } else { &r.card_bg },
-                    );
-                    rt.DrawRoundedRectangle(
-                        &wp_rr,
-                        if wp_on || wp_hov { &r.sun_gold } else { &r.card_border },
-                        1.0 * u,
-                        None,
-                    );
-                    draw_txt(
-                        rt,
-                        if wp_on { "Live Wallpaper: ON" } else { "Test Live Wallpaper" },
-                        &r.tf_badge,
-                        wp_rr.rect,
-                        if wp_on { &r.sun_gold } else { &r.cream },
-                    );
+                    if cfg.tb_theme.supports_super_dock() {
+                        let sd_hov = self.hovered == HitZone::ToggleSuperDockMode;
+                        rt.FillRoundedRectangle(
+                            &wp_rr,
+                            if sd_hov { &r.card_hover } else { &r.amber_dim },
+                        );
+                        rt.DrawRoundedRectangle(&wp_rr, &r.sun_gold, 1.15 * u, None);
+                        draw_txt(
+                            rt,
+                            "✦ Super-Dock (24–96px)",
+                            &r.tf_badge,
+                            wp_rr.rect,
+                            &r.sun_gold,
+                        );
+                    } else {
+                        let wp_on = cfg.wallpaper_enabled;
+                        let wp_hov = self.hovered == HitZone::ToggleWallpaperQuick;
+                        rt.FillRoundedRectangle(
+                            &wp_rr,
+                            if wp_hov { &r.card_hover } else if wp_on { &r.amber_dim } else { &r.card_bg },
+                        );
+                        rt.DrawRoundedRectangle(
+                            &wp_rr,
+                            if wp_on || wp_hov { &r.sun_gold } else { &r.card_border },
+                            1.0 * u,
+                            None,
+                        );
+                        draw_txt(
+                            rt,
+                            if wp_on { "Live Wallpaper: ON" } else { "Test Live Wallpaper" },
+                            &r.tf_badge,
+                            wp_rr.rect,
+                            if wp_on { &r.sun_gold } else { &r.cream },
+                        );
+                    }
                 let mode_cards = [
                     (TaskbarMode::SmartMaximize, "Smart Auto-Hide", "Hides on maximized app"),
                     (TaskbarMode::HoverReveal, "Edge Hover Reveal", "Shows on screen edge"),
@@ -16410,7 +16528,7 @@ impl SettingsController {
                 );
 
                 let bk_rr = rrect(194.0, 584.0, 354.0, 622.0, 9.0, u);
-                if cfg.tb_theme.uses_virtual_dock() {
+                if cfg.mac_dock_enabled {
                     let wp_on = cfg.wallpaper_enabled;
                     let wp_hov = self.hovered == HitZone::ToggleWallpaperQuick;
                     rt.FillRoundedRectangle(

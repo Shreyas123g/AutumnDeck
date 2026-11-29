@@ -1615,6 +1615,13 @@ impl TaskbarTheme {
             || Self::REALISTIC_FOLDER.contains(&self)
     }
 
+    /// True for native-taskbar folders (`Live & Crystal` and `OS & Iconic Docks`) that also
+    /// unlock optional Super-Dock mode (24-96 px icon scaling, App Name font size, custom icons,
+    /// centered Unified Pill, and Top Bar) without breaking native Windows taskbar defaults.
+    pub fn supports_super_dock(self) -> bool {
+        Self::LIVE_FOLDER.contains(&self) || Self::OS_DOCKS_FOLDER.contains(&self)
+    }
+
     pub fn is_clean_minimal(self) -> bool {
         Self::CLEAN_MINIMAL_FOLDER.contains(&self)
     }
@@ -4331,6 +4338,8 @@ pub struct AppConfig {
 pub enum CleanTopBarEdge {
     Top,
     Bottom,
+    /// Stacked directly underneath the bottom dock and locked to its auto-hide / edge-hover cycle.
+    BottomStacked,
 }
 
 impl CleanTopBarEdge {
@@ -4338,12 +4347,16 @@ impl CleanTopBarEdge {
         match self {
             CleanTopBarEdge::Top => "top",
             CleanTopBarEdge::Bottom => "bottom",
+            CleanTopBarEdge::BottomStacked => "bottom_stacked",
         }
     }
 
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "bottom" | "bot" | "down" => CleanTopBarEdge::Bottom,
+            "bottom_stacked" | "stacked" | "below_dock" | "locked_bottom" => {
+                CleanTopBarEdge::BottomStacked
+            }
             _ => CleanTopBarEdge::Top,
         }
     }
@@ -4353,13 +4366,19 @@ impl CleanTopBarEdge {
         match self {
             CleanTopBarEdge::Top => "Top",
             CleanTopBarEdge::Bottom => "Bottom",
+            CleanTopBarEdge::BottomStacked => "Below Dock",
         }
+    }
+
+    pub fn is_bottom(self) -> bool {
+        matches!(self, CleanTopBarEdge::Bottom | CleanTopBarEdge::BottomStacked)
     }
 
     pub fn toggle(self) -> Self {
         match self {
             CleanTopBarEdge::Top => CleanTopBarEdge::Bottom,
-            CleanTopBarEdge::Bottom => CleanTopBarEdge::Top,
+            CleanTopBarEdge::Bottom => CleanTopBarEdge::BottomStacked,
+            CleanTopBarEdge::BottomStacked => CleanTopBarEdge::Top,
         }
     }
 }
@@ -5983,8 +6002,17 @@ impl AppConfig {
         }
     }
 
-    /// Sets the Status Menu Bar edge (`Top` or `Bottom`) and auto-swaps the app dock
-    /// to the opposite horizontal edge if they would otherwise collide on the same edge.
+    /// True when the Status Menu Bar is stacked directly underneath the bottom dock and locked
+    /// to its auto-hide / edge-hover reveal cycle.
+    pub fn is_bottom_stacked_top_bar(&self) -> bool {
+        self.is_clean_top_bar_active()
+            && self.clean_top_bar_edge == CleanTopBarEdge::BottomStacked
+            && self.mac_dock_edge == MacDockEdge::Bottom
+    }
+
+    /// Sets the Status Menu Bar edge (`Top`, `Bottom`, or `BottomStacked`) and keeps dock edge
+    /// aligned cleanly (`Top`/`Bottom` auto-swap opposite; `BottomStacked` locks dock to `Bottom`
+    /// directly above the status bar).
     pub fn set_clean_top_bar_edge(&mut self, edge: CleanTopBarEdge) {
         self.clean_top_bar_edge = edge;
         if self.is_dock_bar_on() && self.clean_top_bar_enabled {
@@ -5995,8 +6023,29 @@ impl AppConfig {
                 (CleanTopBarEdge::Bottom, MacDockEdge::Bottom) => {
                     self.mac_dock_edge = MacDockEdge::Top;
                 }
+                (CleanTopBarEdge::BottomStacked, _) => {
+                    self.mac_dock_edge = MacDockEdge::Bottom;
+                }
                 _ => {}
             }
+        }
+    }
+
+    /// Switches a `Live & Crystal` or `OS & Iconic Docks` theme between Native Windows Taskbar
+    /// mode (`enable = false`) and Virtual Super-Dock mode (`enable = true`, unlocking 24-96 px
+    /// icon scaling, App Name font size, custom icons, centered Unified Pill, and Top Bar).
+    pub fn set_super_dock_mode(&mut self, enable: bool) {
+        if !self.tb_theme.supports_super_dock() {
+            return;
+        }
+        self.mac_dock_enabled = enable;
+        if enable {
+            // Default to all-in-one centered dock (apps + ^ + tray + clock) matching native taskbar
+            self.dock_bar_enabled = false;
+            self.clean_top_bar_enabled = false;
+            self.sync_dock_hide_from_mode();
+        } else {
+            self.sync_hide_mode_from_dock();
         }
     }
 
@@ -6007,6 +6056,7 @@ impl AppConfig {
         let cur_pins = self.mac_dock_pinned.clone();
         let cur_edge = self.mac_dock_edge;
         let cur_hide = self.mac_dock_hide;
+        let keep_super_dock = cur_theme.supports_super_dock() && self.mac_dock_enabled;
         self.reset_dock_widget_overrides();
         self.mac_dock_icon_size = 36;
         self.mac_dock_mag_pct = 155;
@@ -6018,6 +6068,9 @@ impl AppConfig {
         self.clean_top_bar_style = CleanTopBarStyle::Auto;
         self.clean_top_bar_desktop_only = false;
         self.apply_taskbar_theme_preset(cur_theme);
+        if keep_super_dock {
+            self.set_super_dock_mode(true);
+        }
         self.mac_dock_pinned = cur_pins;
         self.mac_dock_hide = cur_hide;
         self.sync_hide_mode_from_dock();
@@ -6035,6 +6088,12 @@ impl AppConfig {
                 }
                 (MacDockEdge::Bottom, CleanTopBarEdge::Bottom) => {
                     self.clean_top_bar_edge = CleanTopBarEdge::Top;
+                }
+                (
+                    MacDockEdge::Top | MacDockEdge::Left | MacDockEdge::Right,
+                    CleanTopBarEdge::BottomStacked,
+                ) => {
+                    self.clean_top_bar_edge = CleanTopBarEdge::Bottom;
                 }
                 _ => {}
             }
@@ -7473,7 +7532,11 @@ pub fn load_config_from_path(path: &Path) -> AppConfig {
         }
     }
 
-    cfg.mac_dock_enabled = cfg.tb_theme.uses_virtual_dock();
+    if cfg.tb_theme.uses_virtual_dock() {
+        cfg.mac_dock_enabled = true;
+    } else if !cfg.tb_theme.supports_super_dock() {
+        cfg.mac_dock_enabled = false;
+    }
     let repaired_wp = resolve_or_repair_wallpaper_path(&mut cfg);
     if recovered_from_bak
         || !bak_exists
@@ -7522,7 +7585,11 @@ pub fn import_setup_from_path(src: &Path, current: &AppConfig) -> Result<AppConf
     imported.onboarding_done = true;
     imported.app_launch_count = current.app_launch_count;
     imported.store_review_dismissed = current.store_review_dismissed;
-    imported.mac_dock_enabled = imported.tb_theme.uses_virtual_dock();
+    if imported.tb_theme.uses_virtual_dock() {
+        imported.mac_dock_enabled = true;
+    } else if !imported.tb_theme.supports_super_dock() {
+        imported.mac_dock_enabled = false;
+    }
 
     if !saw_dock_sync_flag || imported.dock_sync_win_pins {
         let win_pins = read_windows_taskbar_pins();

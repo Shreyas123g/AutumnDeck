@@ -43,9 +43,9 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetFinalPathNameByHandleW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_GENERIC_READ, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
+    CreateFileW, DeleteFileW, GetFinalPathNameByHandleW, FILE_ATTRIBUTE_NORMAL,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW,
@@ -2163,6 +2163,38 @@ impl TapBridge {
                                     ok_hwnd = true;
                                     recorded_hr = Some(0);
                                     break;
+                                }
+                            }
+                            // Lazy Portable rescue: if both sibling and <PortableDir>\Data\TapCache
+                            // failed to inject (e.g. parent folder under Downloads/OneDrive lacks
+                            // AppContainer traverse permission), retry once via local NTFS TapCache.
+                            if !ok_hwnd && crate::config::is_portable_mode() {
+                                if let Ok((fb_path, fb_acl)) =
+                                    stage_tap_dll_to_local_fallback(&dll_path)
+                                {
+                                    let fb_str = fb_path.to_string_lossy().into_owned();
+                                    let already_tried = candidates
+                                        .iter()
+                                        .any(|(_, p, _)| p.to_string_lossy().eq_ignore_ascii_case(&fb_str));
+                                    if !already_tried {
+                                        recorded_mode = "portable_local_fallback".to_string();
+                                        recorded_path = fb_str;
+                                        recorded_acl = fb_acl;
+                                        let dll_w = to_wide(&recorded_path);
+                                        let (connected, hr_opt) =
+                                            try_init_xaml_diagnostics(init_fn, exp_pid, &dll_w);
+                                        if let Some(hr) = hr_opt {
+                                            recorded_hr = Some(hr.0);
+                                        }
+                                        if connected {
+                                            ok_hwnd = true;
+                                            recorded_hr = Some(0);
+                                            set_tap_portable_fallback_note(Some(
+                                                "Portable folder could not be traversed by Explorer XAML; TapCache fell back to local NTFS cache."
+                                                    .to_string(),
+                                            ));
+                                        }
+                                    }
                                 }
                             }
                         } else {
@@ -9018,7 +9050,7 @@ pub unsafe fn draw_taskbar_preview_card_with_viz(
         );
     }
 
-    if theme.uses_virtual_dock() {
+    if theme.uses_virtual_dock() || (theme == cfg.tb_theme && cfg.mac_dock_enabled) {
         crate::dock_themes::draw_dock_preview_card(
             rt,
             Some(d2d),
@@ -9527,10 +9559,44 @@ fn format_acl_summary(res: Result<bool, u32>) -> String {
     }
 }
 
+/// Removes NTFS `:Zone.Identifier` (Mark of the Web) Alternate Data Stream from a downloaded
+/// Portable ZIP binary using pure Win32 `DeleteFileW` so Explorer XAML never blocks loading
+/// `AutumnXamlTap.dll` after a plain zip extraction.
+fn strip_zone_identifier(path: &std::path::Path) {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() {
+        return;
+    }
+    let ads = format!("{}:Zone.Identifier", raw);
+    let wide = to_wide(&ads);
+    unsafe {
+        let _ = DeleteFileW(PCWSTR(wide.as_ptr()));
+    }
+}
+
 fn ensure_tap_rx_acls(path: &std::path::Path) -> Result<bool, u32> {
+    strip_zone_identifier(path);
     let a = sid_rx_acl_impl(path, "S-1-15-2-1", true)?;
     let b = sid_rx_acl_impl(path, "S-1-5-32-545", true)?;
     Ok(a || b)
+}
+
+fn stage_tap_dll_to_local_fallback(
+    sibling_dll: &std::path::Path,
+) -> Result<(PathBuf, String), String> {
+    let src_bytes =
+        std::fs::read(sibling_dll).map_err(|e| format!("read sibling dll failed: {}", e))?;
+    let profile = std::env::var("USERPROFILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let local_app = std::env::var("LOCALAPPDATA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let fb_dir = tap_non_portable_cache_dir(sibling_dll, profile.as_deref(), local_app.as_deref());
+    let (fb_dll, fb_acl) = stage_tap_dll_into_dir(&fb_dir, &src_bytes)?;
+    Ok((fb_dll, format_acl_summary(fb_acl)))
 }
 
 fn stage_tap_dll_into_dir(

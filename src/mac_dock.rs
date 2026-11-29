@@ -90,7 +90,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetDlgItem, GetForegroundWindow, GetLastActivePopup, GetMenuItemCount,
     GetMenuItemInfoW, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    LoadCursorW, PostMessageW, RegisterClassExW, RegisterShellHookWindow, RegisterWindowMessageW,
+    LoadCursorW, PostMessageW, PrivateExtractIconsW, RegisterClassExW, RegisterShellHookWindow,
+    RegisterWindowMessageW,
     SendMessageTimeoutW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync,
     SwitchToThisWindow, TrackPopupMenu, UpdateLayeredWindow, ASFW_ANY, GCLP_HICON, GCLP_HICONSM,
     GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HICON, HMENU, HWND_TOPMOST, ICON_BIG, ICON_SMALL2,
@@ -183,6 +184,7 @@ const IDM_CLEAN_TOPBAR_AUTO: usize = 4173;
 const IDM_CLEAN_TOPBAR_FULL: usize = 4174;
 const IDM_CLEAN_TOPBAR_FLOAT: usize = 4175;
 const IDM_CLEAN_TOPBAR_DESK_ONLY: usize = 4176;
+const IDM_CLEAN_TOPBAR_STACKED: usize = 4177;
 const IDM_DOCK_ICON_SIZE_BASE: usize = 4180;
 const DOCK_ICON_SIZE_PRESETS: [u8; 8] = [24, 32, 36, 44, 48, 64, 80, 96];
 const IDM_DOCK_SYNC_WIN_PINS: usize = 4133;
@@ -2250,18 +2252,25 @@ impl MacDockEngine {
         };
         let top_edge = match cfg.clean_top_bar_edge {
             CleanTopBarEdge::Top => crate::taskbar_hide::TaskbarEdge::Top,
-            CleanTopBarEdge::Bottom => crate::taskbar_hide::TaskbarEdge::Bottom,
+            CleanTopBarEdge::Bottom | CleanTopBarEdge::BottomStacked => {
+                crate::taskbar_hide::TaskbarEdge::Bottom
+            }
         };
+        let stacked_bottom = cfg.is_bottom_stacked_top_bar();
         let floating_top = cfg.resolved_clean_top_bar_floating();
         let mut out = Vec::with_capacity(self.panes.len() * 2);
         for pane in &self.panes {
             let u = pane.dpi_u.max(0.75);
-            if want_top_bar {
-                let top_h = if floating_top {
+            let top_h = if want_top_bar {
+                if floating_top {
                     (36.0 * u).ceil() as i32
                 } else {
                     (30.0 * u).ceil() as i32
-                };
+                }
+            } else {
+                0
+            };
+            if want_top_bar && !(want_dock && stacked_bottom) {
                 out.push((pane.mon_rect, top_edge, top_h));
             }
             if want_dock {
@@ -2279,10 +2288,20 @@ impl MacDockEngine {
                 } else {
                     (pane.mon_rect.bottom - pane.mon_rect.top).max(320)
                 };
-                let max_reserve = ((mon_cross as f32 * 0.22).round() as i32).max((56.0 * u) as i32);
-                let reserve_px = ((edge_gap + shelf_cross + hud_wing_h).ceil() as i32 + extra)
-                    .min(max_reserve);
-                out.push((pane.mon_rect, dock_edge, reserve_px));
+                if want_top_bar && stacked_bottom {
+                    let max_combined =
+                        ((mon_cross as f32 * 0.28).round() as i32).max((86.0 * u) as i32);
+                    let combined =
+                        (top_h + (edge_gap + shelf_cross + hud_wing_h).ceil() as i32 + extra)
+                            .min(max_combined);
+                    out.push((pane.mon_rect, dock_edge, combined));
+                } else {
+                    let max_reserve =
+                        ((mon_cross as f32 * 0.22).round() as i32).max((56.0 * u) as i32);
+                    let reserve_px = ((edge_gap + shelf_cross + hud_wing_h).ceil() as i32 + extra)
+                        .min(max_reserve);
+                    out.push((pane.mon_rect, dock_edge, reserve_px));
+                }
             }
         }
         out
@@ -3350,7 +3369,7 @@ impl MacDockEngine {
 
         match spec.layout {
             DockLayoutKind::MultiIslandBar => {
-                if cfg.tb_theme.is_clean_minimal() {
+                if cfg.tb_theme.is_clean_minimal() || cfg.tb_theme.supports_super_dock() {
                     // Authentic Windhawk 2-Island layout (`LiquidGlass2.png` & `DockLike.png`):
                     // Island 1: [Start + Pinned & Active Apps]  |  Island 2: [Unified Tray + Clock]
                     if cfg.w_util.show_start {
@@ -3804,9 +3823,19 @@ impl MacDockEngine {
         let mag_radius = base_sz * 3.05;
 
         let docked_open = pane.window_shown && pane.slide_t >= 0.12;
+        let stacked_bottom = cfg.is_bottom_stacked_top_bar();
+        let stacked_lift_px = stacked_bottom_bar_lift_px(cfg, u);
         let in_band = got_cursor
             && docked_open
             && pane.is_point_in_dock_band(pt, cfg.mac_dock_edge, spec.layout, hud_wing_h, u);
+        let in_stacked_bar = stacked_bottom
+            && (self.top_popover.visible
+                || (got_cursor
+                    && (pane.top_shown || docked_open)
+                    && pt.x >= pane.mon_rect.left
+                    && pt.x <= pane.mon_rect.right
+                    && pt.y >= pane.mon_rect.bottom - stacked_lift_px - (10.0 * u).round() as i32
+                    && pt.y <= pane.mon_rect.bottom));
         let thumb_owned = self.thumb_owner_hwnd == pane.hwnd;
         let in_thumb = thumb_owned && got_cursor && docked_open && self.thumb_popup.contains_point(pt);
         let in_bridge = thumb_owned && got_cursor && docked_open && self.thumb_popup.in_bridge(pt);
@@ -3822,7 +3851,7 @@ impl MacDockEngine {
                 pane.hover_entered_at = None;
                 pane.tooltip_shown_after_dwell = false;
             }
-            if in_band || in_thumb || in_bridge {
+            if in_band || in_thumb || in_bridge || in_stacked_bar {
                 pane.last_inside_time = Some(now);
             }
         }
@@ -3844,13 +3873,15 @@ impl MacDockEngine {
                 MacDockHideMode::AlwaysVisible => true,
                 MacDockHideMode::StealthHide => false,
                 MacDockHideMode::HoverReveal => {
-                    self.menu_open || on_edge || (docked_open && (in_band || in_thumb || in_bridge))
+                    self.menu_open
+                        || on_edge
+                        || (docked_open && (in_band || in_thumb || in_bridge || in_stacked_bar))
                 }
                 MacDockHideMode::SmartAutoHide => {
                     !has_maximized_or_fullscreen_on_monitor(pane.mon_rect)
                         || self.menu_open
                         || on_edge
-                        || (docked_open && (in_band || in_thumb || in_bridge))
+                        || (docked_open && (in_band || in_thumb || in_bridge || in_stacked_bar))
                 }
             }
         };
@@ -4098,7 +4129,7 @@ impl MacDockEngine {
             }
         };
         let canvas_t = match cfg.mac_dock_edge {
-            MacDockEdge::Bottom => pane.mon_rect.bottom - canvas_h,
+            MacDockEdge::Bottom => pane.mon_rect.bottom - canvas_h - stacked_lift_px,
             MacDockEdge::Top => pane.mon_rect.top,
             MacDockEdge::Left | MacDockEdge::Right => {
                 if floating_centered {
@@ -5716,7 +5747,7 @@ impl MacDockEngine {
                 }
                 CleanTopBarItem::MenuDock => {
                     self.active_menu_target = (hwnd, mon_rc);
-                    let at_bot = cfg.clean_top_bar_edge == CleanTopBarEdge::Bottom;
+                    let at_bot = cfg.clean_top_bar_edge.is_bottom();
                     let anchor_x = slot_rect_opt
                         .map(|r| top_rc.left + ((r.left + r.right) * 0.5).round() as i32)
                         .unwrap_or(top_rc.left + lx.round() as i32);
@@ -5741,7 +5772,7 @@ impl MacDockEngine {
                             right: top_rc.left + lx.round() as i32 + 12,
                             bottom: top_rc.top + bar_loc.bottom.round() as i32,
                         });
-                    let edge_for_popup = if cfg.clean_top_bar_edge == CleanTopBarEdge::Bottom {
+                    let edge_for_popup = if cfg.clean_top_bar_edge.is_bottom() {
                         MacDockEdge::Bottom
                     } else {
                         MacDockEdge::Top
@@ -6313,7 +6344,7 @@ impl MacDockEngine {
             let bar_loc = self.panes[pi].top_bar_local;
             let hit_item = self.panes[pi].hit_top_bar_item(lx, ly);
             self.active_menu_target = (hwnd, mon_rc);
-            let at_bot = cfg.clean_top_bar_edge == CleanTopBarEdge::Bottom;
+            let at_bot = cfg.clean_top_bar_edge.is_bottom();
             let popup_pt = POINT {
                 x: top_rc.left + lx.round() as i32,
                 y: if at_bot {
@@ -6673,8 +6704,14 @@ impl MacDockEngine {
                         add_checked_item(
                             tb_sub,
                             IDM_CLEAN_TOPBAR_BOT,
-                            "Position: Bottom of Screen (Down)",
+                            "Position: Bottom of Screen (Swap Dock Top)",
                             cfg.clean_top_bar_edge == CleanTopBarEdge::Bottom,
+                        );
+                        add_checked_item(
+                            tb_sub,
+                            IDM_CLEAN_TOPBAR_STACKED,
+                            "Position: Locked Below Bottom Dock",
+                            cfg.clean_top_bar_edge == CleanTopBarEdge::BottomStacked,
                         );
                         let _ = AppendMenuW(tb_sub, MF_SEPARATOR, 0, PCWSTR::null());
                         add_checked_item(
@@ -6758,6 +6795,12 @@ impl MacDockEngine {
                     IDM_CLEAN_TOPBAR_BOT => {
                         cfg.clean_top_bar_enabled = true;
                         cfg.set_clean_top_bar_edge(CleanTopBarEdge::Bottom);
+                        save_config(cfg);
+                        action = MacDockAction::ConfigUpdated;
+                    }
+                    IDM_CLEAN_TOPBAR_STACKED => {
+                        cfg.clean_top_bar_enabled = true;
+                        cfg.set_clean_top_bar_edge(CleanTopBarEdge::BottomStacked);
                         save_config(cfg);
                         action = MacDockAction::ConfigUpdated;
                     }
@@ -7928,7 +7971,7 @@ impl MacDockEngine {
         // behind the Top Bar strip, step the bar aside automatically so its title bar, search
         // bar, and close/maximize buttons are NEVER trapped! Apps that respect the reserved
         // work area (vis_rc.top >= mon.top + bar_h_px - 4) keep the Top Bar visible above them.
-        let at_bot = cfg.clean_top_bar_edge == CleanTopBarEdge::Bottom;
+        let at_bot = cfg.clean_top_bar_edge.is_bottom();
         let traps_titlebar = if at_bot {
             vis_rc.bottom > mon.bottom - bar_h_px + 4 && vis_rc.bottom <= mon.bottom + 16
         } else {
@@ -7973,8 +8016,16 @@ impl MacDockEngine {
         } else {
             (30.0 * u).round() as i32
         };
+        let stacked_bottom = cfg.is_bottom_stacked_top_bar();
+        let hide_for_locked_dock = stacked_bottom
+            && cfg.mac_dock_hide != MacDockHideMode::AlwaysVisible
+            && !self.top_popover.visible
+            && (!pane.window_shown || pane.slide_t <= 0.05);
+        let skip_app_dodge = stacked_bottom && cfg.mac_dock_hide != MacDockHideMode::AlwaysVisible;
         if !cfg.is_clean_top_bar_active()
-            || self.should_hide_top_bar_for_apps(pane, cfg, bar_reserve_px, pt, got_cursor)
+            || hide_for_locked_dock
+            || (!skip_app_dodge
+                && self.should_hide_top_bar_for_apps(pane, cfg, bar_reserve_px, pt, got_cursor))
         {
             pane.hide_top_bar();
             return;
@@ -7982,7 +8033,7 @@ impl MacDockEngine {
         if !pane.ensure_top_window(self.hinst) {
             return;
         }
-        let at_bottom = cfg.clean_top_bar_edge == CleanTopBarEdge::Bottom;
+        let at_bottom = cfg.clean_top_bar_edge.is_bottom();
         let mon_w = (pane.mon_rect.right - pane.mon_rect.left).max(320);
         let bar_h = (30.0 * u).round();
         let ch = if floating {
@@ -8132,7 +8183,7 @@ impl MacDockEngine {
 
         let u = pane.dpi_u;
         let floating = cfg.resolved_clean_top_bar_floating();
-        let at_bottom = cfg.clean_top_bar_edge == CleanTopBarEdge::Bottom;
+        let at_bottom = cfg.clean_top_bar_edge.is_bottom();
         let bar_r = pane.top_bar_local;
         let inset = if floating { 1 } else { 0 };
         let screen_bar = RECT {
@@ -8254,7 +8305,7 @@ impl MacDockEngine {
         let ch = (ch_dip * u).round() as i32;
         let pad_px = (pad_dip * u).round() as i32;
         let gap = (4.0 * u).round() as i32;
-        let at_bot = cfg.clean_top_bar_edge == CleanTopBarEdge::Bottom;
+        let at_bot = cfg.clean_top_bar_edge.is_bottom();
         let left = (anchor_x - cw / 2).clamp(mon_rect.left + 4, (mon_rect.right - cw - 4).max(mon_rect.left));
         let top = if at_bot {
             (bar_screen.top - ch + pad_px - gap).max(mon_rect.top + 4)
@@ -8352,7 +8403,7 @@ impl MacDockEngine {
             bat_pct: self.tray_bat_pct,
             bat_charging: self.tray_bat_charging,
             desktop_only: cfg.clean_top_bar_desktop_only,
-            bar_at_bottom: cfg.clean_top_bar_edge == CleanTopBarEdge::Bottom,
+            bar_at_bottom: cfg.clean_top_bar_edge.is_bottom(),
             time_big: &time_big,
             date_full: &date_full,
             year: st.wYear as i32,
@@ -10449,13 +10500,21 @@ unsafe fn load_window_bitmap(
         }
     }
 
-    // 1. Try crisp high-res shell icon via executable path first (often 64..128px PNG/alpha!)
+    // 1. Try crisp full-bleed PE icon for standard Win32 executables first (avoids Windows Shell's
+    //    256x256 translucent box around legacy 32x32/48x48 icons like ColorConsole & portable tools)
     let low_exe = win.exe_path.to_ascii_lowercase();
     if low_exe.starts_with("shell:") {
         if let Some(bmp) = load_app_bitmap_for_path(wic, rt, &win.exe_path, false) {
             return Some(bmp);
         }
-    } else if !win.exe_path.is_empty() && !low_exe.contains("\\windowsapps\\") {
+    } else if !is_uwp_or_pwa_host(&win.exe_path, "") {
+        if let Some(hicon) = extract_pe_icon_hicon(&win.exe_path, 0) {
+            let bmp = hicon_to_d2d(wic, rt, hicon);
+            let _ = DestroyIcon(hicon);
+            if bmp.is_some() {
+                return bmp;
+            }
+        }
         let wide = to_wide(&win.exe_path);
         if let Ok(factory) = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(
             PCWSTR(wide.as_ptr()),
@@ -10595,12 +10654,170 @@ unsafe fn wic_src_to_pbgra(
     Some(trim_transparent_icon_pbgra(w, h, buf))
 }
 
+fn is_uwp_or_pwa_host(exe_path: &str, aumid: &str) -> bool {
+    let low_exe = exe_path.to_ascii_lowercase();
+    let low_aumid = aumid.to_ascii_lowercase();
+    low_exe.is_empty()
+        || low_exe.starts_with("shell:")
+        || low_exe.contains("\\windowsapps\\")
+        || low_exe.ends_with("\\wt.exe")
+        || low_exe.ends_with("\\applicationframehost.exe")
+        || low_exe.ends_with("_proxy.exe")
+        || low_exe.ends_with("\\wwahost.exe")
+        || low_exe.ends_with("\\systemsettings.exe")
+        || low_aumid.contains("_crx_")
+        || (low_aumid.contains('!') && low_aumid.contains('_'))
+}
+
+fn expand_windows_env_vars(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(rel_end) = raw[i + 1..].find('%') {
+                let var = &raw[i + 1..i + 1 + rel_end];
+                if !var.is_empty() {
+                    if let Ok(val) = std::env::var(var) {
+                        out.push_str(&val);
+                        i += rel_end + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn is_pe_icon_container(path: &str) -> bool {
+    let low = path.to_ascii_lowercase();
+    if low.starts_with("shell:") || low.contains("\\windowsapps\\") {
+        return false;
+    }
+    matches!(
+        Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("exe" | "dll" | "ico" | "cpl" | "icl" | "mun" | "scr")
+    )
+}
+
+unsafe fn extract_pe_icon_hicon(path: &str, icon_index: i32) -> Option<HICON> {
+    if !is_pe_icon_container(path) || !Path::new(path).exists() {
+        return None;
+    }
+    let wide = to_wide(path);
+    if wide.len() > 260 {
+        return None;
+    }
+    let mut path_buf = [0u16; 260];
+    path_buf[..wide.len()].copy_from_slice(&wide);
+    let mut icons = [HICON::default(); 1];
+    let mut icon_id = 0u32;
+    let extracted = PrivateExtractIconsW(
+        &path_buf,
+        icon_index,
+        256,
+        256,
+        Some(&mut icons),
+        Some(&mut icon_id),
+        0,
+    );
+    if extracted != 0 && extracted != u32::MAX && !icons[0].is_invalid() {
+        Some(icons[0])
+    } else {
+        None
+    }
+}
+
+unsafe fn extract_pe_icon_pbgra(
+    wic: &IWICImagingFactory,
+    path: &str,
+    icon_index: i32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let hicon = extract_pe_icon_hicon(path, icon_index)?;
+    let res = wic
+        .CreateBitmapFromHICON(hicon)
+        .ok()
+        .and_then(|wb| {
+            let src: IWICBitmapSource = wb.into();
+            wic_src_to_pbgra(wic, &src)
+        });
+    let _ = DestroyIcon(hicon);
+    res
+}
+
+unsafe fn extract_lnk_pe_icon_pbgra(
+    wic: &IWICImagingFactory,
+    lnk_path: &str,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if !lnk_path.to_ascii_lowercase().ends_with(".lnk") || !Path::new(lnk_path).exists() {
+        return None;
+    }
+    let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+    let pf: IPersistFile = link.cast().ok()?;
+    let wide = to_wide(lnk_path);
+    pf.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+
+    let mut ico_buf = [0u16; 260];
+    let mut ico_idx = 0i32;
+    if link.GetIconLocation(&mut ico_buf, &mut ico_idx).is_ok() {
+        let len = ico_buf.iter().position(|&c| c == 0).unwrap_or(ico_buf.len());
+        let raw_ico = String::from_utf16_lossy(&ico_buf[..len]).trim().to_string();
+        if !raw_ico.is_empty() {
+            let expanded = expand_windows_env_vars(&raw_ico);
+            if let Some(px) = extract_pe_icon_pbgra(wic, &expanded, ico_idx) {
+                return Some(px);
+            }
+        }
+    }
+
+    let mut tgt_buf = [0u16; 260];
+    let mut fd = WIN32_FIND_DATAW::default();
+    if link
+        .GetPath(&mut tgt_buf, &mut fd, SLGP_RAWPATH.0 as u32)
+        .is_ok()
+    {
+        let len = tgt_buf.iter().position(|&c| c == 0).unwrap_or(tgt_buf.len());
+        let raw_tgt = String::from_utf16_lossy(&tgt_buf[..len]).trim().to_string();
+        if !raw_tgt.is_empty() {
+            let expanded = expand_windows_env_vars(&raw_tgt);
+            if let Some(px) = extract_pe_icon_pbgra(wic, &expanded, 0) {
+                return Some(px);
+            }
+        }
+    }
+    None
+}
+
 unsafe fn shell_path_to_pbgra(
     wic: &IWICImagingFactory,
     parsing_path: &str,
 ) -> Option<(u32, u32, Vec<u8>)> {
     if parsing_path.is_empty() {
         return None;
+    }
+    let low_p = parsing_path.to_ascii_lowercase();
+    if low_p.ends_with(".lnk") {
+        if let Some(px) = extract_lnk_pe_icon_pbgra(wic, parsing_path) {
+            return Some(px);
+        }
+    } else if is_pe_icon_container(parsing_path) {
+        if let Some(px) = extract_pe_icon_pbgra(wic, parsing_path, 0) {
+            return Some(px);
+        }
     }
     let wide = to_wide(parsing_path);
     if let Ok(factory) = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(
@@ -10674,14 +10891,31 @@ unsafe fn decode_dock_icon_pbgra(
             return Some(px);
         }
     }
-    // 1. Official Store/UWP AppsFolder logo via AUMID
+    // 1. Standard Win32 desktop executable / .lnk PE icon FIRST (prevents Firefox & ColorConsole
+    //    from getting shrunk inside a 256x256 Start-tile or SHIL_JUMBO translucent box via AUMID)
+    let win32_exe = if !req.exe_path.is_empty() {
+        req.exe_path.as_str()
+    } else {
+        req.target_exe.as_str()
+    };
+    if !is_uwp_or_pwa_host(win32_exe, &req.aumid) {
+        if req.is_pinned && req.app_path.to_ascii_lowercase().ends_with(".lnk") {
+            if let Some(px) = extract_lnk_pe_icon_pbgra(wic, &req.app_path) {
+                return Some(px);
+            }
+        }
+        if let Some(px) = extract_pe_icon_pbgra(wic, win32_exe, 0) {
+            return Some(px);
+        }
+    }
+    // 2. Official Store/UWP/PWA AppsFolder logo via AUMID
     if !req.aumid.is_empty() {
         let uri = format!("shell:AppsFolder\\{}", req.aumid);
         if let Some(px) = shell_path_to_pbgra(wic, &uri) {
             return Some(px);
         }
     }
-    // 2. High-res exe shell icon (non-WindowsApps)
+    // 3. High-res exe shell icon (non-WindowsApps)
     let low_exe = req.exe_path.to_ascii_lowercase();
     if low_exe.starts_with("shell:") {
         if let Some(px) = shell_path_to_pbgra(wic, &req.exe_path) {
@@ -11041,6 +11275,17 @@ fn compress_wide_app_slots_for_span(
         }
     }
     (dock_span - saved).max(0.0)
+}
+
+fn stacked_bottom_bar_lift_px(cfg: &AppConfig, u: f32) -> i32 {
+    if !cfg.is_bottom_stacked_top_bar() {
+        return 0;
+    }
+    if cfg.resolved_clean_top_bar_floating() {
+        (36.0 * u).round() as i32
+    } else {
+        (30.0 * u).round() as i32
+    }
 }
 
 fn dock_cross_metrics(cfg: &AppConfig, u: f32) -> (DockVisualSpec, bool, f32, f32, f32, f32) {
@@ -12864,7 +13109,7 @@ unsafe fn add_theme_override_submenu(
 }
 
 unsafe fn append_clean_top_bar_quick_toggle(parent: HMENU, cfg: &AppConfig) {
-    if !cfg.tb_theme.uses_virtual_dock() {
+    if !cfg.mac_dock_enabled {
         return;
     }
     add_menu_item(
@@ -16584,5 +16829,134 @@ mod tests {
             score_tray_chevron_candidate("SystemTrayIcon", "SystemTray.ChevronIconView", "Show hidden icons", true, true)
                 >= 80
         );
+    }
+
+    #[test]
+    fn super_dock_unlocks_live_crystal_and_os_docks_with_centered_unified_pill() {
+        for &th in TaskbarTheme::LIVE_FOLDER
+            .iter()
+            .chain(TaskbarTheme::OS_DOCKS_FOLDER.iter())
+        {
+            assert!(
+                th.supports_super_dock(),
+                "{:?} must support Super-Dock mode",
+                th
+            );
+        }
+        let mut cfg = AppConfig::default();
+        cfg.apply_taskbar_theme_preset(TaskbarTheme::AutumnCrystal);
+        assert!(!cfg.mac_dock_enabled, "AutumnCrystal defaults to Native Taskbar");
+        cfg.pill_mode = crate::config::PillMode::UnifiedPill;
+        cfg.set_super_dock_mode(true);
+        assert!(cfg.mac_dock_enabled, "Super-Dock mode must activate MacDockEngine");
+        assert!(!cfg.dock_bar_enabled, "Super-Dock defaults to all-in-one centered bar (Clock + Tray + ^)");
+
+        let spec = crate::dock_themes::resolve_shelf_spec(&cfg);
+        assert_eq!(
+            spec.layout,
+            DockLayoutKind::FishEyeShelf,
+            "UnifiedPill in Super-Dock must use single centered capsule including tray & clock"
+        );
+        cfg.pill_mode = crate::config::PillMode::SplitPills;
+        assert_eq!(
+            crate::dock_themes::resolve_shelf_spec(&cfg).layout,
+            DockLayoutKind::MultiIslandBar
+        );
+
+        let mut eng = MacDockEngine::new(HINSTANCE::default());
+        eng.rebuild_slots(&cfg);
+        assert!(eng.slots.iter().any(|s| matches!(s, DockSlotKind::ClockModule { .. })));
+        assert!(eng.slots.iter().any(|s| matches!(s, DockSlotKind::TrayStatusCluster)));
+
+        // Persistence round-trip keeps Super-Dock enabled for Live & Crystal / OS Docks
+        let ini = crate::config::serialize_config_ini(&cfg);
+        let parsed = crate::config::parse_config_ini(&ini).expect("parse ini");
+        assert!(parsed.mac_dock_enabled);
+        assert_eq!(parsed.tb_theme, TaskbarTheme::AutumnCrystal);
+    }
+
+    #[test]
+    fn bottom_stacked_top_bar_stacks_below_bottom_dock_and_combines_work_area_reserve() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_taskbar_theme_preset(TaskbarTheme::Os26LiquidGlassLight);
+        cfg.dock_bar_enabled = true;
+        cfg.clean_top_bar_enabled = true;
+        cfg.mac_dock_hide = MacDockHideMode::AlwaysVisible;
+        cfg.set_clean_top_bar_edge(CleanTopBarEdge::BottomStacked);
+        assert_eq!(cfg.clean_top_bar_edge, CleanTopBarEdge::BottomStacked);
+        assert_eq!(
+            cfg.mac_dock_edge,
+            MacDockEdge::Bottom,
+            "BottomStacked must keep the dock locked directly above the bottom status bar"
+        );
+        assert!(cfg.is_bottom_stacked_top_bar());
+        assert!(cfg.clean_top_bar_edge.is_bottom());
+        let lift = stacked_bottom_bar_lift_px(&cfg, 1.0);
+        assert!((30..=36).contains(&lift), "Stacked lift at 100% DPI must be 30..=36px (got {})", lift);
+
+        // Work-area reserves must emit ONE combined Bottom reserve instead of overlapping two
+        let mut eng = MacDockEngine::new(HINSTANCE::default());
+        eng.panes.push(DockMonitorPane::new(
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            true,
+        ));
+        let stacked_res = eng.peek_work_area_reserves(&cfg);
+        assert_eq!(stacked_res.len(), 1, "BottomStacked must emit one combined bottom reserve");
+        assert_eq!(stacked_res[0].1, crate::taskbar_hide::TaskbarEdge::Bottom);
+
+        cfg.set_clean_top_bar_edge(CleanTopBarEdge::Top);
+        let split_res = eng.peek_work_area_reserves(&cfg);
+        assert_eq!(split_res.len(), 2);
+        let dock_only_h = split_res
+            .iter()
+            .find(|r| r.1 == crate::taskbar_hide::TaskbarEdge::Bottom)
+            .unwrap()
+            .2;
+        assert!(
+            stacked_res[0].2 > dock_only_h,
+            "Combined BottomStacked reserve ({}) must exceed dock-only reserve ({})",
+            stacked_res[0].2,
+            dock_only_h
+        );
+
+        // INI round-trip
+        cfg.set_clean_top_bar_edge(CleanTopBarEdge::BottomStacked);
+        let saved = crate::config::serialize_config_ini(&cfg);
+        let loaded = crate::config::parse_config_ini(&saved).expect("parse ini");
+        assert_eq!(loaded.clean_top_bar_edge, CleanTopBarEdge::BottomStacked);
+    }
+
+    #[test]
+    fn pe_icon_extraction_and_uwp_classifier_handle_win32_and_store_apps() {
+        assert!(!is_uwp_or_pwa_host(
+            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+            "308046B0AF4A39CB"
+        ));
+        assert!(!is_uwp_or_pwa_host(r"D:\Portable\ColorConsole.exe", ""));
+        assert!(is_uwp_or_pwa_host(
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.0\wt.exe",
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
+        ));
+        assert!(is_uwp_or_pwa_host(
+            r"C:\Windows\System32\ApplicationFrameHost.exe",
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+        ));
+        assert!(is_uwp_or_pwa_host(
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge_proxy.exe",
+            "MSEdge._crx_abcdef"
+        ));
+        let expanded = expand_windows_env_vars(r"%SystemRoot%\System32\cmd.exe");
+        assert!(
+            !expanded.contains('%') && expanded.to_ascii_lowercase().ends_with(r"\system32\cmd.exe"),
+            "Env vars in .lnk icon paths must expand cleanly (got {})",
+            expanded
+        );
+        unsafe {
+            let hicon = extract_pe_icon_hicon(r"C:\Windows\System32\cmd.exe", 0);
+            assert!(hicon.is_some(), "PrivateExtractIconsW must extract cmd.exe icon cleanly");
+            if let Some(hi) = hicon {
+                let _ = DestroyIcon(hi);
+            }
+        }
     }
 }

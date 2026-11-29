@@ -76,8 +76,10 @@ class AutumnTap final : public IObjectWithSite, public IVisualTreeServiceCallbac
     std::vector<InstanceHandle> m_opacityModified;
     std::vector<InstanceHandle> m_visibilityModified;
     std::vector<InstanceHandle> m_brushModified;
+    std::vector<InstanceHandle> m_frameBorderModified;
     bool m_advised = false;
     bool m_loggedProps = false;
+    bool m_loggedStrokeProps = false;
     bool m_loggedApply = false;
     bool m_everTouchedBrush = false;
     bool m_applying = false;
@@ -159,6 +161,17 @@ public:
         return m_site ? m_site->QueryInterface(riid, ppvSite) : E_FAIL;
     }
 
+    static bool IsStrokeBorderName(const wchar_t* name) {
+        if (!name) return false;
+        return wcscmp(name, L"BackgroundStroke") == 0
+            || wcscmp(name, L"BackgroundBorder") == 0
+            || wcscmp(name, L"TopBorder") == 0
+            || wcscmp(name, L"BackgroundTopBorder") == 0
+            || wcscmp(name, L"TaskbarBackgroundBorder") == 0
+            || wcscmp(name, L"AccentColorBackgroundStroke") == 0
+            || wcsstr(name, L"BackgroundStroke") != nullptr;
+    }
+
     // IVisualTreeServiceCallback
     HRESULT STDMETHODCALLTYPE OnVisualTreeChange(
         ParentChildRelation relation,
@@ -175,9 +188,13 @@ public:
                         m_loggedProps = true;
                     }
                     ApplyToFill(element.Handle);
-                } else if (wcscmp(element.Name, L"BackgroundStroke") == 0) {
+                } else if (IsStrokeBorderName(element.Name)) {
                     EnsureMsgWindow();
                     AddUnique(m_bgStrokes, element.Handle);
+                    if (!m_loggedStrokeProps) {
+                        LogProps(element.Name, element.Handle);
+                        m_loggedStrokeProps = true;
+                    }
                     ApplyToStroke(element.Handle);
                 } else if (wcscmp(element.Name, L"TaskbarFrame") == 0) {
                     EnsureMsgWindow();
@@ -187,6 +204,7 @@ public:
                         (unsigned long long)element.Handle,
                         element.Type ? element.Type : L"");
                     WriteDiagLog(line);
+                    ApplyToFrameBorder(element.Handle);
                 }
             }
         } else if (mutationType == Remove) {
@@ -196,6 +214,7 @@ public:
             RemoveHandle(m_opacityModified, element.Handle);
             RemoveHandle(m_visibilityModified, element.Handle);
             RemoveHandle(m_brushModified, element.Handle);
+            RemoveHandle(m_frameBorderModified, element.Handle);
         }
         (void)relation;
         return S_OK;
@@ -268,6 +287,7 @@ private:
         m_opacityModified.clear();
         m_visibilityModified.clear();
         m_brushModified.clear();
+        m_frameBorderModified.clear();
         if (m_vts) {
             if (m_advised) {
                 m_vts->UnadviseVisualTreeChange(this);
@@ -358,6 +378,8 @@ private:
             if (props[i].PropertyName &&
                 (wcscmp(props[i].PropertyName, L"Fill") == 0 ||
                  wcscmp(props[i].PropertyName, L"Stroke") == 0 ||
+                 wcscmp(props[i].PropertyName, L"BorderBrush") == 0 ||
+                 wcscmp(props[i].PropertyName, L"BorderThickness") == 0 ||
                  wcscmp(props[i].PropertyName, L"Opacity") == 0 ||
                  wcscmp(props[i].PropertyName, L"Background") == 0 ||
                  wcscmp(props[i].PropertyName, L"Visibility") == 0))
@@ -409,7 +431,7 @@ private:
         }
         if (m_lastCfg.active) {
             ApplyAllWith(m_lastCfg);
-        } else if (!m_opacityModified.empty() || !m_visibilityModified.empty() || !m_brushModified.empty()) {
+        } else if (!m_opacityModified.empty() || !m_visibilityModified.empty() || !m_brushModified.empty() || !m_frameBorderModified.empty()) {
             TapSharedConfig restore = { 1, 0, 0, 0 };
             ApplyAllWith(restore);
         }
@@ -419,6 +441,7 @@ private:
         m_applying = true;
         for (auto h : m_bgFills) ApplyToFillWith(h, cfg);
         for (auto h : m_bgStrokes) ApplyToStrokeWith(h, cfg);
+        for (auto h : m_taskbarFrames) ApplyToFrameBorderWith(h, cfg);
         m_applying = false;
     }
 
@@ -436,6 +459,14 @@ private:
             m_lastCfg = cfg;
         }
         ApplyToStrokeWith(h, m_lastCfg);
+    }
+
+    void ApplyToFrameBorder(InstanceHandle h) {
+        TapSharedConfig cfg = m_lastCfg;
+        if (ReadSharedConfig(cfg)) {
+            m_lastCfg = cfg;
+        }
+        ApplyToFrameBorderWith(h, m_lastCfg);
     }
 
     bool SetPropByName(InstanceHandle h, const wchar_t* propName, const wchar_t* typeName, const wchar_t* valStr, HRESULT* outHrCreate = nullptr, HRESULT* outHrSet = nullptr) {
@@ -556,23 +587,59 @@ private:
         if (!m_vts) return;
         if (!cfg.active) {
             if (IsElementModified(h)) {
-                RestoreElementProps(h, L"Stroke", L"BorderBrush");
+                RestoreElementProps(h, L"Fill", L"Stroke");
+                int bIdx = FindPropertyIndex(h, L"BorderBrush");
+                if (bIdx >= 0) {
+                    m_vts->ClearProperty(h, (unsigned int)bIdx);
+                }
             }
             return;
         }
-        if (HideElementNonDestructive(h)) {
+        // Hide the 1px top hairline via BOTH Opacity=0 AND Visibility=Collapsed so Windows 11
+        // Light Mode VisualStateManager transitions cannot restore Opacity=1 behind our back.
+        bool hidOp = SetPropByName(h, L"Opacity", L"Windows.Foundation.Double", L"0");
+        if (hidOp) {
+            AddUnique(m_opacityModified, h);
+        }
+        bool hidVis = SetPropByName(h, L"Visibility", L"Windows.UI.Xaml.Visibility", L"Collapsed")
+            || SetPropByName(h, L"Visibility", L"Windows.UI.Xaml.Visibility", L"1");
+        if (hidVis) {
+            AddUnique(m_visibilityModified, h);
+        }
+        if (hidOp || hidVis) {
             return;
         }
-        int strokeIdx = FindPropertyIndex(h, L"Stroke");
-        const wchar_t* propName = L"Stroke";
-        if (strokeIdx < 0) {
-            strokeIdx = FindPropertyIndex(h, L"BorderBrush");
-            propName = L"BorderBrush";
+        // Fallback if Opacity/Visibility are locked: Win11 BackgroundStroke is a Rectangle
+        // whose color is `Fill` (not `Stroke`), while Borders use `BorderBrush`.
+        const wchar_t* brushProps[] = { L"Fill", L"Stroke", L"BorderBrush" };
+        for (const wchar_t* propName : brushProps) {
+            int idx = FindPropertyIndex(h, propName);
+            if (idx >= 0) {
+                if (SetPropByName(h, propName, L"Windows.UI.Xaml.Media.SolidColorBrush", L"#00000000")) {
+                    AddUnique(m_brushModified, h);
+                    m_everTouchedBrush = true;
+                    return;
+                }
+            }
         }
-        if (strokeIdx < 0) return;
-        if (SetPropByName(h, propName, L"Windows.UI.Xaml.Media.SolidColorBrush", L"#00000000")) {
-            AddUnique(m_brushModified, h);
-            m_everTouchedBrush = true;
+    }
+
+    void ApplyToFrameBorderWith(InstanceHandle h, const TapSharedConfig& cfg) {
+        if (!m_vts) return;
+        if (!cfg.active) {
+            if (RemoveHandleBool(m_frameBorderModified, h)) {
+                int bIdx = FindPropertyIndex(h, L"BorderBrush");
+                if (bIdx >= 0) {
+                    m_vts->ClearProperty(h, (unsigned int)bIdx);
+                }
+            }
+            return;
+        }
+        int bIdx = FindPropertyIndex(h, L"BorderBrush");
+        if (bIdx >= 0) {
+            if (SetPropByName(h, L"BorderBrush", L"Windows.UI.Xaml.Media.SolidColorBrush", L"#00000000")) {
+                AddUnique(m_frameBorderModified, h);
+            }
         }
     }
 };

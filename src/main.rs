@@ -474,36 +474,43 @@ fn launch_via_explorer_desktop_gated(
     }
 }
 
-fn spawn_detached_exe(exe: &std::path::Path, args: &[&str], work_dir: Option<&std::path::Path>) {
+fn should_use_explorer_com_for_watchdog(target: &std::path::Path, is_msix: bool) -> bool {
+    !is_msix && !taskbar_styler::is_packaged_windowsapps_path(target)
+}
+
+fn spawn_detached_exe(
+    exe: &std::path::Path,
+    args: &[&str],
+    work_dir: Option<&std::path::Path>,
+    allow_breakaway: bool,
+) {
     use std::os::windows::process::CommandExt;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000;
     const DETACHED_PROCESS: u32 = 0x00000008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(args);
-    if let Some(dir) = work_dir {
-        cmd.current_dir(dir);
-    }
-    let res = cmd
-        .creation_flags(
-            CREATE_BREAKAWAY_FROM_JOB
-                | DETACHED_PROCESS
-                | CREATE_NEW_PROCESS_GROUP
-                | CREATE_NO_WINDOW,
-        )
-        .spawn();
-    if res.is_err() {
-        let mut fb = std::process::Command::new(exe);
-        fb.args(args);
+    let base_flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+    if allow_breakaway {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(args);
         if let Some(dir) = work_dir {
-            fb.current_dir(dir);
+            cmd.current_dir(dir);
         }
-        let _ = fb
-            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
-            .spawn();
+        if cmd
+            .creation_flags(CREATE_BREAKAWAY_FROM_JOB | base_flags)
+            .spawn()
+            .is_ok()
+        {
+            return;
+        }
     }
+    let mut fb = std::process::Command::new(exe);
+    fb.args(args);
+    if let Some(dir) = work_dir {
+        fb.current_dir(dir);
+    }
+    let _ = fb.creation_flags(base_flags).spawn();
 }
 
 fn spawn_watchdog() -> HANDLE {
@@ -513,6 +520,7 @@ fn spawn_watchdog() -> HANDLE {
     let h_ev = unsafe {
         CreateEventW(None, true, false, PCWSTR(ev_w.as_ptr())).unwrap_or_default()
     };
+    let is_msix = config::is_msix_packaged();
     if let Ok(cur_exe) = std::env::current_exe() {
         if let Some(exe_dir) = cur_exe.parent() {
             let (target_exe, arg_vec) =
@@ -525,9 +533,14 @@ fn spawn_watchdog() -> HANDLE {
             let args_joined = arg_vec.join(" ");
             let mut launched_by_explorer = false;
             // Launch AutumnWatchdog via Explorer Desktop Shell COM (`IShellDispatch2::ShellExecute`)
-            // ONLY on a bounded background MTA thread when Explorer Desktop responds cleanly, so
-            // slow/restarting Explorer on logon can NEVER hang AutumnDeck startup!
-            if is_explorer_desktop_responsive() {
+            // ONLY on unpackaged desktop installs (`Portable` / `Inno Setup`) when Explorer Desktop
+            // responds cleanly. In Microsoft Store / MSIX (`WindowsApps`), Explorer lacks package
+            // ACL rights on raw `C:\Program Files\WindowsApps\...` paths and pops up a misleading
+            // "Windows cannot access the specified device, path, or file" error dialog — whereas
+            // spawning directly via `CreateProcessW` inside our package token succeeds silently!
+            if should_use_explorer_com_for_watchdog(&target, is_msix)
+                && is_explorer_desktop_responsive()
+            {
                 use std::sync::{
                     atomic::AtomicU8,
                     mpsc,
@@ -565,7 +578,13 @@ fn spawn_watchdog() -> HANDLE {
             }
             if !launched_by_explorer {
                 let arg_refs: Vec<&str> = arg_vec.iter().map(|s| s.as_str()).collect();
-                spawn_detached_exe(&target, &arg_refs, Some(exe_dir));
+                let allow_breakaway = should_use_explorer_com_for_watchdog(&target, is_msix);
+                let wd_dir = if allow_breakaway {
+                    Some(exe_dir)
+                } else {
+                    None
+                };
+                spawn_detached_exe(&target, &arg_refs, wd_dir, allow_breakaway);
             }
             return h_ev;
         }
@@ -4101,5 +4120,28 @@ mod tests {
         let g2 = AtomicU8::new(WD_STATE_PENDING);
         assert!(try_claim_watchdog_slot(&g2, false));
         assert!(!try_claim_watchdog_slot(&g2, true));
+    }
+
+    #[test]
+    fn watchdog_skips_explorer_com_in_msix_and_windowsapps() {
+        use std::path::Path;
+        let store_wd = Path::new(
+            r"C:\Program Files\WindowsApps\AutumnDeck.AutumnDeck_2.1.3.0_x64__gd1qqzaw1wjw0\AutumnWatchdog.exe",
+        );
+        assert!(
+            !should_use_explorer_com_for_watchdog(store_wd, false),
+            "WindowsApps path must NEVER be passed to Explorer COM ShellExecute"
+        );
+        assert!(
+            !should_use_explorer_com_for_watchdog(Path::new(r"C:\Temp\AutumnWatchdog.exe"), true),
+            "MSIX packaged runtime must spawn watchdog directly without Explorer COM"
+        );
+        assert!(
+            should_use_explorer_com_for_watchdog(
+                Path::new(r"C:\Program Files\AutumnDeck\AutumnWatchdog.exe"),
+                false
+            ),
+            "Unpackaged install keeps Explorer COM detached watchdog launch"
+        );
     }
 }

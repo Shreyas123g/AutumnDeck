@@ -19,7 +19,7 @@ use windows::Win32::System::LibraryLoader::{
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
     RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_BINARY,
-    REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+    REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::UI::Controls::Dialogs::{
     ChooseColorW, GetOpenFileNameW, GetSaveFileNameW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
@@ -7830,6 +7830,68 @@ fn open_shell_target(target_wide: &[u16]) {
     }
 }
 
+/// Returns the current MSIX `PackageFamilyName` when running as a Store/MSIX package.
+pub fn current_package_family_name() -> Option<String> {
+    static CACHED: OnceLock<Option<String>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| unsafe {
+            type GetCurrentPackageFamilyNameFn =
+                unsafe extern "system" fn(*mut u32, *mut u16) -> i32;
+            let Ok(k32) = GetModuleHandleW(w!("kernel32.dll")) else {
+                return None;
+            };
+            let Some(proc_addr) = GetProcAddress(k32, s!("GetCurrentPackageFamilyName")) else {
+                return None;
+            };
+            let get_pfn: GetCurrentPackageFamilyNameFn = std::mem::transmute(proc_addr);
+            let mut len: u32 = 0;
+            let rc = get_pfn(&mut len, std::ptr::null_mut());
+            if rc != 122 || len == 0 || len > 512 {
+                return None;
+            }
+            let mut buf = vec![0u16; len as usize];
+            if get_pfn(&mut len, buf.as_mut_ptr()) != 0 {
+                return None;
+            }
+            let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let s = String::from_utf16_lossy(&buf[..n]).trim().to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        })
+        .clone()
+}
+
+/// Returns `(run_key_value, task_cmd, task_args, task_workdir)` for startup registration.
+/// MSIX packages MUST launch via `explorer.exe shell:AppsFolder\<PackageFamilyName>!AutumnDeck`
+/// rather than a raw `C:\Program Files\WindowsApps\...` path (which Windows blocks with a
+/// permission dialog at login and breaks across Store updates).
+fn build_startup_launch_spec(
+    exe_path: &Path,
+    pfn: Option<&str>,
+) -> (String, String, Option<String>, Option<String>) {
+    let exe_str = exe_path.to_string_lossy().into_owned();
+    let is_winapps = exe_str.to_ascii_lowercase().contains(r"\windowsapps\");
+    if let Some(family) = pfn {
+        let trimmed = family.trim();
+        if !trimmed.is_empty() {
+            let aumid_arg = format!("shell:AppsFolder\\{}!AutumnDeck", trimmed);
+            let run_val = format!("explorer.exe {}", aumid_arg);
+            return (run_val, "explorer.exe".to_string(), Some(aumid_arg), None);
+        }
+    }
+    if is_winapps {
+        // Fallback Store PackageFamilyName if GetCurrentPackageFamilyName is unavailable
+        let aumid_arg = "shell:AppsFolder\\AutumnDeck.AutumnDeck_gd1qqzaw1wjw0!AutumnDeck".to_string();
+        let run_val = format!("explorer.exe {}", aumid_arg);
+        return (run_val, "explorer.exe".to_string(), Some(aumid_arg), None);
+    }
+    let work_dir = exe_path.parent().map(|p| p.to_string_lossy().into_owned());
+    (format!("\"{}\"", exe_str), exe_str, None, work_dir)
+}
+
 /// Returns `true` when AutumnDeck is running with a Microsoft Store / MSIX package identity.
 /// Returns `false` for Portable ZIP, Inno Setup, and unpackaged desktop builds.
 pub fn is_msix_packaged() -> bool {
@@ -9253,14 +9315,37 @@ fn has_logon_task() -> bool {
 }
 
 fn has_run_key() -> bool {
+    read_run_key_string().is_some()
+}
+
+fn read_run_key_string() -> Option<String> {
     unsafe {
         let mut hk = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, REG_RUN_KEY, None, KEY_READ, &mut hk).is_err() {
-            return false;
+            return None;
         }
-        let ok = RegQueryValueExW(hk, w!("AutumnDeck"), None, None, None, None).is_ok();
+        let mut val_type = REG_VALUE_TYPE::default();
+        let mut buf = [0u16; 520];
+        let mut bytes_len = (buf.len() * 2) as u32;
+        let ok = RegQueryValueExW(
+            hk,
+            w!("AutumnDeck"),
+            None,
+            Some(&mut val_type),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut bytes_len),
+        )
+        .is_ok();
         let _ = RegCloseKey(hk);
-        ok
+        if !ok || (val_type != REG_SZ && val_type != REG_EXPAND_SZ) {
+            return None;
+        }
+        let u16_len = (bytes_len as usize / 2).min(buf.len());
+        let n = buf[..u16_len]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(u16_len);
+        Some(String::from_utf16_lossy(&buf[..n]).trim().to_string())
     }
 }
 
@@ -9275,7 +9360,7 @@ fn delete_run_key() {
     }
 }
 
-fn write_run_key(exe_str: &str) {
+fn write_run_key(run_val: &str) {
     unsafe {
         let mut hk = HKEY::default();
         if RegCreateKeyExW(
@@ -9292,7 +9377,7 @@ fn write_run_key(exe_str: &str) {
         .is_ok()
         {
             let _ = RegDeleteValueW(hk, w!("AutumnTaskbar"));
-            let val_w = to_wide(&format!("\"{}\"", exe_str));
+            let val_w = to_wide(run_val);
             let bytes = std::slice::from_raw_parts(val_w.as_ptr() as *const u8, val_w.len() * 2);
             let _ = RegSetValueExW(hk, w!("AutumnDeck"), None, REG_SZ, Some(bytes));
             let _ = RegCloseKey(hk);
@@ -9301,11 +9386,13 @@ fn write_run_key(exe_str: &str) {
 }
 
 fn register_logon_task(exe_path: &Path) -> bool {
-    let exe_str = exe_path.to_string_lossy();
-    let work_dir = exe_path
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let pfn = if is_msix_packaged() {
+        current_package_family_name()
+    } else {
+        None
+    };
+    let (_run_val, cmd_str, args_opt, work_dir_opt) =
+        build_startup_launch_spec(exe_path, pfn.as_deref());
     let user = std::env::var("USERNAME").unwrap_or_default();
     let domain = std::env::var("USERDOMAIN").unwrap_or_default();
     let user_id = if !domain.is_empty() && !user.is_empty() {
@@ -9318,10 +9405,20 @@ fn register_logon_task(exe_path: &Path) -> bool {
     } else {
         format!("<UserId>{}</UserId>", xml_escape(&user_id))
     };
-    let work_tag = if work_dir.is_empty() {
-        String::new()
+    let args_tag = match args_opt {
+        Some(ref a) if !a.is_empty() => format!("<Arguments>{}</Arguments>", xml_escape(a)),
+        _ => String::new(),
+    };
+    let work_tag = match work_dir_opt {
+        Some(ref wd) if !wd.is_empty() => {
+            format!("<WorkingDirectory>{}</WorkingDirectory>", xml_escape(wd))
+        }
+        _ => String::new(),
+    };
+    let cmd_xml = if cmd_str.eq_ignore_ascii_case("explorer.exe") {
+        "explorer.exe".to_string()
     } else {
-        format!("<WorkingDirectory>{}</WorkingDirectory>", xml_escape(&work_dir))
+        format!("\"{}\"", xml_escape(&cmd_str))
     };
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
@@ -9356,12 +9453,12 @@ fn register_logon_task(exe_path: &Path) -> bool {
   </Settings>\r\n\
   <Actions Context=\"Author\">\r\n\
     <Exec>\r\n\
-      <Command>\"{}\"</Command>\r\n\
+      <Command>{cmd_xml}</Command>\r\n\
+      {args_tag}\r\n\
       {work_tag}\r\n\
     </Exec>\r\n\
   </Actions>\r\n\
-</Task>\r\n",
-        xml_escape(&exe_str)
+</Task>\r\n"
     );
 
     let tmp_xml = std::env::temp_dir().join("autumn_deck_logon.xml");
@@ -9412,7 +9509,13 @@ pub fn is_logon_task_enabled() -> bool {
 pub fn set_startup_enabled(enable: bool) {
     if enable {
         let exe = self_exe_path();
-        write_run_key(&exe.to_string_lossy());
+        let pfn = if is_msix_packaged() {
+            current_package_family_name()
+        } else {
+            None
+        };
+        let (run_val, _, _, _) = build_startup_launch_spec(&exe, pfn.as_deref());
+        write_run_key(&run_val);
         std::thread::spawn(move || {
             let _ = register_logon_task(&exe);
         });
@@ -9431,11 +9534,24 @@ pub fn disable_startup_sync() {
     delete_logon_task();
 }
 
-/// Automatically upgrades legacy HKCU\...\Run autostart to a zero-delay Windows Logon Scheduled Task.
+/// Automatically upgrades legacy HKCU\...\Run autostart to a zero-delay Windows Logon Scheduled Task,
+/// and repairs any raw `\WindowsApps\` Run entry into a safe `explorer.exe shell:AppsFolder\...` call.
 pub fn upgrade_startup_to_fast_logon() {
-    if has_run_key() && !has_logon_task() {
+    if let Some(cur_run) = read_run_key_string() {
         let exe = self_exe_path();
-        let _ = register_logon_task(&exe);
+        let stale_winapps = cur_run.to_ascii_lowercase().contains(r"\windowsapps\");
+        if stale_winapps {
+            let pfn = if is_msix_packaged() {
+                current_package_family_name()
+            } else {
+                None
+            };
+            let (run_val, _, _, _) = build_startup_launch_spec(&exe, pfn.as_deref());
+            write_run_key(&run_val);
+            let _ = register_logon_task(&exe);
+        } else if !has_logon_task() {
+            let _ = register_logon_task(&exe);
+        }
     }
 }
 
@@ -10346,6 +10462,31 @@ ext_elem_0_4=0,0,100,0,0x778899,100,1
         assert_eq!(parsed.w_tray.card_style, DockSlotCardStyle::FlatTile);
         assert_eq!(parsed.w_clock.card_style, DockSlotCardStyle::GlassPill);
         assert!(!parsed.w_tray.is_status_icons_any_on());
+
+        // MSIX / WindowsApps startup registration MUST use explorer.exe shell:AppsFolder\<PFN>!AutumnDeck
+        // instead of raw C:\Program Files\WindowsApps\... paths (which throw permission popups!).
+        let winapps_exe = Path::new(
+            r"C:\Program Files\WindowsApps\AutumnDeck.AutumnDeck_2.1.3.0_x64__gd1qqzaw1wjw0\AutumnDeck.exe",
+        );
+        let (run_v, cmd_v, args_v, wd_v) =
+            build_startup_launch_spec(winapps_exe, Some("AutumnDeck.AutumnDeck_gd1qqzaw1wjw0"));
+        assert_eq!(
+            run_v,
+            "explorer.exe shell:AppsFolder\\AutumnDeck.AutumnDeck_gd1qqzaw1wjw0!AutumnDeck"
+        );
+        assert_eq!(cmd_v, "explorer.exe");
+        assert_eq!(
+            args_v.as_deref(),
+            Some("shell:AppsFolder\\AutumnDeck.AutumnDeck_gd1qqzaw1wjw0!AutumnDeck")
+        );
+        assert!(wd_v.is_none());
+
+        let normal_exe = Path::new(r"C:\Program Files\AutumnDeck\AutumnDeck.exe");
+        let (n_run, n_cmd, n_args, n_wd) = build_startup_launch_spec(normal_exe, None);
+        assert_eq!(n_run, r#""C:\Program Files\AutumnDeck\AutumnDeck.exe""#);
+        assert_eq!(n_cmd, r"C:\Program Files\AutumnDeck\AutumnDeck.exe");
+        assert!(n_args.is_none());
+        assert_eq!(n_wd.as_deref(), Some(r"C:\Program Files\AutumnDeck"));
     }
 }
 

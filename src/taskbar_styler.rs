@@ -3240,22 +3240,23 @@ impl TaskbarStyler {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+        let base_flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
         if let Ok(exe) = std::env::current_exe() {
-            let res = std::process::Command::new(&exe)
-                .args(args)
-                .creation_flags(
-                    CREATE_BREAKAWAY_FROM_JOB
-                        | DETACHED_PROCESS
-                        | CREATE_NEW_PROCESS_GROUP
-                        | CREATE_NO_WINDOW,
-                )
-                .spawn();
-            if res.is_err() {
-                let _ = std::process::Command::new(&exe)
+            let packaged =
+                crate::config::is_msix_packaged() || is_packaged_windowsapps_path(&exe);
+            if !packaged
+                && std::process::Command::new(&exe)
                     .args(args)
-                    .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
-                    .spawn();
+                    .creation_flags(CREATE_BREAKAWAY_FROM_JOB | base_flags)
+                    .spawn()
+                    .is_ok()
+            {
+                return;
             }
+            let _ = std::process::Command::new(&exe)
+                .args(args)
+                .creation_flags(base_flags)
+                .spawn();
         }
     }
 

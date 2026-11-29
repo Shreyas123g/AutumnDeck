@@ -7641,7 +7641,6 @@ pub unsafe fn draw_dock_slot_fx_styled(
         TaskbarWidgetId::Clock => cfg.w_clock.custom_bg_rgb,
         _ => None,
     };
-    let slot_w_px = (slot_rect.right - slot_rect.left).max(0.0);
     let slot_h_px = (slot_rect.bottom - slot_rect.top).max(0.0);
     let aligned_card_rect = if !is_vertical
         && matches!(
@@ -7649,25 +7648,15 @@ pub unsafe fn draw_dock_slot_fx_styled(
             TaskbarWidgetId::SystemTray | TaskbarWidgetId::Clock | TaskbarWidgetId::Utilities
         ) {
         let pad_x = 1.5 * u;
-        let half_h = (sz * 0.50)
-            .max(slot_h_px * 0.42)
-            .min(slot_h_px * 0.48)
-            .max(13.0 * u);
-        if slot_w_px > slot_h_px * 1.20 {
-            D2D_RECT_F {
-                left: slot_rect.left + pad_x,
-                top: icon_cy - half_h,
-                right: (slot_rect.right - pad_x).max(slot_rect.left + pad_x + 4.0 * u),
-                bottom: icon_cy + half_h,
-            }
-        } else {
-            let hw = ((slot_w_px - pad_x * 2.0) * 0.5).clamp(11.0 * u, half_h);
-            D2D_RECT_F {
-                left: icon_cx - hw,
-                top: icon_cy - half_h,
-                right: icon_cx + hw,
-                bottom: icon_cy + half_h,
-            }
+        let half_h = (slot_h_px * 0.50).max(13.0 * u);
+        let mid_x = (slot_rect.left + slot_rect.right) * 0.5;
+        let left = (slot_rect.left + pad_x).min(mid_x - 2.0 * u);
+        let right = (slot_rect.right - pad_x).max(left + 4.0 * u);
+        D2D_RECT_F {
+            left,
+            top: icon_cy - half_h,
+            right,
+            bottom: icon_cy + half_h,
         }
     } else {
         slot_rect
@@ -7745,7 +7734,7 @@ pub unsafe fn draw_dock_slot_fx_styled(
                 TaskbarTheme::Os26LiquidGlassLight | TaskbarTheme::Os26LiquidGlassDark
             ) {
                 let is_light = eff_theme == TaskbarTheme::Os26LiquidGlassLight;
-                let k_rad = (card_min_side * 0.28).clamp(6.0 * u, 16.0 * u);
+                let k_rad = (card_min_side * 0.28).clamp(6.0 * u, 30.0 * u);
                 draw_os26_liquid_glass_keycap(
                     rt,
                     d2d,
@@ -7887,7 +7876,7 @@ pub unsafe fn draw_dock_slot_fx_styled(
                 let card_k = active_dock_card_alpha();
                 if card_k > 0.01 {
                     let is_light = eff_theme == TaskbarTheme::Os26LiquidGlassLight;
-                    let k_rad = (card_min_side * 0.28).clamp(6.0 * u, 16.0 * u);
+                    let k_rad = (card_min_side * 0.28).clamp(6.0 * u, 30.0 * u);
                     draw_os26_liquid_glass_keycap(
                         rt,
                         d2d,

@@ -3991,17 +3991,20 @@ impl MacDockEngine {
                 DockSlotKind::HiddenTrayChevron => {
                     if is_vertical {
                         (26.0 * u, false, false)
-                    } else if spec.layout == DockLayoutKind::IndependentOrbs {
-                        (28.0 * u, false, false)
                     } else {
-                        (26.0 * u, false, false)
+                        let base_chv = if spec.layout == DockLayoutKind::IndependentOrbs {
+                            28.0
+                        } else {
+                            26.0
+                        };
+                        (base_chv * dock_clock_icon_scale(cfg) * u, false, false)
                     }
                 }
                 DockSlotKind::EmojiButton => {
                     if is_vertical {
                         (base_sz.min(34.0 * u).max(28.0 * u), false, false)
                     } else {
-                        ((base_sz * 0.84).clamp(24.0 * u, 72.0 * u), false, false)
+                        ((28.0 * dock_clock_icon_scale(cfg)).clamp(22.0, 68.0) * u, false, false)
                     }
                 }
                 DockSlotKind::InputIndicator { .. } => {
@@ -4656,8 +4659,17 @@ impl MacDockEngine {
                 }
             };
 
-            // Anchor icon cleanly on left edge whenever slot shows inline text horizontally
-            let cx = if !is_vertical && !is_div && !is_sp && w > ico_sz * 1.28 {
+            // Anchor icon cleanly on left edge ONLY for app/utility pills showing horizontal inline text;
+            // tray & clock modules (`^`, Emoji, Tray, Input, Clock) always stay strictly centered in `slot_rect`.
+            let is_centered_sys_slot = matches!(
+                s,
+                DockSlotKind::HiddenTrayChevron
+                    | DockSlotKind::EmojiButton
+                    | DockSlotKind::TrayStatusCluster
+                    | DockSlotKind::InputIndicator { .. }
+                    | DockSlotKind::ClockModule { .. }
+            );
+            let cx = if !is_vertical && !is_div && !is_sp && !is_centered_sys_slot && w > ico_sz * 1.28 {
                 let left_cx = slot_rect.left + 8.0 * u + ico_sz * 0.5;
                 let t_left = ((w - ico_sz * 1.1) / (26.0 * u)).clamp(0.0, 1.0);
                 rest_cx * (1.0 - t_left) + left_cx * t_left
@@ -9485,7 +9497,7 @@ impl MacDockEngine {
                             rt,
                             self.d2d.as_ref(),
                             &br,
-                            self.tf_mono.as_ref(),
+                            self.tf_clock.as_ref().or(self.tf_mono.as_ref()),
                             item.slot_rect,
                             self.tray_vol_pct,
                             self.tray_vol_muted,
@@ -12757,7 +12769,8 @@ unsafe fn draw_emoji_key_badge(
     let cx = (rect.left + rect.right) * 0.5;
     let cy = (rect.top + rect.bottom) * 0.5;
     let span = (rect.right - rect.left).min(rect.bottom - rect.top);
-    let r = (span * 0.25).clamp(6.2 * u, 9.2 * u);
+    let r = (span * 0.27).clamp(5.8 * u, 19.0 * u);
+    let sw = (r * 0.17).clamp(1.35 * u, 2.8 * u);
     let col = if hovered { accent } else { fg };
     br.SetColor(&rgba(col.0, col.1, col.2, if hovered { 0.98 } else { 0.88 }));
     rt.DrawEllipse(
@@ -12767,7 +12780,7 @@ unsafe fn draw_emoji_key_badge(
             radiusY: r,
         },
         br,
-        1.45 * u,
+        sw,
         None,
     );
     // Eyes
@@ -12789,9 +12802,8 @@ unsafe fn draw_emoji_key_badge(
         Vector2 { X: cx + 0.18 * r, Y: cy + 0.42 * r },
         Vector2 { X: cx + 0.42 * r, Y: cy + 0.18 * r },
     ];
-    let sw = 1.35 * u;
     for pair in smile_pts.windows(2) {
-        rt.DrawLine(pair[0], pair[1], br, sw, None);
+        rt.DrawLine(pair[0], pair[1], br, sw * 0.94, None);
     }
 }
 
@@ -13960,10 +13972,12 @@ unsafe fn draw_hidden_tray_chevron_badge(
     accent_col: (u8, u8, u8),
     is_hov: bool,
     edge: MacDockEdge,
-    u: f32,
+    base_u: f32,
 ) {
     let cx = (rect.left + rect.right) * 0.5;
     let cy = (rect.top + rect.bottom) * 0.5;
+    let span = (rect.right - rect.left).min(rect.bottom - rect.top);
+    let u = base_u * (span / (26.0 * base_u.max(0.5))).clamp(0.78, 2.15);
     let col = if is_hov { accent_col } else { fg_col };
     if is_hov {
         br.SetColor(&rgba(accent_col.0, accent_col.1, accent_col.2, 0.22));
@@ -14006,7 +14020,7 @@ unsafe fn draw_hidden_tray_chevron_badge(
             Vector2 { X: cx + lift, Y: cy + arm },
         ),
     };
-    let w_st = 1.75 * u;
+    let w_st = (1.75 * u).min(3.2 * base_u);
     rt.DrawLine(p0, apex, br, w_st, None);
     rt.DrawLine(apex, p1, br, w_st, None);
 }
@@ -14118,8 +14132,23 @@ unsafe fn draw_tray_cluster(
     anim: &TrayAnimState,
     anim_phase: f32,
     is_vertical: bool,
-    u: f32,
+    base_u: f32,
 ) {
+    let show_net_cnt = usize::from(cfg.w_tray.eff_show_net());
+    let show_audio_cnt = usize::from(cfg.w_tray.eff_show_audio());
+    let show_bat_cnt = usize::from(bat_pct.filter(|_| cfg.w_tray.eff_show_battery()).is_some());
+    let vis_count = (show_net_cnt + show_audio_cnt + show_bat_cnt).max(1);
+    let rw = (rect.right - rect.left).max(16.0);
+    let rh = (rect.bottom - rect.top).max(16.0);
+    let bu = base_u.max(0.5);
+    let tray_scale = if is_vertical {
+        let ref_h = match vis_count { 3 => 66.0, 2 => 44.0, _ => 36.0 };
+        ((rw / (36.0 * bu)).min(rh / (ref_h * bu))).clamp(0.78, 2.05)
+    } else {
+        let ref_w = match vis_count { 3 => 82.0, 2 => 58.0, _ => 36.0 };
+        ((rw / (ref_w * bu)).min(rh / (34.0 * bu))).clamp(0.78, 2.05)
+    };
+    let u = base_u * tray_scale;
     // Dynamic audio color reflects mute / low / normal / high volume cleanly
     let vol_ratio = anim.vol_display.clamp(0.0, 1.0);
     let audio_col: (u8, u8, u8) = if vol_muted || vol_pct == 0 {
@@ -15026,10 +15055,11 @@ fn tray_cluster_slot_span_cfg(
             _ => base_sz,
         }
     } else {
+        let s = (base_sz / (36.0 * u.max(0.5))).clamp(0.78, 2.05);
         match count {
-            3 => 82.0 * u,
-            2 => 58.0 * u,
-            _ => base_sz.min(44.0 * u).max(34.0 * u),
+            3 => 82.0 * u * s,
+            2 => 58.0 * u * s,
+            _ => base_sz.clamp(30.0 * u, 76.0 * u),
         }
     }
 }
@@ -17363,5 +17393,82 @@ mod tests {
         assert_eq!(spec.layout, DockLayoutKind::FishEyeShelf);
         assert_eq!(spec.indicator, crate::config::DockIndicatorStyle::EmberSpark);
         assert_eq!(spec.dot_active, (255, 118, 34));
+    }
+
+    #[test]
+    fn max_icon_size_96_keeps_all_tray_slots_centered_scaled_and_non_overlapping() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_taskbar_theme_preset(TaskbarTheme::Os26LiquidGlassLight);
+        cfg.dock_bar_enabled = false;
+        cfg.mac_dock_enabled = true;
+        cfg.mac_dock_icon_size = 96;
+        cfg.w_tray.show_hidden_chevron = true;
+        cfg.w_tray.show_emoji = true;
+        cfg.w_tray.show_input = true;
+
+        let mut eng = MacDockEngine::new(HINSTANCE::default());
+        eng.tray_bat_pct = Some(85);
+        eng.panes.push(DockMonitorPane::new(
+            RECT { left: 0, top: 0, right: 2560, bottom: 1440 },
+            true,
+        ));
+        eng.panes[0].hwnd = HWND(1 as *mut c_void);
+        eng.panes[0].window_shown = true;
+        eng.panes[0].canvas_rect = RECT { left: 80, top: 1260, right: 2480, bottom: 1440 };
+        eng.rebuild_slots(&cfg);
+        eng.tick_panes_only(&cfg);
+
+        let layout = &eng.panes[0].layout;
+        assert!(!layout.is_empty());
+
+        for win in layout.windows(2) {
+            assert!(
+                win[0].slot_rect.right <= win[1].slot_rect.left + 0.05,
+                "Adjacent dock slots must never overlap at 96px: {:?} vs {:?}",
+                win[0].slot_rect,
+                win[1].slot_rect
+            );
+        }
+
+        let mut saw_chevron = false;
+        let mut saw_emoji = false;
+        let mut saw_tray = false;
+        let mut saw_input = false;
+        let mut saw_clock = false;
+
+        for item in layout {
+            let slot = &eng.slots[item.slot_idx];
+            let slot_w = item.slot_rect.right - item.slot_rect.left;
+            let mid_x = (item.slot_rect.left + item.slot_rect.right) * 0.5;
+            match slot {
+                DockSlotKind::HiddenTrayChevron => {
+                    saw_chevron = true;
+                    assert!((item.center_x - mid_x).abs() < 0.5, "Chevron center_x drifted");
+                    assert!(slot_w >= 50.0, "96px chevron width must scale up (got {})", slot_w);
+                }
+                DockSlotKind::EmojiButton => {
+                    saw_emoji = true;
+                    assert!((item.center_x - mid_x).abs() < 0.5, "Emoji center_x drifted");
+                    assert!(slot_w >= 55.0, "96px emoji width must scale up (got {})", slot_w);
+                }
+                DockSlotKind::TrayStatusCluster => {
+                    saw_tray = true;
+                    assert!((item.center_x - mid_x).abs() < 0.5, "Tray center_x drifted");
+                    assert!(slot_w >= 150.0, "96px tray cluster width must scale up (got {})", slot_w);
+                }
+                DockSlotKind::InputIndicator { .. } => {
+                    saw_input = true;
+                    assert!((item.center_x - mid_x).abs() < 0.5, "Input center_x drifted");
+                    assert!(slot_w >= 70.0, "96px input width must scale up (got {})", slot_w);
+                }
+                DockSlotKind::ClockModule { .. } => {
+                    saw_clock = true;
+                    assert!((item.center_x - mid_x).abs() < 0.5, "Clock center_x drifted");
+                    assert!(slot_w >= 170.0, "96px clock width must scale up (got {})", slot_w);
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_chevron && saw_emoji && saw_tray && saw_input && saw_clock);
     }
 }

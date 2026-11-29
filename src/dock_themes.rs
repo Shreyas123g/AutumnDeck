@@ -244,8 +244,7 @@ pub fn is_ambient_animated_cfg(cfg: &AppConfig) -> bool {
     let orb_live = !cfg.w_apps.is_all_elements_off()
         && cfg.tb_theme == TaskbarTheme::BiolumAbyssDock
         && matches!(s.layout, DockLayoutKind::IndependentOrbs);
-    let fx_live = cfg.tb_theme.supports_super_dock()
-        && cfg.tb_show_fx
+    let fx_live = cfg.tb_show_fx
         && cfg.tb_viz_style != crate::config::TaskbarVizStyle::Off
         && cfg.tb_viz_style.is_ambient_live();
     shelf_art_live || orb_live || fx_live || (hud_wing_visible && cfg.w_hud.marquee_ticker)
@@ -2346,22 +2345,22 @@ pub fn dock_spec(theme: TaskbarTheme) -> DockVisualSpec {
         TaskbarTheme::AutumnCrystal => DockVisualSpec {
             layout: DockLayoutKind::FishEyeShelf,
             shape: DockShelfShape::Pill,
-            indicator: DockIndicatorStyle::AquaOrb,
-            art: DockArtLayer::CrystalWater,
-            bg_top: (42, 34, 28),
-            bg_mid: (28, 22, 19),
-            bg_bot: (18, 14, 13),
-            bg_alpha_bias: 0.78,
-            rim_outer: (248, 192, 96, 0.84),
+            indicator: DockIndicatorStyle::PillBar,
+            art: DockArtLayer::CleanFrost,
+            bg_top: (22, 18, 16),
+            bg_mid: (14, 12, 11),
+            bg_bot: (10, 8, 8),
+            bg_alpha_bias: 0.08,
+            rim_outer: (245, 166, 66, 0.92),
             rim_inner: (255, 240, 214, 0.34),
-            divider: (248, 192, 96, 0.36),
-            dot_active: (255, 194, 88),
+            divider: (245, 166, 66, 0.38),
+            dot_active: (245, 166, 66),
             dot_idle: (214, 174, 128),
             dot_glow: (248, 168, 62),
-            tip_bg: (24, 18, 15, 0.94),
-            tip_border: (248, 192, 96, 0.65),
+            tip_bg: (20, 16, 14, 0.92),
+            tip_border: (245, 166, 66, 0.72),
             tip_fg: (255, 244, 228, 0.98),
-            ambient_animated: true,
+            ambient_animated: false,
             light_mode_paper: false,
             mechanical_lift: false,
         },
@@ -4412,13 +4411,29 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
         return;
     }
     let shelf_card_k = (cfg.w_shelf.glass_alpha_pct.min(100) as f32) / 100.0;
-    let glass_gate = (cfg.tint_alpha as f32 / 24.0).clamp(0.0, 1.0);
-    let shelf_vis = glass_gate * shelf_card_k;
-    if shelf_vis <= 0.005 {
+    if shelf_card_k <= 0.005 {
         return;
     }
-    let rim_vis = (shelf_card_k.powf(0.75) * glass_gate).clamp(0.0, 1.0);
+    let has_custom_fill = cfg.w_shelf.custom_bg_rgb.is_some();
+    let is_clear_surface = cfg.surface_mode == crate::config::SurfaceMode::ClearTint;
+    let is_blur_surface = matches!(
+        cfg.surface_mode,
+        crate::config::SurfaceMode::Blur | crate::config::SurfaceMode::Acrylic
+    );
+    let glass_gate = if has_custom_fill || is_blur_surface {
+        1.0
+    } else {
+        (cfg.tint_alpha as f32 / 24.0).clamp(0.0, 1.0)
+    };
+    let shelf_vis = glass_gate * shelf_card_k;
+    // Allow Crystal Rim (e.g. AutumnCrystal at tint_alpha=0 with amber_border=true) to draw
+    // its crisp luminous border even when the interior pane fill is 100% clear crystal glass!
+    let rim_gate = if cfg.amber_border { 1.0 } else { glass_gate };
+    let rim_vis = (shelf_card_k.powf(0.75) * rim_gate).clamp(0.0, 1.0);
     let art_vis = (shelf_card_k.powf(1.10) * glass_gate).clamp(0.0, 1.0);
+    if shelf_vis <= 0.005 && (!show_rim || rim_vis <= 0.005) {
+        return;
+    }
     let wp_match_pal = if cfg.tb_match_wallpaper { Some(pal) } else { None };
     let spec = if is_preview {
         dock_spec(cfg.tb_theme)
@@ -4431,6 +4446,7 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
     let sw = (shelf_r.right - shelf_r.left).max(8.0);
     let sh = (shelf_r.bottom - shelf_r.top).max(8.0);
     let min_dim = sw.min(sh);
+    let live_hw = is_live_hw_blur_active();
     let rad = match spec.layout {
         DockLayoutKind::FullEdgeTaskbar => 0.0,
         DockLayoutKind::InlineMorphRail => (2.0 * u).min(min_dim * 0.2),
@@ -4438,17 +4454,17 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
             DockShelfShape::FloatingZero => 0.0,
             DockShelfShape::Chamfer => 2.0 * u,
             DockShelfShape::Tile => (cfg.corner_radius as f32 * u)
-                .clamp(3.0 * u, 9.0 * u)
-                .min(min_dim * 0.30),
+                .clamp(2.0 * u, 12.0 * u)
+                .min(min_dim * 0.34),
             DockShelfShape::Pill => {
-                if cfg.tb_theme.is_clean_minimal() && !is_preview {
-                    // Authentic MacBook Pro 16px squircle dock radius (cleanly encloses hardware DWMWCP_ROUND Acrylic!)
+                if cfg.tb_theme.is_clean_minimal() && live_hw && !is_preview {
+                    // Authentic MacBook Pro squircle dock radius (cleanly encloses hardware DWMWCP_ROUND Acrylic!)
                     (cfg.corner_radius as f32 * u)
-                        .clamp(12.0 * u, 16.0 * u)
+                        .clamp(0.0, 16.0 * u)
                         .min(min_dim * 0.44)
                 } else {
                     (cfg.corner_radius as f32 * u)
-                        .clamp(12.0 * u, 26.0 * u)
+                        .clamp(0.0, 32.0 * u)
                         .min(min_dim * 0.48)
                 }
             }
@@ -4625,12 +4641,17 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
             }
         }
 
-        // Photorealistic Gaussian-blurred wallpaper backdrop clipped inside Clean & Minimal glass shelves
+        // Photorealistic Gaussian-blurred wallpaper backdrop clipped inside Clean & Minimal / frosted glass shelves
         // when hardware DWM blur is not active (e.g. static preview or software fallback), only above 20%
-        // so `1%..20%` remains pure crystal-clear see-through glass!
-        let live_hw = is_live_hw_blur_active();
+        // and never when the user explicitly selects Clear Glass (`SurfaceMode::ClearTint`)!
         let mut has_live_blur = false;
-        if is_clean_glass_art && !is_preview && !live_hw && shelf_card_k > 0.20 {
+        if is_clean_glass_art
+            && !is_clear_surface
+            && !is_preview
+            && !live_hw
+            && shelf_card_k > 0.20
+            && shelf_vis > 0.01
+        {
             let (lens_z, blur_base) = if cfg.tb_theme == TaskbarTheme::LiquidGlassClear {
                 (0.88, 0.88)
             } else if is_os26_rail {
@@ -4645,21 +4666,35 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
 
         let t_user = (cfg.tint_alpha as f32 / 255.0).clamp(0.0, 1.0);
         let mut base_a = if is_clean_glass_art || is_os26_rail {
-            // Authentic macOS Sonoma / Sequoia / OS26 outer card opacity curve:
-            //   0%       -> completely invisible (pure floating icons)
-            //   1..20%   -> crystal transparent glass pane (0.03..0.13 — sharp wallpaper shows right through!)
-            //   21..65%  -> translucent macOS glass (0.10..0.34 over crystal-clear DWM Gaussian blur!)
-            //   66..100% -> rich frosted-to-satin glass card (0.35..0.68 — never a chalky flat white slab!)
-            let glass_curve = if shelf_card_k <= 0.20 {
-                let u0 = (shelf_card_k / 0.20).clamp(0.0, 1.0);
-                0.025 + 0.105 * u0
+            if is_clear_surface && !has_custom_fill && cfg.tb_theme == TaskbarTheme::AutumnCrystal {
+                // Pure crystal transparency for AutumnCrystal: 0% tint = truly invisible pane (desktop shows sharp!)
+                // scaling smoothly as the user raises tint_alpha or switches to Acrylic/Blur.
+                (t_user * 0.78 * shelf_card_k).clamp(0.0, 0.82) * glass_gate
+            } else if is_clear_surface && !has_custom_fill {
+                // Clear Glass surface mode on any glass theme: crystal-clear tint directly proportional to tint_alpha
+                let hw_scale = 0.88;
+                ((0.03 + 0.74 * t_user) * shelf_card_k * hw_scale).clamp(0.0, 0.82) * glass_gate
             } else {
-                let u1 = ((shelf_card_k - 0.20) / 0.80).clamp(0.0, 1.0);
-                0.075 + 0.22 * u1 + 0.36 * u1 * u1
-            };
-            let tint_bias = 0.72 + 0.38 * t_user;
-            let hw_scale = if live_hw && shelf_card_k > 0.20 { 0.84 } else { 1.0 };
-            (glass_curve * tint_bias * hw_scale).clamp(0.015, 0.82) * glass_gate
+                // Authentic macOS Sonoma / Sequoia / OS26 outer card opacity curve:
+                //   0%       -> completely invisible (pure floating icons)
+                //   1..20%   -> crystal transparent glass pane (0.03..0.13 — sharp wallpaper shows right through!)
+                //   21..65%  -> translucent macOS glass (0.10..0.34 over crystal-clear DWM Gaussian blur!)
+                //   66..100% -> rich frosted-to-satin glass card (0.35..0.68 — never a chalky flat white slab!)
+                let glass_curve = if shelf_card_k <= 0.20 {
+                    let u0 = (shelf_card_k / 0.20).clamp(0.0, 1.0);
+                    0.025 + 0.105 * u0
+                } else {
+                    let u1 = ((shelf_card_k - 0.20) / 0.80).clamp(0.0, 1.0);
+                    0.075 + 0.22 * u1 + 0.36 * u1 * u1
+                };
+                let tint_bias = if is_blur_surface && cfg.tint_alpha == 0 {
+                    0.34
+                } else {
+                    0.72 + 0.38 * t_user
+                };
+                let hw_scale = if live_hw && shelf_card_k > 0.20 { 0.84 } else { 1.0 };
+                (glass_curve * tint_bias * hw_scale).clamp(0.015, 0.82) * glass_gate
+            }
         } else {
             let (def_a, min_a, max_a) = if has_live_blur {
                 let d = if spec.light_mode_paper {
@@ -4692,43 +4727,45 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
         } else {
             (spec.bg_top, spec.bg_mid, spec.bg_bot)
         };
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: rgba(gt.0, gt.1, gt.2, (base_a + 0.05 * shelf_vis).min(0.96)),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.52,
-                color: rgba(gm.0, gm.1, gm.2, base_a),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: rgba(gb.0, gb.1, gb.2, (base_a + 0.03 * shelf_vis).min(0.96)),
-            },
-        ];
+        if base_a > 0.002 {
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: rgba(gt.0, gt.1, gt.2, (base_a + 0.05 * shelf_vis).min(0.96)),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.52,
+                    color: rgba(gm.0, gm.1, gm.2, base_a),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: rgba(gb.0, gb.1, gb.2, (base_a + 0.03 * shelf_vis).min(0.96)),
+                },
+            ];
 
-        let shelf_rr = D2D1_ROUNDED_RECT {
-            rect: shelf_r,
-            radiusX: rad,
-            radiusY: rad,
-        };
-        if let Some(grad) = create_grad(
-            rt,
-            Vector2 { X: shelf_r.left, Y: shelf_r.top },
-            Vector2 { X: shelf_r.left, Y: shelf_r.bottom },
-            &stops,
-        ) {
-            if let Some(ref geo) = cham_geo {
-                rt.FillGeometry(geo, &grad, None);
+            let shelf_rr = D2D1_ROUNDED_RECT {
+                rect: shelf_r,
+                radiusX: rad,
+                radiusY: rad,
+            };
+            if let Some(grad) = create_grad(
+                rt,
+                Vector2 { X: shelf_r.left, Y: shelf_r.top },
+                Vector2 { X: shelf_r.left, Y: shelf_r.bottom },
+                &stops,
+            ) {
+                if let Some(ref geo) = cham_geo {
+                    rt.FillGeometry(geo, &grad, None);
+                } else {
+                    rt.FillRoundedRectangle(&shelf_rr, &grad);
+                }
             } else {
-                rt.FillRoundedRectangle(&shelf_rr, &grad);
-            }
-        } else {
-            br.SetColor(&rgba(gm.0, gm.1, gm.2, base_a));
-            if let Some(ref geo) = cham_geo {
-                rt.FillGeometry(geo, br, None);
-            } else {
-                rt.FillRoundedRectangle(&shelf_rr, br);
+                br.SetColor(&rgba(gm.0, gm.1, gm.2, base_a));
+                if let Some(ref geo) = cham_geo {
+                    rt.FillGeometry(geo, br, None);
+                } else {
+                    rt.FillRoundedRectangle(&shelf_rr, br);
+                }
             }
         }
     }
@@ -4809,48 +4846,57 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
     }
 
     if show_rim && rim_vis > 0.01 {
-        if is_clean_glass_art && spec.layout != DockLayoutKind::FullEdgeTaskbar {
-            // Authentic macOS physical glass dual-hairline bevel:
-            // 1) Razor-thin dark outer separation stroke around the glass pane
-            let outer_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: shelf_r.left - 0.5 * u,
-                    top: shelf_r.top - 0.5 * u,
-                    right: shelf_r.right + 0.5 * u,
-                    bottom: shelf_r.bottom + 0.5 * u,
-                },
-                radiusX: rad + 0.5 * u,
-                radiusY: rad + 0.5 * u,
-            };
-            br.SetColor(&rgba(0, 0, 0, (if spec.light_mode_paper { 0.14 } else { 0.30 }) * rim_vis));
-            rt.DrawRoundedRectangle(&outer_rr, br, 0.85 * u, None);
+        if is_clean_glass_art
+            && cfg.tb_theme.is_clean_minimal()
+            && spec.layout != DockLayoutKind::FullEdgeTaskbar
+        {
+            if cfg.amber_border || shelf_vis > 0.01 {
+                // Authentic macOS physical glass dual-hairline bevel:
+                // 1) Razor-thin dark outer separation stroke around the glass pane
+                let outer_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: shelf_r.left - 0.5 * u,
+                        top: shelf_r.top - 0.5 * u,
+                        right: shelf_r.right + 0.5 * u,
+                        bottom: shelf_r.bottom + 0.5 * u,
+                    },
+                    radiusX: rad + 0.5 * u,
+                    radiusY: rad + 0.5 * u,
+                };
+                br.SetColor(&rgba(0, 0, 0, (if spec.light_mode_paper { 0.14 } else { 0.30 }) * rim_vis));
+                rt.DrawRoundedRectangle(&outer_rr, br, 0.85 * u, None);
 
-            // 2) Luminous inner Fresnel specular edge (tinted with wallpaper harmony when Match Wallpaper is ON!)
-            let boost = if is_os26_rail {
-                0.76
-            } else if cfg.tb_theme == TaskbarTheme::LiquidGlassClear {
-                1.08
-            } else {
-                0.92
-            };
-            let prism_tint = if cfg.tb_match_wallpaper {
-                let prof = crate::theme::resolve_wallpaper_profile(cfg);
-                Some((prof.secondary_accent, prof.primary_accent))
-            } else {
-                None
-            };
-            draw_fresnel_glass_rim_tinted(
-                rt,
-                br,
-                shelf_r,
-                rad,
-                false,
-                spec.light_mode_paper,
-                boost,
-                u,
-                rim_vis,
-                prism_tint,
-            );
+                // 2) Luminous inner Fresnel specular edge (tinted with wallpaper or Custom Accent when active!)
+                let boost = if is_os26_rail {
+                    0.76
+                } else if cfg.tb_theme == TaskbarTheme::LiquidGlassClear {
+                    1.08
+                } else {
+                    0.92
+                };
+                let prism_tint = if cfg.tb_match_wallpaper {
+                    let prof = crate::theme::resolve_wallpaper_profile(cfg);
+                    Some((prof.secondary_accent, prof.primary_accent))
+                } else if cfg.amber_border
+                    && cfg.tb_viz_color_mode == crate::config::VizColorMode::CustomAccent
+                {
+                    Some((pal.rim, pal.accent))
+                } else {
+                    None
+                };
+                draw_fresnel_glass_rim_tinted(
+                    rt,
+                    br,
+                    shelf_r,
+                    rad,
+                    false,
+                    spec.light_mode_paper,
+                    boost,
+                    u,
+                    if cfg.amber_border { rim_vis } else { rim_vis * 0.45 },
+                    prism_tint,
+                );
+            }
         } else {
             draw_shelf_rims(
                 rt,
@@ -6542,7 +6588,15 @@ unsafe fn draw_shelf_rims(
         }
     } else {
         let outer_rr = D2D1_ROUNDED_RECT { rect: sr, radiusX: rad, radiusY: rad };
-        rt.DrawRoundedRectangle(&outer_rr, br, if spec.light_mode_paper { 1.4 * u } else { 1.2 * u }, None);
+        if cfg.tb_theme == TaskbarTheme::AutumnCrystal && cfg.amber_border {
+            // Signature AutumnCrystal soft luminous outer amber halo + crisp crystal rim (zero dark line)
+            br.SetColor(&rgba(or, og, ob, (oa * 0.24 * rv).min(0.45)));
+            rt.DrawRoundedRectangle(&outer_rr, br, 2.8 * u, None);
+            br.SetColor(&rgba(or, og, ob, (oa * rv).min(0.98)));
+            rt.DrawRoundedRectangle(&outer_rr, br, 1.35 * u, None);
+        } else {
+            rt.DrawRoundedRectangle(&outer_rr, br, if spec.light_mode_paper { 1.4 * u } else { 1.2 * u }, None);
+        }
     }
 }
 

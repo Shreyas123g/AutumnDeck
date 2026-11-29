@@ -4305,6 +4305,11 @@ pub struct AppConfig {
     pub mac_dock_mag_pct: u8,
     pub mac_dock_bounce: bool,
     pub mac_dock_dots: bool,
+    /// Windows 11 taskbar alignment for Full Bar & Split Pills: `false` = Center, `true` = Left.
+    pub mac_dock_align_left: bool,
+    /// When `true` in Split Pills (`MultiIslandBar`), pins the System Tray + Clock pill flush to the
+    /// right monitor corner (exact Windows 11 Split Pills behavior) while Apps align Center or Left.
+    pub mac_dock_split_tray_right: bool,
     pub dock_sync_win_pins: bool,
     pub mac_dock_pinned: Vec<AppShortcut>,
     /// Per-app custom dock icon overrides: `(canonical_key_or_path, icon_file_path)`.
@@ -5959,6 +5964,8 @@ impl Default for AppConfig {
             mac_dock_mag_pct: 155,
             mac_dock_bounce: true,
             mac_dock_dots: true,
+            mac_dock_align_left: false,
+            mac_dock_split_tray_right: false,
             dock_sync_win_pins: true,
             mac_dock_pinned: default_dock_pinned(),
             dock_custom_icons: Vec::new(),
@@ -6082,9 +6089,12 @@ impl AppConfig {
             if self.w_tray.custom_bg_rgb.is_none() && self.tb_custom_tray_bg_rgb.is_some() {
                 self.w_tray.custom_bg_rgb = self.tb_custom_tray_bg_rgb;
             }
-            // Default to all-in-one centered dock (apps + ^ + tray + clock) matching native taskbar
+            // Default to all-in-one dock (apps + ^ + tray + clock) matching the real Windows taskbar.
+            // When the theme uses Split Pills, pin the System Tray + Clock pill to the right edge
+            // so it mirrors native Windows 11 Split Pills 1:1.
             self.dock_bar_enabled = false;
             self.clean_top_bar_enabled = false;
+            self.mac_dock_split_tray_right = self.pill_mode == PillMode::SplitPills;
             self.sync_dock_hide_from_mode();
         } else {
             if self.tb_custom_bg_rgb.is_none() && self.w_shelf.custom_bg_rgb.is_some() {
@@ -6110,6 +6120,8 @@ impl AppConfig {
         self.mac_dock_mag_pct = 155;
         self.mac_dock_bounce = true;
         self.mac_dock_dots = true;
+        self.mac_dock_align_left = false;
+        self.mac_dock_split_tray_right = false;
         self.tb_hover_react = true;
         self.tb_ambient_anim = true;
         self.clean_top_bar_edge = CleanTopBarEdge::Top;
@@ -8226,6 +8238,8 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                 "mac_dock_mag_pct" => if let Ok(v) = val.parse::<u8>() { cfg.mac_dock_mag_pct = v.clamp(100, 185); },
                 "mac_dock_bounce" => cfg.mac_dock_bounce = parse_bool(val),
                 "mac_dock_dots" => cfg.mac_dock_dots = parse_bool(val),
+                "mac_dock_align_left" => cfg.mac_dock_align_left = parse_bool(val),
+                "mac_dock_split_tray_right" => cfg.mac_dock_split_tray_right = parse_bool(val),
                 "tb_custom_bg" => cfg.tb_custom_bg_rgb = parse_hex_rgb(val),
                 "tb_custom_tray_bg" => cfg.tb_custom_tray_bg_rgb = parse_hex_rgb(val),
                 "dock_bar_enabled" => {
@@ -8965,6 +8979,8 @@ pub fn serialize_config_ini(cfg: &AppConfig) -> String {
     out.push_str(&format!("mac_dock_mag_pct={}\n", cfg.mac_dock_mag_pct));
     out.push_str(&format!("mac_dock_bounce={}\n", b(cfg.mac_dock_bounce)));
     out.push_str(&format!("mac_dock_dots={}\n", b(cfg.mac_dock_dots)));
+    out.push_str(&format!("mac_dock_align_left={}\n", b(cfg.mac_dock_align_left)));
+    out.push_str(&format!("mac_dock_split_tray_right={}\n", b(cfg.mac_dock_split_tray_right)));
     out.push_str(&format!("dock_bar_enabled={}\n", b(cfg.dock_bar_enabled)));
     out.push_str(&format!("clean_top_bar_enabled={}\n", b(cfg.clean_top_bar_enabled)));
     out.push_str(&format!("clean_top_bar_edge={}\n", cfg.clean_top_bar_edge.as_str()));

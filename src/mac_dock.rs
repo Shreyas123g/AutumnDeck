@@ -1550,6 +1550,34 @@ impl DockMonitorPane {
         // hover band strictly tight (<=2px outside shelf border) to avoid accidental triggers.
         let v_slack = (2.0 * u).round().max(2.0) as i32;
         let v_pad = (2.0 * u).round().max(2.0) as i32;
+        if layout == DockLayoutKind::MultiIslandBar && self.island_rects_screen.len() >= 2 {
+            return self.island_rects_screen.iter().any(|r| match edge {
+                MacDockEdge::Bottom => {
+                    pt.x >= r.left - slack
+                        && pt.x <= r.right + slack
+                        && pt.y >= r.top - top_pad
+                        && pt.y <= self.mon_rect.bottom
+                }
+                MacDockEdge::Top => {
+                    pt.x >= r.left - slack
+                        && pt.x <= r.right + slack
+                        && pt.y >= self.mon_rect.top
+                        && pt.y <= r.bottom + top_pad
+                }
+                MacDockEdge::Left => {
+                    pt.y >= r.top - v_slack
+                        && pt.y <= r.bottom + v_slack
+                        && pt.x >= self.mon_rect.left
+                        && pt.x <= r.right + v_pad
+                }
+                MacDockEdge::Right => {
+                    pt.y >= r.top - v_slack
+                        && pt.y <= r.bottom + v_slack
+                        && pt.x >= r.left - v_pad
+                        && pt.x <= self.mon_rect.right
+                }
+            });
+        }
         match edge {
             MacDockEdge::Bottom => {
                 pt.x >= self.shelf_rect.left - slack
@@ -2900,7 +2928,6 @@ impl MacDockEngine {
             || osd_active
             || tray_reactive
             || (any_shown
-                && cfg.tb_theme.supports_super_dock()
                 && cfg.tb_show_fx
                 && cfg.tb_viz_style != crate::config::TaskbarVizStyle::Off
                 && self.dock_viz.has_energy());
@@ -3441,7 +3468,7 @@ impl MacDockEngine {
             && if bar_mode {
                 !top_bar_active && !cfg.is_dock_all_elements_off()
             } else {
-                show_tray || (cfg.tb_theme.is_clean_minimal() && !cfg.is_dock_all_elements_off())
+                show_tray || !cfg.is_dock_all_elements_off()
             };
         let show_sliver = cfg.w_util.show_desktop_sliver && !cfg.w_util.is_all_elements_off();
         let has_tray_or_clock = show_hidden_tray || show_emoji || show_tray || show_input || show_clock;
@@ -3549,27 +3576,35 @@ impl MacDockEngine {
                 }
             }
             DockLayoutKind::FullEdgeTaskbar => {
-                // Edge-to-edge native Windows taskbar with navigation trio, wide window buttons, tray & clock
+                // Edge-to-edge Windows 11 taskbar supporting both Center (default) and Left alignment
+                // while keeping System Tray + Clock pinned flush to the right monitor corner.
+                let mut apps_group: Vec<DockSlotKind> =
+                    Vec::with_capacity(pinned_slots.len() + running_slots.len() + 4);
                 if cfg.w_util.show_start {
-                    new_slots.push(DockSlotKind::StartLauncher);
+                    apps_group.push(DockSlotKind::StartLauncher);
                 }
                 if cfg.w_util.show_search {
-                    new_slots.push(DockSlotKind::SearchButton);
+                    apps_group.push(DockSlotKind::SearchButton);
                 }
                 if cfg.w_util.show_taskview {
-                    new_slots.push(DockSlotKind::TaskViewButton);
+                    apps_group.push(DockSlotKind::TaskViewButton);
                 }
                 let has_pinned = !pinned_slots.is_empty();
-                new_slots.extend(pinned_slots);
+                apps_group.extend(pinned_slots);
                 if !running_slots.is_empty() {
                     if show_div && has_pinned {
-                        new_slots.push(DockSlotKind::Divider);
+                        apps_group.push(DockSlotKind::Divider);
                     }
-                    new_slots.extend(running_slots);
+                    apps_group.extend(running_slots);
                 }
-                if !new_slots.is_empty() && has_right_cluster {
+                let has_apps = !apps_group.is_empty();
+                if has_apps && !cfg.mac_dock_align_left {
                     new_slots.push(DockSlotKind::FlexSpacer);
-                    if show_div {
+                }
+                new_slots.extend(apps_group);
+                if has_apps && (has_right_cluster || !cfg.mac_dock_align_left) {
+                    new_slots.push(DockSlotKind::FlexSpacer);
+                    if has_right_cluster && show_div {
                         new_slots.push(DockSlotKind::EndDivider);
                     }
                 }
@@ -3730,8 +3765,7 @@ impl MacDockEngine {
         let has_flashes = !self.flashing_hwnds.is_empty();
         let any_hover = cfg.tb_hover_react && self.panes.iter().any(|p| p.hover_mix > 0.01);
         let ambient_live = is_ambient_animated_cfg(cfg);
-        let dock_fx_enabled = cfg.tb_theme.supports_super_dock()
-            && cfg.tb_show_fx
+        let dock_fx_enabled = cfg.tb_show_fx
             && cfg.tb_viz_style != crate::config::TaskbarVizStyle::Off;
         if dock_fx_enabled {
             let allow_amb = cfg.tb_ambient_anim && cfg.tb_viz_style.is_ambient_live();
@@ -4143,6 +4177,7 @@ impl MacDockEngine {
                             DockRunningLabelMode::InheritTheme => {
                                 spec.layout == DockLayoutKind::FullEdgeTaskbar
                                     && !cfg.tb_theme.is_clean_minimal()
+                                    && !cfg.tb_theme.supports_super_dock()
                             }
                         };
                     if want_wide {
@@ -4167,15 +4202,29 @@ impl MacDockEngine {
         };
 
         // Step 1: Compute resting centers centered around 0
+        let split_gap_idx = if spec.layout == DockLayoutKind::MultiIslandBar {
+            self.slots
+                .iter()
+                .rposition(|s| matches!(s, DockSlotKind::IslandGap))
+        } else {
+            None
+        };
+        let split_tray_right_active = cfg.mac_dock_split_tray_right
+            && spec.layout == DockLayoutKind::MultiIslandBar
+            && !is_vertical
+            && !cfg.is_dock_bar_on()
+            && split_gap_idx.is_some();
+        let split_corner_margin = (cfg.w_shelf.edge_margin_px.max(6) as f32) * u;
+
         let mut rest_widths = Vec::with_capacity(self.slots.len());
         let mut rest_is_div = Vec::with_capacity(self.slots.len());
         let mut rest_is_sp = Vec::with_capacity(self.slots.len());
         let mut rest_total = pad_span + right_pad_span;
-        let mut flex_idx: Option<usize> = None;
+        let mut flex_indices: Vec<usize> = Vec::with_capacity(2);
         for (idx, s) in self.slots.iter().enumerate() {
             let (w, is_d, is_s) = base_slot_width(s);
             if matches!(s, DockSlotKind::FlexSpacer) {
-                flex_idx = Some(idx);
+                flex_indices.push(idx);
             }
             rest_widths.push(w);
             rest_is_div.push(is_d);
@@ -4185,13 +4234,43 @@ impl MacDockEngine {
                 rest_total += gap;
             }
         }
-        if let Some(fi) = flex_idx {
+        if flex_indices.len() == 1 {
+            let fi = flex_indices[0];
             let extra = (mon_span - rest_total).max(0.0);
             rest_widths[fi] += extra;
             rest_total += extra;
+        } else if flex_indices.len() >= 2 {
+            let fl = flex_indices[0];
+            let fr = *flex_indices.last().unwrap();
+            let mut apps_w = 0.0f32;
+            for i in (fl + 1)..fr {
+                apps_w += rest_widths[i];
+                if i + 1 < fr && has_gap_after(i, &self.slots) {
+                    apps_w += gap;
+                }
+            }
+            let mut right_w = 0.0f32;
+            for i in (fr + 1)..self.slots.len() {
+                right_w += rest_widths[i];
+                if has_gap_after(i, &self.slots) {
+                    right_w += gap;
+                }
+            }
+            let min_flex = 4.0 * u;
+            let avail = (mon_span - pad_span - right_pad_span - apps_w - right_w)
+                .max(min_flex * 2.0);
+            let ideal_left = ((mon_span - apps_w) * 0.5 - pad_span).max(min_flex);
+            let max_left = (avail - min_flex).max(min_flex);
+            let left_w = ideal_left.clamp(min_flex, max_left);
+            let right_flex_w = (avail - left_w).max(min_flex);
+            rest_total = rest_total - rest_widths[fl] - rest_widths[fr] + left_w + right_flex_w;
+            rest_widths[fl] = left_w;
+            rest_widths[fr] = right_flex_w;
         }
         let max_mon_span = if spec.layout == DockLayoutKind::FullEdgeTaskbar {
             mon_span
+        } else if split_tray_right_active {
+            (mon_span - split_corner_margin * 2.0).max(64.0)
         } else {
             mon_span - 16.0 * u
         };
@@ -4213,12 +4292,14 @@ impl MacDockEngine {
             base_sz,
             u,
         );
-        let flex_slack = flex_idx
-            .map(|fi| (rest_fit_widths[fi] - 6.0 * u).max(0.0) * rest_fit_k)
-            .unwrap_or(0.0);
+        let flex_slack: f32 = flex_indices
+            .iter()
+            .map(|&fi| (rest_fit_widths[fi] - 6.0 * u).max(0.0) * rest_fit_k)
+            .sum();
         let hover_spare_span = base_spare_span + flex_slack;
 
-        let floating_centered = spec.layout != DockLayoutKind::FullEdgeTaskbar;
+        let floating_centered =
+            spec.layout != DockLayoutKind::FullEdgeTaskbar && !split_tray_right_active;
         let mon_w_i = (pane.mon_rect.right - pane.mon_rect.left).max(64);
         let mon_h_i = (pane.mon_rect.bottom - pane.mon_rect.top).max(64);
         let mon_span_i = if is_vertical { mon_h_i } else { mon_w_i };
@@ -4271,12 +4352,56 @@ impl MacDockEngine {
         };
 
         let mut rest_centers = Vec::with_capacity(self.slots.len());
-        let mut cursor_r = -rest_fit_total * 0.5 + pad_span;
-        for (idx, &w) in rest_fit_widths.iter().enumerate() {
-            rest_centers.push(cursor_r + w * 0.5);
-            cursor_r += w;
-            if has_gap_after(idx, &self.slots) {
-                cursor_r += gap;
+        if let (true, Some(sgi)) = (split_tray_right_active, split_gap_idx) {
+            let mut apps_r_w = 0.0f32;
+            for i in 0..sgi {
+                apps_r_w += rest_fit_widths[i];
+                if i + 1 < sgi && has_gap_after(i, &self.slots) {
+                    apps_r_w += gap;
+                }
+            }
+            let mut tray_r_w = 0.0f32;
+            for i in (sgi + 1)..self.slots.len() {
+                tray_r_w += rest_fit_widths[i];
+                if has_gap_after(i, &self.slots) {
+                    tray_r_w += gap;
+                }
+            }
+            let k = rest_fit_k.max(0.1);
+            let apps_isl_px = (apps_r_w + pad_span * 2.0) * k;
+            let tray_isl_px = (tray_r_w + pad_span * 2.0) * k;
+            let min_air_px = 14.0 * u;
+            let tray_left_px =
+                (mon_span - split_corner_margin - tray_isl_px).max(split_corner_margin);
+            let max_apps_left_px =
+                (tray_left_px - min_air_px - apps_isl_px).max(split_corner_margin);
+            let apps_left_px = if cfg.mac_dock_align_left {
+                split_corner_margin
+            } else {
+                ((mon_span - apps_isl_px) * 0.5).clamp(split_corner_margin, max_apps_left_px)
+            };
+            let mut cur_r = (apps_left_px - mon_span * 0.5) / k + pad_span;
+            let tray_cur_r = (tray_left_px - mon_span * 0.5) / k + pad_span;
+            for (idx, &w) in rest_fit_widths.iter().enumerate() {
+                if idx == sgi {
+                    rest_centers.push((cur_r + tray_cur_r) * 0.5);
+                    cur_r = tray_cur_r;
+                    continue;
+                }
+                rest_centers.push(cur_r + w * 0.5);
+                cur_r += w;
+                if has_gap_after(idx, &self.slots) {
+                    cur_r += gap;
+                }
+            }
+        } else {
+            let mut cursor_r = -rest_fit_total * 0.5 + pad_span;
+            for (idx, &w) in rest_fit_widths.iter().enumerate() {
+                rest_centers.push(cursor_r + w * 0.5);
+                cursor_r += w;
+                if has_gap_after(idx, &self.slots) {
+                    cursor_r += gap;
+                }
             }
         }
 
@@ -4646,8 +4771,35 @@ impl MacDockEngine {
             }
         }
 
-        if let Some(fi) = flex_idx {
+        if flex_indices.len() == 1 {
+            let fi = flex_indices[0];
             slot_widths[fi] = (mon_span - used_fixed_without_flex).max(6.0 * u);
+        } else if flex_indices.len() >= 2 {
+            let fl = flex_indices[0];
+            let fr = *flex_indices.last().unwrap();
+            let mut live_apps_w = 0.0f32;
+            for i in (fl + 1)..fr {
+                live_apps_w += slot_widths[i];
+                if i + 1 < fr && has_gap_after(i, &self.slots) {
+                    live_apps_w += gap;
+                }
+            }
+            let mut live_right_w = 0.0f32;
+            for i in (fr + 1)..self.slots.len() {
+                live_right_w += slot_widths[i];
+                if has_gap_after(i, &self.slots) {
+                    live_right_w += gap;
+                }
+            }
+            let min_flex = 4.0 * u;
+            let avail = (mon_span - pad_span - right_pad_span - live_apps_w - live_right_w)
+                .max(min_flex * 2.0);
+            let ideal_left = ((mon_span - live_apps_w) * 0.5 - pad_span).max(min_flex);
+            let max_left = (avail - min_flex).max(min_flex);
+            let left_w = ideal_left.clamp(min_flex, max_left);
+            let right_flex_w = (avail - left_w).max(min_flex);
+            slot_widths[fl] = left_w;
+            slot_widths[fr] = right_flex_w;
         }
 
         let new_hov = if spec.layout == DockLayoutKind::FishEyeShelf {
@@ -4676,7 +4828,6 @@ impl MacDockEngine {
             rest_fit_k
         };
         dock_span *= fit_k;
-        pane.last_dock_span = dock_span;
 
         let slide_s = smoothstep01(pane.slide_t);
         let slide_out = (1.0 - slide_s) * (eff_shelf_cross + edge_gap + hud_wing_h + 12.0 * u);
@@ -4728,6 +4879,44 @@ impl MacDockEngine {
                 }
             }
         };
+
+        // True Windows 11 Split-Pill Right-Edge Tray Pinning:
+        // Pins the Tray + Clock island flush to the right monitor corner while aligning the
+        // Apps island Center or Left (leaving pure click-through transparent space in between).
+        if let (true, Some(sgi)) = (split_tray_right_active, split_gap_idx) {
+            let mut apps_live_slots_w = 0.0f32;
+            for i in 0..sgi {
+                apps_live_slots_w += slot_widths[i];
+                if i + 1 < sgi && has_gap_after(i, &self.slots) {
+                    apps_live_slots_w += gap;
+                }
+            }
+            let mut tray_live_slots_w = 0.0f32;
+            for i in (sgi + 1)..self.slots.len() {
+                tray_live_slots_w += slot_widths[i];
+                if has_gap_after(i, &self.slots) {
+                    tray_live_slots_w += gap;
+                }
+            }
+            let apps_live_px = (apps_live_slots_w + pad_span * 2.0) * fit_k;
+            let tray_live_px = (tray_live_slots_w + pad_span * 2.0) * fit_k;
+            let min_air_px = 14.0 * u;
+            let tray_left_px =
+                (mon_span - split_corner_margin - tray_live_px).max(split_corner_margin);
+            let max_apps_left_px =
+                (tray_left_px - min_air_px - apps_live_px).max(split_corner_margin);
+            let apps_left_px = if cfg.mac_dock_align_left {
+                split_corner_margin
+            } else {
+                ((mon_span - apps_live_px) * 0.5).clamp(split_corner_margin, max_apps_left_px)
+            };
+            let air_gap_px = (tray_left_px - (apps_left_px + apps_live_px)).max(min_air_px);
+            slot_widths[sgi] = (air_gap_px / fit_k.max(0.1)) + pad_span * 2.0;
+            shelf_rect_f.left = apps_left_px;
+            shelf_rect_f.right = (tray_left_px + tray_live_px).min(mon_span - split_corner_margin);
+            dock_span = (shelf_rect_f.right - shelf_rect_f.left).max(0.0);
+        }
+        pane.last_dock_span = dock_span;
 
         let mut layout = Vec::with_capacity(self.slots.len());
         let mut span_pos = if is_vertical {
@@ -8931,15 +9120,25 @@ impl MacDockEngine {
         //             from alpha=1 (zero milky washout, authentic macOS glass) up to rich frosted satin!
         let live_hw_blur = if !acrylic_pills.is_empty()
             && !cfg.is_dock_all_elements_off()
-            && cfg.tint_alpha > 0
             && shelf_card_pct > 20
         {
-            let blur_style = if shelf_card_pct <= 28 {
-                BackdropBlurStyle::ClearBlur
-            } else {
-                BackdropBlurStyle::FrostedAcrylic
+            let blur_style = match cfg.surface_mode {
+                crate::config::SurfaceMode::Blur if shelf_card_pct <= 55 => {
+                    BackdropBlurStyle::ClearBlur
+                }
+                _ if shelf_card_pct <= 28 => BackdropBlurStyle::ClearBlur,
+                _ => BackdropBlurStyle::FrostedAcrylic,
             };
-            let abgr = clean_acrylic_tint_abgr_for_cfg(cfg, false, cfg.tint_alpha, shelf_card_pct);
+            let eff_tint = if cfg.tint_alpha == 0 {
+                if cfg.surface_mode == crate::config::SurfaceMode::Acrylic {
+                    44
+                } else {
+                    14
+                }
+            } else {
+                cfg.tint_alpha
+            };
+            let abgr = clean_acrylic_tint_abgr_for_cfg(cfg, false, eff_tint, shelf_card_pct);
             pane.liquid_backdrop.sync_pills_styled(
                 self.hinst,
                 &mut self.liquid_ctx,
@@ -9259,13 +9458,12 @@ impl MacDockEngine {
                 && pane.island_rects_local.len() >= 2
                 && cfg.w_tray.card_style == DockSlotCardStyle::InheritTheme
                 && cfg.w_tray.custom_bg_rgb.is_some();
-            let dock_fx_enabled = cfg.tb_theme.supports_super_dock()
-                && cfg.tb_show_fx
+            let dock_fx_enabled = cfg.tb_show_fx
                 && cfg.tb_viz_style != crate::config::TaskbarVizStyle::Off;
             let vu_tricolor = crate::taskbar_styler::is_vu_tricolor_active(cfg);
             let anchor_min = matches!(cfg.mac_dock_edge, MacDockEdge::Top | MacDockEdge::Left);
             for (island_idx, &island_r) in pane.island_rects_local.iter().enumerate() {
-                if multi_island_tray_tinted && island_idx >= 1 {
+                if multi_island_tray_tinted && island_idx + 1 == pane.island_rects_local.len() {
                     let mut tray_cfg = cfg.clone();
                     tray_cfg.w_shelf.custom_bg_rgb = cfg.w_tray.custom_bg_rgb;
                     draw_dock_shelf_and_art_with_ripple(
@@ -9307,8 +9505,14 @@ impl MacDockEngine {
                         0.0
                     } else {
                         match spec.shape {
-                            DockShelfShape::Pill => iw.min(ih) * 0.48,
-                            DockShelfShape::Tile => (14.0 * u).min(iw.min(ih) * 0.45),
+                            DockShelfShape::Pill => {
+                                (cfg.corner_radius as f32 * u)
+                                    .clamp(0.0, 32.0 * u)
+                                    .min(iw.min(ih) * 0.48)
+                            }
+                            DockShelfShape::Tile => (cfg.corner_radius as f32 * u)
+                                .clamp(2.0 * u, 12.0 * u)
+                                .min(iw.min(ih) * 0.34),
                             DockShelfShape::Chamfer => 6.0 * u,
                             DockShelfShape::FloatingZero => 0.0,
                         }
@@ -9858,10 +10062,8 @@ impl MacDockEngine {
                             let inset_frac = (cfg.w_apps.icon_inset_pct.min(22) as f32) / 100.0;
                             let pad_i = if clean_padded {
                                 sz * (inset_frac + 0.025).min(0.24)
-                            } else if cfg.tb_theme.is_clean_minimal() {
-                                sz * inset_frac
                             } else {
-                                sz * (inset_frac * 0.92)
+                                sz * inset_frac
                             };
                             let (sx_o, sy_o) = if inside_pill_ind && item.dot_count > 0 {
                                 (ico_shift_x, ico_shift_y)
@@ -10194,57 +10396,53 @@ fn format_top_bar_clock(cfg: &AppConfig) -> String {
     }
 }
 
-/// Collects strictly bounded screen-space Windows 11 DWM Acrylic backdrop rectangles for Clean &
-/// Minimal glass shelves/islands (inset by 2px so native `DWMWCP_ROUND` sits 100% inside the
-/// anti-aliased Fresnel rim, NEVER pokes out, and NEVER extends above the dock!).
+/// Collects strictly bounded screen-space Windows 11 DWM Acrylic/Blur backdrop rectangles for
+/// ANY Super-Taskbar / Virtual Dock theme when `SurfaceMode::Blur` or `SurfaceMode::Acrylic` is
+/// selected (inset by 2px so native `DWMWCP_ROUND` sits 100% inside the anti-aliased rim,
+/// NEVER pokes out, and NEVER extends above the dock!).
 fn collect_dock_acrylic_pills(
     pane: &DockMonitorPane,
     cfg: &AppConfig,
     u: f32,
 ) -> Vec<AcrylicPillRect> {
-    if !cfg.tb_theme.is_clean_minimal() {
+    if !matches!(
+        cfg.surface_mode,
+        crate::config::SurfaceMode::Blur | crate::config::SurfaceMode::Acrylic
+    ) {
         return Vec::new();
     }
+    let spec = resolve_shelf_spec(cfg);
     let theme = cfg.tb_theme;
     let mut out = Vec::with_capacity(4);
-    match theme {
-        // Matte card & circular bubble themes rely on Direct2D optical frosted glass rather than rectangular DWM pills
-        TaskbarTheme::MatterTilesLight
-        | TaskbarTheme::MatterTilesDark
-        | TaskbarTheme::RosePineTiles
-        | TaskbarTheme::CatppuccinTiles
-        | TaskbarTheme::BubblesDark
-        | TaskbarTheme::BubblesLight
-        | TaskbarTheme::SquircleFrosted
-        | TaskbarTheme::PillsDetached
-        | TaskbarTheme::BorderlessGhost => {
-            if let Some(ur) = pane.unified_tray_rect_local {
-                if matches!(
-                    theme,
-                    TaskbarTheme::SquircleFrosted
-                        | TaskbarTheme::BubblesDark
-                        | TaskbarTheme::BubblesLight
-                        | TaskbarTheme::PillsDetached
-                        | TaskbarTheme::BorderlessGhost
-                ) {
-                    let ins = (2.0 * u).round() as i32;
-                    let r = RECT {
-                        left: pane.canvas_rect.left + ur.left.round() as i32 + ins,
-                        top: pane.canvas_rect.top + ur.top.round() as i32 + ins,
-                        right: pane.canvas_rect.left + ur.right.round() as i32 - ins,
-                        bottom: pane.canvas_rect.top + ur.bottom.round() as i32 - ins,
-                    };
-                    if r.right - r.left >= 12 && r.bottom - r.top >= 12 {
-                        out.push(AcrylicPillRect { screen_rect: r, rounded: true });
-                    }
+    if spec.shape == DockShelfShape::FloatingZero || spec.layout == DockLayoutKind::IndependentOrbs {
+        // Barless floating-tile themes only blur the unified right tray capsule when present
+        if let Some(ur) = pane.unified_tray_rect_local {
+            if matches!(
+                theme,
+                TaskbarTheme::SquircleFrosted
+                    | TaskbarTheme::BubblesDark
+                    | TaskbarTheme::BubblesLight
+                    | TaskbarTheme::PillsDetached
+                    | TaskbarTheme::BorderlessGhost
+            ) {
+                let ins = (2.0 * u).round() as i32;
+                let r = RECT {
+                    left: pane.canvas_rect.left + ur.left.round() as i32 + ins,
+                    top: pane.canvas_rect.top + ur.top.round() as i32 + ins,
+                    right: pane.canvas_rect.left + ur.right.round() as i32 - ins,
+                    bottom: pane.canvas_rect.top + ur.bottom.round() as i32 - ins,
+                };
+                if r.right - r.left >= 12 && r.bottom - r.top >= 12 {
+                    out.push(AcrylicPillRect {
+                        screen_rect: r,
+                        rounded: true,
+                    });
                 }
             }
-            return out;
         }
-        _ => {}
+        return out;
     }
 
-    let spec = resolve_shelf_spec(cfg);
     let rounded = spec.layout != DockLayoutKind::FullEdgeTaskbar;
     let ins = if rounded { (2.0 * u).round() as i32 } else { 0 };
     for &ir in &pane.island_rects_screen {
@@ -17962,5 +18160,173 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unified_autumn_crystal_clear_glass_and_universal_blur_fx() {
+        // 1. AutumnCrystal uses true clear crystal glass (CleanFrost, low bg_alpha_bias, non-animated, #F5A642 rim)
+        let spec = crate::dock_themes::dock_spec(TaskbarTheme::AutumnCrystal);
+        assert_eq!(spec.art, crate::config::DockArtLayer::CleanFrost);
+        assert!(spec.bg_alpha_bias < 0.20, "AutumnCrystal must be clear crystal, not dark opaque");
+        assert!(!spec.ambient_animated);
+        assert_eq!((spec.rim_outer.0, spec.rim_outer.1, spec.rim_outer.2), (245, 166, 66));
+
+        // 2. AutumnCrystal defaults to ClearTint -> 0 hardware DWM blur pills; switching to Blur/Acrylic unlocks hardware blur!
+        let mut cfg = AppConfig::default();
+        cfg.apply_taskbar_theme_preset(TaskbarTheme::AutumnCrystal);
+        cfg.set_super_dock_mode(true);
+        let mut pane = DockMonitorPane::new(RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, true);
+        pane.island_rects_screen = vec![RECT { left: 600, top: 1010, right: 1320, bottom: 1072 }];
+        assert!(
+            collect_dock_acrylic_pills(&pane, &cfg, 1.0).is_empty(),
+            "ClearTint must keep AutumnCrystal 100% clear without DWM frost"
+        );
+        cfg.surface_mode = crate::config::SurfaceMode::Acrylic;
+        assert_eq!(
+            collect_dock_acrylic_pills(&pane, &cfg, 1.0).len(),
+            1,
+            "Switching AutumnCrystal to Acrylic must activate hardware DWM blur"
+        );
+
+        // 3. Clean & Minimal theme unlocks Live Taskbar FX ambient animation & respects ClearTint disabling DWM blur!
+        let mut clean = AppConfig::default();
+        clean.apply_taskbar_theme_preset(TaskbarTheme::Os26LiquidGlassLight);
+        assert_eq!(collect_dock_acrylic_pills(&pane, &clean, 1.0).len(), 1);
+        clean.surface_mode = crate::config::SurfaceMode::ClearTint;
+        assert!(
+            collect_dock_acrylic_pills(&pane, &clean, 1.0).is_empty(),
+            "Clean theme switched to Clear Glass must turn off DWM blur"
+        );
+        clean.tb_viz_style = crate::config::TaskbarVizStyle::AuroraFlow;
+        assert!(
+            crate::dock_themes::is_ambient_animated_cfg(&clean),
+            "Live Taskbar FX must animate on Clean & Minimal themes too"
+        );
+    }
+
+    #[test]
+    fn windows11_full_bar_center_vs_left_and_split_tray_right_pinning() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_taskbar_theme_preset(TaskbarTheme::AutumnCrystal);
+        cfg.set_super_dock_mode(true);
+        cfg.mac_dock_pinned = (0..5)
+            .map(|i| crate::config::AppShortcut {
+                name: format!("App{}", i),
+                path: format!(r"C:\Windows\System32\app{}.exe", i),
+                offset_x: 0,
+                offset_y: 0,
+            })
+            .collect();
+
+        // Part A: Full Bar Center Alignment vs Left Alignment
+        cfg.pill_mode = crate::config::PillMode::FullBar;
+        cfg.mac_dock_align_left = false;
+        let mut eng = MacDockEngine::new(HINSTANCE::default());
+        eng.rebuild_slots(&cfg);
+        assert!(
+            matches!(eng.slots.first(), Some(DockSlotKind::FlexSpacer)),
+            "Full Bar Center mode must lead with a FlexSpacer"
+        );
+
+        let mut pane = DockMonitorPane::new(RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, true);
+        pane.hwnd = HWND(1 as *mut c_void);
+        pane.dpi_u = 1.0;
+        pane.window_shown = true;
+        pane.dock_inited = true;
+        pane.slide_t = 1.0;
+        let t0 = Instant::now();
+        eng.tick_pane(&mut pane, &cfg, POINT { x: 960, y: 200 }, true, 0.016, t0);
+
+        let first_app = pane
+            .layout
+            .iter()
+            .find(|it| matches!(eng.slots[it.slot_idx], DockSlotKind::StartLauncher))
+            .expect("StartLauncher slot");
+        let last_app = pane
+            .layout
+            .iter()
+            .rev()
+            .find(|it| matches!(eng.slots[it.slot_idx], DockSlotKind::PinnedApp { .. }))
+            .expect("PinnedApp slot");
+        let apps_center = (first_app.slot_rect.left + last_app.slot_rect.right) * 0.5;
+        assert!(
+            (apps_center - 960.0).abs() < 2.0,
+            "Full Bar Center mode must center apps around 960px, got {}",
+            apps_center
+        );
+        let clock_slot = pane
+            .layout
+            .iter()
+            .find(|it| matches!(eng.slots[it.slot_idx], DockSlotKind::ClockModule { .. }))
+            .expect("ClockModule slot");
+        assert!(
+            clock_slot.slot_rect.right > 1860.0,
+            "Right tray & clock must stay pinned flush right ({})",
+            clock_slot.slot_rect.right
+        );
+
+        // Switch Full Bar to Left alignment -> Start icon shifts near left monitor edge!
+        cfg.mac_dock_align_left = true;
+        eng.rebuild_slots(&cfg);
+        eng.tick_pane(&mut pane, &cfg, POINT { x: 960, y: 200 }, true, 0.016, t0);
+        let first_left = pane
+            .layout
+            .iter()
+            .find(|it| matches!(eng.slots[it.slot_idx], DockSlotKind::StartLauncher))
+            .expect("StartLauncher left");
+        assert!(
+            first_left.slot_rect.left < 40.0,
+            "Full Bar Left mode must anchor Start near left edge, got {}",
+            first_left.slot_rect.left
+        );
+
+        // Part B: Split Pills Right-Edge Tray Pinning (Apps Centered + Tray Flush Right!)
+        cfg.pill_mode = crate::config::PillMode::SplitPills;
+        cfg.mac_dock_align_left = false;
+        cfg.mac_dock_split_tray_right = true;
+        eng.rebuild_slots(&cfg);
+        eng.tick_pane(&mut pane, &cfg, POINT { x: 960, y: 200 }, true, 0.016, t0);
+        assert_eq!(pane.island_rects_screen.len(), 2, "Split Pills must produce 2 islands");
+        let apps_isl = pane.island_rects_screen[0];
+        let tray_isl = pane.island_rects_screen[1];
+        let apps_isl_cx = (apps_isl.left + apps_isl.right) as f32 * 0.5;
+        assert!(
+            (apps_isl_cx - 960.0).abs() < 3.0,
+            "Split Pills centered apps island must center near 960px, got {}",
+            apps_isl_cx
+        );
+        assert!(
+            tray_isl.right >= 1900 && tray_isl.right <= 1920,
+            "Split Pills right-pinned tray island must sit flush right, got {:?}",
+            tray_isl
+        );
+        assert!(
+            tray_isl.left > apps_isl.right + 100,
+            "Split Pills must keep clear open gap between centered apps and right tray"
+        );
+        // Hovering in empty transparent gap between islands must NOT trigger cursor_in_dock!
+        let mid_gap_x = (apps_isl.right + tray_isl.left) / 2;
+        assert!(
+            !pane.is_point_in_dock_band(
+                POINT { x: mid_gap_x, y: (apps_isl.top + apps_isl.bottom) / 2 },
+                MacDockEdge::Bottom,
+                DockLayoutKind::MultiIslandBar,
+                0.0,
+                1.0
+            ),
+            "Transparent gap between split islands must not trigger dock hover band"
+        );
+
+        // Left-aligned Split Pills pins Apps left AND Tray right!
+        cfg.mac_dock_align_left = true;
+        eng.tick_pane(&mut pane, &cfg, POINT { x: 960, y: 200 }, true, 0.016, t0);
+        assert!(pane.island_rects_screen[0].left <= 20, "Left Split Pills must pin Apps flush left");
+        assert!(pane.island_rects_screen[1].right >= 1900, "Left Split Pills must keep Tray flush right");
+
+        // Part C: INI roundtrip persistence for new alignment & split-tray flags
+        let ini = crate::config::serialize_config_ini(&cfg);
+        let parsed = crate::config::parse_config_ini(&ini).expect("parse INI");
+        assert!(parsed.mac_dock_align_left);
+        assert!(parsed.mac_dock_split_tray_right);
     }
 }

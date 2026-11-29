@@ -61,18 +61,18 @@ use crate::config::{
     cc_style_label, cc_style_subtitle, cc_styles_in_folder, default_dock_pinned, discover_video_wallpapers, discover_wallpapers_fast_local,
     is_msix_packaged, is_portable_mode, is_startup_enabled, is_static_image_wallpaper_path,
     open_app_data_folder, open_kofi_support_page, open_microsoft_store_review,
-    pick_custom_rgb_color, portable_data_dir_display, read_win_taskbar_prefs,
-    set_startup_enabled, should_show_store_rating_card, vitals_style_badge, vitals_style_horology,
-    vitals_style_label, vitals_style_subtitle, vitals_styles_in_folder, AppConfig, AppShortcut,
-    AppsThemeFolder, CanvasStylePreset, CcThemeFolder, CleanTopBarEdge, CleanTopBarStyle,
-    ClockAlign, ClockElemId, ClockElemTransform, ClockStyle, ClockThemeFolder, DockArtLayer,
-    DockClockEngine, DockClockWheelAction, DockIndicatorStyle, DockLayoutKind,
+    open_razorpay_support_page, pick_custom_rgb_color, portable_data_dir_display,
+    read_win_taskbar_prefs, set_startup_enabled, should_show_store_rating_card, vitals_style_badge,
+    vitals_style_horology, vitals_style_label, vitals_style_subtitle, vitals_styles_in_folder,
+    AppConfig, AppShortcut, AppsThemeFolder, CanvasStylePreset, CcThemeFolder, CleanTopBarEdge,
+    CleanTopBarStyle, ClockAlign, ClockElemId, ClockElemTransform, ClockStyle, ClockThemeFolder,
+    DockArtLayer, DockClockEngine, DockClockWheelAction, DockIndicatorStyle, DockLayoutKind,
     DockRunningLabelMode, DockShelfShape, DockSlotCardStyle, HudTelemetryContent, HudWingMode,
     MacDockEdge, MacDockHideMode, MusicStyle, MusicThemeFolder, PerformanceMode, PillMode,
     StartBadgeStyle, SurfaceMode, TaskbarMode, TaskbarTheme, TaskbarThemeFolder, TaskbarVizStyle,
     TaskbarWidgetTab, TrayAudioMeterStyle, TrayBatteryMeterStyle, TrayNetMeterStyle,
     VideoWallpaperPreset, VitalsThemeFolder, VizColorMode, WallpaperFpsCap, WidgetCanvasTarget,
-    WinTaskbarPrefs, KOFI_SUPPORT_URL,
+    WinTaskbarPrefs, KOFI_SUPPORT_URL, RAZORPAY_SUPPORT_URL,
 };
 use crate::horology_pbr::{
     HorologyBezelFinish, HorologyDialFinish, HorologyPartConfig, HorologyTheme,
@@ -1247,10 +1247,7 @@ fn dock_module_prop_specs(tab: TaskbarWidgetTab, cfg: &AppConfig) -> Vec<(HitZon
             ),
             (
                 HitZone::TbWidgetProp2,
-                format!(
-                    "Seconds: {}",
-                    if cfg.w_clock.show_seconds { "ON" } else { "OFF" }
-                ),
+                format!("Card: {}", cfg.w_clock.card_style.label()),
             ),
             (
                 HitZone::TbWidgetProp3,
@@ -1258,6 +1255,10 @@ fn dock_module_prop_specs(tab: TaskbarWidgetTab, cfg: &AppConfig) -> Vec<(HitZon
             ),
         ],
         TaskbarWidgetTab::SystemTray => vec![
+            (
+                HitZone::TbWidgetProp4,
+                format!("Card: {}", cfg.w_tray.card_style.label()),
+            ),
             (
                 HitZone::TbWidgetProp1,
                 format!("Audio: {}", cfg.w_tray.audio_style.label()),
@@ -1325,6 +1326,45 @@ fn dock_module_prop_specs(tab: TaskbarWidgetTab, cfg: &AppConfig) -> Vec<(HitZon
     }
 }
 
+fn dock_mod_extra_toggles(
+    tab: TaskbarWidgetTab,
+    cfg: &AppConfig,
+) -> Vec<(HitZone, &'static str, bool, f32, f32)> {
+    match tab {
+        TaskbarWidgetTab::SystemTray => vec![
+            (
+                HitZone::ToggleTrayIconsMaster,
+                "All Tray Icons",
+                cfg.w_tray.is_status_icons_any_on(),
+                248.0,
+                396.0,
+            ),
+            (
+                HitZone::ToggleTrayEmoji,
+                "Emoji (Win+.)",
+                cfg.w_tray.show_emoji,
+                404.0,
+                558.0,
+            ),
+            (
+                HitZone::ToggleTrayInput,
+                "Input (ENG)",
+                cfg.w_tray.show_input,
+                566.0,
+                722.0,
+            ),
+        ],
+        TaskbarWidgetTab::Clock => vec![(
+            HitZone::ToggleClockSecondsOpt,
+            "Seconds (:ss)",
+            cfg.w_clock.show_seconds,
+            566.0,
+            722.0,
+        )],
+        _ => Vec::new(),
+    }
+}
+
 fn dock_module_prop_rect(idx: usize, total: usize) -> (f32, f32, f32, f32) {
     let n = total.max(1) as f32;
     let gap = 8.0;
@@ -1360,8 +1400,10 @@ fn dock_widget_elem_toggles(tab: TaskbarWidgetTab, cfg: &AppConfig) -> Vec<(&'st
         TaskbarWidgetTab::Clock => vec![
             ("Clock Time", cfg.w_clock.show_time, 0),
             ("Date Line", cfg.w_clock.show_date, 1),
+            ("Weekday", cfg.w_clock.show_weekday, 2),
         ],
         TaskbarWidgetTab::SystemTray => vec![
+            ("Show Hidden (^)", cfg.w_tray.show_hidden_chevron, 3),
             ("Wi-Fi / Net", cfg.w_tray.show_net, 0),
             ("Audio Meter", cfg.w_tray.show_audio, 1),
             ("Battery Gauge", cfg.w_tray.show_battery, 2),
@@ -1807,7 +1849,12 @@ enum HitZone {
     TbWidgetProp1,
     TbWidgetProp2,
     TbWidgetProp3,
+    TbWidgetProp4,
     TbWidgetElemToggle(u8),
+    ToggleTrayIconsMaster,
+    ToggleTrayEmoji,
+    ToggleTrayInput,
+    ToggleClockSecondsOpt,
     TbWidgetCycleTheme,
     TbWidgetResetAll,
     ToggleNativeTbElem(u8),
@@ -2049,6 +2096,7 @@ enum HitZone {
     BtnRunOnboarding,
     BtnRateStore,
     BtnSupportKofi,
+    BtnSupportRazorpay,
 
     // One-time Microsoft Store Rating Card (Store/MSIX installs, 3+ launches)
     BtnStoreCardRate,
@@ -6511,6 +6559,7 @@ impl SettingsController {
                 | HitZone::BtnHeaderKofi
                 | HitZone::BtnRateStore
                 | HitZone::BtnSupportKofi
+                | HitZone::BtnSupportRazorpay
                 | HitZone::BtnStoreCardRate
                 | HitZone::BtnStoreCardDismiss
                 | HitZone::StoreRatingCardBody
@@ -6741,6 +6790,14 @@ impl SettingsController {
                 ));
                 SettingsCommand::None
             }
+            HitZone::BtnSupportRazorpay => {
+                open_razorpay_support_page();
+                self.setup_feedback = Some((
+                    true,
+                    format!("Opened {} (INR / UPI) in your browser — thank you!", RAZORPAY_SUPPORT_URL),
+                ));
+                SettingsCommand::None
+            }
 
             // Taskbar Tab actions
             HitZone::OpenTaskbarFolders => {
@@ -6913,6 +6970,15 @@ impl SettingsController {
             HitZone::PillBtn(pill) => {
                 cfg.pill_mode = pill;
                 self.draft_cfg.pill_mode = pill;
+                if pill == PillMode::UnifiedPill
+                    && self.win_prefs.align_center
+                    && cfg.tb_theme.supports_super_dock()
+                {
+                    self.setup_feedback = Some((
+                        true,
+                        "Tip: Explorer locks native tray right — click '✦ Center Whole Pill (Dock)' to center Apps + Tray together.".to_string(),
+                    ));
+                }
                 SettingsCommand::StyleUpdated
             }
             HitZone::SurfaceBtn(surf) => {
@@ -6928,6 +6994,15 @@ impl SettingsController {
             HitZone::ToggleAlignCenter => {
                 self.win_prefs.align_center = !self.win_prefs.align_center;
                 apply_win_explorer_pref("TaskbarAl", if self.win_prefs.align_center { 1 } else { 0 });
+                if self.win_prefs.align_center
+                    && cfg.pill_mode == PillMode::UnifiedPill
+                    && cfg.tb_theme.supports_super_dock()
+                {
+                    self.setup_feedback = Some((
+                        true,
+                        "Tip: Explorer locks native tray right — click '✦ Center Whole Pill (Dock)' to center Apps + Tray together.".to_string(),
+                    ));
+                }
                 SettingsCommand::LayoutPrefUpdated
             }
             HitZone::ToggleTaskView => {
@@ -7386,7 +7461,12 @@ impl SettingsController {
                         };
                     }
                     TaskbarWidgetTab::Clock => {
-                        cfg.w_clock.show_seconds = !cfg.w_clock.show_seconds;
+                        let idx = DockSlotCardStyle::ALL
+                            .iter()
+                            .position(|&x| x == cfg.w_clock.card_style)
+                            .unwrap_or(0);
+                        cfg.w_clock.card_style =
+                            DockSlotCardStyle::ALL[(idx + 1) % DockSlotCardStyle::ALL.len()];
                     }
                     TaskbarWidgetTab::SystemTray => {
                         let idx = TrayBatteryMeterStyle::ALL
@@ -7460,6 +7540,52 @@ impl SettingsController {
                 self.draft_cfg = cfg.clone();
                 SettingsCommand::MacDockUpdated
             }
+            HitZone::TbWidgetProp4 => {
+                let active_tab = active_dock_module_tab(self.tb_widget_tab, cfg);
+                self.tb_widget_tab = active_tab;
+                match active_tab {
+                    TaskbarWidgetTab::SystemTray => {
+                        let idx = DockSlotCardStyle::ALL
+                            .iter()
+                            .position(|&x| x == cfg.w_tray.card_style)
+                            .unwrap_or(0);
+                        cfg.w_tray.card_style =
+                            DockSlotCardStyle::ALL[(idx + 1) % DockSlotCardStyle::ALL.len()];
+                    }
+                    TaskbarWidgetTab::Clock => {
+                        let idx = DockSlotCardStyle::ALL
+                            .iter()
+                            .position(|&x| x == cfg.w_clock.card_style)
+                            .unwrap_or(0);
+                        cfg.w_clock.card_style =
+                            DockSlotCardStyle::ALL[(idx + 1) % DockSlotCardStyle::ALL.len()];
+                    }
+                    _ => {}
+                }
+                self.draft_cfg = cfg.clone();
+                SettingsCommand::MacDockUpdated
+            }
+            HitZone::ToggleTrayIconsMaster => {
+                let next = !cfg.w_tray.is_status_icons_any_on();
+                cfg.w_tray.set_status_icons_on(next);
+                self.draft_cfg = cfg.clone();
+                SettingsCommand::MacDockUpdated
+            }
+            HitZone::ToggleTrayEmoji => {
+                cfg.w_tray.show_emoji = !cfg.w_tray.show_emoji;
+                self.draft_cfg = cfg.clone();
+                SettingsCommand::MacDockUpdated
+            }
+            HitZone::ToggleTrayInput => {
+                cfg.w_tray.show_input = !cfg.w_tray.show_input;
+                self.draft_cfg = cfg.clone();
+                SettingsCommand::MacDockUpdated
+            }
+            HitZone::ToggleClockSecondsOpt => {
+                cfg.w_clock.show_seconds = !cfg.w_clock.show_seconds;
+                self.draft_cfg = cfg.clone();
+                SettingsCommand::MacDockUpdated
+            }
             HitZone::TbWidgetElemToggle(idx) => {
                 let active_tab = active_dock_module_tab(self.tb_widget_tab, cfg);
                 self.tb_widget_tab = active_tab;
@@ -7477,9 +7603,11 @@ impl SettingsController {
                     (TaskbarWidgetTab::AppDock, 3) => cfg.w_apps.show_separators = !cfg.w_apps.show_separators,
                     (TaskbarWidgetTab::Clock, 0) => cfg.w_clock.show_time = !cfg.w_clock.show_time,
                     (TaskbarWidgetTab::Clock, 1) => cfg.w_clock.show_date = !cfg.w_clock.show_date,
+                    (TaskbarWidgetTab::Clock, 2) => cfg.w_clock.show_weekday = !cfg.w_clock.show_weekday,
                     (TaskbarWidgetTab::SystemTray, 0) => cfg.w_tray.show_net = !cfg.w_tray.show_net,
                     (TaskbarWidgetTab::SystemTray, 1) => cfg.w_tray.show_audio = !cfg.w_tray.show_audio,
                     (TaskbarWidgetTab::SystemTray, 2) => cfg.w_tray.show_battery = !cfg.w_tray.show_battery,
+                    (TaskbarWidgetTab::SystemTray, 3) => cfg.w_tray.show_hidden_chevron = !cfg.w_tray.show_hidden_chevron,
                     (TaskbarWidgetTab::HudWing, 0) => cfg.w_hud.show_telemetry = !cfg.w_hud.show_telemetry,
                     (TaskbarWidgetTab::HudWing, 1) => cfg.w_hud.show_active_app = !cfg.w_hud.show_active_app,
                     (TaskbarWidgetTab::Utilities, 0) => cfg.w_util.show_start = !cfg.w_util.show_start,
@@ -10389,6 +10517,11 @@ impl SettingsController {
                                         return hz;
                                     }
                                 }
+                                for (hz, _, _, rx0, rx1) in dock_mod_extra_toggles(active_tab, &self.draft_cfg) {
+                                    if in_rect(x, y, rx0, 392.0, rx1, 416.0) {
+                                        return hz;
+                                    }
+                                }
                                 let elem_toggles =
                                     dock_widget_elem_toggles(active_tab, &self.draft_cfg);
                                 for (idx, &(_, _, elem_id)) in elem_toggles.iter().enumerate() {
@@ -12640,6 +12773,10 @@ impl SettingsController {
                     if in_rect(x, y, px0, py0, px1, py1) {
                         return HitZone::SetPerformanceMode(mode);
                     }
+                }
+
+                if in_rect(x, y, 486.0, 532.0, 722.0, 566.0) {
+                    return HitZone::BtnSupportRazorpay;
                 }
 
                 // Footer (584..622)
@@ -15654,7 +15791,7 @@ impl SettingsController {
                                 let (lbl_key, lbl_val) =
                                     txt.split_once(": ").unwrap_or(("Option", txt.as_str()));
                                 let is_default =
-                                    matches!(lbl_val, "Theme" | "OFF" | "Inherit" | "12-Hour");
+                                    matches!(lbl_val, "Theme" | "Theme Default" | "OFF" | "Inherit" | "12-Hour");
                                 rt.FillRoundedRectangle(
                                     &brr,
                                     if bhov {
@@ -15698,9 +15835,57 @@ impl SettingsController {
                                 rt,
                                 "VISIBLE MODULE ELEMENTS",
                                 &r.tf_sec,
-                                rect_f(38.0, 398.0, 380.0, 414.0, u),
+                                rect_f(38.0, 396.0, 240.0, 414.0, u),
                                 &r.sun_gold,
                             );
+                            for (hz, lbl, is_on, rx0, rx1) in dock_mod_extra_toggles(active_tab, cfg) {
+                                let xrr = rrect(rx0, 393.0, rx1, 415.0, 7.0, u);
+                                let xhov = self.hovered == hz;
+                                rt.FillRoundedRectangle(
+                                    &xrr,
+                                    if xhov {
+                                        &r.card_hover
+                                    } else if is_on {
+                                        &r.card_active
+                                    } else {
+                                        &r.card_bg
+                                    },
+                                );
+                                rt.DrawRoundedRectangle(
+                                    &xrr,
+                                    if xhov {
+                                        &r.sun_gold
+                                    } else if is_on {
+                                        &r.sage
+                                    } else {
+                                        &r.card_border
+                                    },
+                                    1.0 * u,
+                                    None,
+                                );
+                                let dot_col = if is_on {
+                                    rgb_u8(104, 232, 148, 0.96)
+                                } else {
+                                    rgb_u8(148, 118, 92, 0.42)
+                                };
+                                if let Some(ref dbr) = solid(rt, dot_col) {
+                                    rt.FillEllipse(
+                                        &D2D1_ELLIPSE {
+                                            point: Vector2 { X: (rx0 + 10.0) * u, Y: 404.0 * u },
+                                            radiusX: 2.8 * u,
+                                            radiusY: 2.8 * u,
+                                        },
+                                        dbr,
+                                    );
+                                }
+                                draw_txt(
+                                    rt,
+                                    lbl,
+                                    &r.tf_badge,
+                                    rect_f(rx0 + 16.0, 393.0, rx1 - 4.0, 415.0, u),
+                                    if is_on { &r.cream } else { &r.muted_txt },
+                                );
+                            }
                             let elem_toggles = dock_widget_elem_toggles(active_tab, cfg);
                             for (idx, &(el_lbl, is_on, elem_id)) in elem_toggles.iter().enumerate() {
                                 let (ex0, ey0, ex1, ey1) =
@@ -15930,7 +16115,11 @@ impl SettingsController {
                         rt.DrawRoundedRectangle(&wp_rr, &r.sun_gold, 1.15 * u, None);
                         draw_txt(
                             rt,
-                            "✦ Super-Dock (24–96px)",
+                            if cfg.pill_mode == PillMode::UnifiedPill {
+                                "✦ Center Whole Pill (Dock)"
+                            } else {
+                                "✦ Super-Dock (24–96px)"
+                            },
                             &r.tf_badge,
                             wp_rr.rect,
                             &r.sun_gold,
@@ -23899,13 +24088,30 @@ impl SettingsController {
         draw_txt(
             rt,
             concat!(
-                "AutumnDeck Studio v",
+                "AutumnDeck v",
                 env!("CARGO_PKG_VERSION"),
-                " • Native Win32 + Direct2D + DirectComposition • Hotkey: Ctrl + Alt + T"
+                " • Native Win32 + Direct2D • Hotkey: Ctrl + Alt + T"
             ),
             &r.tf_sub,
-            rect_f(40.0, 536.0, 720.0, 562.0, u),
+            rect_f(40.0, 536.0, 476.0, 562.0, u),
             &r.muted_txt,
+        );
+
+        let rzp_rr = rrect(486.0, 532.0, 722.0, 566.0, 9.0, u);
+        let rzp_hov = self.hovered == HitZone::BtnSupportRazorpay;
+        rt.FillRoundedRectangle(&rzp_rr, if rzp_hov { &r.sun_gold } else { &r.amber_dim });
+        rt.DrawRoundedRectangle(
+            &rzp_rr,
+            &r.sun_gold,
+            if rzp_hov { 1.4 * u } else { 1.15 * u },
+            None,
+        );
+        draw_txt(
+            rt,
+            "₹  Tip on Razorpay (INR / UPI)",
+            &r.tf_btn,
+            rzp_rr.rect,
+            if rzp_hov { &r.dark_ink } else { &r.sun_gold },
         );
 
         // Footer (584..622)
@@ -30861,18 +31067,37 @@ mod tests {
         let opaque_px = tbuf.chunks_exact(4).filter(|p| p[3] > 200).count();
         assert_eq!(opaque_px, 32 * 32, "Every opaque icon pixel must be preserved");
 
-        // 2. Auto-contrast protection on OS26 Liquid Glass Light over pitch-black vs bright wallpaper
+        // 2. Light frosted glass (OS26 Liquid Glass Light) keeps dark readable ink even over dark wallpapers
+        // while pure transparent plate-off or explicitly dark docks still flip dark text to white.
         let mut os26_cfg = AppConfig::default();
         os26_cfg.apply_taskbar_theme_preset(TaskbarTheme::Os26LiquidGlassLight);
         let os26_spec = crate::dock_themes::dock_spec(TaskbarTheme::Os26LiquidGlassLight);
-        let dark_wp_luma = crate::dock_themes::effective_dock_surface_luma(
+        let light_frost_over_dark = crate::dock_themes::effective_dock_surface_luma(
             &os26_cfg,
             &os26_spec,
             None,
             (8, 10, 14),
             false,
         );
-        assert!(dark_wp_luma < 0.46, "OS26 Light glass over black wallpaper must report dark composited luma (got {})", dark_wp_luma);
+        assert!(
+            light_frost_over_dark > 0.56,
+            "Active OS26 Light Acrylic frost must stay luminous (>0.56) so ink doesn't wash out to white (got {})",
+            light_frost_over_dark
+        );
+        let (frost_fg, _) = crate::dock_themes::ensure_readable_ink((20, 28, 44), (58, 72, 98), light_frost_over_dark, false);
+        assert_eq!(frost_fg, (20, 28, 44), "Dark charcoal ink must be preserved on OS26 Light frost");
+
+        let mut bare_dark_cfg = os26_cfg.clone();
+        bare_dark_cfg.w_shelf.show_plate = false;
+        bare_dark_cfg.w_shelf.show_rim = false;
+        let dark_wp_luma = crate::dock_themes::effective_dock_surface_luma(
+            &bare_dark_cfg,
+            &os26_spec,
+            None,
+            (8, 10, 14),
+            false,
+        );
+        assert!(dark_wp_luma < 0.46, "Plate-less glass over black wallpaper must report dark composited luma (got {})", dark_wp_luma);
         let (fixed_fg, _) = crate::dock_themes::ensure_readable_ink((22, 30, 46), (82, 92, 112), dark_wp_luma, false);
         assert!(crate::dock_themes::rgb_luma(fixed_fg) > 0.90, "Auto-contrast must flip dark text to white over dark dock surface");
 
@@ -30888,6 +31113,76 @@ mod tests {
         assert_eq!(kept_fg, (22, 30, 46), "Dark charcoal ink must be preserved on bright wallpapers");
         let (user_fg, _) = crate::dock_themes::ensure_readable_ink((255, 80, 120), (200, 60, 90), dark_wp_luma, true);
         assert_eq!(user_fg, (255, 80, 120), "Explicit user custom font color must never be overridden");
+
+        // Studio Razorpay INR sponsorship + Tray & Clock toggles + Unified Pill parity
+        {
+            let mut rzp_cfg = AppConfig::default();
+            let mut rzp_sc = SettingsController::new(HINSTANCE::default());
+            rzp_sc.win_w = 760;
+            rzp_sc.win_h = 640;
+            rzp_sc.u = 1.0;
+            rzp_sc.ensure_graphics_init();
+            assert!(rzp_sc.backbuf.ensure_size(760, 640));
+            rzp_sc.active_tab = StudioTab::Settings;
+            assert_eq!(rzp_sc.hit_test(604.0, 549.0), HitZone::BtnSupportRazorpay);
+            assert!(rzp_sc.render_d2d(&rzp_cfg), "Settings tab with Razorpay button must render cleanly");
+            let rzp_cmd = rzp_sc.activate_zone(HitZone::BtnSupportRazorpay, &mut rzp_cfg);
+            assert!(matches!(rzp_cmd, SettingsCommand::None));
+            assert!(
+                rzp_sc
+                    .setup_feedback
+                    .as_ref()
+                    .map(|(ok, msg)| *ok && msg.contains(RAZORPAY_SUPPORT_URL))
+                    .unwrap_or(false),
+                "Razorpay button must report RAZORPAY_SUPPORT_URL feedback"
+            );
+
+            // Dock Modules -> System Tray & Clock new toggles + Card style
+            rzp_cfg.apply_taskbar_theme_preset(TaskbarTheme::Os26LiquidGlassLight);
+            rzp_cfg.dock_bar_enabled = false;
+            rzp_sc.draft_cfg = rzp_cfg.clone();
+            rzp_sc.active_tab = StudioTab::Taskbar;
+            rzp_sc.taskbar_page = TaskbarPage::Customize;
+            rzp_sc.dock_custom_tab = DockCustomTab::Modules;
+            rzp_sc.tb_widget_tab = TaskbarWidgetTab::SystemTray;
+            assert!(rzp_sc.render_d2d(&rzp_cfg));
+            assert_eq!(rzp_sc.hit_test(320.0, 404.0), HitZone::ToggleTrayIconsMaster);
+            assert_eq!(rzp_sc.hit_test(480.0, 404.0), HitZone::ToggleTrayEmoji);
+            assert_eq!(rzp_sc.hit_test(640.0, 404.0), HitZone::ToggleTrayInput);
+            rzp_sc.activate_zone(HitZone::ToggleTrayEmoji, &mut rzp_cfg);
+            rzp_sc.activate_zone(HitZone::ToggleTrayInput, &mut rzp_cfg);
+            assert!(rzp_cfg.w_tray.show_emoji && rzp_cfg.w_tray.show_input);
+            rzp_sc.activate_zone(HitZone::ToggleTrayIconsMaster, &mut rzp_cfg);
+            assert!(!rzp_cfg.w_tray.is_status_icons_any_on());
+            rzp_sc.activate_zone(HitZone::ToggleTrayIconsMaster, &mut rzp_cfg);
+            assert!(rzp_cfg.w_tray.is_status_icons_any_on());
+            rzp_sc.activate_zone(HitZone::TbWidgetProp4, &mut rzp_cfg);
+            assert_ne!(rzp_cfg.w_tray.card_style, DockSlotCardStyle::InheritTheme);
+
+            rzp_sc.tb_widget_tab = TaskbarWidgetTab::Clock;
+            assert!(rzp_sc.render_d2d(&rzp_cfg));
+            assert_eq!(rzp_sc.hit_test(640.0, 404.0), HitZone::ToggleClockSecondsOpt);
+            rzp_sc.activate_zone(HitZone::ToggleClockSecondsOpt, &mut rzp_cfg);
+            assert!(rzp_cfg.w_clock.show_seconds);
+            rzp_sc.activate_zone(HitZone::TbWidgetProp2, &mut rzp_cfg);
+            assert_ne!(rzp_cfg.w_clock.card_style, DockSlotCardStyle::InheritTheme);
+
+            // Unified Pill + Center in Native Customize surfaces Super-Dock centering hint
+            rzp_cfg.apply_taskbar_theme_preset(TaskbarTheme::AutumnCrystal);
+            rzp_sc.draft_cfg = rzp_cfg.clone();
+            rzp_sc.win_prefs.align_center = true;
+            let up_cmd = rzp_sc.activate_zone(HitZone::PillBtn(PillMode::UnifiedPill), &mut rzp_cfg);
+            assert!(matches!(up_cmd, SettingsCommand::StyleUpdated));
+            assert!(
+                rzp_sc
+                    .setup_feedback
+                    .as_ref()
+                    .map(|(_, m)| m.contains("Center Whole Pill"))
+                    .unwrap_or(false)
+            );
+            assert!(rzp_sc.render_d2d(&rzp_cfg));
+            rzp_sc.release_idle_resources();
+        }
 
         // 3. Autumn Crystal Light Mode right-side tray contrast guard
         let mut crystal_cfg = AppConfig::default();

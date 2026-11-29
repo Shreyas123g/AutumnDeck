@@ -5542,6 +5542,7 @@ impl DockAppWidgetConfig {
 pub struct DockClockWidgetConfig {
     pub theme_override: Option<TaskbarTheme>,
     pub engine: DockClockEngine,
+    pub card_style: DockSlotCardStyle,
     pub use_24h: Option<bool>,
     pub show_time: bool,
     pub show_seconds: bool,
@@ -5561,6 +5562,7 @@ impl Default for DockClockWidgetConfig {
         Self {
             theme_override: None,
             engine: DockClockEngine::InheritTheme,
+            card_style: DockSlotCardStyle::InheritTheme,
             use_24h: None,
             show_time: true,
             show_seconds: false,
@@ -5586,6 +5588,7 @@ impl DockClockWidgetConfig {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DockTrayWidgetConfig {
     pub theme_override: Option<TaskbarTheme>,
+    pub card_style: DockSlotCardStyle,
     pub audio_style: TrayAudioMeterStyle,
     pub battery_style: TrayBatteryMeterStyle,
     pub net_style: TrayNetMeterStyle,
@@ -5596,15 +5599,19 @@ pub struct DockTrayWidgetConfig {
     pub custom_bg_rgb: Option<u32>,
     /// Optional custom RGB foreground color for right-side system tray icons.
     pub custom_icon_rgb: Option<u32>,
+    pub show_hidden_chevron: bool,
     pub show_net: bool,
     pub show_audio: bool,
     pub show_battery: bool,
+    pub show_emoji: bool,
+    pub show_input: bool,
 }
 
 impl Default for DockTrayWidgetConfig {
     fn default() -> Self {
         Self {
             theme_override: None,
+            card_style: DockSlotCardStyle::InheritTheme,
             audio_style: TrayAudioMeterStyle::SpeakerGlyph,
             battery_style: TrayBatteryMeterStyle::HorizontalCell,
             net_style: TrayNetMeterStyle::SignalBars,
@@ -5613,9 +5620,12 @@ impl Default for DockTrayWidgetConfig {
             custom_accent_rgb: None,
             custom_bg_rgb: None,
             custom_icon_rgb: None,
+            show_hidden_chevron: true,
             show_net: true,
             show_audio: true,
             show_battery: true,
+            show_emoji: false,
+            show_input: false,
         }
     }
 }
@@ -5637,8 +5647,31 @@ impl DockTrayWidgetConfig {
     }
 
     #[inline]
+    pub fn is_status_icons_any_on(&self) -> bool {
+        self.eff_show_net() || self.eff_show_audio() || self.eff_show_battery()
+    }
+
+    pub fn set_status_icons_on(&mut self, on: bool) {
+        self.show_net = on;
+        self.show_audio = on;
+        self.show_battery = on;
+        if on {
+            if self.net_style == TrayNetMeterStyle::Hidden {
+                self.net_style = TrayNetMeterStyle::SignalBars;
+            }
+            if self.battery_style == TrayBatteryMeterStyle::Hidden {
+                self.battery_style = TrayBatteryMeterStyle::HorizontalCell;
+            }
+        }
+    }
+
+    #[inline]
     pub fn is_all_elements_off(&self) -> bool {
-        !self.eff_show_net() && !self.eff_show_audio() && !self.eff_show_battery()
+        !self.eff_show_net()
+            && !self.eff_show_audio()
+            && !self.eff_show_battery()
+            && !self.show_emoji
+            && !self.show_input
     }
 }
 
@@ -7747,6 +7780,8 @@ pub fn pick_custom_rgb_color(owner: HWND, initial_rgb: u32) -> Option<u32> {
 
 /// Canonical URL for optional one-time developer tips on Ko-fi.
 pub const KOFI_SUPPORT_URL: &str = "https://ko-fi.com/autumndeck";
+/// Canonical URL for optional one-time INR / UPI developer tips on Razorpay.
+pub const RAZORPAY_SUPPORT_URL: &str = "https://razorpay.me/@AutumnDeck";
 /// Canonical Microsoft Store Product ID and direct review links for AutumnDeck.
 #[allow(dead_code)]
 pub const MS_STORE_PRODUCT_ID: &str = "9P6NTH74WSMD";
@@ -7836,6 +7871,15 @@ pub fn open_kofi_support_page() {
     #[cfg(not(test))]
     {
         let wurl = to_wide(KOFI_SUPPORT_URL);
+        open_shell_target(&wurl);
+    }
+}
+
+/// Opens the developer's one-time Razorpay (INR / UPI) tip page in the default browser.
+pub fn open_razorpay_support_page() {
+    #[cfg(not(test))]
+    {
+        let wurl = to_wide(RAZORPAY_SUPPORT_URL);
         open_shell_target(&wurl);
     }
 }
@@ -8228,6 +8272,7 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
 
                 "w_clock_theme" => cfg.w_clock.theme_override = TaskbarTheme::from_opt_str(val),
                 "w_clock_engine" => cfg.w_clock.engine = DockClockEngine::from_str(val),
+                "w_clock_card_style" => cfg.w_clock.card_style = DockSlotCardStyle::from_str(val),
                 "w_clock_24h" => {
                     let low = val.trim().to_ascii_lowercase();
                     cfg.w_clock.use_24h = if low == "inherit" || low == "none" || low.is_empty() {
@@ -8248,6 +8293,7 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                 "w_clock_wheel" => cfg.w_clock.wheel_action = DockClockWheelAction::from_str(val),
 
                 "w_tray_theme" => cfg.w_tray.theme_override = TaskbarTheme::from_opt_str(val),
+                "w_tray_card_style" => cfg.w_tray.card_style = DockSlotCardStyle::from_str(val),
                 "w_tray_audio" => cfg.w_tray.audio_style = TrayAudioMeterStyle::from_str(val),
                 "w_tray_battery" => cfg.w_tray.battery_style = TrayBatteryMeterStyle::from_str(val),
                 "w_tray_net" => cfg.w_tray.net_style = TrayNetMeterStyle::from_str(val),
@@ -8256,9 +8302,12 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                 "w_tray_accent" => cfg.w_tray.custom_accent_rgb = parse_hex_rgb(val),
                 "w_tray_custom_bg" => cfg.w_tray.custom_bg_rgb = parse_hex_rgb(val),
                 "w_tray_custom_icon" => cfg.w_tray.custom_icon_rgb = parse_hex_rgb(val),
+                "w_tray_show_hidden" => cfg.w_tray.show_hidden_chevron = parse_bool(val),
                 "w_tray_show_net" => cfg.w_tray.show_net = parse_bool(val),
                 "w_tray_show_audio" => cfg.w_tray.show_audio = parse_bool(val),
                 "w_tray_show_battery" => cfg.w_tray.show_battery = parse_bool(val),
+                "w_tray_show_emoji" => cfg.w_tray.show_emoji = parse_bool(val),
+                "w_tray_show_input" => cfg.w_tray.show_input = parse_bool(val),
 
                 "w_hud_mode" => cfg.w_hud.mode = HudWingMode::from_str(val),
                 "w_hud_theme" => cfg.w_hud.theme_override = TaskbarTheme::from_opt_str(val),
@@ -8966,6 +9015,7 @@ pub fn serialize_config_ini(cfg: &AppConfig) -> String {
     out.push_str("\n[widget.clock]\n");
     out.push_str(&format!("w_clock_theme={}\n", TaskbarTheme::opt_to_str(cfg.w_clock.theme_override)));
     out.push_str(&format!("w_clock_engine={}\n", cfg.w_clock.engine.as_str()));
+    out.push_str(&format!("w_clock_card_style={}\n", cfg.w_clock.card_style.as_str()));
     out.push_str(&format!(
         "w_clock_24h={}\n",
         match cfg.w_clock.use_24h {
@@ -8987,6 +9037,7 @@ pub fn serialize_config_ini(cfg: &AppConfig) -> String {
 
     out.push_str("\n[widget.tray]\n");
     out.push_str(&format!("w_tray_theme={}\n", TaskbarTheme::opt_to_str(cfg.w_tray.theme_override)));
+    out.push_str(&format!("w_tray_card_style={}\n", cfg.w_tray.card_style.as_str()));
     out.push_str(&format!("w_tray_audio={}\n", cfg.w_tray.audio_style.as_str()));
     out.push_str(&format!("w_tray_battery={}\n", cfg.w_tray.battery_style.as_str()));
     out.push_str(&format!("w_tray_net={}\n", cfg.w_tray.net_style.as_str()));
@@ -8995,9 +9046,12 @@ pub fn serialize_config_ini(cfg: &AppConfig) -> String {
     out.push_str(&format!("w_tray_accent={}\n", opt_hex(cfg.w_tray.custom_accent_rgb)));
     out.push_str(&format!("w_tray_custom_bg={}\n", opt_hex(cfg.w_tray.custom_bg_rgb)));
     out.push_str(&format!("w_tray_custom_icon={}\n", opt_hex(cfg.w_tray.custom_icon_rgb)));
+    out.push_str(&format!("w_tray_show_hidden={}\n", b(cfg.w_tray.show_hidden_chevron)));
     out.push_str(&format!("w_tray_show_net={}\n", b(cfg.w_tray.show_net)));
     out.push_str(&format!("w_tray_show_audio={}\n", b(cfg.w_tray.show_audio)));
     out.push_str(&format!("w_tray_show_battery={}\n", b(cfg.w_tray.show_battery)));
+    out.push_str(&format!("w_tray_show_emoji={}\n", b(cfg.w_tray.show_emoji)));
+    out.push_str(&format!("w_tray_show_input={}\n", b(cfg.w_tray.show_input)));
 
     out.push_str("\n[widget.hud]\n");
     out.push_str(&format!("w_hud_mode={}\n", cfg.w_hud.mode.as_str()));
@@ -10235,6 +10289,32 @@ ext_elem_0_4=0,0,100,0,0x778899,100,1
         assert_eq!(u_cfg.mac_dock_edge, MacDockEdge::Top);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tray_clock_card_style_hidden_emoji_input_ini_roundtrip() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(RAZORPAY_SUPPORT_URL, "https://razorpay.me/@AutumnDeck");
+        assert!(cfg.w_tray.show_hidden_chevron);
+        assert!(!cfg.w_tray.show_emoji);
+        assert!(!cfg.w_tray.show_input);
+        cfg.w_tray.show_hidden_chevron = false;
+        cfg.w_tray.show_emoji = true;
+        cfg.w_tray.show_input = true;
+        cfg.w_tray.card_style = DockSlotCardStyle::FlatTile;
+        cfg.w_clock.card_style = DockSlotCardStyle::GlassPill;
+        cfg.w_tray.set_status_icons_on(false);
+        assert!(!cfg.w_tray.is_status_icons_any_on());
+        assert!(!cfg.w_tray.is_all_elements_off(), "Emoji/Input enabled must keep tray active");
+
+        let ini = serialize_config_ini(&cfg);
+        let parsed = parse_config_ini(&ini).expect("parse ini");
+        assert!(!parsed.w_tray.show_hidden_chevron);
+        assert!(parsed.w_tray.show_emoji);
+        assert!(parsed.w_tray.show_input);
+        assert_eq!(parsed.w_tray.card_style, DockSlotCardStyle::FlatTile);
+        assert_eq!(parsed.w_clock.card_style, DockSlotCardStyle::GlassPill);
+        assert!(!parsed.w_tray.is_status_icons_any_on());
     }
 }
 

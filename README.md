@@ -142,11 +142,13 @@ If you love AutumnDeck and want to support ongoing development, new presets, and
 
 <p align="center">
   <a href="https://ko-fi.com/autumndeck"><img src="https://img.shields.io/badge/Ko--fi-Tip%20a%20Coffee-F16061?style=for-the-badge&logo=ko-fi&logoColor=white" alt="Tip on Ko-fi" /></a>
+  <a href="https://razorpay.me/@AutumnDeck"><img src="https://img.shields.io/badge/Razorpay-INR%20%2F%20UPI-3395FF?style=for-the-badge&logo=razorpay&logoColor=white" alt="Support on Razorpay (INR / UPI)" /></a>
   <a href="https://www.patreon.com/c/AutumnDeck"><img src="https://img.shields.io/badge/Patreon-Support-FF424D?style=for-the-badge&logo=patreon&logoColor=white" alt="Support on Patreon" /></a>
   <a href="https://github.com/sponsors/Shreyas123g"><img src="https://img.shields.io/badge/GitHub%20Sponsors-Sponsor-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors" /></a>
 </p>
 
-- **Ko-fi (One-time tips):** [ko-fi.com/autumndeck](https://ko-fi.com/autumndeck) — Tip any custom amount once via PayPal or Card.
+- **Ko-fi (One-time tips — Card / PayPal):** [ko-fi.com/autumndeck](https://ko-fi.com/autumndeck) — Tip any custom amount once via PayPal or Card.
+- **Razorpay (India — UPI / Cards / NetBanking):** [razorpay.me/@AutumnDeck](https://razorpay.me/@AutumnDeck) — One-time support in INR (`₹`) via UPI, RuPay/cards, or netbanking.
 - **Patreon:** [patreon.com/c/AutumnDeck](https://www.patreon.com/c/AutumnDeck)
 - **GitHub Sponsors:** [github.com/sponsors/Shreyas123g](https://github.com/sponsors/Shreyas123g)
 

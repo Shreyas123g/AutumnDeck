@@ -250,6 +250,18 @@ const IDM_W_UTIL_TOGGLE_TRASH: usize = 4653;
 const IDM_W_UTIL_TOGGLE_STUDIO: usize = 4654;
 const IDM_W_UTIL_TOGGLE_SLIVER: usize = 4655;
 
+const IDM_W_CLOCK_TIME: usize = 4660;
+const IDM_W_CLOCK_WEEKDAY: usize = 4661;
+const IDM_W_CLOCK_CARD_BASE: usize = 4670;
+const IDM_W_TRAY_CARD_BASE: usize = 4680;
+const IDM_W_TRAY_TOGGLE_HIDDEN: usize = 4690;
+const IDM_W_TRAY_TOGGLE_ICONS: usize = 4691;
+const IDM_W_TRAY_TOGGLE_NET: usize = 4692;
+const IDM_W_TRAY_TOGGLE_AUDIO: usize = 4693;
+const IDM_W_TRAY_TOGGLE_BATTERY: usize = 4694;
+const IDM_W_TRAY_TOGGLE_EMOJI: usize = 4695;
+const IDM_W_TRAY_TOGGLE_INPUT: usize = 4696;
+
 const IDM_W_THEME_SHELF_BASE: usize = 5000;
 const IDM_W_THEME_APPS_BASE: usize = 5100;
 const IDM_W_THEME_CLOCK_BASE: usize = 5200;
@@ -301,7 +313,11 @@ enum DockSlotKind {
     },
     EndDivider,
     HiddenTrayChevron,
+    EmojiButton,
     TrayStatusCluster,
+    InputIndicator {
+        tag: String,
+    },
     ClockModule {
         time_str: String,
         date_str: String,
@@ -1794,6 +1810,7 @@ pub struct MacDockEngine {
     tray_bat_pct: Option<u8>,
     tray_bat_charging: bool,
     tray_bat_saver: bool,
+    tray_input_tag: String,
     tray_snapshot_inited: bool,
     tray_bat_inited: bool,
     tray_anim: TrayAnimState,
@@ -2139,6 +2156,7 @@ impl MacDockEngine {
             tray_bat_pct: None,
             tray_bat_charging: false,
             tray_bat_saver: false,
+            tray_input_tag: "ENG".to_string(),
             tray_snapshot_inited: false,
             tray_bat_inited: false,
             tray_anim: TrayAnimState::default(),
@@ -2578,8 +2596,19 @@ impl MacDockEngine {
         let net_changed = prev_wifi != cc.wifi_on
             || self.tray_wifi_name != cc.wifi_name
             || (prev_sig as i16 - cc.wifi_signal as i16).abs() >= 12;
+        let live_input_tag = query_active_input_lang_tag(&self.panes);
+        let input_changed = live_input_tag != self.tray_input_tag;
+        if input_changed {
+            self.tray_input_tag = live_input_tag.clone();
+            for s in &mut self.slots {
+                if let DockSlotKind::InputIndicator { tag } = s {
+                    *tag = live_input_tag.clone();
+                }
+            }
+        }
         let changed = vol_changed
             || net_changed
+            || input_changed
             || self.tray_wifi_signal != cc.wifi_signal
             || self.tray_bat_saver != cc.saver_on;
         self.tray_vol_pct = next_pct;
@@ -3351,21 +3380,46 @@ impl MacDockEngine {
         let bar_mode = cfg.is_dock_bar_on();
         let top_bar_active = cfg.is_clean_top_bar_active();
         let show_clock = !cfg.w_clock.is_all_elements_off() && !bar_mode;
-        let show_tray = !cfg.w_tray.is_all_elements_off() && !bar_mode;
-        let show_hidden_tray = if bar_mode {
-            !top_bar_active && !cfg.is_dock_all_elements_off()
-        } else {
-            show_tray || (cfg.tb_theme.is_clean_minimal() && !cfg.is_dock_all_elements_off())
-        };
+        let show_tray = cfg.w_tray.is_status_icons_any_on() && !bar_mode;
+        let show_emoji = cfg.w_tray.show_emoji && (!bar_mode || !top_bar_active);
+        let show_input = cfg.w_tray.show_input && (!bar_mode || !top_bar_active);
+        if show_input {
+            self.tray_input_tag = query_active_input_lang_tag(&self.panes);
+        }
+        let input_tag = self.tray_input_tag.clone();
+        let show_hidden_tray = cfg.w_tray.show_hidden_chevron
+            && if bar_mode {
+                !top_bar_active && !cfg.is_dock_all_elements_off()
+            } else {
+                show_tray || (cfg.tb_theme.is_clean_minimal() && !cfg.is_dock_all_elements_off())
+            };
         let show_sliver = cfg.w_util.show_desktop_sliver && !cfg.w_util.is_all_elements_off();
-        let has_right_cluster = show_hidden_tray
-            || show_tray
-            || show_clock
+        let has_tray_or_clock = show_hidden_tray || show_emoji || show_tray || show_input || show_clock;
+        let has_right_cluster = has_tray_or_clock
             || cfg.w_util.show_trash
             || cfg.w_util.show_studio
             || show_sliver;
+        let append_tray_clock = |dst: &mut Vec<DockSlotKind>| {
+            if show_hidden_tray {
+                dst.push(DockSlotKind::HiddenTrayChevron);
+            }
+            if show_emoji {
+                dst.push(DockSlotKind::EmojiButton);
+            }
+            if show_tray {
+                dst.push(DockSlotKind::TrayStatusCluster);
+            }
+            if show_input {
+                dst.push(DockSlotKind::InputIndicator {
+                    tag: input_tag.clone(),
+                });
+            }
+            if show_clock {
+                dst.push(clock_slot.clone());
+            }
+        };
         let mut new_slots: Vec<DockSlotKind> =
-            Vec::with_capacity(pinned_slots.len() + running_slots.len() + 10);
+            Vec::with_capacity(pinned_slots.len() + running_slots.len() + 12);
 
         match spec.layout {
             DockLayoutKind::MultiIslandBar => {
@@ -3383,24 +3437,11 @@ impl MacDockEngine {
                         }
                         new_slots.extend(running_slots);
                     }
-                    if show_hidden_tray
-                        || show_tray
-                        || show_clock
-                        || cfg.w_util.show_trash
-                        || cfg.w_util.show_studio
-                    {
+                    if has_tray_or_clock || cfg.w_util.show_trash || cfg.w_util.show_studio {
                         if !new_slots.is_empty() {
                             new_slots.push(DockSlotKind::IslandGap);
                         }
-                        if show_hidden_tray {
-                            new_slots.push(DockSlotKind::HiddenTrayChevron);
-                        }
-                        if show_tray {
-                            new_slots.push(DockSlotKind::TrayStatusCluster);
-                        }
-                        if show_clock {
-                            new_slots.push(clock_slot);
-                        }
+                        append_tray_clock(&mut new_slots);
                         if cfg.w_util.show_trash {
                             new_slots.push(DockSlotKind::TrashBin {
                                 items: self.trash_items,
@@ -3440,25 +3481,12 @@ impl MacDockEngine {
                             new_slots.extend(running_slots);
                         }
                     }
-                    if show_hidden_tray
-                        || show_tray
-                        || show_clock
-                        || cfg.w_util.show_trash
-                        || cfg.w_util.show_studio
-                    {
+                    if has_tray_or_clock || cfg.w_util.show_trash || cfg.w_util.show_studio {
                         if !new_slots.is_empty() {
                             new_slots.push(DockSlotKind::IslandGap);
                         }
-                        // Island 3: Hidden Tray Chevron + Windows Tray + Clock + Trash + Studio
-                        if show_hidden_tray {
-                            new_slots.push(DockSlotKind::HiddenTrayChevron);
-                        }
-                        if show_tray {
-                            new_slots.push(DockSlotKind::TrayStatusCluster);
-                        }
-                        if show_clock {
-                            new_slots.push(clock_slot);
-                        }
+                        // Island 3: Hidden Tray Chevron + Optional Keys + Windows Tray + Clock + Trash + Studio
+                        append_tray_clock(&mut new_slots);
                         if cfg.w_util.show_trash {
                             new_slots.push(DockSlotKind::TrashBin {
                                 items: self.trash_items,
@@ -3503,15 +3531,7 @@ impl MacDockEngine {
                 if cfg.w_util.show_studio {
                     new_slots.push(DockSlotKind::StudioLauncher);
                 }
-                if show_hidden_tray {
-                    new_slots.push(DockSlotKind::HiddenTrayChevron);
-                }
-                if show_tray {
-                    new_slots.push(DockSlotKind::TrayStatusCluster);
-                }
-                if show_clock {
-                    new_slots.push(clock_slot);
-                }
+                append_tray_clock(&mut new_slots);
                 if show_sliver {
                     new_slots.push(DockSlotKind::ShowDesktopSliver);
                 }
@@ -3534,15 +3554,7 @@ impl MacDockEngine {
                         new_slots.push(DockSlotKind::EndDivider);
                     }
                 }
-                if show_hidden_tray {
-                    new_slots.push(DockSlotKind::HiddenTrayChevron);
-                }
-                if show_tray {
-                    new_slots.push(DockSlotKind::TrayStatusCluster);
-                }
-                if show_clock {
-                    new_slots.push(clock_slot);
-                }
+                append_tray_clock(&mut new_slots);
                 if cfg.w_util.show_trash {
                     new_slots.push(DockSlotKind::TrashBin {
                         items: self.trash_items,
@@ -3570,15 +3582,7 @@ impl MacDockEngine {
                 if show_div && !new_slots.is_empty() && has_right_cluster {
                     new_slots.push(DockSlotKind::EndDivider);
                 }
-                if show_hidden_tray {
-                    new_slots.push(DockSlotKind::HiddenTrayChevron);
-                }
-                if show_tray {
-                    new_slots.push(DockSlotKind::TrayStatusCluster);
-                }
-                if show_clock {
-                    new_slots.push(clock_slot);
-                }
+                append_tray_clock(&mut new_slots);
                 if cfg.w_util.show_trash {
                     new_slots.push(DockSlotKind::TrashBin {
                         items: self.trash_items,
@@ -3609,15 +3613,7 @@ impl MacDockEngine {
                 if show_div && !new_slots.is_empty() && has_right_cluster {
                     new_slots.push(DockSlotKind::EndDivider);
                 }
-                if show_hidden_tray {
-                    new_slots.push(DockSlotKind::HiddenTrayChevron);
-                }
-                if show_tray {
-                    new_slots.push(DockSlotKind::TrayStatusCluster);
-                }
-                if show_clock {
-                    new_slots.push(clock_slot);
-                }
+                append_tray_clock(&mut new_slots);
                 if cfg.w_util.show_trash {
                     new_slots.push(DockSlotKind::TrashBin {
                         items: self.trash_items,
@@ -3645,15 +3641,7 @@ impl MacDockEngine {
                 if show_div && !new_slots.is_empty() && has_right_cluster {
                     new_slots.push(DockSlotKind::EndDivider);
                 }
-                if show_hidden_tray {
-                    new_slots.push(DockSlotKind::HiddenTrayChevron);
-                }
-                if show_tray {
-                    new_slots.push(DockSlotKind::TrayStatusCluster);
-                }
-                if show_clock {
-                    new_slots.push(clock_slot);
-                }
+                append_tray_clock(&mut new_slots);
                 if cfg.w_util.show_trash {
                     new_slots.push(DockSlotKind::TrashBin {
                         items: self.trash_items,
@@ -4003,6 +3991,20 @@ impl MacDockEngine {
                         (26.0 * u, false, false)
                     }
                 }
+                DockSlotKind::EmojiButton => {
+                    if is_vertical {
+                        (base_sz.min(34.0 * u).max(28.0 * u), false, false)
+                    } else {
+                        ((base_sz * 0.84).clamp(28.0 * u, 38.0 * u), false, false)
+                    }
+                }
+                DockSlotKind::InputIndicator { .. } => {
+                    if is_vertical {
+                        (base_sz.min(34.0 * u).max(28.0 * u), false, false)
+                    } else {
+                        (36.0 * u, false, false)
+                    }
+                }
                 DockSlotKind::TrayStatusCluster => {
                     let span = tray_cluster_slot_span_cfg(
                         is_vertical,
@@ -4264,10 +4266,14 @@ impl MacDockEngine {
 
             let in_unified_clean_tray = spec.layout == DockLayoutKind::IndependentOrbs
                 && cfg.tb_theme.is_clean_minimal()
+                && cfg.w_tray.card_style == DockSlotCardStyle::InheritTheme
+                && cfg.w_clock.card_style == DockSlotCardStyle::InheritTheme
                 && matches!(
                     s,
                     DockSlotKind::HiddenTrayChevron
+                        | DockSlotKind::EmojiButton
                         | DockSlotKind::TrayStatusCluster
+                        | DockSlotKind::InputIndicator { .. }
                         | DockSlotKind::ClockModule { .. }
                         | DockSlotKind::TrashBin { .. }
                         | DockSlotKind::StudioLauncher
@@ -4278,6 +4284,8 @@ impl MacDockEngine {
                     DockSlotKind::ClockModule { .. }
                         | DockSlotKind::TrayStatusCluster
                         | DockSlotKind::HiddenTrayChevron
+                        | DockSlotKind::EmojiButton
+                        | DockSlotKind::InputIndicator { .. }
                 );
             let tgt_s = if steady_wide {
                 1.0
@@ -4429,8 +4437,13 @@ impl MacDockEngine {
                 ((cfg.w_apps.label_font_size_px.clamp(10, 20) as f32 - 10.0) / 10.0).clamp(0.0, 1.0);
             let expand_extra = (88.0 + label_scale_t * 54.0) * u * sm_ex;
             let final_w = rw * sm_s + expand_extra;
-            let ico_sz = if matches!(s, DockSlotKind::HiddenTrayChevron) {
-                (base_sz * 0.50).clamp(15.0 * u, 19.0 * u)
+            let ico_sz = if matches!(
+                s,
+                DockSlotKind::HiddenTrayChevron
+                    | DockSlotKind::EmojiButton
+                    | DockSlotKind::InputIndicator { .. }
+            ) {
+                (base_sz * 0.50).clamp(15.0 * u, 20.0 * u)
             } else if !is_vertical && rw > base_sz * 1.35 {
                 (base_sz * 0.68).clamp(20.0 * u, 52.0 * u)
             } else if spec.layout == DockLayoutKind::InlineMorphRail && !is_vertical {
@@ -4809,6 +4822,8 @@ impl MacDockEngine {
         if spec.layout == DockLayoutKind::IndependentOrbs
             && cfg.tb_theme.is_clean_minimal()
             && !cfg.is_clean_top_bar_active()
+            && cfg.w_tray.card_style == DockSlotCardStyle::InheritTheme
+            && cfg.w_clock.card_style == DockSlotCardStyle::InheritTheme
         {
             let mut u_lo: Option<f32> = None;
             let mut u_hi = 0.0f32;
@@ -4819,7 +4834,9 @@ impl MacDockEngine {
                 if matches!(
                     slot,
                     DockSlotKind::HiddenTrayChevron
+                        | DockSlotKind::EmojiButton
                         | DockSlotKind::TrayStatusCluster
+                        | DockSlotKind::InputIndicator { .. }
                         | DockSlotKind::ClockModule { .. }
                         | DockSlotKind::TrashBin { .. }
                         | DockSlotKind::StudioLauncher
@@ -5932,6 +5949,24 @@ impl MacDockEngine {
                 );
                 MacDockAction::None
             }
+            DockSlotKind::EmojiButton => {
+                self.thumb_popup.hide();
+                self.thumb_owner_hwnd = HWND::default();
+                self.pop_until
+                    .insert(id_key, Instant::now() + Duration::from_millis(180));
+                send_win_chord(0xBE); // Win+. Windows Emoji & Symbols Picker
+                MacDockAction::None
+            }
+            DockSlotKind::InputIndicator { .. } => {
+                self.thumb_popup.hide();
+                self.thumb_owner_hwnd = HWND::default();
+                self.pop_until
+                    .insert(id_key, Instant::now() + Duration::from_millis(180));
+                send_win_chord(0x20); // Win+Space switch keyboard / input language
+                self.dirty_windows = true;
+                self.mark_dirty_paint();
+                MacDockAction::None
+            }
             DockSlotKind::TrayStatusCluster => {
                 self.thumb_popup.hide();
                 self.thumb_owner_hwnd = HWND::default();
@@ -6419,7 +6454,10 @@ impl MacDockEngine {
         };
         match slot {
             DockSlotKind::StartLauncher => self.show_start_winx_menu(popup_pt, cfg),
-            DockSlotKind::HiddenTrayChevron | DockSlotKind::TrayStatusCluster => {
+            DockSlotKind::HiddenTrayChevron
+            | DockSlotKind::EmojiButton
+            | DockSlotKind::TrayStatusCluster
+            | DockSlotKind::InputIndicator { .. } => {
                 self.show_tray_menu(popup_pt, cfg)
             }
             DockSlotKind::ClockModule { .. } => self.show_clock_menu(popup_pt, cfg),
@@ -7513,8 +7551,13 @@ impl MacDockEngine {
             c if (IDM_W_CLOCK_ENG_BASE..IDM_W_CLOCK_ENG_BASE + DockClockEngine::ALL.len()).contains(&c) => {
                 cfg.w_clock.engine = DockClockEngine::ALL[c - IDM_W_CLOCK_ENG_BASE];
             }
+            c if (IDM_W_CLOCK_CARD_BASE..IDM_W_CLOCK_CARD_BASE + DockSlotCardStyle::ALL.len()).contains(&c) => {
+                cfg.w_clock.card_style = DockSlotCardStyle::ALL[c - IDM_W_CLOCK_CARD_BASE];
+            }
+            IDM_W_CLOCK_TIME => cfg.w_clock.show_time = !cfg.w_clock.show_time,
             IDM_W_CLOCK_SECONDS => cfg.w_clock.show_seconds = !cfg.w_clock.show_seconds,
             IDM_W_CLOCK_DATE => cfg.w_clock.show_date = !cfg.w_clock.show_date,
+            IDM_W_CLOCK_WEEKDAY => cfg.w_clock.show_weekday = !cfg.w_clock.show_weekday,
             IDM_W_CLOCK_24H_TOGGLE => {
                 let cur = cfg.w_clock.use_24h.unwrap_or(cfg.widgets_24h);
                 cfg.set_clock_24h(!cur);
@@ -7524,6 +7567,19 @@ impl MacDockEngine {
             }
             IDM_W_CLOCK_RESET => cfg.w_clock = Default::default(),
 
+            c if (IDM_W_TRAY_CARD_BASE..IDM_W_TRAY_CARD_BASE + DockSlotCardStyle::ALL.len()).contains(&c) => {
+                cfg.w_tray.card_style = DockSlotCardStyle::ALL[c - IDM_W_TRAY_CARD_BASE];
+            }
+            IDM_W_TRAY_TOGGLE_HIDDEN => cfg.w_tray.show_hidden_chevron = !cfg.w_tray.show_hidden_chevron,
+            IDM_W_TRAY_TOGGLE_ICONS => {
+                let next = !cfg.w_tray.is_status_icons_any_on();
+                cfg.w_tray.set_status_icons_on(next);
+            }
+            IDM_W_TRAY_TOGGLE_NET => cfg.w_tray.show_net = !cfg.w_tray.show_net,
+            IDM_W_TRAY_TOGGLE_AUDIO => cfg.w_tray.show_audio = !cfg.w_tray.show_audio,
+            IDM_W_TRAY_TOGGLE_BATTERY => cfg.w_tray.show_battery = !cfg.w_tray.show_battery,
+            IDM_W_TRAY_TOGGLE_EMOJI => cfg.w_tray.show_emoji = !cfg.w_tray.show_emoji,
+            IDM_W_TRAY_TOGGLE_INPUT => cfg.w_tray.show_input = !cfg.w_tray.show_input,
             c if (IDM_W_TRAY_AUD_BASE..IDM_W_TRAY_AUD_BASE + TrayAudioMeterStyle::ALL.len()).contains(&c) => {
                 cfg.w_tray.audio_style = TrayAudioMeterStyle::ALL[c - IDM_W_TRAY_AUD_BASE];
             }
@@ -9022,7 +9078,9 @@ impl MacDockEngine {
                     matches!(
                         s,
                         DockSlotKind::HiddenTrayChevron
+                            | DockSlotKind::EmojiButton
                             | DockSlotKind::TrayStatusCluster
+                            | DockSlotKind::InputIndicator { .. }
                             | DockSlotKind::ClockModule { .. }
                             | DockSlotKind::TrashBin { .. }
                             | DockSlotKind::StudioLauncher
@@ -9047,19 +9105,23 @@ impl MacDockEngine {
             let wp_edge_rgb =
                 crate::theme::resolve_wallpaper_profile(cfg).edge_zone_rgb(cfg.mac_dock_edge);
 
-            // Dedicated custom background pill wrapping right-side tray icons (`^`, Wi-Fi, Volume, Battery)
-            // on unified-shelf docks (e.g. OS26 Liquid Glass Light, macOS Glass, etc.) when user sets `w_tray.custom_bg_rgb`.
-            let has_custom_tray_pill =
-                pane.unified_tray_rect_local.is_none() && cfg.w_tray.custom_bg_rgb.is_some();
-            if let Some(tray_bg_rgb) = cfg.w_tray.custom_bg_rgb {
-                if pane.unified_tray_rect_local.is_none() {
+            // Dedicated custom background pill wrapping right-side tray icons (`^`, Emoji, Wi-Fi, Volume, Battery, ENG)
+            // on unified-shelf docks when `card_style == InheritTheme` and user sets `w_tray.custom_bg_rgb`.
+            let has_custom_tray_pill = pane.unified_tray_rect_local.is_none()
+                && cfg.w_tray.card_style == DockSlotCardStyle::InheritTheme
+                && cfg.w_tray.custom_bg_rgb.is_some();
+            if has_custom_tray_pill {
+                if let Some(tray_bg_rgb) = cfg.w_tray.custom_bg_rgb {
                     let mut tray_union: Option<D2D_RECT_F> = None;
                     let mut tray_hov = false;
                     for it in &pane.layout {
                         if let Some(sl) = self.slots.get(it.slot_idx) {
                             if matches!(
                                 sl,
-                                DockSlotKind::HiddenTrayChevron | DockSlotKind::TrayStatusCluster
+                                DockSlotKind::HiddenTrayChevron
+                                    | DockSlotKind::EmojiButton
+                                    | DockSlotKind::TrayStatusCluster
+                                    | DockSlotKind::InputIndicator { .. }
                             ) {
                                 if pane.hovered_idx == Some(it.slot_idx) {
                                     tray_hov = true;
@@ -9222,7 +9284,9 @@ impl MacDockEngine {
                     && matches!(
                         slot,
                         DockSlotKind::HiddenTrayChevron
+                            | DockSlotKind::EmojiButton
                             | DockSlotKind::TrayStatusCluster
+                            | DockSlotKind::InputIndicator { .. }
                             | DockSlotKind::ClockModule { .. }
                             | DockSlotKind::TrashBin { .. }
                             | DockSlotKind::StudioLauncher
@@ -9232,9 +9296,10 @@ impl MacDockEngine {
                         TaskbarWidgetId::AppDock
                     }
                     DockSlotKind::ClockModule { .. } => TaskbarWidgetId::Clock,
-                    DockSlotKind::HiddenTrayChevron | DockSlotKind::TrayStatusCluster => {
-                        TaskbarWidgetId::SystemTray
-                    }
+                    DockSlotKind::HiddenTrayChevron
+                    | DockSlotKind::EmojiButton
+                    | DockSlotKind::TrayStatusCluster
+                    | DockSlotKind::InputIndicator { .. } => TaskbarWidgetId::SystemTray,
                     _ => TaskbarWidgetId::Utilities,
                 };
                 let brand_rgb = resolve_slot_brand_rgb(slot, cfg);
@@ -9350,6 +9415,30 @@ impl MacDockEngine {
                             tray_accent,
                             is_hov,
                             cfg.mac_dock_edge,
+                            u,
+                        );
+                    }
+                    DockSlotKind::EmojiButton => {
+                        draw_emoji_key_badge(
+                            rt,
+                            &br,
+                            item.slot_rect,
+                            tray_fg,
+                            tray_accent,
+                            is_hov,
+                            u,
+                        );
+                    }
+                    DockSlotKind::InputIndicator { tag } => {
+                        draw_input_indicator_badge(
+                            rt,
+                            &br,
+                            self.tf_mono.as_ref().or(self.tf_tip.as_ref()),
+                            item.slot_rect,
+                            tag,
+                            tray_fg,
+                            tray_accent,
+                            is_hov,
                             u,
                         );
                     }
@@ -9969,7 +10058,9 @@ fn slot_id_key(s: &DockSlotKind) -> String {
         DockSlotKind::SearchButton => "sys:search".to_string(),
         DockSlotKind::TaskViewButton => "sys:taskview".to_string(),
         DockSlotKind::HiddenTrayChevron => "sys:hidden_tray".to_string(),
+        DockSlotKind::EmojiButton => "sys:emoji".to_string(),
         DockSlotKind::TrayStatusCluster => "sys:tray".to_string(),
+        DockSlotKind::InputIndicator { .. } => "sys:input".to_string(),
         DockSlotKind::ActiveAppChip { .. } => "sys:active".to_string(),
         DockSlotKind::TrashBin { .. } => "sys:trash".to_string(),
         DockSlotKind::StudioLauncher => "sys:studio".to_string(),
@@ -9990,7 +10081,11 @@ fn slot_meta(s: &DockSlotKind, fg_hwnd: HWND) -> (String, usize, bool) {
         DockSlotKind::SearchButton => ("Search Windows".to_string(), 0, false),
         DockSlotKind::TaskViewButton => ("Task View / Desktops".to_string(), 0, false),
         DockSlotKind::HiddenTrayChevron => ("Show Hidden Icons".to_string(), 0, false),
+        DockSlotKind::EmojiButton => ("Emoji & Symbols (Win + .)".to_string(), 0, false),
         DockSlotKind::TrayStatusCluster => ("Quick Settings & Volume".to_string(), 0, false),
+        DockSlotKind::InputIndicator { tag } => {
+            (format!("Input Language: {} (Win + Space)", tag), 0, false)
+        }
         DockSlotKind::ActiveAppChip { title } => (title.clone(), 0, true),
         DockSlotKind::TrashBin { items } => (
             if *items > 0 {
@@ -12572,6 +12667,118 @@ fn send_win_chord(vk_byte: u16) {
     }
 }
 
+fn query_active_input_lang_tag(panes: &[DockMonitorPane]) -> String {
+    #[cfg(not(test))]
+    unsafe {
+        use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME2};
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+        let fg = GetForegroundWindow();
+        let is_own_pane = panes.iter().any(|p| p.hwnd == fg || p.top_hwnd == fg);
+        let tid = if !fg.0.is_null() && !is_own_pane {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let hkl = GetKeyboardLayout(tid);
+        let mut lang_id = (hkl.0 as usize & 0xFFFF) as u32;
+        if lang_id == 0 {
+            let hkl0 = GetKeyboardLayout(0);
+            lang_id = (hkl0.0 as usize & 0xFFFF) as u32;
+        }
+        if lang_id != 0 {
+            let mut buf = [0u16; 16];
+            let n = GetLocaleInfoW(lang_id, LOCALE_SISO639LANGNAME2, Some(&mut buf));
+            if n > 1 {
+                let s = String::from_utf16_lossy(&buf[..(n as usize - 1)])
+                    .trim()
+                    .to_ascii_uppercase();
+                if !s.is_empty() {
+                    return s.chars().take(3).collect();
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    let _ = panes;
+    "ENG".to_string()
+}
+
+unsafe fn draw_emoji_key_badge(
+    rt: &ID2D1DCRenderTarget,
+    br: &ID2D1SolidColorBrush,
+    rect: D2D_RECT_F,
+    fg: (u8, u8, u8),
+    accent: (u8, u8, u8),
+    hovered: bool,
+    u: f32,
+) {
+    let cx = (rect.left + rect.right) * 0.5;
+    let cy = (rect.top + rect.bottom) * 0.5;
+    let span = (rect.right - rect.left).min(rect.bottom - rect.top);
+    let r = (span * 0.25).clamp(6.2 * u, 9.2 * u);
+    let col = if hovered { accent } else { fg };
+    br.SetColor(&rgba(col.0, col.1, col.2, if hovered { 0.98 } else { 0.88 }));
+    rt.DrawEllipse(
+        &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+            point: Vector2 { X: cx, Y: cy },
+            radiusX: r,
+            radiusY: r,
+        },
+        br,
+        1.45 * u,
+        None,
+    );
+    // Eyes
+    let eye_r = (r * 0.14).max(1.05 * u);
+    for dx in [-0.34f32, 0.34f32] {
+        rt.FillEllipse(
+            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: Vector2 { X: cx + dx * r, Y: cy - 0.18 * r },
+                radiusX: eye_r,
+                radiusY: eye_r,
+            },
+            br,
+        );
+    }
+    // Smile polyline
+    let smile_pts = [
+        Vector2 { X: cx - 0.42 * r, Y: cy + 0.18 * r },
+        Vector2 { X: cx - 0.18 * r, Y: cy + 0.42 * r },
+        Vector2 { X: cx + 0.18 * r, Y: cy + 0.42 * r },
+        Vector2 { X: cx + 0.42 * r, Y: cy + 0.18 * r },
+    ];
+    let sw = 1.35 * u;
+    for pair in smile_pts.windows(2) {
+        rt.DrawLine(pair[0], pair[1], br, sw, None);
+    }
+}
+
+unsafe fn draw_input_indicator_badge(
+    rt: &ID2D1DCRenderTarget,
+    br: &ID2D1SolidColorBrush,
+    tf: Option<&IDWriteTextFormat>,
+    rect: D2D_RECT_F,
+    tag: &str,
+    fg: (u8, u8, u8),
+    accent: (u8, u8, u8),
+    hovered: bool,
+    u: f32,
+) {
+    let col = if hovered { accent } else { fg };
+    if let Some(fmt) = tf {
+        br.SetColor(&rgba(col.0, col.1, col.2, if hovered { 1.0 } else { 0.92 }));
+        let pad_x = 2.0 * u;
+        let tr = D2D_RECT_F {
+            left: rect.left + pad_x,
+            top: rect.top + 1.0 * u,
+            right: rect.right - pad_x,
+            bottom: rect.bottom - 1.0 * u,
+        };
+        let shown = if tag.trim().is_empty() { "ENG" } else { tag.trim() };
+        draw_d2d_text(rt, shown, fmt, &tr, br);
+    }
+}
+
 unsafe fn run_as_admin(target: &str) {
     let verb = to_wide("runas");
     let file = to_wide(target);
@@ -13216,12 +13423,21 @@ unsafe fn append_widget_customize_submenu(
         }
         TaskbarWidgetId::Clock => {
             add_theme_override_submenu(sub, IDM_W_THEME_CLOCK_BASE, cfg.w_clock.theme_override, "Clock Theme Override");
+            if let Ok(c_sub) = CreatePopupMenu() {
+                for (i, &cs) in DockSlotCardStyle::ALL.iter().enumerate() {
+                    add_checked_item(c_sub, IDM_W_CLOCK_CARD_BASE + i, cs.label(), cfg.w_clock.card_style == cs);
+                }
+                let w = to_wide("Clock Card Style");
+                let _ = AppendMenuW(sub, MF_POPUP, c_sub.0 as usize, PCWSTR(w.as_ptr()));
+            }
             for (i, &eng) in DockClockEngine::ALL.iter().enumerate() {
                 add_checked_item(sub, IDM_W_CLOCK_ENG_BASE + i, eng.label(), cfg.w_clock.engine == eng);
             }
             let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+            add_checked_item(sub, IDM_W_CLOCK_TIME, "Show Clock Time", cfg.w_clock.show_time);
             add_checked_item(sub, IDM_W_CLOCK_SECONDS, "Show Seconds", cfg.w_clock.show_seconds);
             add_checked_item(sub, IDM_W_CLOCK_DATE, "Show Date Line", cfg.w_clock.show_date);
+            add_checked_item(sub, IDM_W_CLOCK_WEEKDAY, "Show Weekday Name", cfg.w_clock.show_weekday);
             add_checked_item(
                 sub,
                 IDM_W_CLOCK_24H_TOGGLE,
@@ -13238,6 +13454,22 @@ unsafe fn append_widget_customize_submenu(
         }
         TaskbarWidgetId::SystemTray => {
             add_theme_override_submenu(sub, IDM_W_THEME_TRAY_BASE, cfg.w_tray.theme_override, "Tray Theme Override");
+            if let Ok(c_sub) = CreatePopupMenu() {
+                for (i, &cs) in DockSlotCardStyle::ALL.iter().enumerate() {
+                    add_checked_item(c_sub, IDM_W_TRAY_CARD_BASE + i, cs.label(), cfg.w_tray.card_style == cs);
+                }
+                let w = to_wide("Tray & Hidden Card Style");
+                let _ = AppendMenuW(sub, MF_POPUP, c_sub.0 as usize, PCWSTR(w.as_ptr()));
+            }
+            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+            add_checked_item(sub, IDM_W_TRAY_TOGGLE_HIDDEN, "Show Hidden Icons (^)", cfg.w_tray.show_hidden_chevron);
+            add_checked_item(sub, IDM_W_TRAY_TOGGLE_ICONS, "Show Tray Status Icons", cfg.w_tray.is_status_icons_any_on());
+            add_checked_item(sub, IDM_W_TRAY_TOGGLE_NET, "Show Wi-Fi / Network", cfg.w_tray.show_net);
+            add_checked_item(sub, IDM_W_TRAY_TOGGLE_AUDIO, "Show Volume / Audio", cfg.w_tray.show_audio);
+            add_checked_item(sub, IDM_W_TRAY_TOGGLE_BATTERY, "Show Battery Gauge", cfg.w_tray.show_battery);
+            add_checked_item(sub, IDM_W_TRAY_TOGGLE_EMOJI, "Show Emoji Button (Win + .)", cfg.w_tray.show_emoji);
+            add_checked_item(sub, IDM_W_TRAY_TOGGLE_INPUT, "Show Input Indicator (ENG)", cfg.w_tray.show_input);
+            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
             if let Ok(a_sub) = CreatePopupMenu() {
                 for (i, &st) in TrayAudioMeterStyle::ALL.iter().enumerate() {
                     add_checked_item(a_sub, IDM_W_TRAY_AUD_BASE + i, st.label(), cfg.w_tray.audio_style == st);
@@ -15659,6 +15891,8 @@ mod tests {
                     DockSlotKind::EndDivider => (12.0, false),
                     DockSlotKind::IslandGap => (38.0, false),
                     DockSlotKind::HiddenTrayChevron => (20.0, false),
+                    DockSlotKind::EmojiButton => (28.0, false),
+                    DockSlotKind::InputIndicator { .. } => (36.0, false),
                     DockSlotKind::TrayStatusCluster => (82.0, false),
                     DockSlotKind::ClockModule { .. } => (82.0, false),
                     DockSlotKind::TrashBin { .. } | DockSlotKind::StudioLauncher => {
@@ -15683,7 +15917,16 @@ mod tests {
                     1.0
                 };
                 widths.push(rw * scale);
-                sizes.push(if matches!(s, DockSlotKind::HiddenTrayChevron) { 18.0 } else { base_sz * scale });
+                sizes.push(if matches!(
+                    s,
+                    DockSlotKind::HiddenTrayChevron
+                        | DockSlotKind::EmojiButton
+                        | DockSlotKind::InputIndicator { .. }
+                ) {
+                    18.0
+                } else {
+                    base_sz * scale
+                });
                 lifts.push((scale - 1.0).max(0.0) * base_sz * 0.42);
             }
             let total_w: f32 = pad_span * 2.0
@@ -15767,7 +16010,9 @@ mod tests {
                     if matches!(
                         eng.slots[it.slot_idx],
                         DockSlotKind::HiddenTrayChevron
+                            | DockSlotKind::EmojiButton
                             | DockSlotKind::TrayStatusCluster
+                            | DockSlotKind::InputIndicator { .. }
                             | DockSlotKind::ClockModule { .. }
                             | DockSlotKind::TrashBin { .. }
                             | DockSlotKind::StudioLauncher
@@ -16958,5 +17203,56 @@ mod tests {
                 let _ = DestroyIcon(hi);
             }
         }
+    }
+
+    #[test]
+    fn dock_tray_chevron_emoji_input_clock_toggles_and_individual_card_split() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_taskbar_theme_preset(TaskbarTheme::PillsDetached);
+        cfg.dock_bar_enabled = false;
+        let mut eng = MacDockEngine::new(HINSTANCE::default());
+        eng.panes.push(DockMonitorPane::new(
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            true,
+        ));
+        eng.panes[0].hwnd = HWND(1 as *mut c_void);
+        eng.panes[0].window_shown = true;
+        eng.panes[0].canvas_rect = RECT { left: 260, top: 960, right: 1660, bottom: 1080 };
+
+        // 1. Default PillsDetached: HiddenTrayChevron present, Emoji/Input hidden, unified capsule enabled
+        eng.rebuild_slots(&cfg);
+        assert!(eng.slots.iter().any(|s| matches!(s, DockSlotKind::HiddenTrayChevron)));
+        assert!(!eng.slots.iter().any(|s| matches!(s, DockSlotKind::EmojiButton)));
+        assert!(!eng.slots.iter().any(|s| matches!(s, DockSlotKind::InputIndicator { .. })));
+        eng.tick_panes_only(&cfg);
+        assert!(
+            eng.panes[0].unified_tray_rect_local.is_some(),
+            "Default InheritTheme PillsDetached should keep unified right tray capsule"
+        );
+
+        // 2. Toggle Show Hidden (^), Clock Weekday, enable Emoji & Input + set FlatTile card_style
+        cfg.w_tray.show_hidden_chevron = false;
+        cfg.w_tray.show_emoji = true;
+        cfg.w_tray.show_input = true;
+        cfg.w_tray.card_style = DockSlotCardStyle::FlatTile;
+        cfg.w_clock.card_style = DockSlotCardStyle::FlatTile;
+        cfg.w_clock.show_weekday = false;
+        let (t, d, _, _, _) = format_dock_clock(&cfg);
+        assert!(!t.is_empty());
+        assert_eq!(d.len(), 5, "Date without weekday must format as MM/DD (got {})", d);
+        eng.rebuild_slots(&cfg);
+        assert!(
+            !eng.slots.iter().any(|s| matches!(s, DockSlotKind::HiddenTrayChevron)),
+            "Disabling show_hidden_chevron must hide HiddenTrayChevron"
+        );
+        assert!(eng.slots.iter().any(|s| matches!(s, DockSlotKind::EmojiButton)));
+        assert!(eng.slots.iter().any(|s| matches!(s, DockSlotKind::InputIndicator { .. })));
+
+        // 3. Explicit card_style splits out of unified right tray capsule so every slot gets individual tiles
+        eng.tick_panes_only(&cfg);
+        assert!(
+            eng.panes[0].unified_tray_rect_local.is_none(),
+            "Individual tray/clock card_style must suppress unified wrapper"
+        );
     }
 }

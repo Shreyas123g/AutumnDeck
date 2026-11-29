@@ -761,18 +761,18 @@ pub fn dock_palette(theme: TaskbarTheme) -> Option<ThemePalette> {
         }
         // Clean & Minimal (20 authentic Windhawk-inspired animated Virtual Docks)
         TaskbarTheme::Os26LiquidGlassLight => ThemePalette {
-            accent: (94, 168, 250),
+            accent: (42, 124, 232),
             accent_light: (255, 255, 255),
-            accent_deep: (48, 112, 206),
+            accent_deep: (28, 86, 178),
             rim: (255, 255, 255),
-            text_primary: (22, 30, 46),
-            text_muted: (84, 98, 122),
+            text_primary: (20, 28, 44),
+            text_muted: (58, 72, 98),
             glass_top: (252, 254, 255),
             glass_bot: (228, 238, 252),
             preview_a: (96, 162, 224),
             preview_b: (172, 212, 246),
             preview_c: (74, 134, 198),
-            swatches: [0xFCFEFF, 0x5EA8FA, 0xD8E8FA, 0x60A2E0, 0x3070CE],
+            swatches: [0xFCFEFF, 0x2A7CE8, 0xD8E8FA, 0x60A2E0, 0x1C56B2],
         },
         TaskbarTheme::Os26LiquidGlassDark => ThemePalette {
             accent: (146, 206, 255),
@@ -3321,7 +3321,8 @@ pub fn effective_dock_surface_luma(
     dedicated_pill: bool,
 ) -> f32 {
     let shelf_card_k = (cfg.w_shelf.glass_alpha_pct.min(100) as f32) / 100.0;
-    let glass_gate = (cfg.tint_alpha as f32 / 24.0).clamp(0.0, 1.0);
+    let plate_k = if cfg.w_shelf.show_plate { 1.0 } else { 0.0 };
+    let glass_gate = (cfg.tint_alpha as f32 / 24.0).clamp(0.0, 1.0) * plate_k;
     let (bg_rgb, eff_a) = if let Some(rgb) = custom_bg {
         let c = unpack_rgb(rgb);
         let a = if dedicated_pill {
@@ -3355,9 +3356,26 @@ pub fn effective_dock_surface_luma(
             let t_user = (cfg.tint_alpha as f32 / 255.0).clamp(0.0, 1.0);
             // Windows 11 DWM Acrylic + translucent D2D glass glaze blends ~0.72x nominal alpha
             // over dark wallpapers without washing them out to opaque white.
-            (glass_curve * (0.72 + 0.38 * t_user) * 0.72 * glass_gate).clamp(0.0, 0.88)
+            // Light Acrylic frost in Win11 adds substantial white luminosity haze even over
+            // dark wallpapers; keep an accurate optical floor while glass plate is active so
+            // `ensure_readable_ink` doesn't invert dark glyphs into unreadable white-on-frost.
+            let light_frost_vis = (shelf_card_k / 0.35).clamp(0.0, 1.0);
+            let base_a =
+                (glass_curve * (0.72 + 0.38 * t_user) * 0.72 * glass_gate).clamp(0.0, 0.88);
+            if spec.light_mode_paper {
+                base_a.max((0.72 * light_frost_vis * glass_gate).clamp(0.0, 0.88))
+            } else {
+                base_a
+            }
         } else {
-            (spec.bg_alpha_bias.clamp(0.22, 0.96) * shelf_card_k * glass_gate).clamp(0.0, 0.96)
+            let light_frost_vis = (shelf_card_k / 0.35).clamp(0.0, 1.0);
+            let base_a =
+                (spec.bg_alpha_bias.clamp(0.22, 0.96) * shelf_card_k * glass_gate).clamp(0.0, 0.96);
+            if spec.light_mode_paper {
+                base_a.max((0.68 * light_frost_vis * glass_gate).clamp(0.0, 0.96))
+            } else {
+                base_a
+            }
         };
         let bg = if cfg.tb_match_wallpaper {
             let prof = crate::theme::resolve_wallpaper_profile(cfg);
@@ -7368,10 +7386,18 @@ pub unsafe fn draw_dock_slot_fx_styled(
         spec.dot_active = bc;
     }
 
-    let card_style = if widget_id == TaskbarWidgetId::AppDock {
-        cfg.w_apps.card_style
-    } else {
-        DockSlotCardStyle::InheritTheme
+    let card_style = match widget_id {
+        TaskbarWidgetId::AppDock => cfg.w_apps.card_style,
+        TaskbarWidgetId::SystemTray => cfg.w_tray.card_style,
+        TaskbarWidgetId::Clock => cfg.w_clock.card_style,
+        TaskbarWidgetId::Utilities => {
+            if cfg.w_apps.card_style != DockSlotCardStyle::InheritTheme {
+                cfg.w_apps.card_style
+            } else {
+                DockSlotCardStyle::InheritTheme
+            }
+        }
+        _ => DockSlotCardStyle::InheritTheme,
     };
     let custom_slot_bg: Option<u32> = match widget_id {
         TaskbarWidgetId::AppDock => cfg.w_apps.custom_card_bg_rgb,
@@ -7380,6 +7406,40 @@ pub unsafe fn draw_dock_slot_fx_styled(
         TaskbarWidgetId::Clock => cfg.w_clock.custom_bg_rgb,
         _ => None,
     };
+    let slot_w_px = (slot_rect.right - slot_rect.left).max(0.0);
+    let slot_h_px = (slot_rect.bottom - slot_rect.top).max(0.0);
+    let aligned_card_rect = if !is_vertical
+        && matches!(
+            widget_id,
+            TaskbarWidgetId::SystemTray | TaskbarWidgetId::Clock | TaskbarWidgetId::Utilities
+        ) {
+        let pad_x = 1.5 * u;
+        let half_h = (sz * 0.50)
+            .max(slot_h_px * 0.42)
+            .min(slot_h_px * 0.48)
+            .max(13.0 * u);
+        if slot_w_px > slot_h_px * 1.20 {
+            D2D_RECT_F {
+                left: slot_rect.left + pad_x,
+                top: icon_cy - half_h,
+                right: (slot_rect.right - pad_x).max(slot_rect.left + pad_x + 4.0 * u),
+                bottom: icon_cy + half_h,
+            }
+        } else {
+            let hw = ((slot_w_px - pad_x * 2.0) * 0.5).clamp(11.0 * u, half_h);
+            D2D_RECT_F {
+                left: icon_cx - hw,
+                top: icon_cy - half_h,
+                right: icon_cx + hw,
+                bottom: icon_cy + half_h,
+            }
+        }
+    } else {
+        slot_rect
+    };
+    let card_w_px = (aligned_card_rect.right - aligned_card_rect.left).max(1.0);
+    let card_h_px = (aligned_card_rect.bottom - aligned_card_rect.top).max(1.0);
+    let card_min_side = card_w_px.min(card_h_px);
 
     // Per-App Brand Glow aura only on carded slots; MinimalNone keeps icons truly clean at rest
     if card_style != DockSlotCardStyle::MinimalNone {
@@ -7430,12 +7490,13 @@ pub unsafe fn draw_dock_slot_fx_styled(
             if card_k <= 0.01 {
                 return;
             }
+            let rad = (card_min_side * 0.34).clamp(6.0 * u, 13.0 * u);
             if let Some(c_rgb) = custom_slot_bg {
                 draw_custom_pill_backdrop(
                     rt,
                     br,
-                    slot_rect,
-                    11.0 * u,
+                    aligned_card_rect,
+                    rad,
                     c_rgb,
                     (if is_hovered { 0.90 } else { 0.80 }) * card_k,
                     is_hovered,
@@ -7444,12 +7505,32 @@ pub unsafe fn draw_dock_slot_fx_styled(
                 );
                 return;
             }
+            if matches!(
+                eff_theme,
+                TaskbarTheme::Os26LiquidGlassLight | TaskbarTheme::Os26LiquidGlassDark
+            ) {
+                let is_light = eff_theme == TaskbarTheme::Os26LiquidGlassLight;
+                let k_rad = (card_min_side * 0.28).clamp(6.0 * u, 16.0 * u);
+                draw_os26_liquid_glass_keycap(
+                    rt,
+                    d2d,
+                    br,
+                    aligned_card_rect,
+                    k_rad,
+                    is_light,
+                    is_hovered,
+                    is_active,
+                    u,
+                    None,
+                );
+                return;
+            }
             let rr = D2D1_ROUNDED_RECT {
-                rect: slot_rect,
-                radiusX: 11.0 * u,
-                radiusY: 11.0 * u,
+                rect: aligned_card_rect,
+                radiusX: rad,
+                radiusY: rad,
             };
-            br.SetColor(&rgba(spec.bg_top.0, spec.bg_top.1, spec.bg_top.2, (if is_hovered { 0.72 } else { 0.42 }) * card_k));
+            br.SetColor(&rgba(spec.bg_top.0, spec.bg_top.1, spec.bg_top.2, (if is_hovered { 0.72 } else { 0.44 }) * card_k));
             rt.FillRoundedRectangle(&rr, br);
             let rim = brand_rgb.unwrap_or((spec.rim_outer.0, spec.rim_outer.1, spec.rim_outer.2));
             br.SetColor(&rgba(rim.0, rim.1, rim.2, (if is_hovered || is_active { 0.88 } else { 0.36 }) * card_k));
@@ -7462,19 +7543,19 @@ pub unsafe fn draw_dock_slot_fx_styled(
                 return;
             }
             if let Some(f) = d2d {
-                if let Some(geo) = chamfer_geo(f, slot_rect, 6.0 * u) {
+                if let Some(geo) = chamfer_geo(f, aligned_card_rect, 6.0 * u) {
                     let fill_c = custom_slot_bg.map(unpack_rgb).unwrap_or_else(|| brand_rgb.unwrap_or(spec.dot_glow));
                     let fill_a = if custom_slot_bg.is_some() {
                         if is_hovered { 0.90 } else { 0.78 }
                     } else if is_hovered {
-                        0.24
+                        0.26
                     } else {
-                        0.08
+                        0.12
                     };
                     br.SetColor(&rgba(fill_c.0, fill_c.1, fill_c.2, fill_a * card_k));
                     rt.FillGeometry(&geo, br, None);
                     let glow = brand_rgb.unwrap_or(spec.dot_glow);
-                    br.SetColor(&rgba(glow.0, glow.1, glow.2, (if is_hovered || is_active { 0.92 } else { 0.34 }) * card_k));
+                    br.SetColor(&rgba(glow.0, glow.1, glow.2, (if is_hovered || is_active { 0.92 } else { 0.36 }) * card_k));
                     rt.DrawGeometry(&geo, br, 1.15 * u, None);
                 }
             }
@@ -7484,24 +7565,43 @@ pub unsafe fn draw_dock_slot_fx_styled(
             if let Some(c_rgb) = custom_slot_bg {
                 let card_k = active_dock_card_alpha();
                 if card_k > 0.01 {
-                    let r_orb = sz * 0.50;
-                    let orb_r = D2D_RECT_F {
-                        left: icon_cx - r_orb,
-                        top: icon_cy - r_orb,
-                        right: icon_cx + r_orb,
-                        bottom: icon_cy + r_orb,
+                    let orb_r = if card_w_px > card_h_px * 1.25 {
+                        aligned_card_rect
+                    } else {
+                        let r_orb = sz * 0.50;
+                        D2D_RECT_F {
+                            left: icon_cx - r_orb,
+                            top: icon_cy - r_orb,
+                            right: icon_cx + r_orb,
+                            bottom: icon_cy + r_orb,
+                        }
                     };
+                    let rad = ((orb_r.bottom - orb_r.top) * 0.50).max(8.0 * u);
                     draw_custom_pill_backdrop(
                         rt,
                         br,
                         orb_r,
-                        r_orb,
+                        rad,
                         c_rgb,
                         (if is_hovered { 0.94 } else { 0.84 }) * card_k,
                         is_hovered,
                         is_active,
                         u,
                     );
+                }
+                return;
+            }
+            if card_w_px > card_h_px * 1.25 {
+                let card_k = active_dock_card_alpha();
+                if card_k > 0.01 {
+                    let rad = (card_h_px * 0.50).max(8.0 * u);
+                    let rr = D2D1_ROUNDED_RECT { rect: aligned_card_rect, radiusX: rad, radiusY: rad };
+                    let fill_c = if spec.light_mode_paper { spec.bg_top } else { spec.bg_mid };
+                    br.SetColor(&rgba(fill_c.0, fill_c.1, fill_c.2, (if is_hovered { 0.88 } else { 0.72 }) * card_k));
+                    rt.FillRoundedRectangle(&rr, br);
+                    let rim = if is_hovered || is_active { spec.dot_active } else { (spec.rim_outer.0, spec.rim_outer.1, spec.rim_outer.2) };
+                    br.SetColor(&rgba(rim.0, rim.1, rim.2, (if is_hovered || is_active { 0.82 } else { 0.34 }) * card_k));
+                    rt.DrawRoundedRectangle(&rr, br, 1.1 * u, None);
                 }
                 return;
             }
@@ -7513,12 +7613,13 @@ pub unsafe fn draw_dock_slot_fx_styled(
             if card_k <= 0.01 {
                 return;
             }
+            let rad = (card_min_side * 0.28).clamp(5.0 * u, 11.0 * u);
             if let Some(c_rgb) = custom_slot_bg {
                 draw_custom_pill_backdrop(
                     rt,
                     br,
-                    slot_rect,
-                    3.0 * u,
+                    aligned_card_rect,
+                    rad,
                     c_rgb,
                     (if is_hovered { 0.92 } else { 0.80 }) * card_k,
                     is_hovered,
@@ -7527,15 +7628,46 @@ pub unsafe fn draw_dock_slot_fx_styled(
                 );
                 return;
             }
-            let rr = D2D1_ROUNDED_RECT { rect: slot_rect, radiusX: 3.0 * u, radiusY: 3.0 * u };
-            let glow = brand_rgb.unwrap_or(spec.dot_glow);
-            br.SetColor(&rgba(glow.0, glow.1, glow.2, (if is_hovered { 0.28 } else if is_active { 0.18 } else { 0.08 }) * card_k));
+            let rr = D2D1_ROUNDED_RECT { rect: aligned_card_rect, radiusX: rad, radiusY: rad };
+            let fill_c = if spec.light_mode_paper { spec.bg_top } else { spec.bg_mid };
+            br.SetColor(&rgba(fill_c.0, fill_c.1, fill_c.2, (if is_hovered || is_active { 0.90 } else { 0.78 }) * card_k));
             rt.FillRoundedRectangle(&rr, br);
-            br.SetColor(&rgba(spec.rim_outer.0, spec.rim_outer.1, spec.rim_outer.2, (if is_hovered || is_active { 0.78 } else { 0.32 }) * card_k));
+            let glow = brand_rgb.unwrap_or(spec.dot_glow);
+            if is_hovered || is_active {
+                br.SetColor(&rgba(glow.0, glow.1, glow.2, 0.22 * card_k));
+                rt.FillRoundedRectangle(&rr, br);
+            }
+            br.SetColor(&rgba(spec.rim_outer.0, spec.rim_outer.1, spec.rim_outer.2, (if is_hovered || is_active { 0.78 } else { 0.28 }) * card_k));
             rt.DrawRoundedRectangle(&rr, br, 1.0 * u, None);
             return;
         }
         DockSlotCardStyle::InheritTheme => {
+            if matches!(widget_id, TaskbarWidgetId::SystemTray | TaskbarWidgetId::Clock)
+                && custom_slot_bg.is_none()
+                && matches!(
+                    eff_theme,
+                    TaskbarTheme::Os26LiquidGlassLight | TaskbarTheme::Os26LiquidGlassDark
+                )
+            {
+                let card_k = active_dock_card_alpha();
+                if card_k > 0.01 {
+                    let is_light = eff_theme == TaskbarTheme::Os26LiquidGlassLight;
+                    let k_rad = (card_min_side * 0.28).clamp(6.0 * u, 16.0 * u);
+                    draw_os26_liquid_glass_keycap(
+                        rt,
+                        d2d,
+                        br,
+                        aligned_card_rect,
+                        k_rad,
+                        is_light,
+                        is_hovered,
+                        is_active,
+                        u,
+                        None,
+                    );
+                }
+                return;
+            }
             if let Some(c_rgb) = custom_slot_bg {
                 // Dedicated tray & clock capsules are drawn cleanly by their own module painters
                 if matches!(widget_id, TaskbarWidgetId::SystemTray | TaskbarWidgetId::Clock) {
@@ -7824,18 +7956,21 @@ pub unsafe fn draw_dock_clock_module(
     ) || is_one_ui_clock_pill;
 
     // Optional dedicated custom background pill for the Clock module
-    if let Some(bg_rgb) = cfg.w_clock.custom_bg_rgb {
-        let mid_y = (slot_rect.top + slot_rect.bottom) * 0.5;
-        let slot_h = (slot_rect.bottom - slot_rect.top).max(12.0 * u);
-        let ph = (slot_h * 0.80).clamp(24.0 * u, slot_h);
-        let pill_r = D2D_RECT_F {
-            left: slot_rect.left + 1.5 * u,
-            top: mid_y - ph * 0.5,
-            right: slot_rect.right - 1.5 * u,
-            bottom: mid_y + ph * 0.5,
-        };
-        let rad = (ph * 0.36).clamp(6.0 * u, 16.0 * u);
-        draw_custom_pill_backdrop(rt, br, pill_r, rad, bg_rgb, 0.88, false, false, u);
+    // (explicit `card_style` variants already draw custom_bg_rgb via `draw_dock_slot_fx_styled`).
+    if cfg.w_clock.card_style == DockSlotCardStyle::InheritTheme {
+        if let Some(bg_rgb) = cfg.w_clock.custom_bg_rgb {
+            let mid_y = (slot_rect.top + slot_rect.bottom) * 0.5;
+            let slot_h = (slot_rect.bottom - slot_rect.top).max(12.0 * u);
+            let ph = (slot_h * 0.80).clamp(24.0 * u, slot_h);
+            let pill_r = D2D_RECT_F {
+                left: slot_rect.left + 1.5 * u,
+                top: mid_y - ph * 0.5,
+                right: slot_rect.right - 1.5 * u,
+                bottom: mid_y + ph * 0.5,
+            };
+            let rad = (ph * 0.36).clamp(6.0 * u, 16.0 * u);
+            draw_custom_pill_backdrop(rt, br, pill_r, rad, bg_rgb, 0.88, false, false, u);
+        }
     }
 
     let bg_luma = effective_dock_surface_luma(

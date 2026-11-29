@@ -8530,34 +8530,128 @@ pub unsafe fn draw_dock_clock_module(
     }
 }
 
+/// Relative WCAG 2.1 luminance in `0.0..=1.0`.
+pub fn wcag_relative_luminance(c: (u8, u8, u8)) -> f32 {
+    let lin = |v: u8| {
+        let s = v as f32 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.0) + 0.7152 * lin(c.1) + 0.0722 * lin(c.2)
+}
+
+/// WCAG 2.1 contrast ratio in `1.0..=21.0`.
+pub fn wcag_contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f32 {
+    let la = wcag_relative_luminance(a);
+    let lb = wcag_relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Returns true when the active dock shelf has a genuinely transparent / barless background
+/// (used by both tooltips and right-click glass menus to fall back to crisp black-on-white).
+pub fn is_dock_surface_transparent(cfg: &AppConfig) -> bool {
+    if cfg.w_shelf.custom_bg_rgb.is_some() {
+        return false;
+    }
+    let spec = resolve_shelf_spec(cfg);
+    if spec.shape == DockShelfShape::FloatingZero || cfg.w_shelf.glass_alpha_pct <= 15 {
+        return true;
+    }
+    cfg.surface_mode == crate::config::SurfaceMode::ClearTint
+        && cfg.tint_alpha <= 24
+        && spec.bg_alpha_bias < 0.25
+}
+
+/// Resolves dock-matched `(bg, border, fg)` RGBA tuples for hover tooltips with guaranteed
+/// WCAG >= 4.5:1 text legibility (preventing invisible dark-on-dark empty tooltip boxes!).
+pub fn resolve_dock_tooltip_colors(
+    cfg: &AppConfig,
+) -> ((u8, u8, u8, f32), (u8, u8, u8, f32), (u8, u8, u8, f32)) {
+    let spec = resolve_shelf_spec(cfg);
+    let (bg_rgb, bg_a, border) = if let Some(rgb) = cfg.w_shelf.custom_bg_rgb {
+        let c = unpack_rgb(rgb);
+        let luma = rgb_luma(c);
+        let rim = if cfg.amber_border && cfg.tb_theme == TaskbarTheme::AutumnCrystal {
+            (spec.rim_outer.0, spec.rim_outer.1, spec.rim_outer.2, 0.80)
+        } else {
+            let b = shade_rgb(c, if luma > 0.52 { -34 } else { 42 });
+            (b.0, b.1, b.2, 0.78)
+        };
+        (c, 0.96, rim)
+    } else if is_dock_surface_transparent(cfg) {
+        let rim = if cfg.amber_border && cfg.tb_theme == TaskbarTheme::AutumnCrystal {
+            (spec.rim_outer.0, spec.rim_outer.1, spec.rim_outer.2, 0.82)
+        } else {
+            (196, 206, 222, 0.85)
+        };
+        ((248, 250, 254), 0.96, rim)
+    } else if cfg.tb_match_wallpaper {
+        let prof = crate::theme::resolve_wallpaper_profile(cfg);
+        let (_, mid, _) = prof.glass_gradient_for_edge(cfg.mac_dock_edge, spec.light_mode_paper);
+        let rim = prof.primary_accent;
+        (mid, 0.95, (rim.0, rim.1, rim.2, 0.72))
+    } else {
+        (
+            (spec.tip_bg.0, spec.tip_bg.1, spec.tip_bg.2),
+            spec.tip_bg.3.max(0.92),
+            spec.tip_border,
+        )
+    };
+
+    let candidate_fg = cfg
+        .w_apps
+        .custom_font_rgb
+        .map(unpack_rgb)
+        .unwrap_or((spec.tip_fg.0, spec.tip_fg.1, spec.tip_fg.2));
+    let fg_rgb = if wcag_contrast_ratio(candidate_fg, bg_rgb) >= 4.5 {
+        candidate_fg
+    } else {
+        let dark_ink = (16, 20, 28);
+        let light_ink = (248, 250, 255);
+        if wcag_contrast_ratio(dark_ink, bg_rgb) >= wcag_contrast_ratio(light_ink, bg_rgb) {
+            dark_ink
+        } else {
+            light_ink
+        }
+    };
+    (
+        (bg_rgb.0, bg_rgb.1, bg_rgb.2, bg_a),
+        border,
+        (fg_rgb.0, fg_rgb.1, fg_rgb.2, 0.98),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn draw_dock_tooltip(
     rt: &ID2D1DCRenderTarget,
     br: &ID2D1SolidColorBrush,
     tf: &IDWriteTextFormat,
-    theme: TaskbarTheme,
+    cfg: &AppConfig,
     label: &str,
     tip_rect: D2D_RECT_F,
-    custom_fg: Option<u32>,
     u: f32,
 ) {
-    let spec = dock_spec(theme);
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let spec = resolve_shelf_spec(cfg);
     let rad = match spec.shape {
         DockShelfShape::Chamfer | DockShelfShape::Tile => 4.0 * u,
         _ => 7.0 * u,
     };
+    let (bg, border, fg) = resolve_dock_tooltip_colors(cfg);
     let rr = D2D1_ROUNDED_RECT { rect: tip_rect, radiusX: rad, radiusY: rad };
-    br.SetColor(&rgba(spec.tip_bg.0, spec.tip_bg.1, spec.tip_bg.2, spec.tip_bg.3));
+    br.SetColor(&rgba(bg.0, bg.1, bg.2, bg.3));
     rt.FillRoundedRectangle(&rr, br);
-    br.SetColor(&rgba(spec.tip_border.0, spec.tip_border.1, spec.tip_border.2, spec.tip_border.3));
+    br.SetColor(&rgba(border.0, border.1, border.2, border.3));
     rt.DrawRoundedRectangle(&rr, br, 1.0 * u, None);
-    if let Some(rgb) = custom_fg {
-        let c = unpack_rgb(rgb);
-        br.SetColor(&rgba(c.0, c.1, c.2, 0.98));
-    } else {
-        br.SetColor(&rgba(spec.tip_fg.0, spec.tip_fg.1, spec.tip_fg.2, spec.tip_fg.3));
-    }
-    draw_d2d_text(rt, label, tf, &tip_rect, br);
+    br.SetColor(&rgba(fg.0, fg.1, fg.2, fg.3));
+    draw_d2d_text(rt, trimmed, tf, &tip_rect, br);
 }
 
 /// Draws recognizable miniature Windows 11 app icons inside Studio Clean & Minimal dock preview cards.
@@ -11913,7 +12007,15 @@ pub unsafe fn draw_top_bar_popover(
     u: f32,
 ) {
     let spec = dock_spec(cfg.tb_theme);
-    let is_light = spec.light_mode_paper;
+    let custom_bg = cfg.w_tray.custom_bg_rgb.or(cfg.w_shelf.custom_bg_rgb).map(unpack_rgb);
+    let is_transparent = is_dock_surface_transparent(cfg);
+    let is_light = if let Some(c) = custom_bg {
+        rgb_luma(c) > 0.54
+    } else if is_transparent {
+        true
+    } else {
+        spec.light_mode_paper
+    };
     let pr = layout.panel_r;
     let rad = 14.0 * u;
     let live_hw = is_live_hw_blur_active();
@@ -11924,17 +12026,21 @@ pub unsafe fn draw_top_bar_popover(
     // 2. Frosted backdrop blur (yields cleanly to live Windows 11 DWM Acrylic when live_hw == true)
     let has_blur = draw_backdrop_blurred_rrect(rt, d2d, pr, rad, 0.98, 0.95);
 
-    // 3. Crystal-clear macOS Control Center popover glass glaze
-    let base_a = if is_light {
-        if live_hw { 0.56 } else if has_blur { 0.70 } else { 0.92 }
+    // 3. Crystal-clear macOS Control Center / Calendar popover glass glaze matching active dock color
+    let base_a = if custom_bg.is_some() {
+        if live_hw { 0.86 } else { 0.94 }
+    } else if is_light {
+        if live_hw { 0.62 } else if has_blur { 0.76 } else { 0.94 }
     } else if live_hw {
-        0.44
+        0.48
     } else if has_blur {
-        0.58
+        0.62
     } else {
-        0.88
+        0.90
     };
-    let (gt, gb) = if is_light {
+    let (gt, gb) = if let Some(c) = custom_bg {
+        (shade_rgb(c, 12), shade_rgb(c, -12))
+    } else if is_light {
         ((248u8, 251u8, 255u8), (232u8, 240u8, 250u8))
     } else {
         ((28u8, 34u8, 46u8), (18u8, 22u8, 32u8))

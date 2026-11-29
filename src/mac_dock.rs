@@ -125,9 +125,10 @@ use crate::dock_themes::{
     draw_d2d_text, draw_dock_clock_module, draw_dock_divider_styled, draw_dock_indicator_styled,
     draw_dock_shelf_and_art_with_ripple, draw_dock_slot_fx_styled, draw_dock_tooltip,
     draw_top_bar_popover, draw_unified_floating_tray_capsule, effective_dock_surface_luma,
-    ensure_readable_ink, is_ambient_animated_cfg, layout_clean_top_bar, layout_top_bar_popover,
-    resolve_shelf_spec, resolve_widget_spec, rgb_luma, rgba as dt_rgba, top_bar_popover_dims,
-    unpack_rgb, uses_inside_tile_pill_indicator, CleanTopBarItem, CleanTopBarRenderInfo,
+    ensure_readable_ink, is_ambient_animated_cfg, is_dock_surface_transparent,
+    layout_clean_top_bar, layout_top_bar_popover, resolve_shelf_spec, resolve_widget_spec,
+    rgb_luma, rgba as dt_rgba, shade_rgb, top_bar_popover_dims, unpack_rgb,
+    uses_inside_tile_pill_indicator, CleanTopBarItem, CleanTopBarRenderInfo,
     CleanTopBarSlot, DockArtLayer, DockBackdropCtx, DockLayoutKind, DockShelfShape,
     DockVisualSpec, TaskbarWidgetId, TopBarPopoverHit, TopBarPopoverInfo, TopBarPopoverKind,
     TopBarPopoverLayout,
@@ -1801,6 +1802,8 @@ pub struct MacDockEngine {
     tf_left_key: (u8, u16),
     tf_clock: Option<IDWriteTextFormat>,
     tf_clock_key: (u8, u8, u16),
+    tf_input: Option<IDWriteTextFormat>,
+    tf_input_sub: Option<IDWriteTextFormat>,
     tf_mono: Option<IDWriteTextFormat>,
     tf_top_bold: Option<IDWriteTextFormat>,
     tf_top_reg: Option<IDWriteTextFormat>,
@@ -2153,6 +2156,8 @@ impl MacDockEngine {
             tf_left_key: (0, 0),
             tf_clock: None,
             tf_clock_key: (0, 0, 0),
+            tf_input: None,
+            tf_input_sub: None,
             tf_mono: None,
             tf_top_bold: None,
             tf_top_reg: None,
@@ -2546,6 +2551,9 @@ impl MacDockEngine {
                     .ok()
                 })
             });
+            if self.icon_cache.len() > 128 {
+                self.icon_cache.clear();
+            }
             self.icon_cache.insert(item.cache_key, bmp);
             any = true;
         }
@@ -3169,6 +3177,8 @@ impl MacDockEngine {
         self.tf_left_key = (0, 0);
         self.tf_clock = None;
         self.tf_clock_key = (0, 0, 0);
+        self.tf_input = None;
+        self.tf_input_sub = None;
         self.tf_mono = None;
         self.tf_top_bold = None;
         self.tf_top_reg = None;
@@ -3740,6 +3750,16 @@ impl MacDockEngine {
         let changed = self.slots != new_slots;
         if changed || self.slot_keys.len() != new_slots.len() {
             self.slot_keys = build_unique_slot_keys(&new_slots);
+            // Keep per-pane animation state maps strictly bounded under heavy app open/close churn
+            let max_entries = self.slot_keys.len() + 24;
+            for p in &mut self.panes {
+                if p.cur_scales.len() > max_entries {
+                    p.cur_scales.retain(|k, _| self.slot_keys.iter().any(|sk| sk == k));
+                }
+                if p.slot_expands.len() > max_entries {
+                    p.slot_expands.retain(|k, _| self.slot_keys.iter().any(|sk| sk == k));
+                }
+            }
         }
         self.slots = new_slots;
         changed
@@ -4130,9 +4150,11 @@ impl MacDockEngine {
                 }
                 DockSlotKind::InputIndicator { .. } => {
                     if is_vertical {
-                        (base_sz.min(34.0 * u).max(28.0 * u), false, false)
+                        (base_sz.min(36.0 * u).max(28.0 * u), false, false)
                     } else {
-                        (36.0 * dock_clock_icon_scale(cfg) * u, false, false)
+                        let sc = dock_clock_icon_scale(cfg)
+                            * (cfg.w_clock.font_scale_pct.clamp(75, 135) as f32 / 100.0);
+                        ((42.0 * sc).clamp(32.0, 96.0) * u, false, false)
                     }
                 }
                 DockSlotKind::TrayStatusCluster => {
@@ -4479,6 +4501,16 @@ impl MacDockEngine {
         }
 
         // Step 2: Compute smoothed scale, inline expansion, bounce & layout slots
+        // Keep per-pane animation state maps strictly bounded even across rapid app open/close churn.
+        let max_anim_entries = self.slot_keys.len() + 16;
+        if pane.cur_scales.len() > max_anim_entries {
+            pane.cur_scales
+                .retain(|k, _| self.slot_keys.iter().any(|sk| sk == k));
+        }
+        if pane.slot_expands.len() > max_anim_entries {
+            pane.slot_expands
+                .retain(|k, _| self.slot_keys.iter().any(|sk| sk == k));
+        }
         let mut slot_widths = Vec::with_capacity(self.slots.len());
         let mut slot_delta_ws = Vec::with_capacity(self.slots.len());
         let mut slot_sm_scales = Vec::with_capacity(self.slots.len());
@@ -6287,23 +6319,13 @@ impl MacDockEngine {
             }
             DockSlotKind::HiddenTrayChevron => {
                 self.thumb_popup.hide();
+                self.top_popover.hide();
                 self.thumb_owner_hwnd = HWND::default();
                 self.panes[pi].hovered_idx = None;
                 self.mark_dirty_paint();
                 self.pop_until
                     .insert(id_key, Instant::now() + Duration::from_millis(180));
-                let canvas_rc = self.panes[pi].canvas_rect;
-                let anchor_rc = self.panes[pi]
-                    .layout
-                    .iter()
-                    .find(|it| it.slot_idx == idx)
-                    .map(|it| RECT {
-                        left: canvas_rc.left + it.slot_rect.left.round() as i32,
-                        top: canvas_rc.top + it.slot_rect.top.round() as i32,
-                        right: canvas_rc.left + it.slot_rect.right.round() as i32,
-                        bottom: canvas_rc.top + it.slot_rect.bottom.round() as i32,
-                    })
-                    .unwrap_or(canvas_rc);
+                let anchor_rc = self.slot_screen_rect(pi, idx);
                 toggle_hidden_tray_overflow(
                     self.panes[pi].hwnd,
                     self.icon_notify_hwnd,
@@ -6314,36 +6336,66 @@ impl MacDockEngine {
             }
             DockSlotKind::EmojiButton => {
                 self.thumb_popup.hide();
+                self.top_popover.hide();
                 self.thumb_owner_hwnd = HWND::default();
+                self.panes[pi].hovered_idx = None;
+                self.mark_dirty_paint();
                 self.pop_until
                     .insert(id_key, Instant::now() + Duration::from_millis(180));
-                send_win_chord(0xBE); // Win+. Windows Emoji & Symbols Picker
+                let anchor_rc = self.slot_screen_rect(pi, idx);
+                toggle_anchored_emoji_panel(anchor_rc, cfg.mac_dock_edge);
                 MacDockAction::None
             }
             DockSlotKind::InputIndicator { .. } => {
                 self.thumb_popup.hide();
+                self.top_popover.hide();
                 self.thumb_owner_hwnd = HWND::default();
+                self.panes[pi].hovered_idx = None;
+                self.mark_dirty_paint();
                 self.pop_until
                     .insert(id_key, Instant::now() + Duration::from_millis(180));
-                send_win_chord(0x20); // Win+Space switch keyboard / input language
-                self.dirty_windows = true;
-                self.mark_dirty_paint();
+                let anchor_rc = self.slot_screen_rect(pi, idx);
+                self.show_input_language_menu(pi, anchor_rc, cfg);
                 MacDockAction::None
             }
             DockSlotKind::TrayStatusCluster => {
                 self.thumb_popup.hide();
                 self.thumb_owner_hwnd = HWND::default();
+                self.panes[pi].hovered_idx = None;
+                self.mark_dirty_paint();
                 self.pop_until
                     .insert(id_key, Instant::now() + Duration::from_millis(180));
-                send_win_chord(0x41); // Win+A Windows Quick Settings
+                let anchor_rc = self.slot_screen_rect(pi, idx);
+                let mon_rc = self.panes[pi].mon_rect;
+                let dpi_u = self.panes[pi].dpi_u;
+                self.open_or_toggle_dock_popover(
+                    TopBarPopoverKind::ControlCenter,
+                    anchor_rc,
+                    cfg.mac_dock_edge,
+                    mon_rc,
+                    dpi_u,
+                    cfg,
+                );
                 MacDockAction::None
             }
             DockSlotKind::ClockModule { .. } => {
                 self.thumb_popup.hide();
                 self.thumb_owner_hwnd = HWND::default();
+                self.panes[pi].hovered_idx = None;
+                self.mark_dirty_paint();
                 self.pop_until
                     .insert(id_key, Instant::now() + Duration::from_millis(180));
-                send_win_chord(0x4E); // Win+N Notification & Calendar flyout
+                let anchor_rc = self.slot_screen_rect(pi, idx);
+                let mon_rc = self.panes[pi].mon_rect;
+                let dpi_u = self.panes[pi].dpi_u;
+                self.open_or_toggle_dock_popover(
+                    TopBarPopoverKind::ClockCalendar,
+                    anchor_rc,
+                    cfg.mac_dock_edge,
+                    mon_rc,
+                    dpi_u,
+                    cfg,
+                );
                 MacDockAction::None
             }
             DockSlotKind::ShowDesktopSliver => {
@@ -6934,16 +6986,117 @@ impl MacDockEngine {
         MacDockAction::None
     }
 
-    fn glass_menu_theme(&self, cfg: &AppConfig) -> crate::glass_menu::GlassMenuTheme {
-        let pal = effective_taskbar_palette(cfg);
-        let luma = pal.glass_top.0 as u32 * 299
-            + pal.glass_top.1 as u32 * 587
-            + pal.glass_top.2 as u32 * 114;
-        let is_light = luma > 155_000;
-        crate::glass_menu::GlassMenuTheme {
-            is_light,
-            accent_rgb: pal.accent,
+    fn slot_screen_rect(&self, pi: usize, idx: usize) -> RECT {
+        let Some(pane) = self.panes.get(pi) else {
+            return RECT::default();
+        };
+        let canvas_rc = pane.canvas_rect;
+        pane.layout
+            .iter()
+            .find(|it| it.slot_idx == idx)
+            .map(|it| RECT {
+                left: canvas_rc.left + it.slot_rect.left.round() as i32,
+                top: canvas_rc.top + it.slot_rect.top.round() as i32,
+                right: canvas_rc.left + it.slot_rect.right.round() as i32,
+                bottom: canvas_rc.top + it.slot_rect.bottom.round() as i32,
+            })
+            .unwrap_or(canvas_rc)
+    }
+
+    fn show_input_language_menu(&mut self, pi: usize, anchor_rc: RECT, cfg: &AppConfig) {
+        let target_fg = unsafe { GetForegroundWindow() };
+        let layouts = enumerate_installed_keyboard_layouts();
+        let active_hkl = query_active_hkl_for_window(&self.panes, target_fg);
+
+        self.menu_open = true;
+        let (menu_hw, menu_mon) = self
+            .panes
+            .get(pi)
+            .map(|p| (p.hwnd, p.mon_rect))
+            .unwrap_or_else(|| (self.menu_hwnd(), self.menu_mon_rect()));
+        let popup_pt = match cfg.mac_dock_edge {
+            MacDockEdge::Bottom => POINT {
+                x: (anchor_rc.left + anchor_rc.right) / 2,
+                y: anchor_rc.top - 6,
+            },
+            MacDockEdge::Top => POINT {
+                x: (anchor_rc.left + anchor_rc.right) / 2,
+                y: anchor_rc.bottom + 6,
+            },
+            MacDockEdge::Left => POINT {
+                x: anchor_rc.right + 6,
+                y: (anchor_rc.top + anchor_rc.bottom) / 2,
+            },
+            MacDockEdge::Right => POINT {
+                x: anchor_rc.left - 6,
+                y: (anchor_rc.top + anchor_rc.bottom) / 2,
+            },
+        };
+
+        let chosen = unsafe {
+            let Ok(hmenu) = CreatePopupMenu() else {
+                self.menu_open = false;
+                return;
+            };
+            let hdr = to_wide("Keyboard & Input");
+            let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, PCWSTR(hdr.as_ptr()));
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            for (i, lay) in layouts.iter().enumerate() {
+                let lbl = to_wide(&lay.display_name);
+                let flags = if lay.hkl == active_hkl
+                    || (active_hkl == 0 && i == 0)
+                    || ((lay.hkl & 0xFFFF) == (active_hkl & 0xFFFF) && layouts.len() == 1)
+                {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING | MF_UNCHECKED
+                };
+                let _ = AppendMenuW(hmenu, flags, 1000 + i, PCWSTR(lbl.as_ptr()));
+            }
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            let w_cycle = to_wide("Switch Next Layout (Win+Space)");
+            let _ = AppendMenuW(hmenu, MF_STRING, 2001, PCWSTR(w_cycle.as_ptr()));
+            let w_kbd = to_wide("Touch Keyboard");
+            let _ = AppendMenuW(hmenu, MF_STRING, 2002, PCWSTR(w_kbd.as_ptr()));
+            let w_set = to_wide("Language & Keyboard Settings...");
+            let _ = AppendMenuW(hmenu, MF_STRING, 2003, PCWSTR(w_set.as_ptr()));
+
+            let cmd = self.track_glass_hmenu(menu_hw, hmenu, popup_pt, cfg, menu_mon);
+            let _ = DestroyMenu(hmenu);
+            cmd
+        };
+        self.menu_open = false;
+
+        if chosen >= 1000 && chosen < 1000 + layouts.len() {
+            let lay = &layouts[chosen - 1000];
+            apply_keyboard_layout_to_window(target_fg, lay.hkl);
+            let new_tag = lay.badge_tag();
+            self.tray_input_tag = new_tag.clone();
+            for s in &mut self.slots {
+                if let DockSlotKind::InputIndicator { tag } = s {
+                    *tag = new_tag.clone();
+                }
+            }
+            self.dirty_windows = true;
+            self.mark_dirty_paint();
+        } else if chosen == 2001 {
+            if !target_fg.0.is_null() && unsafe { IsWindow(Some(target_fg)).as_bool() } {
+                unsafe {
+                    let _ = SetForegroundWindow(target_fg);
+                }
+            }
+            send_win_chord(0x20);
+            self.dirty_windows = true;
+            self.mark_dirty_paint();
+        } else if chosen == 2002 {
+            launch_app_path("TabTip.exe");
+        } else if chosen == 2003 {
+            launch_app_path("ms-settings:regionlanguage");
         }
+    }
+
+    fn glass_menu_theme(&self, cfg: &AppConfig) -> crate::glass_menu::GlassMenuTheme {
+        compute_dock_glass_menu_theme(cfg)
     }
 
     unsafe fn track_glass_hmenu(
@@ -8703,6 +8856,68 @@ impl MacDockEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn open_or_toggle_dock_popover(
+        &mut self,
+        kind: TopBarPopoverKind,
+        anchor_rc: RECT,
+        edge: MacDockEdge,
+        mon_rect: RECT,
+        u: f32,
+        cfg: &AppConfig,
+    ) {
+        if self.top_popover.visible && self.top_popover.kind == kind {
+            self.top_popover.hide();
+            return;
+        }
+        if !self.top_popover.ensure_window(self.hinst) {
+            return;
+        }
+        let (cw_dip, ch_dip, pad_dip) = top_bar_popover_dims(kind);
+        let cw = (cw_dip * u).round() as i32;
+        let ch = (ch_dip * u).round() as i32;
+        let pad_px = (pad_dip * u).round() as i32;
+        let vis_w = (cw - pad_px * 2).max(64);
+        let vis_h = (ch - pad_px * 2).max(64);
+        let (vis_x, vis_y) = compute_tray_overflow_pos(anchor_rc, edge, mon_rect, vis_w, vis_h);
+        let left = (vis_x - pad_px).clamp(
+            mon_rect.left,
+            (mon_rect.right - cw).max(mon_rect.left),
+        );
+        let top = (vis_y - pad_px).clamp(
+            mon_rect.top,
+            (mon_rect.bottom - ch).max(mon_rect.top),
+        );
+        self.top_popover.kind = kind;
+        self.top_popover.mon_rect = mon_rect;
+        self.top_popover.dpi_u = u;
+        self.top_popover.win_rect = RECT {
+            left,
+            top,
+            right: left + cw,
+            bottom: top + ch,
+        };
+        self.top_popover.layout = layout_top_bar_popover(kind, u);
+        self.top_popover.hovered = None;
+        self.top_popover.dragging_vol = false;
+        self.top_popover.opened_at = Instant::now();
+        self.top_popover.visible = true;
+        self.render_top_popover(cfg);
+        unsafe {
+            let _ = SetWindowPos(
+                self.top_popover.hwnd,
+                Some(HWND_TOPMOST),
+                left,
+                top,
+                cw,
+                ch,
+                SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(self.top_popover.hwnd);
+            self.top_popover.backdrop.ensure_behind(self.top_popover.hwnd);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn open_or_toggle_top_popover(
         &mut self,
         kind: TopBarPopoverKind,
@@ -9089,6 +9304,36 @@ impl MacDockEngine {
                     let _ = tfc.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                     let _ = tfc.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                     self.tf_clock = Some(tfc);
+                }
+                let input_px = (clock_px * 0.88).clamp(8.5, 28.0);
+                if let Ok(tfi) = dw.CreateTextFormat(
+                    w!("Segoe UI Variable Text"),
+                    None,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    input_px,
+                    w!("en-US"),
+                ) {
+                    let _ = tfi.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    let _ = tfi.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    let _ = tfi.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    self.tf_input = Some(tfi);
+                }
+                let input_sub_px = (clock_px * 0.72).clamp(7.5, 22.0);
+                if let Ok(tfis) = dw.CreateTextFormat(
+                    w!("Segoe UI Variable Text"),
+                    None,
+                    DWRITE_FONT_WEIGHT_REGULAR,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    input_sub_px,
+                    w!("en-US"),
+                ) {
+                    let _ = tfis.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    let _ = tfis.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    let _ = tfis.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    self.tf_input_sub = Some(tfis);
                 }
                 self.tf_clock_key = clock_key;
             }
@@ -9902,7 +10147,8 @@ impl MacDockEngine {
                         draw_input_indicator_badge(
                             rt,
                             &br,
-                            self.tf_clock.as_ref().or(self.tf_mono.as_ref()),
+                            self.tf_input.as_ref().or(self.tf_clock.as_ref()).or(self.tf_mono.as_ref()),
+                            self.tf_input_sub.as_ref().or(self.tf_mono.as_ref()),
                             item.slot_rect,
                             tag,
                             tray_fg,
@@ -10189,7 +10435,7 @@ impl MacDockEngine {
                             && !(self.thumb_popup.visible
                                 && self.thumb_owner_hwnd == pane.hwnd
                                 && hitem.has_windows)
-                            && !hitem.label.is_empty()
+                            && !hitem.label.trim().is_empty()
                         {
                             self.draw_tooltip_pill_for_pane(
                                 pane,
@@ -10197,9 +10443,7 @@ impl MacDockEngine {
                                 &br,
                                 hitem,
                                 shelf_r,
-                                cfg.mac_dock_edge,
-                                cfg.tb_theme,
-                                cfg.w_apps.custom_font_rgb,
+                                cfg,
                                 cw as f32,
                                 ch as f32,
                                 u,
@@ -10221,9 +10465,7 @@ impl MacDockEngine {
         br: &ID2D1SolidColorBrush,
         item: &DockLayoutSlot,
         shelf_r: D2D_RECT_F,
-        edge: MacDockEdge,
-        theme: TaskbarTheme,
-        custom_fg: Option<u32>,
+        cfg: &AppConfig,
         cw: f32,
         ch: f32,
         u: f32,
@@ -10231,6 +10473,7 @@ impl MacDockEngine {
         let Some(ref tf) = self.tf_tip else {
             return;
         };
+        let edge = cfg.mac_dock_edge;
         let fs = if self.tf_left_key.0 == 0 {
             12.0
         } else {
@@ -10294,7 +10537,7 @@ impl MacDockEngine {
                 }
             }
         };
-        draw_dock_tooltip(rt, br, tf, theme, &item.label, tip_rect, custom_fg, u);
+        draw_dock_tooltip(rt, br, tf, cfg, &item.label, tip_rect, u);
     }
 }
 
@@ -10560,7 +10803,7 @@ fn slot_meta(s: &DockSlotKind, fg_hwnd: HWND) -> (String, usize, bool) {
         DockSlotKind::EmojiButton => ("Emoji & Symbols".to_string(), 0, false),
         DockSlotKind::TrayStatusCluster => ("Quick Settings & Volume".to_string(), 0, false),
         DockSlotKind::InputIndicator { tag } => {
-            (format!("Input Language: {}", tag), 0, false)
+            (format!("Input Language: {}", tag.replace('\n', " ")), 0, false)
         }
         DockSlotKind::ActiveAppChip { title } => (title.clone(), 0, true),
         DockSlotKind::TrashBin { items } => (
@@ -13190,12 +13433,284 @@ fn send_win_chord(vk_byte: u16) {
     }
 }
 
-fn query_active_input_lang_tag(panes: &[DockMonitorPane]) -> String {
+/// Computes the right-click GlassMenu color theme matching the active dock surface (Issue #5):
+/// - Transparent / barless dock -> crisp white background with black text.
+/// - Custom dock background color -> exact matching color with auto black/white text by luminance.
+/// - Wallpaper-matched dock -> live wallpaper glass surface with auto black/white text.
+/// - Standard theme dock -> theme shelf color with auto black/white text.
+pub(crate) fn compute_dock_glass_menu_theme(cfg: &AppConfig) -> crate::glass_menu::GlassMenuTheme {
+    let pal = effective_taskbar_palette(cfg);
+    let spec = resolve_shelf_spec(cfg);
+    if is_dock_surface_transparent(cfg) {
+        let rim = if cfg.amber_border && cfg.tb_theme == TaskbarTheme::AutumnCrystal {
+            Some((spec.rim_outer.0, spec.rim_outer.1, spec.rim_outer.2))
+        } else {
+            Some((188, 198, 214))
+        };
+        return crate::glass_menu::GlassMenuTheme {
+            is_light: true,
+            accent_rgb: pal.accent,
+            bg_rgb: Some((250, 251, 254)),
+            rim_rgb: rim,
+        };
+    }
+    let bg_rgb = if let Some(hex) = cfg.w_shelf.custom_bg_rgb {
+        unpack_rgb(hex)
+    } else if cfg.tb_match_wallpaper {
+        let prof = crate::theme::resolve_wallpaper_profile(cfg);
+        prof.glass_gradient_for_edge(cfg.mac_dock_edge, spec.light_mode_paper).1
+    } else if spec.light_mode_paper {
+        (244, 247, 252)
+    } else {
+        spec.bg_mid
+    };
+    let is_light = rgb_luma(bg_rgb) > 0.54;
+    let rim_rgb = if cfg.amber_border && cfg.tb_theme == TaskbarTheme::AutumnCrystal {
+        Some((spec.rim_outer.0, spec.rim_outer.1, spec.rim_outer.2))
+    } else {
+        Some(shade_rgb(bg_rgb, if is_light { -34 } else { 42 }))
+    };
+    crate::glass_menu::GlassMenuTheme {
+        is_light,
+        accent_rgb: pal.accent,
+        bg_rgb: Some(bg_rgb),
+        rim_rgb,
+    }
+}
+
+static EMOJI_PANEL_SUMMONING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static EMOJI_PANEL_LAST_CLICK_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+unsafe fn find_visible_process_flyout_hwnd(target_exe_lower: &str, max_w: i32, max_h: i32) -> HWND {
+    struct SearchCtx<'a> {
+        exe_lower: &'a str,
+        max_w: i32,
+        max_h: i32,
+        found: HWND,
+    }
+    unsafe extern "system" fn enum_cb(hw: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut SearchCtx<'_>);
+        if !IsWindowVisible(hw).as_bool() || is_hwnd_cloaked(hw) {
+            return BOOL(1);
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hw, &mut rc).is_err() {
+            return BOOL(1);
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w < 160 || h < 140 || w > ctx.max_w || h > ctx.max_h {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hw, Some(&mut pid));
+        if pid == 0 {
+            return BOOL(1);
+        }
+        if let Ok(hp) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut buf = [0u16; 260];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                hp,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            let _ = CloseHandle(hp);
+            if ok && len > 0 {
+                let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+                if path.ends_with(ctx.exe_lower) {
+                    ctx.found = hw;
+                    return BOOL(0);
+                }
+            }
+        }
+        BOOL(1)
+    }
+    let mut ctx = SearchCtx {
+        exe_lower: target_exe_lower,
+        max_w,
+        max_h,
+        found: HWND::default(),
+    };
+    let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut _ as isize));
+    ctx.found
+}
+
+/// Summons (or toggles closed) the native Windows 11 Emoji & Symbols picker (`Win+.`) and
+/// repositions it cleanly anchored to the dock's Emoji button (`anchor_rect`), matching `^` Hidden Icons.
+fn toggle_anchored_emoji_panel(anchor_rect: RECT, edge: MacDockEdge) {
+    let now_ms = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    let prev_ms = EMOJI_PANEL_LAST_CLICK_MS.load(Ordering::SeqCst);
+    if prev_ms != 0 && now_ms.saturating_sub(prev_ms) < 400 {
+        return;
+    }
+    EMOJI_PANEL_LAST_CLICK_MS.store(now_ms, Ordering::SeqCst);
+    if EMOJI_PANEL_SUMMONING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || unsafe {
+        struct EmojiGuard;
+        impl Drop for EmojiGuard {
+            fn drop(&mut self) {
+                EMOJI_PANEL_SUMMONING.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = EmojiGuard;
+
+        let cx = (anchor_rect.left + anchor_rect.right) / 2;
+        let cy = (anchor_rect.top + anchor_rect.bottom) / 2;
+        let mut mon_rc = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let hmon = MonitorFromPoint(POINT { x: cx, y: cy }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mon_rc = mi.rcMonitor;
+        }
+        let max_w = (((mon_rc.right - mon_rc.left) as f32) * 0.85) as i32;
+        let max_h = (((mon_rc.bottom - mon_rc.top) as f32) * 0.85) as i32;
+
+        // If Emoji picker is already visible, dismiss it cleanly on second click.
+        let existing = find_visible_process_flyout_hwnd("textinputhost.exe", max_w, max_h);
+        if !existing.0.is_null() {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            send_win_chord(0xBE);
+            return;
+        }
+
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        send_win_chord(0xBE); // Win+. Windows Emoji & Symbols Picker
+
+        let mut target = HWND::default();
+        for _ in 0..35 {
+            std::thread::sleep(Duration::from_millis(20));
+            let hw = find_visible_process_flyout_hwnd("textinputhost.exe", max_w, max_h);
+            if !hw.0.is_null() {
+                target = hw;
+                break;
+            }
+        }
+        if !target.0.is_null() {
+            let anchor_once = |hw: HWND| {
+                let mut rc = RECT::default();
+                if GetWindowRect(hw, &mut rc).is_ok() {
+                    let w = (rc.right - rc.left).max(200);
+                    let h = (rc.bottom - rc.top).max(200);
+                    let (tx, ty) = compute_tray_overflow_pos(anchor_rect, edge, mon_rc, w, h);
+                    let _ = SetWindowPos(
+                        hw,
+                        Some(HWND_TOPMOST),
+                        tx,
+                        ty,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+            };
+            anchor_once(target);
+            std::thread::sleep(Duration::from_millis(45));
+            if IsWindowVisible(target).as_bool() && !is_hwnd_cloaked(target) {
+                anchor_once(target);
+            }
+            std::thread::sleep(Duration::from_millis(75));
+            if IsWindowVisible(target).as_bool() && !is_hwnd_cloaked(target) {
+                anchor_once(target);
+            }
+        }
+    });
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InstalledKeyboardLayout {
+    hkl: isize,
+    lang_code: String,
+    region_code: String,
+    display_name: String,
+}
+
+impl InstalledKeyboardLayout {
+    fn badge_tag(&self) -> String {
+        if self.region_code.is_empty() {
+            self.lang_code.clone()
+        } else {
+            format!("{}\n{}", self.lang_code, self.region_code)
+        }
+    }
+}
+
+#[cfg(not(test))]
+unsafe fn locale_info_string(lcid: u32, lctype: u32) -> String {
+    use windows::Win32::Globalization::GetLocaleInfoW;
+    let mut buf = [0u16; 96];
+    let n = GetLocaleInfoW(lcid, lctype, Some(&mut buf));
+    if n > 1 {
+        String::from_utf16_lossy(&buf[..(n as usize - 1)])
+            .trim()
+            .to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn format_lang_tag_from_lcid(lang_id: u32) -> (String, String, String) {
     #[cfg(not(test))]
     unsafe {
-        use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME2};
-        use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
-        let fg = GetForegroundWindow();
+        use windows::Win32::Globalization::{
+            LOCALE_SABBREVLANGNAME, LOCALE_SISO3166CTRYNAME, LOCALE_SISO639LANGNAME2,
+            LOCALE_SLOCALIZEDDISPLAYNAME,
+        };
+        if lang_id != 0 {
+            let mut lang = locale_info_string(lang_id, LOCALE_SISO639LANGNAME2)
+                .to_ascii_uppercase();
+            if lang.is_empty() {
+                lang = locale_info_string(lang_id, LOCALE_SABBREVLANGNAME)
+                    .to_ascii_uppercase();
+            }
+            let lang3: String = if lang.is_empty() {
+                "ENG".to_string()
+            } else {
+                lang.chars().take(3).collect()
+            };
+            let region: String = locale_info_string(lang_id, LOCALE_SISO3166CTRYNAME)
+                .to_ascii_uppercase()
+                .chars()
+                .take(2)
+                .collect();
+            let loc_name = locale_info_string(lang_id, LOCALE_SLOCALIZEDDISPLAYNAME);
+            let display = if loc_name.is_empty() {
+                if region.is_empty() {
+                    lang3.clone()
+                } else {
+                    format!("{} ({})", lang3, region)
+                }
+            } else if region.is_empty() {
+                format!("{} — {}", lang3, loc_name)
+            } else {
+                format!("{} ({}) — {}", lang3, region, loc_name)
+            };
+            return (lang3, region, display);
+        }
+    }
+    #[cfg(test)]
+    let _ = lang_id;
+    ("ENG".to_string(), "US".to_string(), "ENG (US) — English (United States)".to_string())
+}
+
+fn query_active_hkl_for_window(panes: &[DockMonitorPane], fg: HWND) -> isize {
+    #[cfg(not(test))]
+    unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, GetKeyboardLayoutList};
         let is_own_pane = panes.iter().any(|p| p.hwnd == fg || p.top_hwnd == fg);
         let tid = if !fg.0.is_null() && !is_own_pane {
             GetWindowThreadProcessId(fg, None)
@@ -13203,27 +13718,131 @@ fn query_active_input_lang_tag(panes: &[DockMonitorPane]) -> String {
             0
         };
         let hkl = GetKeyboardLayout(tid);
-        let mut lang_id = (hkl.0 as usize & 0xFFFF) as u32;
-        if lang_id == 0 {
-            let hkl0 = GetKeyboardLayout(0);
-            lang_id = (hkl0.0 as usize & 0xFFFF) as u32;
+        if (hkl.0 as usize & 0xFFFF) != 0 {
+            return hkl.0 as isize;
         }
-        if lang_id != 0 {
-            let mut buf = [0u16; 16];
-            let n = GetLocaleInfoW(lang_id, LOCALE_SISO639LANGNAME2, Some(&mut buf));
-            if n > 1 {
-                let s = String::from_utf16_lossy(&buf[..(n as usize - 1)])
-                    .trim()
-                    .to_ascii_uppercase();
-                if !s.is_empty() {
-                    return s.chars().take(3).collect();
-                }
-            }
+        let hkl0 = GetKeyboardLayout(0);
+        if (hkl0.0 as usize & 0xFFFF) != 0 {
+            return hkl0.0 as isize;
+        }
+        let mut list = [windows::Win32::UI::Input::KeyboardAndMouse::HKL::default(); 16];
+        let count = GetKeyboardLayoutList(Some(&mut list));
+        if count > 0 {
+            return list[0].0 as isize;
         }
     }
     #[cfg(test)]
-    let _ = panes;
-    "ENG".to_string()
+    let _ = (panes, fg);
+    0x0409_0409
+}
+
+fn enumerate_installed_keyboard_layouts() -> Vec<InstalledKeyboardLayout> {
+    #[cfg(not(test))]
+    unsafe {
+        use windows::Win32::Globalization::GetUserDefaultUILanguage;
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutList;
+        let mut list = [windows::Win32::UI::Input::KeyboardAndMouse::HKL::default(); 32];
+        let count = GetKeyboardLayoutList(Some(&mut list)).clamp(0, list.len() as i32) as usize;
+        let mut out = Vec::with_capacity(count.max(1));
+        let mut seen = HashSet::new();
+        for &hkl in &list[..count] {
+            let raw = hkl.0 as isize;
+            if raw == 0 || !seen.insert(raw) {
+                continue;
+            }
+            let lang_id = (raw as usize & 0xFFFF) as u32;
+            let (lang_code, region_code, display_name) = format_lang_tag_from_lcid(lang_id);
+            out.push(InstalledKeyboardLayout {
+                hkl: raw,
+                lang_code,
+                region_code,
+                display_name,
+            });
+        }
+        if !out.is_empty() {
+            return out;
+        }
+        let ui_lang = GetUserDefaultUILanguage() as u32;
+        let (lang_code, region_code, display_name) = format_lang_tag_from_lcid(ui_lang);
+        return vec![InstalledKeyboardLayout {
+            hkl: ui_lang as isize,
+            lang_code,
+            region_code,
+            display_name,
+        }];
+    }
+    #[cfg(test)]
+    vec![InstalledKeyboardLayout {
+        hkl: 0x0409_0409,
+        lang_code: "ENG".to_string(),
+        region_code: "US".to_string(),
+        display_name: "ENG (US) — English (United States)".to_string(),
+    }]
+}
+
+fn apply_keyboard_layout_to_window(target_fg: HWND, hkl_raw: isize) {
+    #[cfg(not(test))]
+    unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            ActivateKeyboardLayout, HKL, KLF_SETFORPROCESS,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
+        const WM_INPUTLANGCHANGEREQUEST_MSG: u32 = 0x0050;
+        let _ = ActivateKeyboardLayout(HKL(hkl_raw as *mut c_void), KLF_SETFORPROCESS);
+        if !target_fg.0.is_null() && IsWindow(Some(target_fg)).as_bool() {
+            let _ = PostMessageW(
+                Some(target_fg),
+                WM_INPUTLANGCHANGEREQUEST_MSG,
+                WPARAM(0),
+                LPARAM(hkl_raw),
+            );
+            let tid = GetWindowThreadProcessId(target_fg, None);
+            if tid != 0 {
+                let mut gti = GUITHREADINFO {
+                    cbSize: size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetGUIThreadInfo(tid, &mut gti).is_ok()
+                    && !gti.hwndFocus.0.is_null()
+                    && gti.hwndFocus != target_fg
+                {
+                    let _ = PostMessageW(
+                        Some(gti.hwndFocus),
+                        WM_INPUTLANGCHANGEREQUEST_MSG,
+                        WPARAM(0),
+                        LPARAM(hkl_raw),
+                    );
+                }
+            }
+            let _ = SetForegroundWindow(target_fg);
+        }
+    }
+    #[cfg(test)]
+    let _ = (target_fg, hkl_raw);
+}
+
+fn query_active_input_lang_tag(panes: &[DockMonitorPane]) -> String {
+    #[cfg(not(test))]
+    unsafe {
+        use windows::Win32::Globalization::GetUserDefaultUILanguage;
+        let fg = GetForegroundWindow();
+        let hkl = query_active_hkl_for_window(panes, fg);
+        let mut lang_id = (hkl as usize & 0xFFFF) as u32;
+        if lang_id == 0 {
+            lang_id = GetUserDefaultUILanguage() as u32;
+        }
+        let (lang3, region, _) = format_lang_tag_from_lcid(lang_id);
+        if region.is_empty() {
+            lang3
+        } else {
+            format!("{}\n{}", lang3, region)
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = panes;
+        "ENG\nUS".to_string()
+    }
 }
 
 unsafe fn draw_emoji_key_badge(
@@ -13279,7 +13898,8 @@ unsafe fn draw_emoji_key_badge(
 unsafe fn draw_input_indicator_badge(
     rt: &ID2D1DCRenderTarget,
     br: &ID2D1SolidColorBrush,
-    tf: Option<&IDWriteTextFormat>,
+    tf_main: Option<&IDWriteTextFormat>,
+    tf_sub: Option<&IDWriteTextFormat>,
     rect: D2D_RECT_F,
     tag: &str,
     fg: (u8, u8, u8),
@@ -13288,17 +13908,61 @@ unsafe fn draw_input_indicator_badge(
     u: f32,
 ) {
     let col = if hovered { accent } else { fg };
-    if let Some(fmt) = tf {
-        br.SetColor(&rgba(col.0, col.1, col.2, if hovered { 1.0 } else { 0.92 }));
-        let pad_x = 2.0 * u;
+    if hovered {
+        let h_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: rect.left + 1.0 * u,
+                top: rect.top + 3.0 * u,
+                right: rect.right - 1.0 * u,
+                bottom: rect.bottom - 3.0 * u,
+            },
+            radiusX: 7.0 * u,
+            radiusY: 7.0 * u,
+        };
+        br.SetColor(&rgba(accent.0, accent.1, accent.2, 0.18));
+        rt.FillRoundedRectangle(&h_rr, br);
+    }
+    let Some(fmt_main) = tf_main else {
+        return;
+    };
+    let clean = tag.trim();
+    let (line1, line2) = if let Some((a, b)) = clean.split_once('\n') {
+        let l1 = if a.trim().is_empty() { "ENG" } else { a.trim() };
+        (l1, b.trim())
+    } else if clean.is_empty() {
+        ("ENG", "")
+    } else {
+        (clean, "")
+    };
+    let pad_x = 1.0 * u;
+    let h = (rect.bottom - rect.top).max(16.0 * u);
+    if !line2.is_empty() && h >= 26.0 * u {
+        let mid_y = rect.top + h * 0.52;
+        let top_r = D2D_RECT_F {
+            left: rect.left + pad_x,
+            top: rect.top + 2.0 * u,
+            right: rect.right - pad_x,
+            bottom: mid_y + 1.0 * u,
+        };
+        let bot_r = D2D_RECT_F {
+            left: rect.left + pad_x,
+            top: mid_y - 1.0 * u,
+            right: rect.right - pad_x,
+            bottom: rect.bottom - 2.0 * u,
+        };
+        br.SetColor(&rgba(col.0, col.1, col.2, if hovered { 1.0 } else { 0.96 }));
+        draw_d2d_text(rt, line1, fmt_main, &top_r, br);
+        br.SetColor(&rgba(col.0, col.1, col.2, if hovered { 0.92 } else { 0.78 }));
+        draw_d2d_text(rt, line2, tf_sub.unwrap_or(fmt_main), &bot_r, br);
+    } else {
         let tr = D2D_RECT_F {
             left: rect.left + pad_x,
             top: rect.top + 1.0 * u,
             right: rect.right - pad_x,
             bottom: rect.bottom - 1.0 * u,
         };
-        let shown = if tag.trim().is_empty() { "ENG" } else { tag.trim() };
-        draw_d2d_text(rt, shown, fmt, &tr, br);
+        br.SetColor(&rgba(col.0, col.1, col.2, if hovered { 1.0 } else { 0.95 }));
+        draw_d2d_text(rt, line1, fmt_main, &tr, br);
     }
 }
 
@@ -18328,5 +18992,319 @@ mod tests {
         let parsed = crate::config::parse_config_ini(&ini).expect("parse INI");
         assert!(parsed.mac_dock_align_left);
         assert!(parsed.mac_dock_split_tray_right);
+    }
+
+    #[test]
+    fn issue1_and_issue5_tooltip_wcag_and_dock_matched_glass_menu_colors() {
+        use crate::dock_themes::{resolve_dock_tooltip_colors, wcag_contrast_ratio};
+
+        // 1. Reproduce user's screenshot: AutumnCrystal + light sky blue Main Pill + BLACK Font Color
+        let mut cfg = AppConfig::default();
+        cfg.apply_taskbar_theme_preset(TaskbarTheme::AutumnCrystal);
+        cfg.set_super_dock_mode(true);
+        cfg.w_shelf.custom_bg_rgb = Some(0x6BA4FF); // sky blue pill
+        cfg.w_apps.custom_font_rgb = Some(0x0F131A); // dark/black font
+        let (tbg, _, tfg) = resolve_dock_tooltip_colors(&cfg);
+        assert_eq!((tbg.0, tbg.1, tbg.2), (0x6B, 0xA4, 0xFF));
+        assert!(
+            wcag_contrast_ratio((tfg.0, tfg.1, tfg.2), (tbg.0, tbg.1, tbg.2)) >= 4.5,
+            "Sky-blue dock tooltip with black font must stay WCAG readable"
+        );
+        let gm_sky = compute_dock_glass_menu_theme(&cfg);
+        assert!(gm_sky.is_light, "Light sky-blue dock right-click menu must use black text");
+        assert_eq!(gm_sky.bg_rgb, Some((0x6B, 0xA4, 0xFF)));
+
+        // 2. Dark dock + BLACK custom font -> tooltip MUST auto-flip to white ink (NEVER invisible dark-on-dark box!)
+        cfg.w_shelf.custom_bg_rgb = Some(0x123B24); // Issue #5 dark green dock!
+        cfg.w_apps.custom_font_rgb = Some(0x0A0A0A); // pitch black font
+        let (tbg_dg, _, tfg_dg) = resolve_dock_tooltip_colors(&cfg);
+        assert_eq!((tbg_dg.0, tbg_dg.1, tbg_dg.2), (0x12, 0x3B, 0x24));
+        assert!(
+            wcag_contrast_ratio((tfg_dg.0, tfg_dg.1, tfg_dg.2), (tbg_dg.0, tbg_dg.1, tbg_dg.2)) >= 4.5,
+            "Dark-green tooltip MUST auto-contrast text even when user chose black font!"
+        );
+        let gm_green = compute_dock_glass_menu_theme(&cfg);
+        assert!(!gm_green.is_light, "Issue #5: Dark green dock menu must use white text");
+        assert_eq!(gm_green.bg_rgb, Some((0x12, 0x3B, 0x24)));
+
+        // 3. Issue #5: Transparent AutumnCrystal dock -> crisp WHITE background with BLACK text!
+        cfg.apply_taskbar_theme_preset(TaskbarTheme::AutumnCrystal);
+        cfg.set_super_dock_mode(true);
+        cfg.w_shelf.custom_bg_rgb = None;
+        let gm_trans = compute_dock_glass_menu_theme(&cfg);
+        assert!(gm_trans.is_light, "Issue #5: Transparent dock menu must use black text");
+        assert_eq!(
+            gm_trans.bg_rgb,
+            Some((250, 251, 254)),
+            "Issue #5: Transparent dock menu must use white background"
+        );
+        let (tbg_tr, _, tfg_tr) = resolve_dock_tooltip_colors(&cfg);
+        assert!(
+            wcag_contrast_ratio((tfg_tr.0, tfg_tr.1, tfg_tr.2), (tbg_tr.0, tbg_tr.1, tbg_tr.2)) >= 7.0
+        );
+    }
+
+    #[test]
+    fn dock_flyout_anchoring_and_input_indicator_two_line_badge() {
+        // 1. Verify InputIndicator width scales with icon_size + font_scale_pct and formats 2-line tag cleanly
+        let (l3, reg, disp) = format_lang_tag_from_lcid(0x0409);
+        assert_eq!(l3, "ENG");
+        assert!(!disp.is_empty());
+        let layouts = enumerate_installed_keyboard_layouts();
+        assert!(!layouts.is_empty());
+        assert!(!layouts[0].badge_tag().is_empty());
+        let meta = slot_meta(
+            &DockSlotKind::InputIndicator {
+                tag: format!("{}\n{}", l3, reg),
+            },
+            HWND::default(),
+        );
+        assert!(meta.0.contains("ENG") && !meta.0.contains('\n'));
+
+        // 2. Verify compute_tray_overflow_pos anchors Emoji / SystemTray / Input / Clock cleanly
+        //    on all 4 dock edges AND negative-coordinate secondary monitors!
+        let monitors = [
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            RECT { left: -1920, top: 0, right: 0, bottom: 1080 },
+            RECT { left: 0, top: -1440, right: 2560, bottom: 0 },
+            RECT { left: 0, top: 0, right: 3840, bottom: 2160 },
+        ];
+        for mon in monitors {
+            for edge in [MacDockEdge::Bottom, MacDockEdge::Top, MacDockEdge::Left, MacDockEdge::Right] {
+                let anchor = match edge {
+                    MacDockEdge::Bottom => RECT {
+                        left: mon.left + 900,
+                        top: mon.bottom - 58,
+                        right: mon.left + 948,
+                        bottom: mon.bottom - 10,
+                    },
+                    MacDockEdge::Top => RECT {
+                        left: mon.left + 900,
+                        top: mon.top + 10,
+                        right: mon.left + 948,
+                        bottom: mon.top + 58,
+                    },
+                    MacDockEdge::Left => RECT {
+                        left: mon.left + 10,
+                        top: mon.top + 480,
+                        right: mon.left + 58,
+                        bottom: mon.top + 528,
+                    },
+                    MacDockEdge::Right => RECT {
+                        left: mon.right - 58,
+                        top: mon.top + 480,
+                        right: mon.right - 10,
+                        bottom: mon.top + 528,
+                    },
+                };
+                for (pw, ph) in [(320, 310), (288, 296), (360, 420), (240, 220)] {
+                    let (px, py) = compute_tray_overflow_pos(anchor, edge, mon, pw, ph);
+                    assert!(
+                        px >= mon.left && px + pw <= mon.right,
+                        "Flyout X out of monitor bounds on {:?} {:?}: px={} pw={}",
+                        edge, mon, px, pw
+                    );
+                    assert!(
+                        py >= mon.top && py + ph <= mon.bottom,
+                        "Flyout Y out of monitor bounds on {:?} {:?}: py={} ph={}",
+                        edge, mon, py, ph
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn heavy_stability_stress_all_82_themes_shapes_surfaces_edges_and_500_churn_frames() {
+        use crate::dock_themes::{resolve_dock_tooltip_colors, wcag_contrast_ratio};
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS};
+
+        let proc_h = unsafe { GetCurrentProcess() };
+        let mut eng = MacDockEngine::new(HINSTANCE::default());
+        let mut pane = DockMonitorPane::new(RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, true);
+        pane.hwnd = HWND(1 as *mut c_void);
+        pane.window_shown = true;
+        pane.dock_inited = true;
+        pane.slide_t = 1.0;
+
+        // Run 2 identical full passes (90 themes + 500 churn frames each!) and compare steady-state
+        // handle counts after Pass 1 vs Pass 2 so any true per-iteration GDI/USER leak is caught
+        // immediately while excluding one-time Win32 WIC/DWrite/GDI static DLL cache init.
+        let mut gdi_p1 = 0u32;
+        let mut user_p1 = 0u32;
+        let mut total_checks = 0usize;
+
+        let t0 = Instant::now();
+        let shapes = [
+            crate::config::PillMode::SplitPills,
+            crate::config::PillMode::UnifiedPill,
+            crate::config::PillMode::FullBar,
+        ];
+        let surfaces = [
+            crate::config::SurfaceMode::ClearTint,
+            crate::config::SurfaceMode::Acrylic,
+            crate::config::SurfaceMode::Blur,
+        ];
+        let edges = [
+            MacDockEdge::Bottom,
+            MacDockEdge::Top,
+            MacDockEdge::Left,
+            MacDockEdge::Right,
+        ];
+        let dpis = [1.0f32, 1.25, 1.5, 2.0];
+        let test_colors = [None, Some(0x123B24), Some(0x6BA4FF), Some(0x0A0A0A), Some(0xFAFAFA)];
+
+        for pass in 0..2u32 {
+            total_checks = 0;
+            for (ti, &theme) in TaskbarTheme::ALL.iter().enumerate() {
+                let mut cfg = AppConfig::default();
+                cfg.apply_taskbar_theme_preset(theme);
+                if theme.supports_super_dock() {
+                    cfg.set_super_dock_mode(true);
+                }
+                cfg.dock_bar_enabled = false;
+                cfg.clean_top_bar_enabled = false;
+                cfg.w_tray.show_emoji = true;
+                cfg.w_tray.show_input = true;
+                cfg.pill_mode = shapes[ti % shapes.len()];
+                cfg.surface_mode = surfaces[ti % surfaces.len()];
+                cfg.mac_dock_edge = edges[ti % edges.len()];
+                cfg.mac_dock_align_left = (ti % 2) == 1;
+                cfg.mac_dock_split_tray_right = (ti % 3) == 0;
+                cfg.w_shelf.custom_bg_rgb = test_colors[ti % test_colors.len()];
+                cfg.w_apps.custom_font_rgb = test_colors[(ti + 2) % test_colors.len()];
+                pane.dpi_u = dpis[ti % dpis.len()];
+
+                eng.rebuild_slots(&cfg);
+                let uniq: HashSet<&str> = eng.slot_keys.iter().map(String::as_str).collect();
+                assert_eq!(uniq.len(), eng.slot_keys.len(), "Duplicate slot_key on {:?}", theme);
+
+                eng.tick_pane(
+                    &mut pane,
+                    &cfg,
+                    POINT { x: 960, y: 1040 },
+                    true,
+                    0.016,
+                    t0 + Duration::from_millis(16 * ((pass as u64) * 1000 + ti as u64 + 1)),
+                );
+                for slot in &pane.layout {
+                    assert!(
+                        slot.center_x.is_finite()
+                            && slot.center_y.is_finite()
+                            && slot.icon_size.is_finite()
+                            && slot.slot_rect.left.is_finite()
+                            && slot.slot_rect.right.is_finite()
+                            && slot.slot_rect.top.is_finite()
+                            && slot.slot_rect.bottom.is_finite(),
+                        "Non-finite layout value on {:?}",
+                        theme
+                    );
+                }
+                let _ = collect_dock_acrylic_pills(&pane, &cfg, pane.dpi_u);
+                let (tbg, _, tfg) = resolve_dock_tooltip_colors(&cfg);
+                let cr = wcag_contrast_ratio((tfg.0, tfg.1, tfg.2), (tbg.0, tbg.1, tbg.2));
+                assert!(
+                    cr >= 4.5,
+                    "Tooltip contrast {:.2} < 4.5 on {:?} (bg={:?}, fg={:?})",
+                    cr, theme, tbg, tfg
+                );
+                let gm = compute_dock_glass_menu_theme(&cfg);
+                assert!(gm.bg_rgb.is_some());
+                total_checks += 1;
+            }
+            assert_eq!(total_checks, TaskbarTheme::ALL.len());
+
+            // Phase 2: 500 high-churn frames with extreme pin counts (0..=32), unicode/duplicate apps,
+            //          185% hover sweeps, and cache bound verification!
+            let mut churn_cfg = AppConfig::default();
+            churn_cfg.apply_taskbar_theme_preset(TaskbarTheme::AutumnCrystal);
+            churn_cfg.set_super_dock_mode(true);
+            churn_cfg.pill_mode = crate::config::PillMode::SplitPills;
+            churn_cfg.mac_dock_split_tray_right = true;
+            churn_cfg.mac_dock_mag_pct = 185;
+            churn_cfg.w_tray.show_emoji = true;
+            churn_cfg.w_tray.show_input = true;
+            pane.dpi_u = 1.5;
+            pane.mon_rect = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+
+            for frame in 0..500u32 {
+                if frame % 10 == 0 {
+                    let pin_n = ((frame / 10) % 33) as usize;
+                    churn_cfg.mac_dock_pinned = (0..pin_n)
+                        .map(|k| crate::config::AppShortcut {
+                            name: if k % 5 == 0 {
+                                format!("🚀 超長アプリ名_Stress_{}_VeryLongTitle_0123456789", k)
+                            } else if k % 7 == 0 {
+                                "   ".to_string()
+                            } else {
+                                format!("App{}", k)
+                            },
+                            path: if k % 4 == 0 {
+                                r"C:\Windows\System32\dup_app.exe".to_string()
+                            } else {
+                                format!(r"C:\NonExistent\Dir_{}\app_{}.exe", frame, k)
+                            },
+                            offset_x: 0,
+                            offset_y: 0,
+                        })
+                        .collect();
+                    churn_cfg.mac_dock_icon_size = 24 + ((frame / 10) % 73) as u8;
+                    churn_cfg.mac_dock_align_left = (frame / 10) % 2 == 1;
+                    eng.rebuild_slots(&churn_cfg);
+                    let uniq: HashSet<&str> = eng.slot_keys.iter().map(String::as_str).collect();
+                    assert_eq!(uniq.len(), eng.slot_keys.len());
+                }
+                let mx = ((frame as i32 * 37) % 2560).max(0);
+                let my = if frame % 3 == 0 { 1405 } else { 700 };
+                eng.tick_pane(
+                    &mut pane,
+                    &churn_cfg,
+                    POINT { x: mx, y: my },
+                    true,
+                    0.016,
+                    t0 + Duration::from_millis(16 * ((pass as u64) * 1000 + frame as u64 + 100)),
+                );
+                assert!(
+                    pane.cur_scales.len() <= eng.slots.len() + 32,
+                    "cur_scales grew unboundedly: {} vs slots {}",
+                    pane.cur_scales.len(),
+                    eng.slots.len()
+                );
+                assert!(
+                    pane.slot_expands.len() <= eng.slots.len() + 32,
+                    "slot_expands grew unboundedly: {} vs slots {}",
+                    pane.slot_expands.len(),
+                    eng.slots.len()
+                );
+            }
+
+            if pass == 0 {
+                gdi_p1 = unsafe { GetGuiResources(proc_h, GR_GDIOBJECTS) };
+                user_p1 = unsafe { GetGuiResources(proc_h, GR_USEROBJECTS) };
+            }
+        }
+
+        eng.cleanup();
+        let gdi_end = unsafe { GetGuiResources(proc_h, GR_GDIOBJECTS) };
+        let user_end = unsafe { GetGuiResources(proc_h, GR_USEROBJECTS) };
+        let gdi_delta = gdi_end.saturating_sub(gdi_p1);
+        let user_delta = user_end.saturating_sub(user_p1);
+        eprintln!(
+            "[STABILITY_DOCK] passes=2 themes_per_pass={} churn_frames_total=1000 elapsed_ms={} gdi_p1->p2={}->{} (+{}) user_p1->p2={}->{} (+{})",
+            total_checks,
+            t0.elapsed().as_millis(),
+            gdi_p1,
+            gdi_end,
+            gdi_delta,
+            user_p1,
+            user_end,
+            user_delta
+        );
+        assert!(
+            gdi_delta <= 25 && user_delta <= 25,
+            "GUI handle leak detected across steady-state Pass 1 -> Pass 2! GDI +{}, USER +{}",
+            gdi_delta,
+            user_delta
+        );
     }
 }

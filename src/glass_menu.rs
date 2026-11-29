@@ -123,6 +123,11 @@ pub enum GlassMenuItem {
 pub struct GlassMenuTheme {
     pub is_light: bool,
     pub accent_rgb: (u8, u8, u8),
+    /// Optional dock-matched background RGB (e.g. dark green dock -> dark green menu,
+    /// transparent dock -> crisp white background with black ink).
+    pub bg_rgb: Option<(u8, u8, u8)>,
+    /// Optional dock-matched rim/border RGB.
+    pub rim_rgb: Option<(u8, u8, u8)>,
 }
 
 impl Default for GlassMenuTheme {
@@ -130,6 +135,8 @@ impl Default for GlassMenuTheme {
         Self {
             is_light: false,
             accent_rgb: (116, 178, 255),
+            bg_rgb: None,
+            rim_rgb: None,
         }
     }
 }
@@ -1294,20 +1301,26 @@ impl MenuPanel {
                 base_rt.FillRoundedRectangle(&sr, &br);
             }
 
-            // 2. Frosted liquid glass body gradient
-            let body_stops = if theme.is_light {
-                [
-                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba(250, 252, 255, 0.96) },
-                    D2D1_GRADIENT_STOP { position: 0.55, color: rgba(242, 246, 252, 0.96) },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: rgba(235, 240, 248, 0.97) },
-                ]
-            } else {
-                [
-                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba(26, 30, 40, 0.95) },
-                    D2D1_GRADIENT_STOP { position: 0.55, color: rgba(19, 22, 31, 0.96) },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: rgba(15, 17, 25, 0.97) },
-                ]
+            // 2. Frosted liquid glass body gradient (matches active dock color when `bg_rgb` is set!)
+            let shade = |c: (u8, u8, u8), d: i16| -> (u8, u8, u8) {
+                (
+                    (c.0 as i16 + d).clamp(0, 255) as u8,
+                    (c.1 as i16 + d).clamp(0, 255) as u8,
+                    (c.2 as i16 + d).clamp(0, 255) as u8,
+                )
             };
+            let (top_c, mid_c, bot_c) = if let Some(bg) = theme.bg_rgb {
+                (shade(bg, 10), bg, shade(bg, -12))
+            } else if theme.is_light {
+                ((250, 252, 255), (242, 246, 252), (235, 240, 248))
+            } else {
+                ((26, 30, 40), (19, 22, 31), (15, 17, 25))
+            };
+            let body_stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: rgba(top_c.0, top_c.1, top_c.2, 0.96) },
+                D2D1_GRADIENT_STOP { position: 0.55, color: rgba(mid_c.0, mid_c.1, mid_c.2, 0.96) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: rgba(bot_c.0, bot_c.1, bot_c.2, 0.97) },
+            ];
             if let Some(bg_grad) = create_linear_grad(
                 base_rt,
                 Vector2 { X: card_r.left, Y: card_r.top },
@@ -1316,11 +1329,7 @@ impl MenuPanel {
             ) {
                 base_rt.FillRoundedRectangle(&card_rr, &bg_grad);
             } else {
-                br.SetColor(&if theme.is_light {
-                    rgba(244, 247, 252, 0.96)
-                } else {
-                    rgba(20, 23, 32, 0.96)
-                });
+                br.SetColor(&rgba(mid_c.0, mid_c.1, mid_c.2, 0.96));
                 base_rt.FillRoundedRectangle(&card_rr, &br);
             }
 
@@ -1329,7 +1338,7 @@ impl MenuPanel {
             let sheen_stops = [
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
-                    color: rgba(255, 255, 255, if theme.is_light { 0.45 } else { 0.075 }),
+                    color: rgba(255, 255, 255, if theme.is_light { 0.38 } else { 0.09 }),
                 },
                 D2D1_GRADIENT_STOP { position: 1.0, color: rgba(255, 255, 255, 0.0) },
             ];
@@ -1343,7 +1352,13 @@ impl MenuPanel {
             }
 
             // 4. Crisp Fresnel inner glass rim + subtle outer hairline
-            let rim_stops = if theme.is_light {
+            let rim_stops = if let Some((rr, rg, rb)) = theme.rim_rgb {
+                [
+                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba(rr, rg, rb, if theme.is_light { 0.72 } else { 0.64 }) },
+                    D2D1_GRADIENT_STOP { position: 0.5, color: rgba(rr, rg, rb, if theme.is_light { 0.42 } else { 0.34 }) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: rgba(rr, rg, rb, if theme.is_light { 0.54 } else { 0.48 }) },
+                ]
+            } else if theme.is_light {
                 [
                     D2D1_GRADIENT_STOP { position: 0.0, color: rgba(255, 255, 255, 0.92) },
                     D2D1_GRADIENT_STOP { position: 0.5, color: rgba(180, 192, 212, 0.52) },
@@ -1424,9 +1439,9 @@ impl MenuPanel {
                     }
                     GlassMenuItem::Header(title) => {
                         br.SetColor(&if theme.is_light {
-                            rgba(86, 98, 120, 0.92)
+                            rgba(32, 40, 56, 0.80)
                         } else {
-                            rgba(164, 174, 196, 0.84)
+                            rgba(220, 228, 240, 0.82)
                         });
                         let wtxt = to_wide(title);
                         let tr = D2D_RECT_F {
@@ -1470,7 +1485,13 @@ impl MenuPanel {
                                 br.SetColor(&rgba(255, 112, 126, if theme.is_light { 0.36 } else { 0.40 }));
                                 base_rt.DrawRoundedRectangle(&pill_r, &br, (0.9 * u).max(0.8), None);
                             } else {
-                                br.SetColor(&if theme.is_light {
+                                br.SetColor(&if theme.bg_rgb.is_some() {
+                                    if theme.is_light {
+                                        rgba(0, 0, 0, 0.10)
+                                    } else {
+                                        rgba(255, 255, 255, 0.16)
+                                    }
+                                } else if theme.is_light {
                                     rgba(ar, ag, ab, 0.16)
                                 } else {
                                     rgba(
@@ -1481,7 +1502,13 @@ impl MenuPanel {
                                     )
                                 });
                                 base_rt.FillRoundedRectangle(&pill_r, &br);
-                                br.SetColor(&if theme.is_light {
+                                br.SetColor(&if theme.bg_rgb.is_some() {
+                                    if theme.is_light {
+                                        rgba(0, 0, 0, 0.18)
+                                    } else {
+                                        rgba(255, 255, 255, 0.24)
+                                    }
+                                } else if theme.is_light {
                                     rgba(ar, ag, ab, 0.30)
                                 } else {
                                     rgba(255, 255, 255, 0.18)
@@ -1506,9 +1533,23 @@ impl MenuPanel {
                                 rgba(244, 108, 120, 0.92)
                             }
                         } else if *checked {
-                            rgba(ar, ag, ab, 1.0)
+                            if theme.bg_rgb.is_some() {
+                                if theme.is_light {
+                                    rgba(16, 22, 34, 1.0)
+                                } else {
+                                    rgba(255, 255, 255, 1.0)
+                                }
+                            } else {
+                                rgba(ar, ag, ab, 1.0)
+                            }
                         } else if is_hov {
-                            if theme.is_light {
+                            if theme.bg_rgb.is_some() {
+                                if theme.is_light {
+                                    rgba(12, 16, 24, 1.0)
+                                } else {
+                                    rgba(255, 255, 255, 1.0)
+                                }
+                            } else if theme.is_light {
                                 rgba(ar.min(180), ag.min(180), ab.min(220), 1.0)
                             } else {
                                 rgba(
@@ -1519,9 +1560,9 @@ impl MenuPanel {
                                 )
                             }
                         } else if theme.is_light {
-                            rgba(54, 64, 84, 0.86)
+                            rgba(24, 30, 42, 0.90)
                         } else {
-                            rgba(206, 214, 232, 0.82)
+                            rgba(234, 240, 250, 0.90)
                         };
                         br.SetColor(&glyph_col);
                         draw_glyph(
@@ -1584,13 +1625,25 @@ impl MenuPanel {
                                 radiusX: row_rad,
                                 radiusY: row_rad,
                             };
-                            br.SetColor(&if theme.is_light {
+                            br.SetColor(&if theme.bg_rgb.is_some() {
+                                if theme.is_light {
+                                    rgba(0, 0, 0, 0.10)
+                                } else {
+                                    rgba(255, 255, 255, 0.16)
+                                }
+                            } else if theme.is_light {
                                 rgba(ar, ag, ab, 0.16)
                             } else {
                                 rgba(255, 255, 255, 0.14)
                             });
                             base_rt.FillRoundedRectangle(&pill_r, &br);
-                            br.SetColor(&if theme.is_light {
+                            br.SetColor(&if theme.bg_rgb.is_some() {
+                                if theme.is_light {
+                                    rgba(0, 0, 0, 0.18)
+                                } else {
+                                    rgba(255, 255, 255, 0.24)
+                                }
+                            } else if theme.is_light {
                                 rgba(ar, ag, ab, 0.28)
                             } else {
                                 rgba(255, 255, 255, 0.16)
@@ -1598,7 +1651,13 @@ impl MenuPanel {
                             base_rt.DrawRoundedRectangle(&pill_r, &br, (0.9 * u).max(0.8), None);
                         }
                         br.SetColor(&if is_hov {
-                            if theme.is_light {
+                            if theme.bg_rgb.is_some() {
+                                if theme.is_light {
+                                    rgba(12, 16, 24, 1.0)
+                                } else {
+                                    rgba(255, 255, 255, 1.0)
+                                }
+                            } else if theme.is_light {
                                 rgba(ar.min(180), ag.min(180), ab.min(220), 1.0)
                             } else {
                                 rgba(
@@ -1609,9 +1668,9 @@ impl MenuPanel {
                                 )
                             }
                         } else if theme.is_light {
-                            rgba(54, 64, 84, 0.86)
+                            rgba(24, 30, 42, 0.90)
                         } else {
-                            rgba(206, 214, 232, 0.82)
+                            rgba(234, 240, 250, 0.90)
                         });
                         draw_glyph(
                             base_rt,

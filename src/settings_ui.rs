@@ -33076,4 +33076,86 @@ mod tests {
             CoUninitialize();
         }
     }
+
+    #[test]
+    fn heavy_stability_stress_all_82_themes_5_tabs_ini_fuzz_and_gdi_leak_guard() {
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS,
+        };
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let proc_h = unsafe { GetCurrentProcess() };
+        let mut sc = SettingsController::new(HINSTANCE::default());
+        sc.win_w = 760;
+        sc.win_h = 640;
+        sc.u = 1.0;
+        sc.ensure_graphics_init();
+        assert!(sc.backbuf.ensure_size(760, 640));
+        sc.active_tab = StudioTab::Taskbar;
+        sc.taskbar_page = TaskbarPage::Customize;
+
+        // Warm up once before capturing baseline GUI handles
+        let mut warm = AppConfig::default();
+        warm.apply_taskbar_theme_preset(TaskbarTheme::AutumnCrystal);
+        warm.set_super_dock_mode(true);
+        sc.draft_cfg = warm.clone();
+        assert!(sc.render_d2d(&warm));
+        let gdi_base = unsafe { GetGuiResources(proc_h, GR_GDIOBJECTS) };
+        let user_base = unsafe { GetGuiResources(proc_h, GR_USEROBJECTS) };
+
+        // Stress ALL 82 themes across ALL 5 unified Customize sub-tabs + INI roundtrip!
+        for (i, &theme) in TaskbarTheme::ALL.iter().enumerate() {
+            let mut cfg = AppConfig::default();
+            cfg.apply_taskbar_theme_preset(theme);
+            if theme.supports_super_dock() {
+                cfg.set_super_dock_mode(true);
+            }
+            sc.draft_cfg = cfg.clone();
+            let tab = DockCustomTab::ALL[i % DockCustomTab::ALL.len()];
+            sc.dock_custom_tab = tab;
+            assert!(
+                sc.render_d2d(&cfg),
+                "Stress render failed on {:?} tab {:?}",
+                theme,
+                tab
+            );
+            // Exercise INI serialization + parsing + fuzz malformed tail lines
+            let ini = crate::config::serialize_config_ini(&cfg);
+            let parsed = crate::config::parse_config_ini(&ini).expect("INI roundtrip");
+            assert_eq!(parsed.tb_theme, theme);
+            let fuzzed = format!(
+                "{}\nmac_dock_icon_size=99999\nmac_dock_mag_pct=0\nw_shelf_icon_gap=255\nbad_line_without_equals\n=empty_key\n",
+                ini
+            );
+            let fp = crate::config::parse_config_ini(&fuzzed).expect("Fuzzed INI must never panic");
+            assert!((24..=96).contains(&fp.mac_dock_icon_size));
+            assert!((100..=185).contains(&fp.mac_dock_mag_pct));
+            assert!(fp.w_shelf.icon_gap_px <= 24);
+        }
+
+        sc.release_idle_resources();
+        let gdi_end = unsafe { GetGuiResources(proc_h, GR_GDIOBJECTS) };
+        let user_end = unsafe { GetGuiResources(proc_h, GR_USEROBJECTS) };
+        eprintln!(
+            "[STABILITY_STUDIO] themes={} tabs=5 ini_fuzz={} gdi={}->{} (+{}) user={}->{} (+{})",
+            TaskbarTheme::ALL.len(),
+            TaskbarTheme::ALL.len(),
+            gdi_base,
+            gdi_end,
+            gdi_end.saturating_sub(gdi_base),
+            user_base,
+            user_end,
+            user_end.saturating_sub(user_base)
+        );
+        assert!(
+            gdi_end.saturating_sub(gdi_base) <= 25 && user_end.saturating_sub(user_base) <= 25,
+            "Settings UI GDI/USER handle leak across 82-theme stress! GDI +{}, USER +{}",
+            gdi_end.saturating_sub(gdi_base),
+            user_end.saturating_sub(user_base)
+        );
+        unsafe {
+            CoUninitialize();
+        }
+    }
 }

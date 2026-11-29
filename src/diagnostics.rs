@@ -500,11 +500,11 @@ mod tests {
 
     #[test]
     fn explorer_select_raw_arg_quotes_spaces_without_mangling_switch() {
-        let p = Path::new(r"C:\Users\Alice Dev\Downloads\AutumnDeck 2.1.1 Portable\Data\Diagnostics\AutumnDeck_Support_20261129.txt");
+        let p = Path::new(r"C:\Users\Alice Dev\Downloads\AutumnDeck 2.1.2 Portable\Data\Diagnostics\AutumnDeck_Support_20261129.txt");
         let arg = format_explorer_select_raw_arg(p);
         assert_eq!(
             arg,
-            r#"/select,"C:\Users\Alice Dev\Downloads\AutumnDeck 2.1.1 Portable\Data\Diagnostics\AutumnDeck_Support_20261129.txt""#
+            r#"/select,"C:\Users\Alice Dev\Downloads\AutumnDeck 2.1.2 Portable\Data\Diagnostics\AutumnDeck_Support_20261129.txt""#
         );
     }
 

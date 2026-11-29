@@ -469,7 +469,14 @@ fn main() {
     };
 
     config::migrate_legacy_appdata_if_needed();
-    let config = load_config();
+    let mut config = load_config();
+    config.app_launch_count = config.app_launch_count.saturating_add(1);
+    if config::is_msix_packaged()
+        && !config.store_review_dismissed
+        && config.app_launch_count <= config::STORE_RATING_MIN_LAUNCHES
+    {
+        save_config_async(&config);
+    }
     let hider = TaskbarHider::new();
     let styler = TaskbarStyler::new(hinst, hidden_hwnd, WM_APP_PILLS_READY, WM_APP_TAP_READY);
     let mut mac_dock = MacDockEngine::new(hinst);
@@ -2611,6 +2618,18 @@ fn handle_settings_command(state: &mut AppState, cmd: SettingsCommand, prev_pill
             diagnostics::record_event(
                 "ONBOARDING",
                 &format!("completed suite={}", state.config.active_suite),
+            );
+        }
+        SettingsCommand::StoreReviewUpdated => {
+            schedule_config_save(state);
+            diagnostics::record_event(
+                "STORE_REVIEW",
+                &format!(
+                    "dismissed={} launches={} msix={}",
+                    state.config.store_review_dismissed,
+                    state.config.app_launch_count,
+                    config::is_msix_packaged()
+                ),
             );
         }
         SettingsCommand::RefreshWeatherLocation => {

@@ -59,9 +59,10 @@ use crate::config::{
     apply_win_explorer_pref, apply_win_explorer_pref_checked, apps_style_badge, apps_style_horology,
     apps_style_label, apps_style_subtitle, apps_styles_in_folder, cc_style_badge, cc_style_horology,
     cc_style_label, cc_style_subtitle, cc_styles_in_folder, default_dock_pinned, discover_video_wallpapers, discover_wallpapers_fast_local,
-    is_portable_mode, is_startup_enabled, is_static_image_wallpaper_path, open_app_data_folder,
-    open_kofi_support_page, pick_custom_rgb_color, portable_data_dir_display,
-    read_win_taskbar_prefs, set_startup_enabled, vitals_style_badge, vitals_style_horology,
+    is_msix_packaged, is_portable_mode, is_startup_enabled, is_static_image_wallpaper_path,
+    open_app_data_folder, open_kofi_support_page, open_microsoft_store_review,
+    pick_custom_rgb_color, portable_data_dir_display, read_win_taskbar_prefs,
+    set_startup_enabled, should_show_store_rating_card, vitals_style_badge, vitals_style_horology,
     vitals_style_label, vitals_style_subtitle, vitals_styles_in_folder, AppConfig, AppShortcut,
     AppsThemeFolder, CanvasStylePreset, CcThemeFolder, CleanTopBarEdge, CleanTopBarStyle,
     ClockAlign, ClockElemId, ClockElemTransform, ClockStyle, ClockThemeFolder, DockArtLayer,
@@ -1771,7 +1772,13 @@ enum HitZone {
     ToggleWidgets24h,
     BtnOpenConfigFolder,
     BtnRunOnboarding,
+    BtnRateStore,
     BtnSupportKofi,
+
+    // One-time Microsoft Store Rating Card (Store/MSIX installs, 3+ launches)
+    BtnStoreCardRate,
+    BtnStoreCardDismiss,
+    StoreRatingCardBody,
 }
 
 pub enum SettingsCommand {
@@ -1793,6 +1800,7 @@ pub enum SettingsCommand {
     GameModeUpdated,
     ExportDiagnostics,
     OnboardingFinished,
+    StoreReviewUpdated,
     RefreshWeatherLocation,
     QuitApp,
 }
@@ -2079,6 +2087,8 @@ pub struct SettingsController {
     export_flash_until: Option<Instant>,
     pub onboarding_active: bool,
     pub onboarding_step: u8,
+    #[cfg(test)]
+    store_review_msix_override: Option<bool>,
     weather_preview_city: String,
     weather_preview_temp_c: f32,
     weather_preview_cond: &'static str,
@@ -2353,6 +2363,8 @@ impl SettingsController {
             export_flash_until: None,
             onboarding_active: false,
             onboarding_step: 0,
+            #[cfg(test)]
+            store_review_msix_override: None,
             weather_preview_city: "Local Sky".to_string(),
             weather_preview_temp_c: 21.0,
             weather_preview_cond: "Clear Golden Sky",
@@ -4033,7 +4045,10 @@ impl SettingsController {
             }
             WM_ERASEBKGND => Some((LRESULT(1), SettingsCommand::None)),
             WM_SETCURSOR => {
-                let interactive = !matches!(self.hovered, HitZone::None | HitZone::TitleDrag);
+                let interactive = !matches!(
+                    self.hovered,
+                    HitZone::None | HitZone::TitleDrag | HitZone::StoreRatingCardBody
+                );
                 unsafe {
                     let cur = LoadCursorW(None, if interactive { IDC_HAND } else { IDC_ARROW })
                         .unwrap_or_default();
@@ -5984,7 +5999,11 @@ impl SettingsController {
             HitZone::None
                 | HitZone::TitleDrag
                 | HitZone::BtnHeaderKofi
+                | HitZone::BtnRateStore
                 | HitZone::BtnSupportKofi
+                | HitZone::BtnStoreCardRate
+                | HitZone::BtnStoreCardDismiss
+                | HitZone::StoreRatingCardBody
                 | HitZone::BtnMinimize
                 | HitZone::BtnClose
                 | HitZone::BtnDiscardWidget
@@ -6184,6 +6203,22 @@ impl SettingsController {
                 self.startup_on = is_startup_enabled();
                 SettingsCommand::None
             }
+            HitZone::BtnRateStore | HitZone::BtnStoreCardRate => {
+                open_microsoft_store_review();
+                cfg.store_review_dismissed = true;
+                self.draft_cfg.store_review_dismissed = true;
+                self.setup_feedback = Some((
+                    true,
+                    "Opened Microsoft Store rating page — thank you!".to_string(),
+                ));
+                SettingsCommand::StoreReviewUpdated
+            }
+            HitZone::BtnStoreCardDismiss => {
+                cfg.store_review_dismissed = true;
+                self.draft_cfg.store_review_dismissed = true;
+                SettingsCommand::StoreReviewUpdated
+            }
+            HitZone::StoreRatingCardBody => SettingsCommand::None,
             HitZone::BtnSupportKofi | HitZone::BtnHeaderKofi => {
                 open_kofi_support_page();
                 self.setup_feedback = Some((
@@ -9497,6 +9532,19 @@ impl SettingsController {
             return HitZone::TabSuiteGallery;
         }
 
+        // One-time Microsoft Store rating card overlay (Store/MSIX installs, 3+ launches)
+        if self.store_rating_card_visible() {
+            if in_rect(x, y, 474.0, 524.0, 626.0, 560.0) {
+                return HitZone::BtnStoreCardRate;
+            }
+            if in_rect(x, y, 636.0, 524.0, 714.0, 560.0) {
+                return HitZone::BtnStoreCardDismiss;
+            }
+            if in_rect(x, y, 34.0, 510.0, 726.0, 574.0) {
+                return HitZone::StoreRatingCardBody;
+            }
+        }
+
         match self.active_tab {
             StudioTab::Taskbar => match self.taskbar_page {
                 TaskbarPage::Folders => {
@@ -11941,13 +11989,16 @@ impl SettingsController {
                 }
 
                 // Footer (584..622)
-                if in_rect(x, y, 26.0, 584.0, 214.0, 622.0) {
+                if in_rect(x, y, 26.0, 584.0, 170.0, 622.0) {
                     return HitZone::BtnSettingsBack;
                 }
-                if in_rect(x, y, 250.0, 584.0, 532.0, 622.0) {
+                if in_rect(x, y, 180.0, 584.0, 404.0, 622.0) {
+                    return HitZone::BtnRateStore;
+                }
+                if in_rect(x, y, 414.0, 584.0, 568.0, 622.0) {
                     return HitZone::BtnSupportKofi;
                 }
-                if in_rect(x, y, 568.0, 584.0, 734.0, 622.0) {
+                if in_rect(x, y, 578.0, 584.0, 734.0, 622.0) {
                     return HitZone::BtnQuitApp;
                 }
             }
@@ -12483,10 +12534,114 @@ impl SettingsController {
                     StudioTab::SuiteGallery => self.render_suite_gallery_tab(rt, r, cfg, u),
                     StudioTab::Settings => self.render_settings_tab(rt, r, cfg, u),
                 }
+                if self.store_rating_card_visible() {
+                    self.render_store_rating_card(rt, r, u);
+                }
             }
 
             rt.EndDraw(None, None).is_ok()
         }
+    }
+
+    fn is_store_package_for_ui(&self) -> bool {
+        #[cfg(test)]
+        if let Some(ov) = self.store_review_msix_override {
+            return ov;
+        }
+        is_msix_packaged()
+    }
+
+    fn store_rating_card_visible(&self) -> bool {
+        self.active_tab != StudioTab::Settings
+            && should_show_store_rating_card(
+                self.is_store_package_for_ui(),
+                self.draft_cfg.app_launch_count,
+                self.draft_cfg.store_review_dismissed,
+                self.onboarding_active,
+            )
+    }
+
+    unsafe fn render_store_rating_card(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        r: &PaintResources,
+        u: f32,
+    ) {
+        // Soft elevated drop shadow under the floating one-time rating card
+        if let Some(sh) = solid(rt, rgb_u8(0, 0, 0, 0.54)) {
+            let sh_rr = rrect(31.0, 513.0, 729.0, 579.0, 14.0, u);
+            rt.FillRoundedRectangle(&sh_rr, &sh);
+        }
+
+        // Frosted obsidian-amber glass card body (34..726, 510..574)
+        let card_rr = rrect(34.0, 510.0, 726.0, 574.0, 12.0, u);
+        if let Some(ref g) = create_grad(
+            rt,
+            Vector2 { X: 34.0 * u, Y: 510.0 * u },
+            Vector2 { X: 726.0 * u, Y: 574.0 * u },
+            &[
+                D2D1_GRADIENT_STOP { position: 0.0, color: rgb_u8(46, 33, 21, 0.98) },
+                D2D1_GRADIENT_STOP { position: 0.55, color: rgb_u8(31, 23, 16, 0.99) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: rgb_u8(22, 16, 12, 0.99) },
+            ],
+        ) {
+            rt.FillRoundedRectangle(&card_rr, g);
+        } else {
+            rt.FillRoundedRectangle(&card_rr, &r.card_active);
+        }
+        rt.DrawRoundedRectangle(&card_rr, &r.sun_gold, 1.35 * u, None);
+
+        // Warm star badge emblem on the left (46..86, 522..562)
+        let star_rr = rrect(46.0, 522.0, 86.0, 562.0, 10.0, u);
+        rt.FillRoundedRectangle(&star_rr, &r.amber_dim);
+        rt.DrawRoundedRectangle(&star_rr, &r.sun_gold, 1.15 * u, None);
+        draw_txt(rt, "★", &r.tf_btn, star_rr.rect, &r.sun_gold);
+
+        // Policy-safe honest copy (no review gating, no incentives)
+        draw_txt(
+            rt,
+            "Enjoying AutumnDeck?  ★★★★★",
+            &r.tf_toggle,
+            rect_f(98.0, 518.0, 466.0, 541.0, u),
+            &r.cream,
+        );
+        draw_txt(
+            rt,
+            "A quick Microsoft Store rating helps this indie app grow.",
+            &r.tf_sub,
+            rect_f(98.0, 541.0, 466.0, 565.0, u),
+            &r.warm_sub,
+        );
+
+        // Primary CTA button: ★ Rate on Store (474..626, 524..560)
+        let rate_rr = rrect(474.0, 524.0, 626.0, 560.0, 9.0, u);
+        let rate_hov = self.hovered == HitZone::BtnStoreCardRate;
+        rt.FillRoundedRectangle(&rate_rr, if rate_hov { &r.cream } else { &r.sun_gold });
+        rt.DrawRoundedRectangle(
+            &rate_rr,
+            if rate_hov { &r.cream } else { &r.sun_gold },
+            1.2 * u,
+            None,
+        );
+        draw_txt(rt, "★  Rate on Store", &r.tf_btn, rate_rr.rect, &r.dark_ink);
+
+        // Secondary Dismiss button (636..714, 524..560)
+        let dis_rr = rrect(636.0, 524.0, 714.0, 560.0, 9.0, u);
+        let dis_hov = self.hovered == HitZone::BtnStoreCardDismiss;
+        rt.FillRoundedRectangle(&dis_rr, if dis_hov { &r.card_hover } else { &r.card_bg });
+        rt.DrawRoundedRectangle(
+            &dis_rr,
+            if dis_hov { &r.sun_gold } else { &r.card_border },
+            1.0 * u,
+            None,
+        );
+        draw_txt(
+            rt,
+            "Dismiss",
+            &r.tf_btn,
+            dis_rr.rect,
+            if dis_hov { &r.cream } else { &r.warm_sub },
+        );
     }
 
     unsafe fn render_onboarding(
@@ -22722,7 +22877,7 @@ impl SettingsController {
         );
 
         // Footer (584..622)
-        let bk_rr = rrect(26.0, 584.0, 214.0, 622.0, 9.0, u);
+        let bk_rr = rrect(26.0, 584.0, 170.0, 622.0, 9.0, u);
         let bk_hov = self.hovered == HitZone::BtnSettingsBack;
         rt.FillRoundedRectangle(&bk_rr, if bk_hov { &r.card_hover } else { &r.card_bg });
         rt.DrawRoundedRectangle(
@@ -22733,7 +22888,24 @@ impl SettingsController {
         );
         draw_txt(rt, "← Back to Studio", &r.tf_btn, bk_rr.rect, &r.cream);
 
-        let kofi_rr = rrect(250.0, 584.0, 532.0, 622.0, 9.0, u);
+        let rate_rr = rrect(180.0, 584.0, 404.0, 622.0, 9.0, u);
+        let rate_hov = self.hovered == HitZone::BtnRateStore;
+        rt.FillRoundedRectangle(&rate_rr, if rate_hov { &r.sun_gold } else { &r.card_active });
+        rt.DrawRoundedRectangle(
+            &rate_rr,
+            &r.sun_gold,
+            if rate_hov { 1.4 * u } else { 1.15 * u },
+            None,
+        );
+        draw_txt(
+            rt,
+            "★  Rate on Microsoft Store",
+            &r.tf_btn,
+            rate_rr.rect,
+            if rate_hov { &r.dark_ink } else { &r.sun_gold },
+        );
+
+        let kofi_rr = rrect(414.0, 584.0, 568.0, 622.0, 9.0, u);
         let kofi_hov = self.hovered == HitZone::BtnSupportKofi;
         rt.FillRoundedRectangle(&kofi_rr, if kofi_hov { &r.sun_gold } else { &r.amber_dim });
         rt.DrawRoundedRectangle(
@@ -22750,7 +22922,7 @@ impl SettingsController {
             if kofi_hov { &r.dark_ink } else { &r.sun_gold },
         );
 
-        let q_rr = rrect(568.0, 584.0, 734.0, 622.0, 9.0, u);
+        let q_rr = rrect(578.0, 584.0, 734.0, 622.0, 9.0, u);
         let q_hov = self.hovered == HitZone::BtnQuitApp;
         rt.FillRoundedRectangle(&q_rr, if q_hov { &r.coral } else { &r.card_hover });
         rt.DrawRoundedRectangle(
@@ -27135,10 +27307,26 @@ mod tests {
         }
         assert!(sc.render_d2d(&cfg), "Settings tab with Performance Mode selector must render cleanly");
         assert_eq!(sc.hit_test(100.0, 603.0), HitZone::BtnSettingsBack);
-        assert_eq!(sc.hit_test(232.0, 603.0), HitZone::None);
-        assert_eq!(sc.hit_test(391.0, 603.0), HitZone::BtnSupportKofi);
-        assert_eq!(sc.hit_test(550.0, 603.0), HitZone::None);
-        assert_eq!(sc.hit_test(640.0, 603.0), HitZone::BtnQuitApp);
+        assert_eq!(sc.hit_test(175.0, 603.0), HitZone::None);
+        assert_eq!(sc.hit_test(292.0, 603.0), HitZone::BtnRateStore);
+        assert_eq!(sc.hit_test(409.0, 603.0), HitZone::None);
+        assert_eq!(sc.hit_test(490.0, 603.0), HitZone::BtnSupportKofi);
+        assert_eq!(sc.hit_test(573.0, 603.0), HitZone::None);
+        assert_eq!(sc.hit_test(656.0, 603.0), HitZone::BtnQuitApp);
+
+        sc.hovered = HitZone::BtnRateStore;
+        assert!(sc.render_d2d(&cfg), "Settings tab with hovered Rate on Store button must render cleanly");
+        let rate_cmd = sc.activate_zone(HitZone::BtnRateStore, &mut cfg);
+        assert!(matches!(rate_cmd, SettingsCommand::StoreReviewUpdated));
+        assert!(cfg.store_review_dismissed);
+        assert!(sc.draft_cfg.store_review_dismissed);
+        assert!(
+            sc.setup_feedback
+                .as_ref()
+                .map(|(ok, msg)| *ok && msg.contains("Microsoft Store"))
+                .unwrap_or(false),
+            "Activating Rate on Microsoft Store must set confirmation feedback"
+        );
 
         sc.hovered = HitZone::BtnSupportKofi;
         assert!(sc.render_d2d(&cfg), "Settings tab with hovered Ko-fi button must render cleanly");
@@ -29900,6 +30088,80 @@ mod tests {
                 &realistic_classic,
             );
         }
+
+        sc.release_idle_resources();
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn store_rating_card_and_settings_button_flow() {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+
+        let mut sc = SettingsController::new(HINSTANCE::default());
+        sc.win_w = 760;
+        sc.win_h = 640;
+        sc.u = 1.0;
+        sc.ensure_graphics_init();
+        assert!(sc.backbuf.ensure_size(760, 640));
+
+        let mut cfg = AppConfig::default();
+        cfg.onboarding_done = true;
+        cfg.app_launch_count = 10;
+        cfg.store_review_dismissed = false;
+        sc.draft_cfg = cfg.clone();
+        sc.active_tab = StudioTab::Taskbar;
+
+        // 1. Non-MSIX install must NEVER display the one-time Store rating card
+        sc.store_review_msix_override = Some(false);
+        assert!(!sc.store_rating_card_visible());
+        assert_ne!(sc.hit_test(550.0, 542.0), HitZone::BtnStoreCardRate);
+
+        // 2. MSIX install must wait until 3+ launches and skip onboarding
+        sc.store_review_msix_override = Some(true);
+        sc.draft_cfg.app_launch_count = 2;
+        assert!(!sc.store_rating_card_visible());
+
+        sc.draft_cfg.app_launch_count = 3;
+        sc.onboarding_active = true;
+        assert!(!sc.store_rating_card_visible());
+        sc.onboarding_active = false;
+
+        // 3. Eligible Store/MSIX install on 3rd launch shows card on main tabs, renders cleanly & hit-tests
+        assert!(sc.store_rating_card_visible());
+        assert!(sc.render_d2d(&cfg), "Studio with one-time Store rating card must render cleanly");
+        assert_eq!(sc.hit_test(200.0, 542.0), HitZone::StoreRatingCardBody);
+        assert_eq!(sc.hit_test(550.0, 542.0), HitZone::BtnStoreCardRate);
+        assert_eq!(sc.hit_test(675.0, 542.0), HitZone::BtnStoreCardDismiss);
+
+        // On Settings tab, permanent footer button is shown instead of overlapping floating card
+        sc.active_tab = StudioTab::Settings;
+        assert!(!sc.store_rating_card_visible());
+        assert_eq!(sc.hit_test(292.0, 603.0), HitZone::BtnRateStore);
+
+        // 4. Dismissing the card hides it permanently
+        sc.active_tab = StudioTab::Taskbar;
+        let dismiss_cmd = sc.activate_zone(HitZone::BtnStoreCardDismiss, &mut cfg);
+        assert!(matches!(dismiss_cmd, SettingsCommand::StoreReviewUpdated));
+        assert!(cfg.store_review_dismissed);
+        assert!(sc.draft_cfg.store_review_dismissed);
+        assert!(!sc.store_rating_card_visible());
+
+        // 5. Clicking Rate on Store on the card opens review link & marks dismissed permanently
+        cfg.store_review_dismissed = false;
+        sc.draft_cfg.store_review_dismissed = false;
+        assert!(sc.store_rating_card_visible());
+        sc.hovered = HitZone::BtnStoreCardRate;
+        assert!(sc.render_d2d(&cfg), "Hovered Rate on Store card must render cleanly");
+        let rate_cmd = sc.activate_zone(HitZone::BtnStoreCardRate, &mut cfg);
+        assert!(matches!(rate_cmd, SettingsCommand::StoreReviewUpdated));
+        assert!(cfg.store_review_dismissed);
+        assert!(sc.draft_cfg.store_review_dismissed);
+        assert!(!sc.store_rating_card_visible());
 
         sc.release_idle_resources();
         unsafe {

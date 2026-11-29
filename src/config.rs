@@ -6,14 +6,16 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use windows::core::{w, Interface, PCWSTR, PWSTR};
+use windows::core::{s, w, Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, PROPERTYKEY, RECT, WPARAM};
 use windows::Win32::Storage::FileSystem::{
     MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
-use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleW, GetProcAddress,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
     RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_BINARY,
@@ -4279,6 +4281,8 @@ pub struct AppConfig {
     pub wallpaper_fps_cap: WallpaperFpsCap,
     pub game_mode_pause: bool,
     pub onboarding_done: bool,
+    pub app_launch_count: u32,
+    pub store_review_dismissed: bool,
 
     // Phase 4: Extended Desktop Widgets Suite (14 widgets + Sticky Notes checklist + World Clock cities)
     pub ext_widgets: [ExtWidgetConfig; EXT_WIDGET_COUNT],
@@ -5888,6 +5892,8 @@ impl Default for AppConfig {
             wallpaper_fps_cap: WallpaperFpsCap::Fps60,
             game_mode_pause: true,
             onboarding_done: false,
+            app_launch_count: 0,
+            store_review_dismissed: false,
 
             ext_widgets: default_ext_widgets(),
             notes_title: "NOTES & TO-DO".to_string(),
@@ -7514,6 +7520,8 @@ pub fn import_setup_from_path(src: &Path, current: &AppConfig) -> Result<AppConf
     let is_v5 = text.contains("[AutumnStudioV5]");
     let (mut imported, _, _, saw_dock_sync_flag) = parse_config_body(&text, is_v5);
     imported.onboarding_done = true;
+    imported.app_launch_count = current.app_launch_count;
+    imported.store_review_dismissed = current.store_review_dismissed;
     imported.mac_dock_enabled = imported.tb_theme.uses_virtual_dock();
 
     if !saw_dock_sync_flag || imported.dock_sync_win_pins {
@@ -7672,6 +7680,13 @@ pub fn pick_custom_rgb_color(owner: HWND, initial_rgb: u32) -> Option<u32> {
 
 /// Canonical URL for optional one-time developer tips on Ko-fi.
 pub const KOFI_SUPPORT_URL: &str = "https://ko-fi.com/autumndeck";
+/// Canonical Microsoft Store Product ID and direct review links for AutumnDeck.
+#[allow(dead_code)]
+pub const MS_STORE_PRODUCT_ID: &str = "9P6NTH74WSMD";
+pub const MS_STORE_REVIEW_URI: &str = "ms-windows-store://review/?ProductId=9P6NTH74WSMD";
+pub const MS_STORE_WEB_URL: &str = "https://apps.microsoft.com/detail/9P6NTH74WSMD";
+/// Minimum app launches before displaying the one-time Microsoft Store rating card.
+pub const STORE_RATING_MIN_LAUNCHES: u32 = 3;
 
 fn open_shell_target(target_wide: &[u16]) {
     unsafe {
@@ -7683,6 +7698,61 @@ fn open_shell_target(target_wide: &[u16]) {
             PCWSTR::null(),
             SW_SHOWNORMAL,
         );
+    }
+}
+
+/// Returns `true` when AutumnDeck is running with a Microsoft Store / MSIX package identity.
+/// Returns `false` for Portable ZIP, Inno Setup, and unpackaged desktop builds.
+pub fn is_msix_packaged() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| unsafe {
+        type GetCurrentPackageFullNameFn = unsafe extern "system" fn(*mut u32, *mut u16) -> i32;
+        let Ok(k32) = GetModuleHandleW(w!("kernel32.dll")) else {
+            return false;
+        };
+        let Some(proc_addr) = GetProcAddress(k32, s!("GetCurrentPackageFullName")) else {
+            return false;
+        };
+        let get_pkg: GetCurrentPackageFullNameFn = std::mem::transmute(proc_addr);
+        let mut len: u32 = 0;
+        let rc = get_pkg(&mut len, std::ptr::null_mut());
+        // ERROR_SUCCESS (0) or ERROR_INSUFFICIENT_BUFFER (122) with non-zero length means packaged MSIX.
+        // APPMODEL_ERROR_NO_PACKAGE (15700) means classic Win32 / Portable / Inno Setup install.
+        rc == 0 || (rc == 122 && len > 0)
+    })
+}
+
+/// Pure eligibility predicate for showing the one-time Microsoft Store rating card in Studio.
+/// Shown only on Store/MSIX installs, after 3+ launches, never during onboarding, and never after dismissal.
+pub fn should_show_store_rating_card(
+    is_msix: bool,
+    launch_count: u32,
+    dismissed: bool,
+    onboarding_active: bool,
+) -> bool {
+    is_msix && !dismissed && !onboarding_active && launch_count >= STORE_RATING_MIN_LAUNCHES
+}
+
+/// Opens the Microsoft Store review dialog for AutumnDeck, falling back to the Store web page
+/// if the `ms-windows-store:` protocol handler is unavailable.
+pub fn open_microsoft_store_review() {
+    #[cfg(not(test))]
+    {
+        let wuri = to_wide(MS_STORE_REVIEW_URI);
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wuri.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res.0 as isize) <= 32 {
+            let wweb = to_wide(MS_STORE_WEB_URL);
+            open_shell_target(&wweb);
+        }
     }
 }
 
@@ -8021,6 +8091,8 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                     cfg.onboarding_done = parse_bool(val);
                     saw_onboarding = true;
                 }
+                "app_launch_count" => if let Ok(v) = val.parse::<u32>() { cfg.app_launch_count = v; },
+                "store_review_dismissed" => cfg.store_review_dismissed = parse_bool(val),
                 "mac_dock_enabled" => cfg.mac_dock_enabled = parse_bool(val),
                 "mac_dock_edge" => cfg.mac_dock_edge = MacDockEdge::from_str(val),
                 "mac_dock_hide" => cfg.mac_dock_hide = MacDockHideMode::from_str(val),
@@ -8724,6 +8796,11 @@ pub fn serialize_config_ini(cfg: &AppConfig) -> String {
     out.push_str(&format!("wallpaper_fps_cap={}\n", cfg.wallpaper_fps_cap.as_str()));
     out.push_str(&format!("game_mode_pause={}\n", b(cfg.game_mode_pause)));
     out.push_str(&format!("onboarding_done={}\n", b(cfg.onboarding_done)));
+    out.push_str(&format!("app_launch_count={}\n", cfg.app_launch_count));
+    out.push_str(&format!(
+        "store_review_dismissed={}\n",
+        b(cfg.store_review_dismissed)
+    ));
     for (i, ew) in cfg.ext_widgets.iter().enumerate() {
         out.push_str(&format!("ext_widget_{}={}\n", i, ew.to_csv()));
         if !ew.horology.is_default() {
@@ -9784,6 +9861,40 @@ ext_elem_0_4=0,0,100,0,0x778899,100,1
         let (parsed_wp, _, _, _) = parse_config_body(&ini_wp, true);
         assert_eq!(parsed_wp.tb_viz_color_mode, VizColorMode::MatchWallpaper);
         assert!(parsed_wp.tb_match_wallpaper);
+    }
+
+    #[test]
+    fn store_rating_eligibility_and_ini_roundtrip() {
+        // Never shown on non-MSIX installs regardless of launch count
+        assert!(!should_show_store_rating_card(false, 0, false, false));
+        assert!(!should_show_store_rating_card(false, 10, false, false));
+
+        // MSIX install must wait until 3+ launches and never interrupt onboarding
+        assert!(!should_show_store_rating_card(true, 0, false, false));
+        assert!(!should_show_store_rating_card(true, 1, false, false));
+        assert!(!should_show_store_rating_card(true, 2, false, false));
+        assert!(!should_show_store_rating_card(true, 3, false, true));
+        assert!(should_show_store_rating_card(true, 3, false, false));
+        assert!(should_show_store_rating_card(true, 9, false, false));
+
+        // Once dismissed or rated, must never show again
+        assert!(!should_show_store_rating_card(true, 3, true, false));
+        assert!(!should_show_store_rating_card(true, 50, true, false));
+
+        // Round-trip persistence in config.ini
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.app_launch_count, 0);
+        assert!(!cfg.store_review_dismissed);
+        cfg.app_launch_count = 4;
+        cfg.store_review_dismissed = true;
+        let ini = serialize_config_ini(&cfg);
+        let (parsed, _, _, _) = parse_config_body(&ini, true);
+        assert_eq!(parsed.app_launch_count, 4);
+        assert!(parsed.store_review_dismissed);
+
+        // Verify canonical Store links reference AutumnDeck's real ProductId
+        assert!(MS_STORE_REVIEW_URI.contains(MS_STORE_PRODUCT_ID));
+        assert!(MS_STORE_WEB_URL.contains(MS_STORE_PRODUCT_ID));
     }
 
     #[test]

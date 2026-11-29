@@ -46,7 +46,7 @@ splash.save(os.path.join(ASSETS_DIR, "SplashScreen.png"))
 print("Generated visual assets in Assets/")
 
 # 3. Copy binaries & supporting files
-binaries = ["AutumnDeck.exe", "AutumnXamlTap.dll"]
+binaries = ["AutumnDeck.exe", "AutumnWatchdog.exe", "AutumnXamlTap.dll"]
 for b in binaries:
     src = os.path.join(ROOT_DIR, b)
     dst = os.path.join(STAGE_DIR, b)

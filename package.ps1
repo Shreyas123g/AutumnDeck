@@ -45,6 +45,8 @@ try {
     New-Item -ItemType Directory -Path $stageDir | Out-Null
 
     Copy-Item (Join-Path $PSScriptRoot "AutumnDeck.exe") $stageDir
+    $wdExe = Join-Path $PSScriptRoot "AutumnWatchdog.exe"
+    if (Test-Path $wdExe) { Copy-Item $wdExe $stageDir }
     Copy-Item (Join-Path $PSScriptRoot "AutumnXamlTap.dll") $stageDir
     Copy-Item (Join-Path $PSScriptRoot "assets\AutumnDeck.ico") $stageDir
     $starterMp4 = Join-Path $PSScriptRoot "assets\Autumn_Sanctuary_Starter.mp4"

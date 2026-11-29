@@ -328,6 +328,121 @@ fn run_watchdog(ppid: u32) {
     }
 }
 
+fn build_watchdog_target(exe_dir: &std::path::Path, ppid: u32, portable: bool) -> (std::path::PathBuf, Vec<String>) {
+    let helper = exe_dir.join("AutumnWatchdog.exe");
+    let ppid_s = ppid.to_string();
+    if helper.is_file() {
+        let args = if portable {
+            vec!["--portable".to_string(), "--watch".to_string(), ppid_s]
+        } else {
+            vec!["--watch".to_string(), ppid_s]
+        };
+        (helper, args)
+    } else {
+        let self_exe = exe_dir.join("AutumnDeck.exe");
+        let args = if portable {
+            vec!["--portable".to_string(), "--watchdog".to_string(), ppid_s]
+        } else {
+            vec!["--watchdog".to_string(), ppid_s]
+        };
+        (self_exe, args)
+    }
+}
+
+fn launch_via_explorer_desktop(exe: &std::path::Path, args: &str, work_dir: &std::path::Path) -> bool {
+    use windows::core::{Interface, BSTR};
+    use windows::Win32::System::Com::{CoCreateInstance, IServiceProvider, CLSCTX_LOCAL_SERVER};
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Shell::{
+        IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellView, IShellWindows,
+        SID_STopLevelBrowser, ShellWindows, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH,
+    };
+
+    unsafe {
+        let Ok(shell_windows) =
+            CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_LOCAL_SERVER)
+        else {
+            return false;
+        };
+        let empty = VARIANT::default();
+        let mut desktop_hwnd = 0i32;
+        let Ok(disp) = shell_windows.FindWindowSW(
+            &empty,
+            &empty,
+            SWC_DESKTOP,
+            &mut desktop_hwnd,
+            SWFO_NEEDDISPATCH,
+        ) else {
+            return false;
+        };
+        let Ok(sp) = disp.cast::<IServiceProvider>() else {
+            return false;
+        };
+        let Ok(browser) = sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) else {
+            return false;
+        };
+        let Ok(view) = browser.QueryActiveShellView() else {
+            return false;
+        };
+        let view_obj: IShellView = view;
+        let Ok(folder_disp) = view_obj.GetItemObject::<windows::Win32::System::Com::IDispatch>(
+            SVGIO_BACKGROUND,
+        ) else {
+            return false;
+        };
+        let Ok(folder_view) = folder_disp.cast::<IShellFolderViewDual>() else {
+            return false;
+        };
+        let Ok(app_disp) = folder_view.Application() else {
+            return false;
+        };
+        let Ok(shell_disp) = app_disp.cast::<IShellDispatch2>() else {
+            return false;
+        };
+
+        let file_b = BSTR::from(exe.to_string_lossy().as_ref());
+        let args_v = VARIANT::from(BSTR::from(args));
+        let dir_v = VARIANT::from(BSTR::from(work_dir.to_string_lossy().as_ref()));
+        let op_v = VARIANT::from(BSTR::from("open"));
+        let show_v = VARIANT::from(0i32); // SW_HIDE
+        shell_disp
+            .ShellExecute(&file_b, &args_v, &dir_v, &op_v, &show_v)
+            .is_ok()
+    }
+}
+
+fn spawn_detached_exe(exe: &std::path::Path, args: &[&str], work_dir: Option<&std::path::Path>) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000;
+    const DETACHED_PROCESS: u32 = 0x00000008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args);
+    if let Some(dir) = work_dir {
+        cmd.current_dir(dir);
+    }
+    let res = cmd
+        .creation_flags(
+            CREATE_BREAKAWAY_FROM_JOB
+                | DETACHED_PROCESS
+                | CREATE_NEW_PROCESS_GROUP
+                | CREATE_NO_WINDOW,
+        )
+        .spawn();
+    if res.is_err() {
+        let mut fb = std::process::Command::new(exe);
+        fb.args(args);
+        if let Some(dir) = work_dir {
+            fb.current_dir(dir);
+        }
+        let _ = fb
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+            .spawn();
+    }
+}
+
 fn spawn_watchdog() -> HANDLE {
     let pid = std::process::id();
     let ev_name = format!("Local\\AutumnDeckCleanExit_{}", pid);
@@ -335,6 +450,26 @@ fn spawn_watchdog() -> HANDLE {
     let h_ev = unsafe {
         CreateEventW(None, true, false, PCWSTR(ev_w.as_ptr())).unwrap_or_default()
     };
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if let Some(exe_dir) = cur_exe.parent() {
+            let (target_exe, arg_vec) =
+                build_watchdog_target(exe_dir, pid, config::portable_cli_flag());
+            let target = if target_exe.is_file() {
+                target_exe
+            } else {
+                cur_exe.clone()
+            };
+            let args_joined = arg_vec.join(" ");
+            // Launch AutumnWatchdog via Explorer Desktop Shell COM (`IShellDispatch2::ShellExecute`)
+            // so `ParentProcessId == explorer.exe` and Task Manager never groups it inside
+            // `AutumnDeck Desktop Suite` or kills it together during "End task".
+            if !launch_via_explorer_desktop(&target, &args_joined, exe_dir) {
+                let arg_refs: Vec<&str> = arg_vec.iter().map(|s| s.as_str()).collect();
+                spawn_detached_exe(&target, &arg_refs, Some(exe_dir));
+            }
+            return h_ev;
+        }
+    }
     let ppid_s = pid.to_string();
     if config::portable_cli_flag() {
         TaskbarStyler::spawn_detached_self(&["--portable", "--watchdog", &ppid_s]);
@@ -3532,7 +3667,8 @@ fn create_amber_pill_icon() -> HICON {
 
 fn write_status_snapshot(tag: &str, state: &AppState) {
     static LAST_STATUS_WRITE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-    let force_tag = matches!(tag, "INIT" | "EXIT" | "BOOT" | "BOOT_SETTLED");
+    let force_tag = matches!(tag, "INIT" | "EXIT" | "BOOT" | "BOOT_SETTLED")
+        || (tag == "WALLPAPER" && !state.wallpaper.is_static_loading());
     if !force_tag {
         if let Ok(mut guard) = LAST_STATUS_WRITE.lock() {
             let now = Instant::now();
@@ -3750,5 +3886,34 @@ mod tests {
         assert!(!should_run_workarea_watchdog(false, now - Duration::from_secs(3), now));
         assert!(should_run_workarea_watchdog(true, now - Duration::from_secs(1), now));
         assert!(should_run_workarea_watchdog(false, now - Duration::from_secs(16), now));
+    }
+
+    #[test]
+    fn watchdog_target_prefers_helper_binary_and_falls_back_cleanly() {
+        let dir = std::env::temp_dir().join(format!("autumndeck_wd_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+
+        // Without AutumnWatchdog.exe beside AutumnDeck.exe, falls back to self --watchdog
+        let (exe_fb, args_fb) = build_watchdog_target(&dir, 4242, false);
+        assert_eq!(exe_fb, dir.join("AutumnDeck.exe"));
+        assert_eq!(args_fb, vec!["--watchdog", "4242"]);
+
+        let (exe_fb_p, args_fb_p) = build_watchdog_target(&dir, 4242, true);
+        assert_eq!(exe_fb_p, dir.join("AutumnDeck.exe"));
+        assert_eq!(args_fb_p, vec!["--portable", "--watchdog", "4242"]);
+
+        // When AutumnWatchdog.exe exists beside AutumnDeck.exe, uses isolated helper binary
+        let helper = dir.join("AutumnWatchdog.exe");
+        let _ = fs::write(&helper, b"");
+        let (exe_h, args_h) = build_watchdog_target(&dir, 9876, false);
+        assert_eq!(exe_h, helper);
+        assert_eq!(args_h, vec!["--watch", "9876"]);
+
+        let (exe_hp, args_hp) = build_watchdog_target(&dir, 9876, true);
+        assert_eq!(exe_hp, helper);
+        assert_eq!(args_hp, vec!["--portable", "--watch", "9876"]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

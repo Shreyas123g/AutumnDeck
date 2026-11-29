@@ -7,6 +7,10 @@ edition = "2021"
 name = "AutumnDeck"
 path = "src/main.rs"
 
+[[bin]]
+name = "AutumnWatchdog"
+path = "src/watchdog.rs"
+
 [dependencies]
 windows-core = "0.62.2"
 windows-numerics = "0.3.1"

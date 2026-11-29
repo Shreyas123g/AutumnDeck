@@ -209,6 +209,17 @@ impl TaskbarHider {
         result
     }
 
+    /// Returns `true` if any native Windows taskbar (`Shell_TrayWnd` or `Shell_SecondaryTrayWnd`)
+    /// is currently visible (e.g., spontaneously re-shown by Explorer after Start, UAC,
+    /// notifications, display wake, or Shell restart).
+    pub fn any_taskbar_visible() -> bool {
+        unsafe {
+            Self::collect_taskbar_hwnds()
+                .into_iter()
+                .any(|hw| IsWindowVisible(hw).as_bool())
+        }
+    }
+
     pub fn query_all_monitors() -> Vec<MONITORINFO> {
         let mut list = Vec::new();
         unsafe {

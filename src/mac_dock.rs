@@ -1238,7 +1238,6 @@ struct DockMonitorPane {
     hwnd: HWND,
     surface: DibSurface,
     dpi_u: f32,
-    rest_span: f32,
     last_dock_span: f32,
     last_canvas_span: i32,
     last_win_rect: RECT,
@@ -1298,7 +1297,6 @@ impl DockMonitorPane {
             hwnd: HWND::default(),
             surface: DibSurface::new(),
             dpi_u: 1.0,
-            rest_span: 320.0,
             last_dock_span: 320.0,
             last_canvas_span: 0,
             last_win_rect: RECT::default(),
@@ -1539,10 +1537,10 @@ impl DockMonitorPane {
         // directly above the dock never triggers premature hover magnification!
         let top_pad = (hud_wing_h
             + if self.cursor_in_dock {
-                if layout == DockLayoutKind::FishEyeShelf {
-                    18.0 * u
-                } else {
-                    6.0 * u
+                match layout {
+                    DockLayoutKind::FishEyeShelf => 18.0 * u,
+                    DockLayoutKind::MultiIslandBar | DockLayoutKind::IndependentOrbs => 16.0 * u,
+                    _ => 8.0 * u,
                 }
             } else {
                 2.0 * u
@@ -1829,6 +1827,8 @@ pub struct MacDockEngine {
     active_menu_target: (HWND, RECT),
 
     dock_anim_phase: f32,
+    dock_viz: crate::taskbar_styler::VizSnapshot,
+    dock_audio_bands: [f32; 12],
     menu_open: bool,
 
     trash_items: i64,
@@ -2178,6 +2178,8 @@ impl MacDockEngine {
                 RECT { left: 0, top: 0, right: 1920, bottom: 1200 },
             ),
             dock_anim_phase: 0.0,
+            dock_viz: crate::taskbar_styler::VizSnapshot::default(),
+            dock_audio_bands: [0.0; 12],
             menu_open: false,
             trash_items: 0,
             trash_items_async: Arc::new(AtomicI64::new(0)),
@@ -2253,6 +2255,39 @@ impl MacDockEngine {
 
     pub fn is_active(&self) -> bool {
         self.panes.iter().any(|p| !p.hwnd.0.is_null())
+    }
+
+    /// Re-asserts `HWND_TOPMOST` on visible dock and top-bar panes so a spontaneously re-shown
+    /// Windows taskbar can never leave the dock trapped behind normal windows or shell chrome.
+    pub fn ensure_panes_topmost(&mut self) {
+        unsafe {
+            for pane in &mut self.panes {
+                if pane.window_shown && !pane.hwnd.0.is_null() {
+                    let _ = SetWindowPos(
+                        pane.hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                    pane.liquid_backdrop.ensure_behind(pane.hwnd);
+                }
+                if pane.top_shown && !pane.top_hwnd.0.is_null() {
+                    let _ = SetWindowPos(
+                        pane.top_hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                    pane.top_backdrop.ensure_behind(pane.top_hwnd);
+                }
+            }
+        }
     }
 
     pub fn peek_work_area_reserves(
@@ -2650,9 +2685,11 @@ impl MacDockEngine {
     }
 
     pub fn sync_audio_bands(&mut self, raw_bands: &[f32; 12]) {
-        let had = self.tray_anim.has_audio_vu_energy();
+        self.dock_audio_bands = *raw_bands;
+        let had = self.tray_anim.has_audio_vu_energy() || self.dock_viz.has_energy();
+        let raw_active = raw_bands.iter().any(|&v| v.is_finite() && v > 0.008);
         self.tray_anim.update_audio_vu(raw_bands);
-        if had || self.tray_anim.has_audio_vu_energy() {
+        if had || raw_active || self.tray_anim.has_audio_vu_energy() {
             self.mark_dirty_paint();
         }
     }
@@ -2859,7 +2896,14 @@ impl MacDockEngine {
                 bat_chg,
                 bat_low,
             );
-        let mut fast_16 = bouncing || osd_active || tray_reactive;
+        let mut fast_16 = bouncing
+            || osd_active
+            || tray_reactive
+            || (any_shown
+                && cfg.tb_theme.supports_super_dock()
+                && cfg.tb_show_fx
+                && cfg.tb_viz_style != crate::config::TaskbarVizStyle::Off
+                && self.dock_viz.has_energy());
         let mut slow_33 = self.hover_dwell_since.is_some()
             && cfg.tb_hover_react
             && !self.thumb_popup.visible;
@@ -3686,6 +3730,49 @@ impl MacDockEngine {
         let has_flashes = !self.flashing_hwnds.is_empty();
         let any_hover = cfg.tb_hover_react && self.panes.iter().any(|p| p.hover_mix > 0.01);
         let ambient_live = is_ambient_animated_cfg(cfg);
+        let dock_fx_enabled = cfg.tb_theme.supports_super_dock()
+            && cfg.tb_show_fx
+            && cfg.tb_viz_style != crate::config::TaskbarVizStyle::Off;
+        if dock_fx_enabled {
+            let allow_amb = cfg.tb_ambient_anim && cfg.tb_viz_style.is_ambient_live();
+            self.dock_viz
+                .update_from_raw(&self.dock_audio_bands, dt, allow_amb);
+            let (hx, hy, hin, bw, bh) = self
+                .panes
+                .iter()
+                .find(|p| p.window_shown && p.hover_mix > 0.01)
+                .map(|p| {
+                    let w = (p.shelf_rect.right - p.shelf_rect.left).max(40) as f32;
+                    let h = (p.shelf_rect.bottom - p.shelf_rect.top).max(24) as f32;
+                    (p.cursor_axis_norm, 0.5f32, p.cursor_in_dock, w, h)
+                })
+                .unwrap_or((0.5, 0.5, false, 640.0, 56.0));
+            self.dock_viz.step_hover_physics(
+                cfg.tb_viz_style,
+                dt,
+                hx,
+                hy,
+                hin,
+                cfg.tb_hover_react,
+                bw,
+                bh,
+            );
+            if self.dock_viz.has_energy() || allow_amb {
+                let min_gap = Duration::from_millis(
+                    cfg.anim_frame_ms().saturating_sub(2).max(6) as u64,
+                );
+                if now.duration_since(self.last_ambient_paint) >= min_gap {
+                    self.last_ambient_paint = now;
+                    for pane in &mut self.panes {
+                        if pane.window_shown && pane.slide_t > 0.25 {
+                            pane.dirty_paint = true;
+                        }
+                    }
+                }
+            }
+        } else if self.dock_viz.has_energy() {
+            self.dock_viz = crate::taskbar_styler::VizSnapshot::default();
+        }
         if any_hover || ambient_live || has_flashes {
             self.dock_anim_phase = (self.dock_anim_phase + dt * 1.45) % 628.3185;
             if ambient_live || has_flashes {
@@ -4103,7 +4190,33 @@ impl MacDockEngine {
             rest_widths[fi] += extra;
             rest_total += extra;
         }
-        pane.rest_span = rest_total;
+        let max_mon_span = if spec.layout == DockLayoutKind::FullEdgeTaskbar {
+            mon_span
+        } else {
+            mon_span - 16.0 * u
+        };
+        let mut rest_fit_widths = rest_widths.clone();
+        let mut rest_fit_total = rest_total;
+        if rest_fit_total > max_mon_span {
+            rest_fit_total = compress_wide_app_slots_for_span(
+                &self.slots,
+                &mut rest_fit_widths,
+                base_sz,
+                rest_fit_total,
+                max_mon_span,
+            );
+        }
+        let (rest_fit_k, base_spare_span, eff_shelf_cross) = compute_static_rest_fit_metrics(
+            rest_fit_total,
+            max_mon_span,
+            shelf_cross,
+            base_sz,
+            u,
+        );
+        let flex_slack = flex_idx
+            .map(|fi| (rest_fit_widths[fi] - 6.0 * u).max(0.0) * rest_fit_k)
+            .unwrap_or(0.0);
+        let hover_spare_span = base_spare_span + flex_slack;
 
         let floating_centered = spec.layout != DockLayoutKind::FullEdgeTaskbar;
         let mon_w_i = (pane.mon_rect.right - pane.mon_rect.left).max(64);
@@ -4112,7 +4225,7 @@ impl MacDockEngine {
         let canvas_cross = (edge_gap + shelf_cross + headroom + tip_cross).round() as i32;
         let canvas_span = if floating_centered {
             let extra_margin = if is_vertical { 140.0 * u } else { 220.0 * u };
-            let raw = ((rest_total * max_scale.max(1.0) + extra_margin).ceil() as i32)
+            let raw = ((rest_fit_total * max_scale.max(1.0) + extra_margin).ceil() as i32)
                 .clamp(448.min(mon_span_i), mon_span_i);
             let bucket = (((raw + 127) / 128) * 128).min(mon_span_i);
             let kept = if pane.last_canvas_span >= bucket && pane.last_canvas_span <= bucket + 256 {
@@ -4158,8 +4271,8 @@ impl MacDockEngine {
         };
 
         let mut rest_centers = Vec::with_capacity(self.slots.len());
-        let mut cursor_r = -rest_total * 0.5 + pad_span;
-        for (idx, &w) in rest_widths.iter().enumerate() {
+        let mut cursor_r = -rest_fit_total * 0.5 + pad_span;
+        for (idx, &w) in rest_fit_widths.iter().enumerate() {
             rest_centers.push(cursor_r + w * 0.5);
             cursor_r += w;
             if has_gap_after(idx, &self.slots) {
@@ -4167,7 +4280,8 @@ impl MacDockEngine {
             }
         }
 
-        // Pointer in canvas space and rest space
+        // Pointer in canvas space and static rest space (never divided by oscillating
+        // `last_dock_span`, so a stationary cursor never creates a wave feedback loop!).
         let dock_center_axis = if is_vertical {
             pane.mon_rect.top as f32 + mon_h * 0.5
         } else {
@@ -4180,30 +4294,43 @@ impl MacDockEngine {
             (pt.x - pane.canvas_rect.left) as f32
         };
         let mouse_rel = cursor_axis_raw - dock_center_axis;
-        let scale_ratio = if pane.last_dock_span > 1.0 {
-            pane.rest_span / pane.last_dock_span
-        } else {
-            1.0
-        };
-        let cursor_rest = mouse_rel * scale_ratio;
+        let cursor_rest = mouse_rel / rest_fit_k.max(0.1);
 
         // Precompute hovered index cleanly for non-fisheye layouts using live slot spans
+        // with small boundary hysteresis for the active hovered slot to prevent seam flicker.
         let prev_layout_matches = pane.layout.len() == self.slots.len();
         let mut non_wave_hover: Option<usize> = None;
         if spec.layout != DockLayoutKind::FishEyeShelf && pane.cursor_in_dock {
             if prev_layout_matches {
-                for (idx, prev) in pane.layout.iter().enumerate() {
-                    if prev.is_divider || prev.is_spacer {
-                        continue;
+                if let Some(prev_h) = pane.hovered_idx {
+                    if let Some(prev) = pane.layout.get(prev_h) {
+                        if !prev.is_divider && !prev.is_spacer {
+                            let hyst = gap * 0.45 + 1.5 * u;
+                            let (lo, hi) = if is_vertical {
+                                (prev.slot_rect.top - hyst, prev.slot_rect.bottom + hyst)
+                            } else {
+                                (prev.slot_rect.left - hyst, prev.slot_rect.right + hyst)
+                            };
+                            if cursor_local_main >= lo && cursor_local_main <= hi {
+                                non_wave_hover = Some(prev_h);
+                            }
+                        }
                     }
-                    let (lo, hi) = if is_vertical {
-                        (prev.slot_rect.top - gap * 0.45, prev.slot_rect.bottom + gap * 0.45)
-                    } else {
-                        (prev.slot_rect.left - gap * 0.45, prev.slot_rect.right + gap * 0.45)
-                    };
-                    if cursor_local_main >= lo && cursor_local_main <= hi {
-                        non_wave_hover = Some(idx);
-                        break;
+                }
+                if non_wave_hover.is_none() {
+                    for (idx, prev) in pane.layout.iter().enumerate() {
+                        if prev.is_divider || prev.is_spacer {
+                            continue;
+                        }
+                        let (lo, hi) = if is_vertical {
+                            (prev.slot_rect.top - gap * 0.45, prev.slot_rect.bottom + gap * 0.45)
+                        } else {
+                            (prev.slot_rect.left - gap * 0.45, prev.slot_rect.right + gap * 0.45)
+                        };
+                        if cursor_local_main >= lo && cursor_local_main <= hi {
+                            non_wave_hover = Some(idx);
+                            break;
+                        }
                     }
                 }
             }
@@ -4214,7 +4341,7 @@ impl MacDockEngine {
                         continue;
                     }
                     let d = (rest_centers[idx] - cursor_rest).abs();
-                    if d < rest_widths[idx] * 0.60 + gap * 0.5 {
+                    if d < rest_fit_widths[idx] * 0.60 + gap * 0.5 {
                         match best {
                             None => best = Some((idx, d)),
                             Some((_, bd)) if d < bd => best = Some((idx, d)),
@@ -4228,29 +4355,29 @@ impl MacDockEngine {
 
         // Step 2: Compute smoothed scale, inline expansion, bounce & layout slots
         let mut slot_widths = Vec::with_capacity(self.slots.len());
+        let mut slot_delta_ws = Vec::with_capacity(self.slots.len());
+        let mut slot_sm_scales = Vec::with_capacity(self.slots.len());
+        let mut slot_steady_wides = Vec::with_capacity(self.slots.len());
         let mut icon_sizes = Vec::with_capacity(self.slots.len());
         let mut inline_alphas = Vec::with_capacity(self.slots.len());
         let mut lifts = Vec::with_capacity(self.slots.len());
         let mut best_wave_hover: Option<(usize, f32)> = None;
-        let mut used_fixed_without_flex = pad_span + right_pad_span;
+        let mut want_extra_span = 0.0f32;
 
         for (idx, s) in self.slots.iter().enumerate() {
             if rest_is_div[idx] || rest_is_sp[idx] {
                 let rw = if matches!(s, DockSlotKind::FlexSpacer) {
                     8.0 * u
                 } else {
-                    rest_widths[idx]
+                    rest_fit_widths[idx]
                 };
                 slot_widths.push(rw);
+                slot_delta_ws.push(0.0);
+                slot_sm_scales.push(1.0);
+                slot_steady_wides.push(true);
                 icon_sizes.push(rw);
                 inline_alphas.push(0.0);
                 lifts.push(0.0);
-                if !matches!(s, DockSlotKind::FlexSpacer) {
-                    used_fixed_without_flex += rw;
-                }
-                if has_gap_after(idx, &self.slots) {
-                    used_fixed_without_flex += gap;
-                }
                 continue;
             }
             let id_key: &str = self
@@ -4258,7 +4385,7 @@ impl MacDockEngine {
                 .get(idx)
                 .map(String::as_str)
                 .unwrap_or("");
-            let rw = rest_widths[idx];
+            let rw = rest_fit_widths[idx];
             let is_hov = if spec.layout == DockLayoutKind::FishEyeShelf {
                 let d = (rest_centers[idx] - cursor_rest).abs();
                 if pane.cursor_in_dock && d < (base_sz * 0.85).max(rw * 0.55) {
@@ -4445,7 +4572,10 @@ impl MacDockEngine {
             let label_scale_t =
                 ((cfg.w_apps.label_font_size_px.clamp(10, 20) as f32 - 10.0) / 10.0).clamp(0.0, 1.0);
             let expand_extra = (88.0 + label_scale_t * 54.0) * u * sm_ex;
-            let final_w = rw * sm_s + expand_extra;
+            let delta_w = rw * (sm_s - 1.0) + expand_extra;
+            if delta_w > 0.0 {
+                want_extra_span += delta_w;
+            }
             let ico_sz = if matches!(
                 s,
                 DockSlotKind::HiddenTrayChevron
@@ -4468,12 +4598,49 @@ impl MacDockEngine {
                 0.0
             };
 
-            slot_widths.push(final_w);
+            slot_widths.push(rw);
+            slot_delta_ws.push(delta_w);
+            slot_sm_scales.push(sm_s);
+            slot_steady_wides.push(steady_wide);
             icon_sizes.push(ico_sz);
             inline_alphas.push(label_alpha);
             lifts.push(lift_px);
+        }
 
-            used_fixed_without_flex += final_w;
+        // Budget horizontal hover width expansion strictly inside available spare monitor span
+        // so hovering on crowded docks (e.g. 19+ icons on 1280px) NEVER overflows `max_mon_span`
+        // and NEVER shrinks/jitters non-hovered icons or shifts the shelf height!
+        let expand_budget =
+            compute_hover_expand_budget(want_extra_span, hover_spare_span, rest_fit_k);
+        let mut used_fixed_without_flex = pad_span + right_pad_span;
+        for (idx, s) in self.slots.iter().enumerate() {
+            if !rest_is_div[idx] && !rest_is_sp[idx] {
+                let dw = slot_delta_ws[idx];
+                let budgeted_w = if dw > 0.0 {
+                    slot_widths[idx] + dw * expand_budget
+                } else {
+                    (slot_widths[idx] + dw).max(slot_widths[idx] * 0.85)
+                };
+                slot_widths[idx] = budgeted_w;
+                if expand_budget < 0.999 && !slot_steady_wides[idx] {
+                    let sm_s = slot_sm_scales[idx];
+                    let rw = rest_fit_widths[idx];
+                    let is_square_ico = !matches!(
+                        s,
+                        DockSlotKind::HiddenTrayChevron
+                            | DockSlotKind::EmojiButton
+                            | DockSlotKind::InputIndicator { .. }
+                    ) && !(!is_vertical && rw > base_sz * 1.35)
+                        && !(spec.layout == DockLayoutKind::InlineMorphRail && !is_vertical);
+                    if is_square_ico {
+                        let eff_ico_s = 1.0 + (sm_s - 1.0) * (0.28 + 0.72 * expand_budget);
+                        icon_sizes[idx] = base_sz * eff_ico_s;
+                    }
+                }
+            }
+            if !matches!(s, DockSlotKind::FlexSpacer) {
+                used_fixed_without_flex += slot_widths[idx];
+            }
             if has_gap_after(idx, &self.slots) {
                 used_fixed_without_flex += gap;
             }
@@ -4500,32 +4667,16 @@ impl MacDockEngine {
                 dock_span += gap;
             }
         }
-        let max_mon_span = if spec.layout == DockLayoutKind::FullEdgeTaskbar {
-            mon_span
+        // Keep `fit_k` locked to static `rest_fit_k` (never dropping below it during hover,
+        // with only a floating-point safety guard if rounding nudges `dock_span * rest_fit_k`
+        // slightly above `max_mon_span`).
+        let fit_k = if dock_span * rest_fit_k > max_mon_span + 0.5 && dock_span > 1.0 {
+            (max_mon_span / dock_span).min(rest_fit_k)
         } else {
-            mon_span - 16.0 * u
-        };
-        if dock_span > max_mon_span {
-            dock_span = compress_wide_app_slots_for_span(
-                &self.slots,
-                &mut slot_widths,
-                base_sz,
-                dock_span,
-                max_mon_span,
-            );
-        }
-        let fit_k = if dock_span > max_mon_span && dock_span > 1.0 {
-            max_mon_span / dock_span
-        } else {
-            1.0
+            rest_fit_k
         };
         dock_span *= fit_k;
         pane.last_dock_span = dock_span;
-        let eff_shelf_cross = if fit_k < 0.96 {
-            ((shelf_cross - base_sz) + base_sz * fit_k.max(0.45)).max(36.0 * u)
-        } else {
-            shelf_cross
-        };
 
         let slide_s = smoothstep01(pane.slide_t);
         let slide_out = (1.0 - slide_s) * (eff_shelf_cross + edge_gap + hud_wing_h + 12.0 * u);
@@ -4599,9 +4750,14 @@ impl MacDockEngine {
 
         for (idx, s) in self.slots.iter().enumerate() {
             let w = slot_widths[idx] * fit_k;
-            let ico_sz = (icon_sizes[idx] * fit_k).min(w);
             let is_div = rest_is_div[idx];
             let is_sp = rest_is_sp[idx];
+            let ico_cap = if !is_div && !is_sp && !slot_steady_wides[idx] {
+                w * 1.24
+            } else {
+                w
+            };
+            let ico_sz = (icon_sizes[idx] * fit_k).min(ico_cap);
             let lift = lifts[idx];
 
             let (slot_rect, rest_cx, rest_cy) = match cfg.mac_dock_edge {
@@ -9099,22 +9255,84 @@ impl MacDockEngine {
             } else {
                 None
             };
-            for &island_r in &pane.island_rects_local {
-                draw_dock_shelf_and_art_with_ripple(
-                    rt,
-                    self.d2d.as_ref(),
-                    &br,
-                    island_r,
-                    cfg,
-                    pal,
-                    self.dock_anim_phase,
-                    pane.hover_mix,
-                    pane.cursor_axis_norm,
-                    is_vertical,
-                    u,
-                    false,
-                    click_ripple,
-                );
+            let multi_island_tray_tinted = spec.layout == DockLayoutKind::MultiIslandBar
+                && pane.island_rects_local.len() >= 2
+                && cfg.w_tray.card_style == DockSlotCardStyle::InheritTheme
+                && cfg.w_tray.custom_bg_rgb.is_some();
+            let dock_fx_enabled = cfg.tb_theme.supports_super_dock()
+                && cfg.tb_show_fx
+                && cfg.tb_viz_style != crate::config::TaskbarVizStyle::Off;
+            let vu_tricolor = crate::taskbar_styler::is_vu_tricolor_active(cfg);
+            let anchor_min = matches!(cfg.mac_dock_edge, MacDockEdge::Top | MacDockEdge::Left);
+            for (island_idx, &island_r) in pane.island_rects_local.iter().enumerate() {
+                if multi_island_tray_tinted && island_idx >= 1 {
+                    let mut tray_cfg = cfg.clone();
+                    tray_cfg.w_shelf.custom_bg_rgb = cfg.w_tray.custom_bg_rgb;
+                    draw_dock_shelf_and_art_with_ripple(
+                        rt,
+                        self.d2d.as_ref(),
+                        &br,
+                        island_r,
+                        &tray_cfg,
+                        pal,
+                        self.dock_anim_phase,
+                        pane.hover_mix,
+                        pane.cursor_axis_norm,
+                        is_vertical,
+                        u,
+                        false,
+                        click_ripple,
+                    );
+                } else {
+                    draw_dock_shelf_and_art_with_ripple(
+                        rt,
+                        self.d2d.as_ref(),
+                        &br,
+                        island_r,
+                        cfg,
+                        pal,
+                        self.dock_anim_phase,
+                        pane.hover_mix,
+                        pane.cursor_axis_norm,
+                        is_vertical,
+                        u,
+                        false,
+                        click_ripple,
+                    );
+                }
+                if dock_fx_enabled {
+                    let iw = (island_r.right - island_r.left).max(1.0);
+                    let ih = (island_r.bottom - island_r.top).max(1.0);
+                    let fx_rad = if spec.layout == DockLayoutKind::FullEdgeTaskbar {
+                        0.0
+                    } else {
+                        match spec.shape {
+                            DockShelfShape::Pill => iw.min(ih) * 0.48,
+                            DockShelfShape::Tile => (14.0 * u).min(iw.min(ih) * 0.45),
+                            DockShelfShape::Chamfer => 6.0 * u,
+                            DockShelfShape::FloatingZero => 0.0,
+                        }
+                    };
+                    crate::taskbar_styler::draw_taskbar_viz_in_rect_themed(
+                        rt,
+                        self.d2d.as_ref(),
+                        island_r.left,
+                        island_r.top,
+                        island_r.right,
+                        island_r.bottom,
+                        (island_r.left, island_r.top, island_r.right, island_r.bottom),
+                        fx_rad,
+                        u,
+                        is_vertical,
+                        anchor_min,
+                        cfg.tb_viz_style,
+                        cfg.tb_viz_opacity,
+                        cfg.tb_viz_mirror,
+                        vu_tricolor,
+                        pal,
+                        &self.dock_viz,
+                    );
+                }
             }
 
             // Render ONE unified photorealistic floating tray+clock capsule for barless Clean & Minimal docks
@@ -9152,7 +9370,9 @@ impl MacDockEngine {
 
             // Dedicated custom background pill wrapping right-side tray icons (`^`, Emoji, Wi-Fi, Volume, Battery, ENG)
             // on unified-shelf docks when `card_style == InheritTheme` and user sets `w_tray.custom_bg_rgb`.
+            // (Skip when MultiIslandBar already tinted Island 1 directly with `w_tray.custom_bg_rgb`!)
             let has_custom_tray_pill = pane.unified_tray_rect_local.is_none()
+                && !multi_island_tray_tinted
                 && cfg.w_tray.card_style == DockSlotCardStyle::InheritTheme
                 && cfg.w_tray.custom_bg_rgb.is_some();
             if has_custom_tray_pill {
@@ -11326,6 +11546,40 @@ fn dock_inline_label_metrics(label_font_size_px: u8, u: f32) -> (f32, usize, usi
     let title_chars = (14.0 + t * 14.0).round() as usize;
     let short_chars = (12.0 + t * 10.0).round() as usize;
     (pill_w, title_chars, short_chars)
+}
+
+fn compute_static_rest_fit_metrics(
+    rest_fit_total: f32,
+    max_mon_span: f32,
+    shelf_cross: f32,
+    base_sz: f32,
+    u: f32,
+) -> (f32, f32, f32) {
+    let rest_fit_k = if rest_fit_total > max_mon_span && rest_fit_total > 1.0 {
+        max_mon_span / rest_fit_total
+    } else {
+        1.0
+    };
+    let hover_spare_span = (max_mon_span - rest_fit_total * rest_fit_k).max(0.0);
+    let eff_shelf_cross = if rest_fit_k < 1.0 {
+        ((shelf_cross - base_sz) + base_sz * rest_fit_k.max(0.45)).max(36.0 * u)
+    } else {
+        shelf_cross
+    };
+    (rest_fit_k, hover_spare_span, eff_shelf_cross)
+}
+
+fn compute_hover_expand_budget(
+    want_extra_span: f32,
+    hover_spare_span: f32,
+    rest_fit_k: f32,
+) -> f32 {
+    if want_extra_span <= 0.001 {
+        1.0
+    } else {
+        let avail_unscaled = hover_spare_span / rest_fit_k.max(0.1);
+        (avail_unscaled / want_extra_span).clamp(0.0, 1.0)
+    }
 }
 
 fn dock_safe_max_scale(
@@ -17470,5 +17724,155 @@ mod tests {
             }
         }
         assert!(saw_chevron && saw_emoji && saw_tray && saw_input && saw_clock);
+    }
+
+    #[test]
+    fn issue3_dock_like_light_crowded_hover_converges_without_jitter_or_shrinking_others() {
+        // 1. Static rest-fit helper is continuous (no discontinuous 0.96 jump) & budgets crowded expansion
+        let (k_hi, spare_hi, cross_hi) = compute_static_rest_fit_metrics(1200.0, 1264.0, 52.0, 36.0, 1.0);
+        let (k_mid, spare_mid, cross_mid) = compute_static_rest_fit_metrics(1310.0, 1264.0, 52.0, 36.0, 1.0);
+        let (k_lo, spare_lo, cross_lo) = compute_static_rest_fit_metrics(1330.0, 1264.0, 52.0, 36.0, 1.0);
+        assert!((k_hi - 1.0).abs() < 1e-5 && spare_hi > 60.0);
+        assert!(k_mid > 0.96 && k_lo < 0.96);
+        assert!((cross_mid - cross_lo).abs() < 1.5, "eff_shelf_cross must transition continuously across 0.96");
+        assert!(cross_hi >= cross_mid && cross_mid >= cross_lo);
+        assert_eq!(spare_mid, 0.0);
+        assert_eq!(spare_lo, 0.0);
+        assert_eq!(compute_hover_expand_budget(40.0, 0.0, k_lo), 0.0);
+        assert_eq!(compute_hover_expand_budget(40.0, 80.0, 1.0), 1.0);
+        assert!((compute_hover_expand_budget(80.0, 40.0, 1.0) - 0.5).abs() < 1e-5);
+
+        // 2. Live multi-frame tick_pane simulation matching Issue #3:
+        //    DockLikeLight (MultiIslandBar) on a 1280px screen with 19 pinned apps + full tray + clock
+        let mut cfg = AppConfig::default();
+        cfg.apply_taskbar_theme_preset(TaskbarTheme::DockLikeLight);
+        cfg.dock_bar_enabled = false;
+        cfg.clean_top_bar_enabled = false;
+        cfg.mac_dock_icon_size = 40;
+        cfg.mac_dock_mag_pct = 155;
+        cfg.tb_hover_react = true;
+        cfg.w_tray.show_emoji = true;
+        cfg.w_tray.show_input = true;
+        cfg.mac_dock_pinned = (0..19)
+            .map(|i| crate::config::AppShortcut {
+                name: format!("App{}", i),
+                path: format!(r"C:\Windows\System32\app{}.exe", i),
+                offset_x: 0,
+                offset_y: 0,
+            })
+            .collect();
+
+        let mut eng = MacDockEngine::new(HINSTANCE::default());
+        eng.rebuild_slots(&cfg);
+        let mut pane = DockMonitorPane::new(
+            RECT { left: 0, top: 0, right: 1280, bottom: 720 },
+            true,
+        );
+        pane.hwnd = HWND(1 as *mut c_void);
+        pane.dpi_u = 1.0;
+        pane.window_shown = true;
+        pane.dock_inited = true;
+        pane.slide_t = 1.0;
+
+        let base_t = Instant::now();
+        // Settle resting layout (cursor outside dock)
+        eng.tick_pane(&mut pane, &cfg, POINT { x: 640, y: 100 }, true, 0.016, base_t);
+        let rest_shelf = pane.shelf_rect;
+        let rest_h = rest_shelf.bottom - rest_shelf.top;
+        let far_right_idx = eng
+            .slots
+            .iter()
+            .position(|s| matches!(s, DockSlotKind::ClockModule { .. }))
+            .expect("clock slot");
+        let rest_clock_rect = pane.layout[far_right_idx].slot_rect;
+        let rest_app0_rect = pane.layout[1].slot_rect;
+        let rest_app15_rect = pane.layout[16].slot_rect;
+
+        // Place stationary cursor directly on App 4 (`layout[5]`) and step 40 frames (640ms)
+        let target_x = pane.canvas_rect.left + pane.layout[5].center_x.round() as i32;
+        let target_y = pane.canvas_rect.top + pane.layout[5].center_y.round() as i32;
+        let pt_hover = POINT { x: target_x, y: target_y };
+
+        let mut prev_span = pane.last_dock_span;
+        let mut settled_layout: Option<Vec<DockLayoutSlot>> = None;
+        for f in 1..=40u64 {
+            eng.tick_pane(
+                &mut pane,
+                &cfg,
+                pt_hover,
+                true,
+                0.016,
+                base_t + Duration::from_millis(f * 16),
+            );
+            // Shelf height must NEVER jump during hover!
+            assert_eq!(
+                pane.shelf_rect.bottom - pane.shelf_rect.top,
+                rest_h,
+                "Shelf height jumped on frame {} during hover",
+                f
+            );
+            // Dock span must NEVER exceed max_mon_span (1280 - 16 = 1264)
+            assert!(
+                pane.last_dock_span <= 1264.6,
+                "Dock span overflowed monitor width: {}",
+                pane.last_dock_span
+            );
+            // Far-away icons (App 15 & Clock) must NOT shrink or jitter when hovering App 4 on a crowded dock!
+            assert!(
+                (pane.layout[16].slot_rect.left - rest_app15_rect.left).abs() < 0.5
+                    && (pane.layout[16].slot_rect.right - rest_app15_rect.right).abs() < 0.5,
+                "Far non-hovered App 15 shifted/shrank on frame {}: {:?} vs {:?}",
+                f,
+                pane.layout[16].slot_rect,
+                rest_app15_rect
+            );
+            assert!(
+                (pane.layout[far_right_idx].slot_rect.left - rest_clock_rect.left).abs() < 0.5,
+                "Clock slot shifted on frame {}",
+                f
+            );
+            assert!(
+                (pane.layout[1].slot_rect.left - rest_app0_rect.left).abs() < 0.5,
+                "Non-hovered App 0 shifted on frame {}",
+                f
+            );
+            // After 25 frames (~400ms) with stationary cursor, every single icon must be 100% settled (zero jitter!)
+            if f == 25 {
+                settled_layout = Some(pane.layout.clone());
+                prev_span = pane.last_dock_span;
+            } else if f > 25 {
+                let ref_lay = settled_layout.as_ref().unwrap();
+                assert!(
+                    (pane.last_dock_span - prev_span).abs() < 0.01,
+                    "Dock span kept oscillating after settling on frame {}",
+                    f
+                );
+                for (i, (cur, prev)) in pane.layout.iter().zip(ref_lay.iter()).enumerate() {
+                    assert!(
+                        (cur.center_x - prev.center_x).abs() < 0.05
+                            && (cur.center_y - prev.center_y).abs() < 0.05
+                            && (cur.icon_size - prev.icon_size).abs() < 0.05,
+                        "Slot {} kept jittering on frame {} with stationary cursor",
+                        i,
+                        f
+                    );
+                }
+            }
+        }
+        // Hovered icon itself must still respond visually (larger icon_size + upward lift)
+        assert!(
+            pane.layout[5].icon_size > pane.layout[16].icon_size + 1.5,
+            "Hovered icon must still visually scale up cleanly in place ({} vs {})",
+            pane.layout[5].icon_size,
+            pane.layout[16].icon_size
+        );
+        // Lifted-icon top headroom hysteresis holds cursor_in_dock on MultiIslandBar
+        assert!(pane.is_point_in_dock_band(
+            POINT { x: target_x, y: pane.shelf_rect.top - 12 },
+            MacDockEdge::Bottom,
+            DockLayoutKind::MultiIslandBar,
+            0.0,
+            1.0
+        ));
     }
 }

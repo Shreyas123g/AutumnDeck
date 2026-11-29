@@ -1451,6 +1451,7 @@ pub enum DockCustomTab {
     SizeGlass,
     TopBar,
     Modules,
+    FxColor,
 }
 
 impl DockCustomTab {
@@ -1461,13 +1462,62 @@ impl DockCustomTab {
         Self::Modules,
     ];
 
+    pub const SUPER_DOCK_ALL: [Self; 5] = [
+        Self::LayoutHide,
+        Self::SizeGlass,
+        Self::TopBar,
+        Self::Modules,
+        Self::FxColor,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::LayoutHide => "1. Position & Hide",
             Self::SizeGlass => "2. Size & Glass",
             Self::TopBar => "3. Top Bar",
             Self::Modules => "4. Dock Modules",
+            Self::FxColor => "5. FX & Color",
         }
+    }
+
+    pub fn compact_label(self) -> &'static str {
+        match self {
+            Self::LayoutHide => "1. Position",
+            Self::SizeGlass => "2. Size & Glass",
+            Self::TopBar => "3. Top Bar",
+            Self::Modules => "4. Modules",
+            Self::FxColor => "5. FX & Color",
+        }
+    }
+}
+
+fn dock_custom_tabs_for(cfg: &AppConfig) -> &'static [DockCustomTab] {
+    if cfg.tb_theme.supports_super_dock() {
+        &DockCustomTab::SUPER_DOCK_ALL
+    } else {
+        &DockCustomTab::ALL
+    }
+}
+
+fn active_dock_custom_tab(tab: DockCustomTab, cfg: &AppConfig) -> DockCustomTab {
+    if tab == DockCustomTab::FxColor && !cfg.tb_theme.supports_super_dock() {
+        DockCustomTab::LayoutHide
+    } else {
+        tab
+    }
+}
+
+fn dock_custom_tab_rect(idx: usize, total: usize) -> (f32, f32, f32, f32) {
+    if total <= 4 {
+        let tx0 = 26.0 + (idx as f32) * 179.0;
+        (tx0, 224.0, tx0 + 171.0, 256.0)
+    } else {
+        let n = total as f32;
+        let gap = 6.0;
+        let avail = 734.0 - 26.0;
+        let w = (avail - gap * (n - 1.0)) / n;
+        let tx0 = 26.0 + (idx as f32) * (w + gap);
+        (tx0, 224.0, tx0 + w, 256.0)
     }
 }
 
@@ -6978,7 +7028,8 @@ impl SettingsController {
             HitZone::PillBtn(pill) => {
                 cfg.pill_mode = pill;
                 self.draft_cfg.pill_mode = pill;
-                if pill == PillMode::UnifiedPill
+                if !cfg.mac_dock_enabled
+                    && pill == PillMode::UnifiedPill
                     && self.win_prefs.align_center
                     && cfg.tb_theme.supports_super_dock()
                 {
@@ -7298,30 +7349,54 @@ impl SettingsController {
                     if self.native_tb_color_tray {
                         cfg.tb_custom_tray_bg_rgb = Some(rgb);
                         self.draft_cfg.tb_custom_tray_bg_rgb = Some(rgb);
+                        if cfg.mac_dock_enabled || cfg.tb_theme.supports_super_dock() {
+                            cfg.w_tray.custom_bg_rgb = Some(rgb);
+                            self.draft_cfg.w_tray.custom_bg_rgb = Some(rgb);
+                        }
                     } else {
                         cfg.tb_custom_bg_rgb = Some(rgb);
                         self.draft_cfg.tb_custom_bg_rgb = Some(rgb);
+                        if cfg.mac_dock_enabled || cfg.tb_theme.supports_super_dock() {
+                            cfg.w_shelf.custom_bg_rgb = Some(rgb);
+                            self.draft_cfg.w_shelf.custom_bg_rgb = Some(rgb);
+                        }
                     }
-                    SettingsCommand::StyleUpdated
+                    if cfg.mac_dock_enabled {
+                        SettingsCommand::MacDockUpdated
+                    } else {
+                        SettingsCommand::StyleUpdated
+                    }
                 } else {
                     SettingsCommand::None
                 }
             }
             HitZone::NativeTbColorPick => {
                 let cur = if self.native_tb_color_tray {
-                    cfg.tb_custom_tray_bg_rgb
+                    cfg.tb_custom_tray_bg_rgb.or(cfg.w_tray.custom_bg_rgb)
                 } else {
-                    cfg.tb_custom_bg_rgb
+                    cfg.tb_custom_bg_rgb.or(cfg.w_shelf.custom_bg_rgb)
                 };
                 if let Some(picked) = pick_custom_rgb_color(self.hwnd, cur.unwrap_or(0x181C26)) {
                     if self.native_tb_color_tray {
                         cfg.tb_custom_tray_bg_rgb = Some(picked);
                         self.draft_cfg.tb_custom_tray_bg_rgb = Some(picked);
+                        if cfg.mac_dock_enabled || cfg.tb_theme.supports_super_dock() {
+                            cfg.w_tray.custom_bg_rgb = Some(picked);
+                            self.draft_cfg.w_tray.custom_bg_rgb = Some(picked);
+                        }
                     } else {
                         cfg.tb_custom_bg_rgb = Some(picked);
                         self.draft_cfg.tb_custom_bg_rgb = Some(picked);
+                        if cfg.mac_dock_enabled || cfg.tb_theme.supports_super_dock() {
+                            cfg.w_shelf.custom_bg_rgb = Some(picked);
+                            self.draft_cfg.w_shelf.custom_bg_rgb = Some(picked);
+                        }
                     }
-                    SettingsCommand::StyleUpdated
+                    if cfg.mac_dock_enabled {
+                        SettingsCommand::MacDockUpdated
+                    } else {
+                        SettingsCommand::StyleUpdated
+                    }
                 } else {
                     SettingsCommand::None
                 }
@@ -7330,11 +7405,23 @@ impl SettingsController {
                 if self.native_tb_color_tray {
                     cfg.tb_custom_tray_bg_rgb = None;
                     self.draft_cfg.tb_custom_tray_bg_rgb = None;
+                    if cfg.mac_dock_enabled || cfg.tb_theme.supports_super_dock() {
+                        cfg.w_tray.custom_bg_rgb = None;
+                        self.draft_cfg.w_tray.custom_bg_rgb = None;
+                    }
                 } else {
                     cfg.tb_custom_bg_rgb = None;
                     self.draft_cfg.tb_custom_bg_rgb = None;
+                    if cfg.mac_dock_enabled || cfg.tb_theme.supports_super_dock() {
+                        cfg.w_shelf.custom_bg_rgb = None;
+                        self.draft_cfg.w_shelf.custom_bg_rgb = None;
+                    }
                 }
-                SettingsCommand::StyleUpdated
+                if cfg.mac_dock_enabled {
+                    SettingsCommand::MacDockUpdated
+                } else {
+                    SettingsCommand::StyleUpdated
+                }
             }
             HitZone::TbWidgetResetAll => {
                 cfg.reset_dock_widget_overrides();
@@ -10371,13 +10458,14 @@ impl SettingsController {
                         if in_rect(x, y, 634.0, 96.0, 734.0, 124.0) {
                             return HitZone::BtnResetDockStyle;
                         }
-                        for (i, &tab) in DockCustomTab::ALL.iter().enumerate() {
-                            let tx0 = 26.0 + (i as f32) * 179.0;
-                            if in_rect(x, y, tx0, 224.0, tx0 + 171.0, 256.0) {
+                        let dock_tabs = dock_custom_tabs_for(&self.draft_cfg);
+                        for (i, &tab) in dock_tabs.iter().enumerate() {
+                            let (tx0, ty0, tx1, ty1) = dock_custom_tab_rect(i, dock_tabs.len());
+                            if in_rect(x, y, tx0, ty0, tx1, ty1) {
                                 return HitZone::DockCustomTabBtn(tab);
                             }
                         }
-                        match self.dock_custom_tab {
+                        match active_dock_custom_tab(self.dock_custom_tab, &self.draft_cfg) {
                             DockCustomTab::LayoutHide => {
                                 if in_rect(x, y, 460.0, 262.0, 680.0, 285.0) {
                                     return HitZone::Slider(SliderKind::MacDockEdgeMargin);
@@ -10562,6 +10650,84 @@ impl SettingsController {
                                 }
                                 if in_rect(x, y, 460.0, 516.0, 722.0, 560.0) {
                                     return HitZone::BtnRescanDockPinned;
+                                }
+                            }
+                            DockCustomTab::FxColor => {
+                                // Capsule shape (Split Pills / Unified Pill / Full Bar)
+                                for (i, p) in [
+                                    PillMode::SplitPills,
+                                    PillMode::UnifiedPill,
+                                    PillMode::FullBar,
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                {
+                                    let sx0 = 176.0 + (i as f32) * 184.0;
+                                    let sx1 = (sx0 + 176.0).min(720.0);
+                                    if in_rect(x, y, sx0, 274.0, sx1, 300.0) {
+                                        return HitZone::PillBtn(p);
+                                    }
+                                }
+                                // Live Taskbar FX page toggle + 12 FX style chips
+                                if in_rect(x, y, 44.0, 337.0, 166.0, 361.0) {
+                                    return HitZone::ToggleTbFxPage;
+                                }
+                                for (i, &vs) in
+                                    TaskbarVizStyle::fx_page(self.tb_fx_page).iter().enumerate()
+                                {
+                                    let col = i % 6;
+                                    let row = i / 6;
+                                    let sx0 = 176.0 + (col as f32) * 91.0;
+                                    let sy0 = 312.0 + (row as f32) * 26.0;
+                                    if in_rect(x, y, sx0, sy0, sx0 + 86.0, sy0 + 23.0) {
+                                        return HitZone::TbVizStyleBtn(vs);
+                                    }
+                                }
+                                // Viz / Rim Color mode buttons + 8 swatches
+                                for (mode, mx0, mx1) in [
+                                    (VizColorMode::ThemeNative, 110.0f32, 174.0f32),
+                                    (VizColorMode::CustomAccent, 179.0, 243.0),
+                                    (VizColorMode::MatchWallpaper, 248.0, 324.0),
+                                ] {
+                                    if in_rect(x, y, mx0, 374.0, mx1, 400.0) {
+                                        return HitZone::SetTbVizColorMode(mode);
+                                    }
+                                }
+                                for idx in 0..VizColorMode::SWATCHES.len() {
+                                    let cx = 346.0 + (idx as f32) * 30.0;
+                                    if in_rect(x, y, cx - 13.0, 374.0, cx + 13.0, 400.0) {
+                                        return HitZone::SetTbVizSwatch(idx);
+                                    }
+                                }
+                                // Rainbow Custom Hue slider (track 154..628)
+                                if in_rect(x, y, 148.0, 405.0, 634.0, 429.0) {
+                                    return HitZone::Slider(SliderKind::TbVizHue);
+                                }
+                                // Effect Intensity slider (track 154..314) + Crystal Rim + Wallpaper Accent
+                                if in_rect(x, y, 146.0, 434.0, 322.0, 462.0) {
+                                    return HitZone::Slider(SliderKind::TbVizOpacity);
+                                }
+                                if in_rect(x, y, 384.0, 434.0, 548.0, 462.0) {
+                                    return HitZone::ToggleAmberRim;
+                                }
+                                if in_rect(x, y, 556.0, 434.0, 720.0, 462.0) {
+                                    return HitZone::ToggleMatchWallpaper(MatchTarget::Taskbar);
+                                }
+                                // Main Pill / Right Tray Custom Color Strip (478..508)
+                                if in_rect(x, y, 34.0, 478.0, 148.0, 508.0) {
+                                    return HitZone::NativeTbColorToggleTarget;
+                                }
+                                for idx in 0..DOCK_MODULE_COLOR_SWATCHES.len() {
+                                    let cx = 174.0 + (idx as f32) * 36.0;
+                                    if in_rect(x, y, cx - 15.0, 478.0, cx + 15.0, 508.0) {
+                                        return HitZone::NativeTbColorSwatch(idx);
+                                    }
+                                }
+                                if in_rect(x, y, 536.0, 478.0, 636.0, 508.0) {
+                                    return HitZone::NativeTbColorPick;
+                                }
+                                if in_rect(x, y, 644.0, 478.0, 726.0, 508.0) {
+                                    return HitZone::NativeTbColorReset;
                                 }
                             }
                         }
@@ -15026,15 +15192,23 @@ impl SettingsController {
                     );
                     rt.DrawRoundedRectangle(&stg_rr, &r.card_border, 1.1 * u, None);
 
-                    // 4 Studio Sub-Tabs (224..256)
-                    for (i, &tab) in DockCustomTab::ALL.iter().enumerate() {
-                        let tx0 = 26.0 + (i as f32) * 179.0;
-                        let trr = rrect(tx0, 224.0, tx0 + 171.0, 256.0, 9.0, u);
-                        let act = self.dock_custom_tab == tab;
+                    // Studio Sub-Tabs (224..256): 4 tabs for standard docks, 5 tabs (+ FX & Color) for Super-Dock themes
+                    let dock_tabs = dock_custom_tabs_for(cfg);
+                    let active_dock_tab = active_dock_custom_tab(self.dock_custom_tab, cfg);
+                    let tab_font = if dock_tabs.len() > 4 { &r.tf_badge } else { &r.tf_btn };
+                    for (i, &tab) in dock_tabs.iter().enumerate() {
+                        let (tx0, ty0, tx1, ty1) = dock_custom_tab_rect(i, dock_tabs.len());
+                        let trr = rrect(tx0, ty0, tx1, ty1, 9.0, u);
+                        let act = active_dock_tab == tab;
                         let hov = self.hovered == HitZone::DockCustomTabBtn(tab);
+                        let tab_lbl = if dock_tabs.len() > 4 {
+                            tab.compact_label()
+                        } else {
+                            tab.label()
+                        };
                         if act {
                             rt.FillRoundedRectangle(&trr, &r.sun_gold);
-                            draw_txt(rt, tab.label(), &r.tf_btn, trr.rect, &r.dark_ink);
+                            draw_txt(rt, tab_lbl, tab_font, trr.rect, &r.dark_ink);
                         } else {
                             rt.FillRoundedRectangle(&trr, if hov { &r.card_hover } else { &r.card_bg });
                             rt.DrawRoundedRectangle(
@@ -15045,15 +15219,15 @@ impl SettingsController {
                             );
                             draw_txt(
                                 rt,
-                                tab.label(),
-                                &r.tf_btn,
+                                tab_lbl,
+                                tab_font,
                                 trr.rect,
                                 if hov { &r.sun_gold } else { &r.cream },
                             );
                         }
                     }
 
-                    match self.dock_custom_tab {
+                    match active_dock_tab {
                         DockCustomTab::LayoutHide => {
                             draw_txt(
                                 rt,
@@ -16078,6 +16252,388 @@ impl SettingsController {
                                 &r.tf_badge,
                                 cnt_rr.rect,
                                 &r.sun_gold,
+                            );
+                        }
+
+                        DockCustomTab::FxColor => {
+                            let fx_rr = rrect(26.0, 266.0, 734.0, 572.0, 12.0, u);
+                            rt.FillRoundedRectangle(&fx_rr, &r.card_bg);
+                            rt.DrawRoundedRectangle(&fx_rr, &r.card_border, 1.0 * u, None);
+
+                            // Row 1: Capsule Shape (Split Pills / Unified Pill / Full Bar)
+                            draw_txt(
+                                rt,
+                                "Capsule Shape",
+                                &r.tf_title,
+                                rect_f(44.0, 274.0, 170.0, 300.0, u),
+                                &r.cream,
+                            );
+                            for (i, p) in [
+                                PillMode::SplitPills,
+                                PillMode::UnifiedPill,
+                                PillMode::FullBar,
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let sx0 = 176.0 + (i as f32) * 184.0;
+                                let sx1 = (sx0 + 176.0).min(720.0);
+                                let active = cfg.pill_mode == p;
+                                let hov = self.hovered == HitZone::PillBtn(p);
+                                let p_rr = rrect(sx0, 274.0, sx1, 300.0, 7.0, u);
+                                if active {
+                                    rt.FillRoundedRectangle(&p_rr, &r.sun_gold);
+                                    draw_txt(rt, p.label(), &r.tf_btn, p_rr.rect, &r.dark_ink);
+                                } else {
+                                    rt.FillRoundedRectangle(
+                                        &p_rr,
+                                        if hov { &r.card_active } else { &r.card_hover },
+                                    );
+                                    rt.DrawRoundedRectangle(
+                                        &p_rr,
+                                        if hov { &r.sun_gold } else { &r.card_border },
+                                        1.0 * u,
+                                        None,
+                                    );
+                                    draw_txt(rt, p.label(), &r.tf_btn, p_rr.rect, &r.cream);
+                                }
+                            }
+
+                            rt.DrawLine(
+                                Vector2 { X: 44.0 * u, Y: 306.0 * u },
+                                Vector2 { X: 716.0 * u, Y: 306.0 * u },
+                                &r.card_border,
+                                1.0 * u,
+                                None,
+                            );
+
+                            // Row 2: Live Taskbar FX (Core FX + Kinetic FX pages)
+                            draw_txt(
+                                rt,
+                                "Live Taskbar FX",
+                                &r.tf_title,
+                                rect_f(44.0, 311.0, 170.0, 335.0, u),
+                                &r.sun_gold,
+                            );
+                            let fxp_rr = rrect(44.0, 337.0, 166.0, 361.0, 6.0, u);
+                            let fxp_hov = self.hovered == HitZone::ToggleTbFxPage;
+                            rt.FillRoundedRectangle(
+                                &fxp_rr,
+                                if fxp_hov { &r.card_active } else { &r.amber_dim },
+                            );
+                            rt.DrawRoundedRectangle(
+                                &fxp_rr,
+                                if fxp_hov { &r.sun_gold } else { &r.card_border },
+                                1.0 * u,
+                                None,
+                            );
+                            draw_txt(
+                                rt,
+                                if self.tb_fx_page % 2 == 0 {
+                                    "Kinetic FX ▶"
+                                } else {
+                                    "◀ Core FX"
+                                },
+                                &r.tf_badge,
+                                fxp_rr.rect,
+                                &r.sun_gold,
+                            );
+                            for (i, &vs) in
+                                TaskbarVizStyle::fx_page(self.tb_fx_page).iter().enumerate()
+                            {
+                                let col = i % 6;
+                                let row = i / 6;
+                                let sx0 = 176.0 + (col as f32) * 91.0;
+                                let sx1 = sx0 + 86.0;
+                                let sy0 = 312.0 + (row as f32) * 26.0;
+                                let sy1 = sy0 + 23.0;
+                                let act = cfg.tb_viz_style == vs;
+                                let hov = self.hovered == HitZone::TbVizStyleBtn(vs);
+                                let rr = rrect(sx0, sy0, sx1, sy1, 6.0, u);
+                                if act {
+                                    rt.FillRoundedRectangle(&rr, &r.sun_gold);
+                                    draw_txt(rt, vs.label(), &r.tf_badge, rr.rect, &r.dark_ink);
+                                } else {
+                                    rt.FillRoundedRectangle(
+                                        &rr,
+                                        if hov { &r.card_active } else { &r.card_hover },
+                                    );
+                                    rt.DrawRoundedRectangle(
+                                        &rr,
+                                        if hov { &r.sun_gold } else { &r.card_border },
+                                        1.0 * u,
+                                        None,
+                                    );
+                                    draw_txt(rt, vs.label(), &r.tf_badge, rr.rect, &r.cream);
+                                }
+                            }
+
+                            rt.DrawLine(
+                                Vector2 { X: 44.0 * u, Y: 368.0 * u },
+                                Vector2 { X: 716.0 * u, Y: 368.0 * u },
+                                &r.card_border,
+                                1.0 * u,
+                                None,
+                            );
+
+                            // Row 3: Viz / Rim Color mode + 8 color swatches + Status Chip
+                            draw_txt(
+                                rt,
+                                "Viz Color",
+                                &r.tf_toggle,
+                                rect_f(44.0, 374.0, 108.0, 400.0, u),
+                                &r.cream,
+                            );
+                            let eff_mode = if cfg.tb_match_wallpaper {
+                                VizColorMode::MatchWallpaper
+                            } else {
+                                cfg.tb_viz_color_mode
+                            };
+                            for (mode, mx0, mx1) in [
+                                (VizColorMode::ThemeNative, 110.0f32, 174.0f32),
+                                (VizColorMode::CustomAccent, 179.0, 243.0),
+                                (VizColorMode::MatchWallpaper, 248.0, 324.0),
+                            ] {
+                                let act = eff_mode == mode;
+                                let hov = self.hovered == HitZone::SetTbVizColorMode(mode);
+                                let rr = rrect(mx0, 374.0, mx1, 400.0, 6.0, u);
+                                if act {
+                                    rt.FillRoundedRectangle(&rr, &r.sun_gold);
+                                    draw_txt(rt, mode.label(), &r.tf_badge, rr.rect, &r.dark_ink);
+                                } else {
+                                    rt.FillRoundedRectangle(
+                                        &rr,
+                                        if hov { &r.card_active } else { &r.card_hover },
+                                    );
+                                    rt.DrawRoundedRectangle(
+                                        &rr,
+                                        if hov { &r.sun_gold } else { &r.card_border },
+                                        1.0 * u,
+                                        None,
+                                    );
+                                    draw_txt(rt, mode.label(), &r.tf_badge, rr.rect, &r.cream);
+                                }
+                            }
+                            for (idx, &(sw_rgb, _)) in VizColorMode::SWATCHES.iter().enumerate() {
+                                let cx = 346.0 + (idx as f32) * 30.0;
+                                let cy = 387.0;
+                                let sel = eff_mode == VizColorMode::CustomAccent
+                                    && (cfg.tb_viz_accent_rgb & 0x00FF_FFFF) == sw_rgb;
+                                let hov = self.hovered == HitZone::SetTbVizSwatch(idx);
+                                let (sr, sg, sb) = u32_to_rgb(sw_rgb);
+                                if let Some(ref sw_br) = solid(rt, rgb_u8(sr, sg, sb, 1.0)) {
+                                    rt.FillEllipse(
+                                        &D2D1_ELLIPSE {
+                                            point: Vector2 { X: cx * u, Y: cy * u },
+                                            radiusX: (if sel || hov { 9.8 } else { 8.6 }) * u,
+                                            radiusY: (if sel || hov { 9.8 } else { 8.6 }) * u,
+                                        },
+                                        sw_br,
+                                    );
+                                }
+                                if sel || hov {
+                                    rt.DrawEllipse(
+                                        &D2D1_ELLIPSE {
+                                            point: Vector2 { X: cx * u, Y: cy * u },
+                                            radiusX: 11.4 * u,
+                                            radiusY: 11.4 * u,
+                                        },
+                                        if sel { &r.cream } else { &r.sun_gold },
+                                        1.4 * u,
+                                        None,
+                                    );
+                                }
+                            }
+                            let chip_rr = rrect(578.0, 374.0, 720.0, 400.0, 6.0, u);
+                            rt.FillRoundedRectangle(&chip_rr, &r.card_active);
+                            rt.DrawRoundedRectangle(&chip_rr, &r.card_border, 1.0 * u, None);
+                            let live_pal = crate::taskbar_styler::effective_taskbar_palette(cfg);
+                            if let Some(ref db) = solid(
+                                rt,
+                                rgb_u8(live_pal.accent.0, live_pal.accent.1, live_pal.accent.2, 1.0),
+                            ) {
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: Vector2 { X: 591.0 * u, Y: 387.0 * u },
+                                        radiusX: 5.0 * u,
+                                        radiusY: 5.0 * u,
+                                    },
+                                    db,
+                                );
+                            }
+                            let chip_txt = match eff_mode {
+                                VizColorMode::CustomAccent => {
+                                    format!("#{:06X}", cfg.tb_viz_accent_rgb & 0x00FF_FFFF)
+                                }
+                                VizColorMode::MatchWallpaper => "Wallpaper".to_string(),
+                                VizColorMode::ThemeNative => "Theme Native".to_string(),
+                            };
+                            draw_txt(
+                                rt,
+                                &chip_txt,
+                                &r.tf_badge,
+                                rect_f(602.0, 374.0, 718.0, 400.0, u),
+                                &r.cream,
+                            );
+
+                            // Row 4: Rainbow Custom Hue Slider (154..628)
+                            let (cur_hue, _, _) = rgb_to_hsl(
+                                if eff_mode == VizColorMode::CustomAccent {
+                                    u32_to_rgb(cfg.tb_viz_accent_rgb)
+                                } else {
+                                    live_pal.accent
+                                },
+                            );
+                            let t_hue = (cur_hue / 360.0).clamp(0.0, 1.0);
+                            draw_txt(
+                                rt,
+                                "Custom Hue",
+                                &r.tf_sub,
+                                rect_f(44.0, 406.0, 146.0, 428.0, u),
+                                &r.warm_sub,
+                            );
+                            let hue_tr = rrect(154.0, 413.5, 628.0, 420.5, 3.5, u);
+                            let hue_stops = [
+                                D2D1_GRADIENT_STOP { position: 0.00, color: rgb_u8(255, 58, 74, 0.95) },
+                                D2D1_GRADIENT_STOP { position: 0.17, color: rgb_u8(255, 198, 48, 0.95) },
+                                D2D1_GRADIENT_STOP { position: 0.33, color: rgb_u8(78, 240, 96, 0.95) },
+                                D2D1_GRADIENT_STOP { position: 0.50, color: rgb_u8(0, 232, 255, 0.95) },
+                                D2D1_GRADIENT_STOP { position: 0.67, color: rgb_u8(116, 122, 255, 0.95) },
+                                D2D1_GRADIENT_STOP { position: 0.83, color: rgb_u8(255, 56, 178, 0.95) },
+                                D2D1_GRADIENT_STOP { position: 1.00, color: rgb_u8(255, 58, 74, 0.95) },
+                            ];
+                            if let Some(ref hg) = create_grad(
+                                rt,
+                                Vector2 { X: 154.0 * u, Y: 417.0 * u },
+                                Vector2 { X: 628.0 * u, Y: 417.0 * u },
+                                &hue_stops,
+                            ) {
+                                rt.FillRoundedRectangle(&hue_tr, hg);
+                            } else {
+                                rt.FillRoundedRectangle(&hue_tr, &r.card_hover);
+                            }
+                            let hue_act = self.dragging_slider == Some(SliderKind::TbVizHue)
+                                || self.hovered == HitZone::Slider(SliderKind::TbVizHue);
+                            let hx = 154.0 + t_hue * (628.0 - 154.0);
+                            let thumb_rgb = hsl_to_rgb(cur_hue, 0.92, 0.58);
+                            if let Some(ref th_br) =
+                                solid(rt, rgb_u8(thumb_rgb.0, thumb_rgb.1, thumb_rgb.2, 1.0))
+                            {
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: Vector2 { X: hx * u, Y: 417.0 * u },
+                                        radiusX: (if hue_act { 7.5 } else { 6.2 }) * u,
+                                        radiusY: (if hue_act { 7.5 } else { 6.2 }) * u,
+                                    },
+                                    th_br,
+                                );
+                            }
+                            rt.DrawEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: Vector2 { X: hx * u, Y: 417.0 * u },
+                                    radiusX: (if hue_act { 7.5 } else { 6.2 }) * u,
+                                    radiusY: (if hue_act { 7.5 } else { 6.2 }) * u,
+                                },
+                                &r.cream,
+                                1.3 * u,
+                                None,
+                            );
+                            draw_txt(
+                                rt,
+                                &format!("{}°", cur_hue.round() as i32),
+                                &r.tf_sub,
+                                rect_f(636.0, 406.0, 720.0, 428.0, u),
+                                &r.warm_sub,
+                            );
+
+                            // Row 5: Effect Intensity Slider + Crystal Glow Rim + Match Wallpaper Accent
+                            let viz_t =
+                                ((cfg.tb_viz_opacity.clamp(20, 100) as f32 - 20.0) / 80.0).clamp(0.0, 1.0);
+                            draw_compact_slider(
+                                rt,
+                                r,
+                                u,
+                                "Effect Intensity",
+                                44.0,
+                                154.0,
+                                314.0,
+                                448.0,
+                                viz_t,
+                                &format!("{}%", cfg.tb_viz_opacity.clamp(20, 100)),
+                                self.dragging_slider == Some(SliderKind::TbVizOpacity)
+                                    || self.hovered == HitZone::Slider(SliderKind::TbVizOpacity),
+                            );
+                            draw_compact_toggle(
+                                rt,
+                                r,
+                                u,
+                                384.0,
+                                434.0,
+                                548.0,
+                                462.0,
+                                "Crystal Rim",
+                                cfg.amber_border,
+                                self.hovered == HitZone::ToggleAmberRim,
+                            );
+                            draw_compact_toggle(
+                                rt,
+                                r,
+                                u,
+                                556.0,
+                                434.0,
+                                720.0,
+                                462.0,
+                                "Wallpaper",
+                                cfg.tb_match_wallpaper,
+                                self.hovered == HitZone::ToggleMatchWallpaper(MatchTarget::Taskbar),
+                            );
+
+                            rt.DrawLine(
+                                Vector2 { X: 44.0 * u, Y: 470.0 * u },
+                                Vector2 { X: 716.0 * u, Y: 470.0 * u },
+                                &r.card_border,
+                                1.0 * u,
+                                None,
+                            );
+
+                            // Row 6: Main Pill / Right Tray Custom Background Color Strip (478..508)
+                            let (ntb_lbl, ntb_cur) = if self.native_tb_color_tray {
+                                ("Right Tray", cfg.w_tray.custom_bg_rgb.or(cfg.tb_custom_tray_bg_rgb))
+                            } else {
+                                ("Main Pill", cfg.w_shelf.custom_bg_rgb.or(cfg.tb_custom_bg_rgb))
+                            };
+                            self.draw_color_picker_strip(
+                                rt,
+                                r,
+                                u,
+                                478.0,
+                                508.0,
+                                34.0,
+                                148.0,
+                                174.0,
+                                536.0,
+                                636.0,
+                                644.0,
+                                726.0,
+                                ntb_lbl,
+                                true,
+                                ntb_cur,
+                                HitZone::NativeTbColorToggleTarget,
+                                HitZone::NativeTbColorSwatch,
+                                HitZone::NativeTbColorPick,
+                                HitZone::NativeTbColorReset,
+                            );
+
+                            // Row 7: Super-Dock Quick Parity Hint Banner (520..560)
+                            let tip_rr = rrect(38.0, 520.0, 722.0, 560.0, 9.0, u);
+                            rt.FillRoundedRectangle(&tip_rr, &r.card_active);
+                            rt.DrawRoundedRectangle(&tip_rr, &r.card_border, 0.9 * u, None);
+                            draw_txt(
+                                rt,
+                                "✦ All Clean & Minimal tools active: Tab 2 = Icon & Font Size (24–96px)  •  Tab 4 = Tray & Clock  •  Right-Click Icon = Custom Icon",
+                                &r.tf_sub,
+                                rect_f(48.0, 520.0, 712.0, 560.0, u),
+                                &r.warm_sub,
                             );
                         }
                     }
@@ -32167,6 +32723,107 @@ mod tests {
                 save_dib_png(&sc.backbuf, &out_dir.join("widgets-horology-pbr.png").to_string_lossy(), w, h);
             }
         }
+
+        sc.release_idle_resources();
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn issue1_autumn_crystal_super_dock_full_parity_fx_color_tab() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let mut cfg = AppConfig::default();
+        cfg.apply_taskbar_theme_preset(TaskbarTheme::AutumnCrystal);
+        cfg.tb_custom_bg_rgb = Some(0x3B82F6);
+        cfg.tb_custom_tray_bg_rgb = Some(0x1D4ED8);
+
+        let mut sc = SettingsController::new(HINSTANCE::default());
+        sc.win_w = 760;
+        sc.win_h = 640;
+        sc.u = 1.0;
+        sc.ensure_graphics_init();
+        assert!(sc.backbuf.ensure_size(760, 640));
+        sc.draft_cfg = cfg.clone();
+        sc.active_tab = StudioTab::Taskbar;
+        sc.taskbar_page = TaskbarPage::Customize;
+
+        // 1. Toggle Super-Dock ON from AutumnCrystal -> carries Main Pill & Tray Pill colors over!
+        let cmd = sc.activate_zone(HitZone::ToggleSuperDockMode, &mut cfg);
+        assert!(matches!(cmd, SettingsCommand::StyleUpdated));
+        assert!(cfg.mac_dock_enabled);
+        assert_eq!(cfg.w_shelf.custom_bg_rgb, Some(0x3B82F6));
+        assert_eq!(cfg.w_tray.custom_bg_rgb, Some(0x1D4ED8));
+
+        // 2. Super-Dock Customize shows 5 sub-tabs including `5. FX & Color`
+        assert_eq!(dock_custom_tabs_for(&cfg).len(), 5);
+        let (fx_x0, fx_y0, fx_x1, fx_y1) = dock_custom_tab_rect(4, 5);
+        assert_eq!(
+            sc.hit_test((fx_x0 + fx_x1) * 0.5, (fx_y0 + fx_y1) * 0.5),
+            HitZone::DockCustomTabBtn(DockCustomTab::FxColor)
+        );
+        let _ = sc.activate_zone(HitZone::DockCustomTabBtn(DockCustomTab::FxColor), &mut cfg);
+        assert_eq!(sc.dock_custom_tab, DockCustomTab::FxColor);
+        assert!(
+            sc.render_d2d(&cfg),
+            "AutumnCrystal Super-Dock Tab 5 (FX & Color) must render cleanly"
+        );
+
+        // 3. Verify all Live & Crystal controls in Tab 5 hit-test & mutate config live
+        assert_eq!(sc.hit_test(260.0, 287.0), HitZone::PillBtn(PillMode::SplitPills));
+        assert_eq!(sc.hit_test(440.0, 287.0), HitZone::PillBtn(PillMode::UnifiedPill));
+        assert_eq!(sc.hit_test(620.0, 287.0), HitZone::PillBtn(PillMode::FullBar));
+        assert_eq!(sc.hit_test(100.0, 349.0), HitZone::ToggleTbFxPage);
+        assert_eq!(sc.hit_test(215.0, 324.0), HitZone::TbVizStyleBtn(TaskbarVizStyle::Off));
+        assert_eq!(sc.hit_test(210.0, 387.0), HitZone::SetTbVizColorMode(VizColorMode::CustomAccent));
+        assert_eq!(sc.hit_test(346.0, 387.0), HitZone::SetTbVizSwatch(0));
+        assert_eq!(sc.hit_test(400.0, 417.0), HitZone::Slider(SliderKind::TbVizHue));
+        assert_eq!(sc.hit_test(230.0, 448.0), HitZone::Slider(SliderKind::TbVizOpacity));
+        assert_eq!(sc.hit_test(460.0, 448.0), HitZone::ToggleAmberRim);
+        assert_eq!(
+            sc.hit_test(630.0, 448.0),
+            HitZone::ToggleMatchWallpaper(MatchTarget::Taskbar)
+        );
+        assert_eq!(sc.hit_test(90.0, 493.0), HitZone::NativeTbColorToggleTarget);
+        assert_eq!(sc.hit_test(174.0, 493.0), HitZone::NativeTbColorSwatch(0));
+        assert_eq!(sc.hit_test(580.0, 493.0), HitZone::NativeTbColorPick);
+        assert_eq!(sc.hit_test(680.0, 493.0), HitZone::NativeTbColorReset);
+
+        // Picking Main Pill color updates both tb_custom_bg_rgb & w_shelf.custom_bg_rgb
+        let c_main = sc.activate_zone(HitZone::NativeTbColorSwatch(6), &mut cfg);
+        assert!(matches!(c_main, SettingsCommand::MacDockUpdated));
+        assert_eq!(cfg.tb_custom_bg_rgb, Some(DOCK_MODULE_COLOR_SWATCHES[6]));
+        assert_eq!(cfg.w_shelf.custom_bg_rgb, Some(DOCK_MODULE_COLOR_SWATCHES[6]));
+
+        // Switching to Right Tray pill & picking color updates both tb_custom_tray_bg_rgb & w_tray.custom_bg_rgb
+        let _ = sc.activate_zone(HitZone::NativeTbColorToggleTarget, &mut cfg);
+        let c_tray = sc.activate_zone(HitZone::NativeTbColorSwatch(7), &mut cfg);
+        assert!(matches!(c_tray, SettingsCommand::MacDockUpdated));
+        assert_eq!(cfg.tb_custom_tray_bg_rgb, Some(DOCK_MODULE_COLOR_SWATCHES[7]));
+        assert_eq!(cfg.w_tray.custom_bg_rgb, Some(DOCK_MODULE_COLOR_SWATCHES[7]));
+
+        // 4. Clean & Minimal tabs (Tab 2 Icon & App Name Size, Tab 4 System Tray) remain fully accessible on AutumnCrystal!
+        let _ = sc.activate_zone(HitZone::DockCustomTabBtn(DockCustomTab::SizeGlass), &mut cfg);
+        assert_eq!(sc.hit_test(400.0, 301.0), HitZone::Slider(SliderKind::MacDockIconSize));
+        assert_eq!(sc.hit_test(400.0, 436.0), HitZone::Slider(SliderKind::MacDockLabelFontSize));
+        assert!(sc.render_d2d(&cfg));
+
+        let _ = sc.activate_zone(HitZone::DockCustomTabBtn(DockCustomTab::Modules), &mut cfg);
+        sc.tb_widget_tab = TaskbarWidgetTab::SystemTray;
+        assert_eq!(sc.hit_test(480.0, 404.0), HitZone::ToggleTrayEmoji);
+        assert_eq!(sc.hit_test(640.0, 404.0), HitZone::ToggleTrayInput);
+        assert!(sc.render_d2d(&cfg));
+
+        // 5. Standard non-Super-Dock Clean theme keeps 4 tabs and falls back safely from FxColor -> LayoutHide
+        let mut clean_cfg = AppConfig::default();
+        clean_cfg.apply_taskbar_theme_preset(TaskbarTheme::Os26LiquidGlassLight);
+        assert_eq!(dock_custom_tabs_for(&clean_cfg).len(), 4);
+        assert_eq!(
+            active_dock_custom_tab(DockCustomTab::FxColor, &clean_cfg),
+            DockCustomTab::LayoutHide
+        );
 
         sc.release_idle_resources();
         unsafe {

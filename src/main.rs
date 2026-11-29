@@ -1927,11 +1927,41 @@ unsafe extern "system" fn global_wnd_proc(
                     state.widgets.tick();
                     if state.config.mac_dock_enabled {
                         sync_dock_snapshots(state);
-                        if state.mac_dock.is_active()
+                        let dock_active = state.mac_dock.is_active();
+                        let tray_ov_active = mac_dock::is_tray_overflow_active();
+                        if should_rehide_stray_native_taskbar(
+                            state.config.mac_dock_enabled,
+                            dock_active,
+                            state.hider.peek_visible,
+                            tray_ov_active,
+                            TaskbarHider::any_taskbar_visible(),
+                        ) {
+                            let reserves = state.mac_dock.peek_work_area_reserves(&state.config);
+                            let expand_wa = !state.game_mode_active && reserves.is_empty();
+                            let mut wa_mutated = if state.hider.is_hidden {
+                                state.hider.settle_hidden(expand_wa)
+                            } else {
+                                state.hider.hide(expand_wa)
+                            };
+                            if !state.game_mode_active && !reserves.is_empty() {
+                                wa_mutated |= TaskbarHider::apply_dock_work_area(&reserves);
+                            }
+                            if wa_mutated {
+                                state.self_workarea_broadcast_until =
+                                    Some(Instant::now() + Duration::from_millis(1200));
+                            }
+                            state.last_dock_reserves = reserves;
+                            state.last_workarea_watchdog = Instant::now();
+                            state.mac_dock.ensure_panes_topmost();
+                            diagnostics::record_event(
+                                "DOCK",
+                                "re-hid stray native Windows taskbar while Dock active",
+                            );
+                        } else if dock_active
                             && state.hider.is_hidden
                             && !state.hider.peek_visible
                             && !state.game_mode_active
-                            && !mac_dock::is_tray_overflow_active()
+                            && !tray_ov_active
                         {
                             let reserves = state.mac_dock.peek_work_area_reserves(&state.config);
                             let now_wa = Instant::now();
@@ -2263,7 +2293,11 @@ fn kill_pill_rechecks(hwnd: HWND) {
 fn sync_dock_snapshots(state: &mut AppState) {
     let cc = state.widgets.cc_snapshot();
     state.mac_dock.sync_tray_snapshot(&cc);
-    if state.config.w_tray.audio_style == config::TrayAudioMeterStyle::LiveVuEqualizer {
+    if state.config.w_tray.audio_style == config::TrayAudioMeterStyle::LiveVuEqualizer
+        || (state.config.tb_theme.supports_super_dock()
+            && state.config.tb_show_fx
+            && state.config.tb_viz_style != config::TaskbarVizStyle::Off)
+    {
         let bands = if state.widgets.is_audio_active() {
             state.widgets.bands()
         } else {
@@ -2875,6 +2909,20 @@ fn should_run_workarea_watchdog(
     reserves_changed || now.duration_since(last_check) >= Duration::from_secs(15)
 }
 
+fn should_rehide_stray_native_taskbar(
+    mac_dock_enabled: bool,
+    dock_active: bool,
+    peek_visible: bool,
+    tray_overflow_active: bool,
+    any_native_visible: bool,
+) -> bool {
+    mac_dock_enabled
+        && dock_active
+        && !peek_visible
+        && !tray_overflow_active
+        && any_native_visible
+}
+
 fn sync_wallpaper_interactive_yield(state: &mut AppState) {
     // Only yield `Auto` wallpaper pacing when the user explicitly selects `Eco` performance mode.
     // Never throttle playback while Studio is open, on Dock hover, or on normal battery so the
@@ -3080,8 +3128,11 @@ fn evaluate_mode_and_apply(state: &mut AppState, force_style: bool) {
             }
         } else if state.hider.peek_visible {
             state.hider.peek_hide(false);
-        } else if force_style && !mac_dock::is_tray_overflow_active() {
+        } else if (force_style || TaskbarHider::any_taskbar_visible())
+            && !mac_dock::is_tray_overflow_active()
+        {
             wa_mutated |= state.hider.settle_hidden(expand_wa);
+            state.mac_dock.ensure_panes_topmost();
         }
         sync_dock_snapshots(state);
         state.mac_dock.sync(&state.config);
@@ -3915,5 +3966,19 @@ mod tests {
         assert_eq!(args_hp, vec!["--portable", "--watch", "9876"]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue2_stray_native_taskbar_watchdog_guard_behaves_correctly() {
+        // When Dock is active and Explorer spontaneously shows Shell_TrayWnd, watchdog must re-hide it
+        assert!(should_rehide_stray_native_taskbar(true, true, false, false, true));
+        // Must NOT re-hide when native taskbar is already hidden
+        assert!(!should_rehide_stray_native_taskbar(true, true, false, false, false));
+        // Must NOT interfere while hidden-tray overflow (`^`) is actively summoning/open
+        assert!(!should_rehide_stray_native_taskbar(true, true, false, true, true));
+        // Must NOT re-hide during intentional peek or native taskbar mode or inactive dock
+        assert!(!should_rehide_stray_native_taskbar(true, true, true, false, true));
+        assert!(!should_rehide_stray_native_taskbar(false, true, false, false, true));
+        assert!(!should_rehide_stray_native_taskbar(true, false, false, false, true));
     }
 }

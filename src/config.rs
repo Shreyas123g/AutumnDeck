@@ -6073,11 +6073,26 @@ impl AppConfig {
         }
         self.mac_dock_enabled = enable;
         if enable {
+            // Carry over any custom Main Pill / Right Tray Pill colors set in native mode
+            // so switching `AutumnCrystal` (or any Live & Crystal theme) to Super-Dock
+            // preserves the user's exact palette immediately.
+            if self.w_shelf.custom_bg_rgb.is_none() && self.tb_custom_bg_rgb.is_some() {
+                self.w_shelf.custom_bg_rgb = self.tb_custom_bg_rgb;
+            }
+            if self.w_tray.custom_bg_rgb.is_none() && self.tb_custom_tray_bg_rgb.is_some() {
+                self.w_tray.custom_bg_rgb = self.tb_custom_tray_bg_rgb;
+            }
             // Default to all-in-one centered dock (apps + ^ + tray + clock) matching native taskbar
             self.dock_bar_enabled = false;
             self.clean_top_bar_enabled = false;
             self.sync_dock_hide_from_mode();
         } else {
+            if self.tb_custom_bg_rgb.is_none() && self.w_shelf.custom_bg_rgb.is_some() {
+                self.tb_custom_bg_rgb = self.w_shelf.custom_bg_rgb;
+            }
+            if self.tb_custom_tray_bg_rgb.is_none() && self.w_tray.custom_bg_rgb.is_some() {
+                self.tb_custom_tray_bg_rgb = self.w_tray.custom_bg_rgb;
+            }
             self.sync_hide_mode_from_dock();
         }
     }

@@ -1842,7 +1842,7 @@ const MAX_BLUR_PILLS: usize = 6;
 const WM_APP_TAP_APPLY: u32 = 0x0400 + 77;
 const WM_APP_TAP_DETACH: u32 = 0x0400 + 78;
 
-const CLSID_AUTUMN_XAML_TAP: GUID = GUID::from_u128(0x9b4b6b71_3f5d_4b48_9b72_5c8312a0f001);
+const CLSID_AUTUMN_XAML_TAP: GUID = GUID::from_u128(0x9b4b6b71_3f5d_4b48_9b72_5c8312a0f003);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2013,14 +2013,14 @@ impl TapBridge {
         }
     }
 
-    fn find_existing_msg_wnd(exp_pid: u32) -> Option<HWND> {
+    fn find_msg_wnd_by_class(exp_pid: u32, cls: PCWSTR) -> Option<HWND> {
         unsafe {
             let mut cur = HWND::default();
             loop {
                 cur = FindWindowExW(
                     Some(HWND_MESSAGE),
                     Some(cur),
-                    w!("AutumnTapMsgWnd"),
+                    cls,
                     PCWSTR::null(),
                 )
                 .unwrap_or_default();
@@ -2035,6 +2035,14 @@ impl TapBridge {
             }
         }
         None
+    }
+
+    fn find_existing_msg_wnd(exp_pid: u32) -> Option<HWND> {
+        Self::find_msg_wnd_by_class(exp_pid, w!("AutumnTapMsgWndV3"))
+    }
+
+    fn find_legacy_msg_wnd(exp_pid: u32) -> Option<HWND> {
+        Self::find_msg_wnd_by_class(exp_pid, w!("AutumnTapMsgWnd"))
     }
 
     fn ensure_connected(&mut self, taskbar_hwnd: HWND) -> bool {
@@ -2075,6 +2083,20 @@ impl TapBridge {
                     }
                 }
                 return true;
+            }
+            // If an older v1/v2 TAP DLL is still loaded inside explorer.exe from a prior
+            // AutumnDeck release, tell it to detach cleanly before we inject v3.
+            if let Some(legacy) = Self::find_legacy_msg_wnd(exp_pid) {
+                let mut res = 0usize;
+                let _ = SendMessageTimeoutW(
+                    legacy,
+                    WM_APP_TAP_DETACH,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    150,
+                    Some(&mut res),
+                );
             }
 
             if self.connecting.load(Ordering::Relaxed) {
@@ -3257,7 +3279,13 @@ impl TaskbarStyler {
                 let mut exp_pid = 0u32;
                 GetWindowThreadProcessId(hw, Some(&mut exp_pid));
                 if exp_pid != 0 {
-                    if let Some(msg_wnd) = TapBridge::find_existing_msg_wnd(exp_pid) {
+                    for msg_wnd in [
+                        TapBridge::find_existing_msg_wnd(exp_pid),
+                        TapBridge::find_legacy_msg_wnd(exp_pid),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
                         let mut res = 0usize;
                         let ok = SendMessageTimeoutW(
                             msg_wnd,

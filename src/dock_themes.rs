@@ -244,7 +244,11 @@ pub fn is_ambient_animated_cfg(cfg: &AppConfig) -> bool {
     let orb_live = !cfg.w_apps.is_all_elements_off()
         && cfg.tb_theme == TaskbarTheme::BiolumAbyssDock
         && matches!(s.layout, DockLayoutKind::IndependentOrbs);
-    shelf_art_live || orb_live || (hud_wing_visible && cfg.w_hud.marquee_ticker)
+    let fx_live = cfg.tb_theme.supports_super_dock()
+        && cfg.tb_show_fx
+        && cfg.tb_viz_style != crate::config::TaskbarVizStyle::Off
+        && cfg.tb_viz_style.is_ambient_live();
+    shelf_art_live || orb_live || fx_live || (hud_wing_visible && cfg.w_hud.marquee_ticker)
 }
 
 pub fn dock_palette(theme: TaskbarTheme) -> Option<ThemePalette> {
@@ -6498,8 +6502,11 @@ unsafe fn draw_shelf_rims(
         rt.DrawRoundedRectangle(&inner_rr, br, 1.0 * u, None);
     }
 
-    let (or, og, ob, oa) = if cfg.amber_border && cfg.tb_match_wallpaper {
-        (pal.rim.0, pal.rim.1, pal.rim.2, 0.68)
+    let (or, og, ob, oa) = if cfg.amber_border
+        && (cfg.tb_match_wallpaper
+            || cfg.tb_viz_color_mode == crate::config::VizColorMode::CustomAccent)
+    {
+        (pal.rim.0, pal.rim.1, pal.rim.2, spec.rim_outer.3.max(0.76))
     } else if !cfg.amber_border && !spec.light_mode_paper {
         (218, 230, 245, 0.25)
     } else {

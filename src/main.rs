@@ -66,8 +66,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOP, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SMTO_ABORTIFHUNG,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
-    WNDCLASSEXW, WS_CHILD, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use config::{
@@ -349,9 +349,54 @@ fn build_watchdog_target(exe_dir: &std::path::Path, ppid: u32, portable: bool) -
     }
 }
 
-fn launch_via_explorer_desktop(exe: &std::path::Path, args: &str, work_dir: &std::path::Path) -> bool {
+const WD_STATE_PENDING: u8 = 0;
+const WD_STATE_COM_EXECUTING: u8 = 1;
+const WD_STATE_COM_DONE: u8 = 2;
+const WD_STATE_FALLBACK_CLAIMED: u8 = 3;
+
+fn try_claim_watchdog_slot(gate: &std::sync::atomic::AtomicU8, from_com: bool) -> bool {
+    let next = if from_com {
+        WD_STATE_COM_EXECUTING
+    } else {
+        WD_STATE_FALLBACK_CLAIMED
+    };
+    gate.compare_exchange(WD_STATE_PENDING, next, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+fn is_explorer_desktop_responsive() -> bool {
+    unsafe {
+        let Ok(progman) = FindWindowW(w!("Progman"), PCWSTR::null()) else {
+            return false;
+        };
+        if progman.0.is_null() {
+            return false;
+        }
+        let mut res = 0usize;
+        SendMessageTimeoutW(
+            progman,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            120,
+            Some(&mut res),
+        )
+        .0 != 0
+    }
+}
+
+fn launch_via_explorer_desktop_gated(
+    exe: &std::path::Path,
+    args: &str,
+    work_dir: &std::path::Path,
+    gate: &std::sync::atomic::AtomicU8,
+) -> bool {
     use windows::core::{Interface, BSTR};
-    use windows::Win32::System::Com::{CoCreateInstance, IServiceProvider, CLSCTX_LOCAL_SERVER};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoUninitialize, IServiceProvider, CLSCTX_LOCAL_SERVER,
+        COINIT_MULTITHREADED,
+    };
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Shell::{
         IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellView, IShellWindows,
@@ -359,6 +404,17 @@ fn launch_via_explorer_desktop(exe: &std::path::Path, args: &str, work_dir: &std
     };
 
     unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        struct ComDrop(bool);
+        impl Drop for ComDrop {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize(); }
+                }
+            }
+        }
+        let _guard = ComDrop(com_ok);
+
         let Ok(shell_windows) =
             CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_LOCAL_SERVER)
         else {
@@ -400,14 +456,21 @@ fn launch_via_explorer_desktop(exe: &std::path::Path, args: &str, work_dir: &std
             return false;
         };
 
+        if !try_claim_watchdog_slot(gate, true) {
+            return false;
+        }
         let file_b = BSTR::from(exe.to_string_lossy().as_ref());
         let args_v = VARIANT::from(BSTR::from(args));
         let dir_v = VARIANT::from(BSTR::from(work_dir.to_string_lossy().as_ref()));
         let op_v = VARIANT::from(BSTR::from("open"));
         let show_v = VARIANT::from(0i32); // SW_HIDE
-        shell_disp
+        let ok = shell_disp
             .ShellExecute(&file_b, &args_v, &dir_v, &op_v, &show_v)
-            .is_ok()
+            .is_ok();
+        if ok {
+            gate.store(WD_STATE_COM_DONE, Ordering::Release);
+        }
+        ok
     }
 }
 
@@ -460,10 +523,47 @@ fn spawn_watchdog() -> HANDLE {
                 cur_exe.clone()
             };
             let args_joined = arg_vec.join(" ");
+            let mut launched_by_explorer = false;
             // Launch AutumnWatchdog via Explorer Desktop Shell COM (`IShellDispatch2::ShellExecute`)
-            // so `ParentProcessId == explorer.exe` and Task Manager never groups it inside
-            // `AutumnDeck Desktop Suite` or kills it together during "End task".
-            if !launch_via_explorer_desktop(&target, &args_joined, exe_dir) {
+            // ONLY on a bounded background MTA thread when Explorer Desktop responds cleanly, so
+            // slow/restarting Explorer on logon can NEVER hang AutumnDeck startup!
+            if is_explorer_desktop_responsive() {
+                use std::sync::{
+                    atomic::AtomicU8,
+                    mpsc,
+                    Arc,
+                };
+                let gate = Arc::new(AtomicU8::new(WD_STATE_PENDING));
+                let gate_bg = Arc::clone(&gate);
+                let target_bg = target.clone();
+                let args_bg = args_joined.clone();
+                let dir_bg = exe_dir.to_path_buf();
+                let (tx, rx) = mpsc::channel();
+                let _ = std::thread::Builder::new()
+                    .name("autumn-wd-com".to_string())
+                    .spawn(move || {
+                        let ok = launch_via_explorer_desktop_gated(
+                            &target_bg,
+                            &args_bg,
+                            &dir_bg,
+                            &gate_bg,
+                        );
+                        let _ = tx.send(ok);
+                    });
+                match rx.recv_timeout(Duration::from_millis(350)) {
+                    Ok(true) => launched_by_explorer = true,
+                    Ok(false) => {}
+                    Err(_) => {
+                        if !try_claim_watchdog_slot(&gate, false) {
+                            // COM thread just entered ShellExecute; give it a brief window to finish.
+                            if let Ok(true) = rx.recv_timeout(Duration::from_millis(350)) {
+                                launched_by_explorer = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !launched_by_explorer {
                 let arg_refs: Vec<&str> = arg_vec.iter().map(|s| s.as_str()).collect();
                 spawn_detached_exe(&target, &arg_refs, Some(exe_dir));
             }
@@ -680,104 +780,15 @@ fn main() {
 
     unsafe {
         GLOBAL_STATE_PTR = &mut *boxed;
-    }
-
-    add_tray_icon(hidden_hwnd, tray_icon, boxed.hider.is_hidden, &boxed.config);
-
-    unsafe {
-        let _ = RegisterHotKey(
+        let init_flags = ((open_onboarding_on_start || !boxed.config.onboarding_done) as usize)
+            | ((open_settings_on_start as usize) << 1);
+        let _ = PostMessageW(
             Some(hidden_hwnd),
-            HOTKEY_TOGGLE_ID,
-            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0),
-            VK_T,
+            WM_APP_DEFERRED_INIT,
+            WPARAM(init_flags),
+            LPARAM(0),
         );
     }
-
-    let hook_show = unsafe {
-        SetWinEventHook(
-            EVENT_OBJECT_SHOW,
-            EVENT_OBJECT_REORDER,
-            None,
-            Some(win_event_proc),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        )
-    };
-    let hook_loc = unsafe {
-        SetWinEventHook(
-            EVENT_OBJECT_LOCATIONCHANGE,
-            EVENT_OBJECT_LOCATIONCHANGE,
-            None,
-            Some(win_event_proc),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        )
-    };
-    let hook_fg = unsafe {
-        SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
-            None,
-            Some(win_event_proc),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        )
-    };
-    let hook_move = unsafe {
-        SetWinEventHook(
-            EVENT_SYSTEM_MOVESIZEEND,
-            EVENT_SYSTEM_MOVESIZEEND,
-            None,
-            Some(win_event_proc),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        )
-    };
-    let hook_min = unsafe {
-        SetWinEventHook(
-            EVENT_SYSTEM_MINIMIZESTART,
-            EVENT_SYSTEM_MINIMIZEEND,
-            None,
-            Some(win_event_proc),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        )
-    };
-    boxed.hooks = [hook_show, hook_loc, hook_fg, hook_move, hook_min];
-    let win_events_ok = !hook_show.0.is_null() && !hook_fg.0.is_null();
-    boxed.mac_dock.set_win_event_hooks_active(win_events_ok);
-    if boxed.hider.main_taskbar_exists() {
-        evaluate_mode_and_apply(&mut boxed, true);
-        write_status_snapshot("INIT", &boxed);
-    } else {
-        unsafe {
-            let _ = SetTimer(Some(hidden_hwnd), TIMER_ENSURE_TASKBAR, 600, None);
-        }
-    }
-
-    if open_onboarding_on_start || !boxed.config.onboarding_done {
-        sync_studio_live(&mut boxed);
-        boxed
-            .settings
-            .open_onboarding(&boxed.config, boxed.hider.is_hidden);
-    } else if open_settings_on_start {
-        sync_studio_live(&mut boxed);
-        boxed.settings.open(&boxed.config, boxed.hider.is_hidden);
-    }
-
-    unsafe {
-        let _ = SetTimer(Some(hidden_hwnd), TIMER_EDGE_PEEK, 60, None);
-        let _ = SetTimer(Some(hidden_hwnd), TIMER_PILL_SYNC, 5000, None);
-        let _ = SetTimer(Some(hidden_hwnd), TIMER_WIDGETS_TICK, 400, None);
-        let _ = SetTimer(Some(hidden_hwnd), TIMER_BOOT_SETTLE, 450, None);
-        let _ = PostMessageW(Some(hidden_hwnd), WM_APP_DEFERRED_INIT, WPARAM(0), LPARAM(0));
-    }
-    start_explorer_pref_watcher(hidden_hwnd, WM_APP_EXPLORER_PREF_CHANGED);
 
     unsafe {
         let mut msg = MSG::default();
@@ -1475,6 +1486,82 @@ unsafe extern "system" fn global_wnd_proc(
         }
         WM_APP_DEFERRED_INIT => {
             if !state.shutting_down {
+                // Execute all cross-process Shell / Taskbar / WinEvent / UI initialization ONLY
+                // AFTER `GetMessageW` is actively pumping so Explorer / COM / DWM calls never
+                // stall or deadlock an un-pumped STA startup thread!
+                let open_onboarding = (wparam.0 & 1) != 0 || !state.config.onboarding_done;
+                let open_settings = (wparam.0 & 2) != 0;
+
+                let _ = RegisterHotKey(
+                    Some(state.hidden_hwnd),
+                    HOTKEY_TOGGLE_ID,
+                    HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0),
+                    VK_T,
+                );
+                let hook_show = SetWinEventHook(
+                    EVENT_OBJECT_SHOW,
+                    EVENT_OBJECT_REORDER,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+                let hook_loc = SetWinEventHook(
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+                let hook_fg = SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+                let hook_move = SetWinEventHook(
+                    EVENT_SYSTEM_MOVESIZEEND,
+                    EVENT_SYSTEM_MOVESIZEEND,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+                let hook_min = SetWinEventHook(
+                    EVENT_SYSTEM_MINIMIZESTART,
+                    EVENT_SYSTEM_MINIMIZEEND,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+                state.hooks = [hook_show, hook_loc, hook_fg, hook_move, hook_min];
+                let win_events_ok = !hook_show.0.is_null() && !hook_fg.0.is_null();
+                state.mac_dock.set_win_event_hooks_active(win_events_ok);
+
+                if state.hider.main_taskbar_exists() {
+                    add_tray_icon(
+                        state.hidden_hwnd,
+                        state.tray_icon,
+                        state.hider.is_hidden,
+                        &state.config,
+                    );
+                    evaluate_mode_and_apply(state, true);
+                    write_status_snapshot("INIT", state);
+                } else {
+                    let _ = SetTimer(Some(state.hidden_hwnd), TIMER_ENSURE_TASKBAR, 600, None);
+                }
+
+                start_explorer_pref_watcher(state.hidden_hwnd, WM_APP_EXPLORER_PREF_CHANGED);
+
                 std::thread::spawn(|| {
                     config::upgrade_startup_to_fast_logon();
                     config::ensure_theme_folders_on_disk();
@@ -1488,7 +1575,23 @@ unsafe extern "system" fn global_wnd_proc(
                     let wp_delay_ms = if GetTickCount64() < 90_000 { 2400 } else { 120 };
                     let _ = SetTimer(Some(state.hidden_hwnd), TIMER_BOOT_WP, wp_delay_ms, None);
                 }
-                sync_studio_live(state);
+
+                if open_onboarding {
+                    sync_studio_live(state);
+                    state
+                        .settings
+                        .open_onboarding(&state.config, state.hider.is_hidden);
+                } else if open_settings {
+                    sync_studio_live(state);
+                    state.settings.open(&state.config, state.hider.is_hidden);
+                } else {
+                    sync_studio_live(state);
+                }
+
+                let _ = SetTimer(Some(state.hidden_hwnd), TIMER_EDGE_PEEK, 60, None);
+                let _ = SetTimer(Some(state.hidden_hwnd), TIMER_PILL_SYNC, 5000, None);
+                let _ = SetTimer(Some(state.hidden_hwnd), TIMER_WIDGETS_TICK, 400, None);
+                let _ = SetTimer(Some(state.hidden_hwnd), TIMER_BOOT_SETTLE, 450, None);
                 update_viz_timer(state);
                 update_dock_timer(state);
                 write_status_snapshot("READY", state);
@@ -1835,6 +1938,12 @@ unsafe extern "system" fn global_wnd_proc(
                 TIMER_ENSURE_TASKBAR => {
                     if state.hider.main_taskbar_exists() {
                         let _ = KillTimer(Some(state.hidden_hwnd), TIMER_ENSURE_TASKBAR);
+                        add_tray_icon(
+                            state.hidden_hwnd,
+                            state.tray_icon,
+                            state.hider.is_hidden,
+                            &state.config,
+                        );
                         evaluate_mode_and_apply(state, true);
                         write_status_snapshot("INIT", state);
                     } else {
@@ -3980,5 +4089,17 @@ mod tests {
         assert!(!should_rehide_stray_native_taskbar(true, true, true, false, true));
         assert!(!should_rehide_stray_native_taskbar(false, true, false, false, true));
         assert!(!should_rehide_stray_native_taskbar(true, false, false, false, true));
+    }
+
+    #[test]
+    fn watchdog_launch_gate_allows_only_one_launcher_under_timeout_race() {
+        use std::sync::atomic::AtomicU8;
+        let g1 = AtomicU8::new(WD_STATE_PENDING);
+        assert!(try_claim_watchdog_slot(&g1, true));
+        assert!(!try_claim_watchdog_slot(&g1, false));
+
+        let g2 = AtomicU8::new(WD_STATE_PENDING);
+        assert!(try_claim_watchdog_slot(&g2, false));
+        assert!(!try_claim_watchdog_slot(&g2, true));
     }
 }

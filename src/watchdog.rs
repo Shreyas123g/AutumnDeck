@@ -189,22 +189,24 @@ fn infer_work_from_bar(mon: RECT, bar: RECT) -> RECT {
 }
 
 unsafe fn find_existing_tap_msg_wnd(exp_pid: u32) -> Option<HWND> {
-    let mut cur = HWND::default();
-    loop {
-        cur = FindWindowExW(
-            Some(HWND_MESSAGE),
-            Some(cur),
-            w!("AutumnTapMsgWnd"),
-            PCWSTR::null(),
-        )
-        .unwrap_or_default();
-        if cur.0.is_null() {
-            break;
-        }
-        let mut wpid = 0u32;
-        GetWindowThreadProcessId(cur, Some(&mut wpid));
-        if wpid == exp_pid {
-            return Some(cur);
+    for cls in [w!("AutumnTapMsgWndV3"), w!("AutumnTapMsgWnd")] {
+        let mut cur = HWND::default();
+        loop {
+            cur = FindWindowExW(
+                Some(HWND_MESSAGE),
+                Some(cur),
+                cls,
+                PCWSTR::null(),
+            )
+            .unwrap_or_default();
+            if cur.0.is_null() {
+                break;
+            }
+            let mut wpid = 0u32;
+            GetWindowThreadProcessId(cur, Some(&mut wpid));
+            if wpid == exp_pid {
+                return Some(cur);
+            }
         }
     }
     None

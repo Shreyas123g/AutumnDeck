@@ -12825,18 +12825,8 @@ impl DesktopWidgets {
 
         Self::register_class(hinst);
 
-        let desktop_host = unsafe { find_desktop_host_hwnd() };
-        // Setting hwndParent on WS_POPUP establishes Win32 Owner = desktop_host (Progman/WorkerW).
-        // That makes User32 automatically keep our widgets ABOVE Progman when Win+D raises Progman!
-        let owner_opt = if !desktop_host.0.is_null() {
-            Some(desktop_host)
-        } else {
-            None
-        };
-
-        // Create the WS_EX_NOREDIRECTIONBITMAP window unowned first so DirectComposition's
-        // CreateTargetForHwnd never rejects cross-process Progman ownership; attach() then
-        // binds GWLP_HWNDPARENT to desktop_host so Win+D keeps widgets above the wallpaper.
+        // Keep desktop_host lookup clean without attaching cross-process GWLP_HWNDPARENT
+        // before GetMessageW is pumping; `attach()` binds owner cleanly once message loop runs.
         let mut hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -12877,18 +12867,8 @@ impl DesktopWidgets {
             // CRITICAL: Share the exact ID2D1Factory that owns DCompSwapSurface's ID2D1DeviceContext
             // so geometries/stroke styles/layers never trigger D2DERR_WRONG_FACTORY (0x88990012).
             d2d_factory = Some(dc.d2d_factory());
-            if !desktop_host.0.is_null() {
-                unsafe {
-                    let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, desktop_host.0 as isize);
-                }
-            }
             None
         } else if dcomp_status == "lazy" {
-            if !desktop_host.0.is_null() {
-                unsafe {
-                    let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, desktop_host.0 as isize);
-                }
-            }
             None
         } else {
             // Clean fallback to GDI layered window when hardware D3D11/DirectComposition is unavailable
@@ -12905,7 +12885,7 @@ impl DesktopWidgets {
                     0,
                     2,
                     2,
-                    owner_opt,
+                    None,
                     None,
                     Some(hinst),
                     None,
@@ -12914,6 +12894,7 @@ impl DesktopWidgets {
             }
             d2d_factory.as_ref().and_then(create_widgets_dc_rt)
         };
+        let desktop_host = HWND::default();
 
         let media_engine = SystemMediaEngine::new(cmd_hwnd, cmd_msg_media);
         let pdh_pending = Arc::new(Mutex::new(None));

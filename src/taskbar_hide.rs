@@ -17,15 +17,14 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindow,
-    GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SendMessageTimeoutW,
-    SendNotifyMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE, GWL_EXSTYLE,
-    GWL_STYLE, GW_OWNER, HWND_BROADCAST, HWND_TOPMOST, SMTO_ABORTIFHUNG, SPI_SETWORKAREA,
-    SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WM_SETTINGCHANGE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId,
+    IsHungAppWindow, IsIconic, IsWindowVisible, IsZoomed, SendMessageTimeoutW, SendNotifyMessageW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, GUITHREADINFO,
+    GUI_INMENUMODE, GUI_POPUPMENUMODE, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_BROADCAST,
+    HWND_TOPMOST, SMTO_ABORTIFHUNG, SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOWNA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_NULL, WM_SETTINGCHANGE, WS_CAPTION,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 const SPI_SETWORKAREA_PARAM: usize = 47;
@@ -891,6 +890,7 @@ impl TaskbarHider {
                 if !IsWindowVisible(hwnd).as_bool()
                     || IsIconic(hwnd).as_bool()
                     || !IsZoomed(hwnd).as_bool()
+                    || IsHungAppWindow(hwnd).as_bool()
                 {
                     return BOOL(1);
                 }
@@ -976,6 +976,20 @@ impl TaskbarHider {
 
             let fg_before = GetForegroundWindow();
             for (hwnd, w) in list {
+                let responsive = !IsHungAppWindow(hwnd).as_bool()
+                    && SendMessageTimeoutW(
+                        hwnd,
+                        WM_NULL,
+                        WPARAM(0),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG,
+                        40,
+                        None,
+                    )
+                    .0 != 0;
+                if !responsive {
+                    continue;
+                }
                 let _ = SetWindowPos(
                     hwnd,
                     None,

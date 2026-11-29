@@ -85,12 +85,14 @@ class AutumnTap final : public IObjectWithSite, public IVisualTreeServiceCallbac
     std::vector<InstanceHandle> m_frameBorderModified;
     std::vector<InstanceHandle> m_frameThicknessModified;
     bool m_advised = false;
+    bool m_inTreeInit = false;
     bool m_loggedProps = false;
     bool m_loggedStrokeProps = false;
     bool m_loggedApply = false;
     bool m_everTouchedBrush = false;
     bool m_applying = false;
     int m_loggedStrokeCount = 0;
+    int m_loggedTreeCount = 0;
     TapSharedConfig m_lastCfg = { 1, 1, 0x00000000, 0 };
 
 public:
@@ -146,10 +148,13 @@ public:
         HRESULT hr = pUnkSite->QueryInterface(__uuidof(IVisualTreeService), (void**)&m_vts);
         if (SUCCEEDED(hr) && m_vts) {
             WriteDiagLog(L"SetSite: Acquired IVisualTreeService");
+            m_inTreeInit = true;
             hr = m_vts->AdviseVisualTreeChange(this);
+            m_inTreeInit = false;
             if (SUCCEEDED(hr)) {
                 m_advised = true;
                 WriteDiagLog(L"SetSite: AdviseVisualTreeChange OK");
+                ApplyAll();
             } else {
                 wchar_t msg[128];
                 swprintf_s(msg, L"SetSite: AdviseVisualTreeChange FAILED 0x%08X", (unsigned)hr);
@@ -179,15 +184,23 @@ public:
             || wcscmp(name, L"TaskbarBackgroundBorder") == 0
             || wcscmp(name, L"AccentColorBackgroundStroke") == 0
             || wcsstr(name, L"BackgroundStroke") != nullptr
+            || wcsstr(name, L"ScreenEdge") != nullptr
             || wcsstr(name, L"EdgeStroke") != nullptr
-            || wcsstr(name, L"TopStroke") != nullptr;
+            || wcsstr(name, L"EdgeBorder") != nullptr
+            || wcsstr(name, L"EdgeLine") != nullptr
+            || wcsstr(name, L"TopStroke") != nullptr
+            || wcsstr(name, L"TopBorder") != nullptr
+            || wcsstr(name, L"TopLine") != nullptr;
     }
 
-    static bool IsShapeStrokeType(const wchar_t* typeName) {
+    static bool IsShapeStrokeType(const wchar_t* typeName, bool inBgContainer) {
         if (!typeName) return false;
-        return wcsstr(typeName, L"Rectangle") != nullptr
+        if (wcsstr(typeName, L"Rectangle") != nullptr
             || wcsstr(typeName, L"Shapes.Line") != nullptr
-            || wcscmp(typeName, L"Line") == 0;
+            || wcscmp(typeName, L"Line") == 0) {
+            return true;
+        }
+        return inBgContainer && wcsstr(typeName, L"Border") != nullptr;
     }
 
     static bool IsTaskbarBgContainer(const wchar_t* name, const wchar_t* typeName) {
@@ -217,15 +230,32 @@ public:
     {
         if (mutationType == Add) {
             bool inBgContainer = ContainsHandle(m_taskbarBgContainers, relation.Parent);
+            bool inFrame = inBgContainer || ContainsHandle(m_taskbarFrames, relation.Parent);
             if (IsTaskbarBgContainer(element.Name, element.Type)
-                || (inBgContainer && element.Type && (wcsstr(element.Type, L"Grid") != nullptr || wcsstr(element.Type, L"Panel") != nullptr)))
+                || (inBgContainer && element.Type
+                    && (wcsstr(element.Type, L"Grid") != nullptr
+                        || wcsstr(element.Type, L"Panel") != nullptr
+                        || wcsstr(element.Type, L"Border") != nullptr)))
             {
                 AddUnique(m_taskbarBgContainers, element.Handle);
             }
 
+            if (inFrame && m_loggedTreeCount < 24) {
+                m_loggedTreeCount++;
+                wchar_t line[256];
+                swprintf_s(line, L"TreeChild parent=%llu handle=%llu name=%s type=%s inBg=%d",
+                    (unsigned long long)relation.Parent,
+                    (unsigned long long)element.Handle,
+                    element.Name ? element.Name : L"(unnamed)",
+                    element.Type ? element.Type : L"",
+                    inBgContainer ? 1 : 0);
+                WriteDiagLog(line);
+            }
+
             bool isBgFill = element.Name && wcscmp(element.Name, L"BackgroundFill") == 0;
             bool isNamedStroke = IsStrokeBorderName(element.Name);
-            bool isUnnamedBgShape = !isBgFill && inBgContainer && IsShapeStrokeType(element.Type);
+            bool isUnnamedBgShape = !isBgFill && inBgContainer && IsShapeStrokeType(element.Type, true);
+            bool scheduleAsync = false;
 
             if (isBgFill) {
                 EnsureMsgWindow();
@@ -234,11 +264,11 @@ public:
                     LogProps(L"BackgroundFill", element.Handle);
                     m_loggedProps = true;
                 }
-                ApplyToFill(element.Handle);
+                scheduleAsync = true;
             } else if (isNamedStroke || isUnnamedBgShape) {
                 EnsureMsgWindow();
                 AddUnique(m_bgStrokes, element.Handle);
-                if (IsShapeStrokeType(element.Type) || isNamedStroke) {
+                if (IsShapeStrokeType(element.Type, false) || isNamedStroke) {
                     AddUnique(m_bgStrokeRects, element.Handle);
                 }
                 if (m_loggedStrokeCount < 8) {
@@ -255,7 +285,7 @@ public:
                     LogProps(element.Name ? element.Name : L"UnnamedBgShape", element.Handle);
                     m_loggedStrokeProps = true;
                 }
-                ApplyToStroke(element.Handle);
+                scheduleAsync = true;
             } else if (IsFrameBorderHost(element.Name, element.Type)) {
                 EnsureMsgWindow();
                 AddUnique(m_taskbarFrames, element.Handle);
@@ -266,7 +296,11 @@ public:
                         element.Type ? element.Type : L"");
                     WriteDiagLog(line);
                 }
-                ApplyToFrameBorder(element.Handle);
+                scheduleAsync = true;
+            }
+
+            if (scheduleAsync && !m_inTreeInit && m_msgWnd) {
+                PostMessageW(m_msgWnd, WM_APP_TAP_SCHEDULE, 0, 0);
             }
         } else if (mutationType == Remove) {
             RemoveHandle(m_bgFills, element.Handle);
@@ -668,16 +702,23 @@ private:
         if (!cfg.active) {
             if (IsElementModified(h)
                 || ContainsHandle(m_strokeBrushModified, h)
-                || ContainsHandle(m_heightModified, h))
+                || ContainsHandle(m_heightModified, h)
+                || ContainsHandle(m_frameThicknessModified, h))
             {
                 RestoreElementProps(h, L"Fill", L"Stroke");
                 if (RemoveHandleBool(m_strokeBrushModified, h)) {
-                    const wchar_t* brushProps[] = { L"Fill", L"Stroke", L"BorderBrush" };
+                    const wchar_t* brushProps[] = { L"Fill", L"Stroke", L"BorderBrush", L"Background" };
                     for (const wchar_t* propName : brushProps) {
                         int bIdx = FindPropertyIndex(h, propName);
                         if (bIdx >= 0) {
                             m_vts->ClearProperty(h, (unsigned int)bIdx);
                         }
+                    }
+                }
+                if (RemoveHandleBool(m_frameThicknessModified, h)) {
+                    int tIdx = FindPropertyIndex(h, L"BorderThickness");
+                    if (tIdx >= 0) {
+                        m_vts->ClearProperty(h, (unsigned int)tIdx);
                     }
                 }
                 if (RemoveHandleBool(m_heightModified, h)) {
@@ -690,7 +731,7 @@ private:
             return;
         }
         // Neutralize the Windows 11 top taskbar hairline (`BackgroundStroke`, `ScreenEdgeStroke`,
-        // or unnamed Rectangle/Line strokes in `TaskbarBackground`) across ALL four layers so
+        // or unnamed Rectangle/Line/Border strokes in `TaskbarBackground`) across ALL layers so
         // VisualStateManager transitions, Composition ExpressionAnimations, and Light/High-Contrast
         // modes cannot resurrect a 1-2px black line above the taskbar pills.
         if (SetPropByName(h, L"Opacity", L"Windows.Foundation.Double", L"0")) {
@@ -701,15 +742,20 @@ private:
         {
             AddUnique(m_visibilityModified, h);
         }
-        // Always also clear stroke brush (`Fill`, `Stroke`, `BorderBrush`) to `#00000000`
+        // Always also clear stroke brush (`Fill`, `Stroke`, `BorderBrush`, `Background`) to `#00000000`
         // (restored cleanly via ClearProperty on detach without overwriting BackgroundFill Acrylic).
-        const wchar_t* brushProps[] = { L"Fill", L"Stroke", L"BorderBrush" };
+        const wchar_t* brushProps[] = { L"Fill", L"Stroke", L"BorderBrush", L"Background" };
         for (const wchar_t* propName : brushProps) {
             int idx = FindPropertyIndex(h, propName);
             if (idx >= 0) {
                 if (SetPropByName(h, propName, L"Windows.UI.Xaml.Media.SolidColorBrush", L"#00000000")) {
                     AddUnique(m_strokeBrushModified, h);
                 }
+            }
+        }
+        if (FindPropertyIndex(h, L"BorderThickness") >= 0) {
+            if (SetPropByName(h, L"BorderThickness", L"Windows.UI.Xaml.Thickness", L"0")) {
+                AddUnique(m_frameThicknessModified, h);
             }
         }
         if (ContainsHandle(m_bgStrokeRects, h)) {

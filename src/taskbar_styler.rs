@@ -69,10 +69,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
     LoadCursorW, PostMessageW, RegisterClassExW, SendMessageTimeoutW, SetWindowPos, ShowWindow,
     UpdateLayeredWindow, GWL_EXSTYLE, GW_HWNDNEXT, GW_HWNDPREV, HWND_MESSAGE, HWND_NOTOPMOST,
-    HWND_TOPMOST,
-    IDC_ARROW, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    HWND_TOPMOST, IDC_ARROW, SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_NULL, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_numerics::Vector2;
 
@@ -3055,8 +3055,26 @@ impl TaskbarStyler {
             if tray_hw.0.is_null() || !IsWindowVisible(tray_hw).as_bool() {
                 return;
             }
+            if SendMessageTimeoutW(
+                tray_hw,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                80,
+                None,
+            )
+            .0 == 0
+            {
+                return;
+            }
             let was_topmost = (GetWindowLongW(tray_hw, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
-            let base = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
+            let base = SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOACTIVATE
+                | SWP_NOSENDCHANGING
+                | SWP_ASYNCWINDOWPOS;
             let _ = SetWindowPos(tray_hw, None, 0, 0, 0, 0, base | SWP_HIDEWINDOW);
             if was_topmost {
                 let _ = SetWindowPos(
@@ -3066,7 +3084,12 @@ impl TaskbarStyler {
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_SHOWWINDOW,
+                    SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_NOACTIVATE
+                        | SWP_NOSENDCHANGING
+                        | SWP_ASYNCWINDOWPOS
+                        | SWP_SHOWWINDOW,
                 );
             } else {
                 let _ = SetWindowPos(tray_hw, None, 0, 0, 0, 0, base | SWP_SHOWWINDOW);

@@ -3704,7 +3704,7 @@ impl MacDockEngine {
         }
         let changed = self.slots != new_slots;
         if changed || self.slot_keys.len() != new_slots.len() {
-            self.slot_keys = new_slots.iter().map(slot_id_key).collect();
+            self.slot_keys = build_unique_slot_keys(&new_slots);
         }
         self.slots = new_slots;
         changed
@@ -10313,6 +10313,23 @@ fn format_dock_clock(cfg: &AppConfig) -> (String, String, u32, u32, u32) {
     (time_str, date_str, h24, minute, second)
 }
 
+fn build_unique_slot_keys(slots: &[DockSlotKind]) -> Vec<String> {
+    let mut seen: HashMap<String, usize> = HashMap::with_capacity(slots.len());
+    slots
+        .iter()
+        .map(|s| {
+            let base = slot_id_key(s);
+            let n = seen.entry(base.clone()).or_insert(0);
+            *n += 1;
+            if *n == 1 {
+                base
+            } else {
+                format!("{}#{}", base, *n)
+            }
+        })
+        .collect()
+}
+
 fn slot_id_key(s: &DockSlotKind) -> String {
     match s {
         DockSlotKind::StartLauncher => "sys:start".to_string(),
@@ -16151,7 +16168,7 @@ mod tests {
             slots.push(DockSlotKind::TrashBin { items: 2 });
             slots.push(DockSlotKind::StudioLauncher);
             eng.slots = slots;
-            eng.slot_keys = eng.slots.iter().map(slot_id_key).collect();
+            eng.slot_keys = build_unique_slot_keys(&eng.slots);
 
             // Layout slots with simulated live hover over Chrome (slot 3)
             let mut pane = DockMonitorPane::new(RECT { left: 0, top: 0, right: cw, bottom: ch }, true);
@@ -17874,5 +17891,76 @@ mod tests {
             0.0,
             1.0
         ));
+    }
+
+    #[test]
+    fn issue3_padua_2560x1440_150dpi_185mag_docklike_light_no_jitter_and_unique_keys() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_taskbar_theme_preset(TaskbarTheme::DockLikeLight);
+        cfg.dock_bar_enabled = false;
+        cfg.clean_top_bar_enabled = false;
+        cfg.mac_dock_icon_size = 41;
+        cfg.mac_dock_mag_pct = 185;
+        cfg.w_shelf.frame_pad_px = 3;
+        cfg.w_shelf.icon_gap_px = 9;
+        cfg.tb_hover_react = true;
+        cfg.w_tray.show_emoji = true;
+        cfg.w_tray.show_input = true;
+        // Include an intentional duplicate pinned shortcut to prove slot_keys remain unique!
+        cfg.mac_dock_pinned = (0..15)
+            .map(|i| crate::config::AppShortcut {
+                name: format!("App{}", i),
+                path: if i == 14 {
+                    r"C:\Windows\System32\app2.exe".to_string()
+                } else {
+                    format!(r"C:\Windows\System32\app{}.exe", i)
+                },
+                offset_x: 0,
+                offset_y: 0,
+            })
+            .collect();
+
+        let mut eng = MacDockEngine::new(HINSTANCE::default());
+        eng.rebuild_slots(&cfg);
+        let uniq: std::collections::HashSet<&str> = eng.slot_keys.iter().map(String::as_str).collect();
+        assert_eq!(uniq.len(), eng.slot_keys.len(), "slot_keys must never collide");
+
+        let mut pane = DockMonitorPane::new(
+            RECT { left: 0, top: 0, right: 2560, bottom: 1440 },
+            true,
+        );
+        pane.hwnd = HWND(1 as *mut c_void);
+        pane.dpi_u = 1.5;
+        pane.window_shown = true;
+        pane.dock_inited = true;
+        pane.slide_t = 1.0;
+
+        let t0 = Instant::now();
+        eng.tick_pane(&mut pane, &cfg, POINT { x: 1280, y: 200 }, true, 0.016, t0);
+        let hov_x = pane.layout[7].center_x.round() as i32 + pane.canvas_rect.left;
+        let hov_y = (pane.shelf_rect.top + pane.shelf_rect.bottom) / 2;
+
+        let mut baseline = None;
+        for f in 0..55 {
+            let t = t0 + Duration::from_millis(16 * (f as u64 + 1));
+            eng.tick_pane(&mut pane, &cfg, POINT { x: hov_x, y: hov_y }, true, 0.016, t);
+            assert!(pane.cursor_in_dock);
+            if f == 30 {
+                baseline = Some((pane.last_dock_span, pane.layout.clone()));
+            } else if f > 30 {
+                let (ref_span, ref_lay) = baseline.as_ref().unwrap();
+                assert!((pane.last_dock_span - *ref_span).abs() < 0.01);
+                assert!(!pane.motion_active, "motion_active must clear after settling on frame {}", f);
+                for (i, (c, r)) in pane.layout.iter().zip(ref_lay.iter()).enumerate() {
+                    assert!(
+                        (c.center_x - r.center_x).abs() < 0.02
+                            && (c.center_y - r.center_y).abs() < 0.02
+                            && (c.icon_size - r.icon_size).abs() < 0.02,
+                        "Padua config slot {} drifted on frame {}: ({},{},{}) vs ({},{},{})",
+                        i, f, c.center_x, c.center_y, c.icon_size, r.center_x, r.center_y, r.icon_size
+                    );
+                }
+            }
+        }
     }
 }

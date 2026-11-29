@@ -597,6 +597,276 @@ pub fn filter_suites(query: &str) -> Vec<(usize, &'static SuitePreset)> {
         .collect()
 }
 
+/// Unified entry covering all 19 desktop widgets (5 Core + 14 Extended) for Live Widget Search.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GalleryWidgetEntry {
+    DateTime,
+    ControlCenter,
+    AppLaunchers,
+    MusicBar,
+    SystemVitals,
+    Ext(ExtWidgetId),
+}
+
+impl GalleryWidgetEntry {
+    pub const ALL: [GalleryWidgetEntry; 19] = [
+        GalleryWidgetEntry::DateTime,
+        GalleryWidgetEntry::ControlCenter,
+        GalleryWidgetEntry::AppLaunchers,
+        GalleryWidgetEntry::MusicBar,
+        GalleryWidgetEntry::SystemVitals,
+        GalleryWidgetEntry::Ext(ExtWidgetId::Weather),
+        GalleryWidgetEntry::Ext(ExtWidgetId::SearchBar),
+        GalleryWidgetEntry::Ext(ExtWidgetId::Greeting),
+        GalleryWidgetEntry::Ext(ExtWidgetId::Network),
+        GalleryWidgetEntry::Ext(ExtWidgetId::Gpu),
+        GalleryWidgetEntry::Ext(ExtWidgetId::AudioSwitcher),
+        GalleryWidgetEntry::Ext(ExtWidgetId::Notes),
+        GalleryWidgetEntry::Ext(ExtWidgetId::Calendar),
+        GalleryWidgetEntry::Ext(ExtWidgetId::Pomodoro),
+        GalleryWidgetEntry::Ext(ExtWidgetId::WorldClock),
+        GalleryWidgetEntry::Ext(ExtWidgetId::Clipboard),
+        GalleryWidgetEntry::Ext(ExtWidgetId::Drives),
+        GalleryWidgetEntry::Ext(ExtWidgetId::Processes),
+        GalleryWidgetEntry::Ext(ExtWidgetId::RecycleBin),
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            GalleryWidgetEntry::DateTime => "Date & Time Card",
+            GalleryWidgetEntry::ControlCenter => "Quick Control Center",
+            GalleryWidgetEntry::AppLaunchers => "App Launchers Dock",
+            GalleryWidgetEntry::MusicBar => "NowPlaying Music Bar",
+            GalleryWidgetEntry::SystemVitals => "System Vitals & Power",
+            GalleryWidgetEntry::Ext(id) => id.title(),
+        }
+    }
+
+    fn search_keywords(self) -> &'static str {
+        match self {
+            GalleryWidgetEntry::DateTime => "clock time date analog digital flip horology watch script weekday core",
+            GalleryWidgetEntry::ControlCenter => "control center wifi bluetooth volume brightness toggle quick settings console core",
+            GalleryWidgetEntry::AppLaunchers => "apps launcher dock shortcuts pinned icons programs core",
+            GalleryWidgetEntry::MusicBar => "music player now playing spotify audio vinyl turntable equalizer visualizer media core",
+            GalleryWidgetEntry::SystemVitals => "vitals cpu ram memory battery power temp telemetry monitor hardware core",
+            GalleryWidgetEntry::Ext(ExtWidgetId::Weather) => "weather forecast temperature sun rain wind sky climate sundial",
+            GalleryWidgetEntry::Ext(ExtWidgetId::SearchBar) => "search bar web google bing duckduckgo query launcher",
+            GalleryWidgetEntry::Ext(ExtWidgetId::Greeting) => "greeting daily quote inspiration hello morning message",
+            GalleryWidgetEntry::Ext(ExtWidgetId::Network) => "network speed internet download upload bandwidth wifi ethernet",
+            GalleryWidgetEntry::Ext(ExtWidgetId::Gpu) => "gpu vram graphics gaming fps temperature hardware",
+            GalleryWidgetEntry::Ext(ExtWidgetId::AudioSwitcher) => "audio output switcher speaker headphones microphone sound volume",
+            GalleryWidgetEntry::Ext(ExtWidgetId::Notes) => "notes sticky todo checklist tasks reminders productivity",
+            GalleryWidgetEntry::Ext(ExtWidgetId::Calendar) => "calendar month agenda dates schedule day planner productivity",
+            GalleryWidgetEntry::Ext(ExtWidgetId::Pomodoro) => "pomodoro focus timer countdown work break session productivity",
+            GalleryWidgetEntry::Ext(ExtWidgetId::WorldClock) => "world clock timezone cities utc international time productivity",
+            GalleryWidgetEntry::Ext(ExtWidgetId::Clipboard) => "clipboard history copy paste snippets productivity",
+            GalleryWidgetEntry::Ext(ExtWidgetId::Drives) => "drives disk storage ssd hdd space capacity hardware",
+            GalleryWidgetEntry::Ext(ExtWidgetId::Processes) => "processes task manager killer cpu ram apps hardware",
+            GalleryWidgetEntry::Ext(ExtWidgetId::RecycleBin) => "recycle bin trash cleaner empty delete files hardware",
+        }
+    }
+}
+
+/// Shared category pill layout in the Desktop Widgets Gallery top strip (`26..370, y = 92..118`),
+/// leaving `376..644` for the live Widget Search bar and `650..734` for pagination.
+fn gallery_cat_pill_meta(idx: usize) -> (GalleryCategory, &'static str, f32, f32) {
+    match idx {
+        0 => (GalleryCategory::All, "All (19)", 26.0, 84.0),
+        1 => (GalleryCategory::CoreMedia, "Core (5)", 88.0, 148.0),
+        2 => (GalleryCategory::WeatherSearch, "Weather (3)", 152.0, 226.0),
+        3 => (GalleryCategory::Productivity, "Focus (5)", 230.0, 294.0),
+        _ => (GalleryCategory::HardwareSys, "System (6)", 298.0, 370.0),
+    }
+}
+
+/// Filters all 19 Desktop Widgets by title, rich keywords, category, and active theme label.
+pub fn filter_gallery_widgets(query: &str, cfg: &AppConfig) -> Vec<GalleryWidgetEntry> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return GalleryWidgetEntry::ALL.to_vec();
+    }
+    GalleryWidgetEntry::ALL
+        .iter()
+        .copied()
+        .filter(|&entry| {
+            let active_theme = match entry {
+                GalleryWidgetEntry::DateTime => cfg.dt_style.label().to_ascii_lowercase(),
+                GalleryWidgetEntry::ControlCenter => cc_style_label(cfg.cc_tile_style).to_ascii_lowercase(),
+                GalleryWidgetEntry::AppLaunchers => apps_style_label(cfg.apps_tile_shape).to_ascii_lowercase(),
+                GalleryWidgetEntry::MusicBar => cfg.music_style.label().to_ascii_lowercase(),
+                GalleryWidgetEntry::SystemVitals => vitals_style_label(cfg.vitals_style).to_ascii_lowercase(),
+                GalleryWidgetEntry::Ext(id) => cfg.ext_widgets[id.idx()].theme.label().to_ascii_lowercase(),
+            };
+            let cat_lbl = match entry {
+                GalleryWidgetEntry::Ext(id) => id.category().label().to_ascii_lowercase(),
+                _ => GalleryCategory::CoreMedia.label().to_ascii_lowercase(),
+            };
+            let hay = format!(
+                "{} {} {} {}",
+                entry.title().to_ascii_lowercase(),
+                entry.search_keywords(),
+                cat_lbl,
+                active_theme
+            );
+            tokens.iter().all(|tok| hay.contains(tok.as_str()))
+        })
+        .collect()
+}
+
+pub fn filter_clock_themes(query: &str) -> Vec<ClockStyle> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let all = ClockStyle::in_folder(ClockThemeFolder::All);
+    if tokens.is_empty() {
+        return all.to_vec();
+    }
+    all.iter()
+        .copied()
+        .filter(|&st| {
+            let hay = format!(
+                "{} {} {}",
+                st.label().to_ascii_lowercase(),
+                st.subtitle().to_ascii_lowercase(),
+                st.folder_badge().to_ascii_lowercase()
+            );
+            tokens.iter().all(|tok| hay.contains(tok.as_str()))
+        })
+        .collect()
+}
+
+pub fn filter_music_themes(query: &str) -> Vec<MusicStyle> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let all = MusicStyle::in_folder(MusicThemeFolder::All);
+    if tokens.is_empty() {
+        return all.to_vec();
+    }
+    all.iter()
+        .copied()
+        .filter(|&st| {
+            let hay = format!(
+                "{} {} {}",
+                st.label().to_ascii_lowercase(),
+                st.subtitle().to_ascii_lowercase(),
+                st.badge().to_ascii_lowercase()
+            );
+            tokens.iter().all(|tok| hay.contains(tok.as_str()))
+        })
+        .collect()
+}
+
+pub fn filter_apps_themes(query: &str) -> Vec<u8> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let all = apps_styles_in_folder(AppsThemeFolder::All);
+    if tokens.is_empty() {
+        return all.to_vec();
+    }
+    all.iter()
+        .copied()
+        .filter(|&sh| {
+            let folder_kw = if apps_style_horology(sh).is_some() { "horology bespoke luxury" } else { "classic" };
+            let hay = format!(
+                "{} {} {} {}",
+                apps_style_label(sh).to_ascii_lowercase(),
+                apps_style_subtitle(sh).to_ascii_lowercase(),
+                apps_style_badge(sh).to_ascii_lowercase(),
+                folder_kw
+            );
+            tokens.iter().all(|tok| hay.contains(tok.as_str()))
+        })
+        .collect()
+}
+
+pub fn filter_vitals_themes(query: &str) -> Vec<u8> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let all = vitals_styles_in_folder(VitalsThemeFolder::All);
+    if tokens.is_empty() {
+        return all.to_vec();
+    }
+    all.iter()
+        .copied()
+        .filter(|&st| {
+            let folder_kw = if vitals_style_horology(st).is_some() { "horology bespoke luxury" } else { "classic" };
+            let hay = format!(
+                "{} {} {} {}",
+                vitals_style_label(st).to_ascii_lowercase(),
+                vitals_style_subtitle(st).to_ascii_lowercase(),
+                vitals_style_badge(st).to_ascii_lowercase(),
+                folder_kw
+            );
+            tokens.iter().all(|tok| hay.contains(tok.as_str()))
+        })
+        .collect()
+}
+
+pub fn filter_cc_themes(query: &str) -> Vec<u8> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let all = cc_styles_in_folder(CcThemeFolder::All);
+    if tokens.is_empty() {
+        return all.to_vec();
+    }
+    all.iter()
+        .copied()
+        .filter(|&st| {
+            let folder_kw = if cc_style_horology(st).is_some() { "horology bespoke luxury" } else { "classic" };
+            let hay = format!(
+                "{} {} {} {}",
+                cc_style_label(st).to_ascii_lowercase(),
+                cc_style_subtitle(st).to_ascii_lowercase(),
+                cc_style_badge(st).to_ascii_lowercase(),
+                folder_kw
+            );
+            tokens.iter().all(|tok| hay.contains(tok.as_str()))
+        })
+        .collect()
+}
+
+pub fn filter_ext_widget_themes(query: &str) -> Vec<ExtWidgetTheme> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let all = ExtWidgetTheme::in_folder(ExtThemeFolder::All);
+    if tokens.is_empty() {
+        return all.to_vec();
+    }
+    all.iter()
+        .copied()
+        .filter(|&th| {
+            let hay = format!(
+                "{} {} {}",
+                th.label().to_ascii_lowercase(),
+                th.subtitle().to_ascii_lowercase(),
+                th.badge().to_ascii_lowercase()
+            );
+            tokens.iter().all(|tok| hay.contains(tok.as_str()))
+        })
+        .collect()
+}
+
 fn dock_module_color_slot_info(
     tab: TaskbarWidgetTab,
     fg_mode: bool,
@@ -1544,6 +1814,10 @@ enum HitZone {
     ClearSearchTaskbar,
     SearchSuiteFocus,
     ClearSearchSuite,
+    SearchWidgetFocus,
+    ClearSearchWidget,
+    SearchWidgetThemeFocus,
+    ClearSearchWidgetTheme,
     DockModColorToggleTarget,
     DockModColorSwatch(usize),
     DockModColorPick,
@@ -2044,6 +2318,10 @@ pub struct SettingsController {
     tb_search_focused: bool,
     suite_search_query: String,
     suite_search_focused: bool,
+    widget_search_query: String,
+    widget_search_focused: bool,
+    widget_theme_search_query: String,
+    widget_theme_search_focused: bool,
     tb_anim_phase: f32,
     tb_mouse_logic: Option<(f32, f32)>,
     tb_preview_sims: Option<Box<[VizSnapshot; TaskbarTheme::ALL.len()]>>,
@@ -2320,6 +2598,10 @@ impl SettingsController {
             tb_search_focused: false,
             suite_search_query: String::new(),
             suite_search_focused: false,
+            widget_search_query: String::new(),
+            widget_search_focused: false,
+            widget_theme_search_query: String::new(),
+            widget_theme_search_focused: false,
             tb_anim_phase: 0.0,
             tb_mouse_logic: None,
             tb_preview_sims: None,
@@ -2498,6 +2780,112 @@ impl SettingsController {
         }
     }
 
+    fn active_clock_themes(&self) -> Vec<ClockStyle> {
+        if self.widget_theme_search_query.trim().is_empty() {
+            ClockStyle::in_folder(self.clock_folder).to_vec()
+        } else {
+            filter_clock_themes(&self.widget_theme_search_query)
+        }
+    }
+
+    fn active_music_themes(&self) -> Vec<MusicStyle> {
+        if self.widget_theme_search_query.trim().is_empty() {
+            MusicStyle::in_folder(self.music_folder).to_vec()
+        } else {
+            filter_music_themes(&self.widget_theme_search_query)
+        }
+    }
+
+    fn active_apps_themes(&self) -> Vec<u8> {
+        if self.widget_theme_search_query.trim().is_empty() {
+            apps_styles_in_folder(self.apps_folder).to_vec()
+        } else {
+            filter_apps_themes(&self.widget_theme_search_query)
+        }
+    }
+
+    fn active_vitals_themes(&self) -> Vec<u8> {
+        if self.widget_theme_search_query.trim().is_empty() {
+            vitals_styles_in_folder(self.vitals_folder).to_vec()
+        } else {
+            filter_vitals_themes(&self.widget_theme_search_query)
+        }
+    }
+
+    fn active_cc_themes(&self) -> Vec<u8> {
+        if self.widget_theme_search_query.trim().is_empty() {
+            cc_styles_in_folder(self.cc_folder).to_vec()
+        } else {
+            filter_cc_themes(&self.widget_theme_search_query)
+        }
+    }
+
+    fn active_ext_themes(&self) -> Vec<ExtWidgetTheme> {
+        if self.widget_theme_search_query.trim().is_empty() {
+            ExtWidgetTheme::in_folder(self.ext_folder).to_vec()
+        } else {
+            filter_ext_widget_themes(&self.widget_theme_search_query)
+        }
+    }
+
+    fn is_widget_theme_search_page(&self) -> bool {
+        self.active_tab == StudioTab::DesktopWidgets
+            && matches!(
+                self.widget_page,
+                WidgetPage::DateTimeFolders
+                    | WidgetPage::DateTimeThemes
+                    | WidgetPage::MusicFolders
+                    | WidgetPage::MusicThemes
+                    | WidgetPage::AppsFolders
+                    | WidgetPage::AppsThemes
+                    | WidgetPage::VitalsFolders
+                    | WidgetPage::VitalsThemes
+                    | WidgetPage::CcFolders
+                    | WidgetPage::CcThemes
+                    | WidgetPage::ExtFolders(_)
+                    | WidgetPage::ExtThemes(_)
+            )
+    }
+
+    fn hit_test_widget_theme_search(&self, x: f32, y: f32) -> Option<HitZone> {
+        if !self.widget_theme_search_query.is_empty() && in_rect(x, y, 388.0, 587.0, 414.0, 619.0) {
+            return Some(HitZone::ClearSearchWidgetTheme);
+        }
+        if in_rect(x, y, 194.0, 587.0, 414.0, 619.0) {
+            return Some(HitZone::SearchWidgetThemeFocus);
+        }
+        None
+    }
+
+    fn clear_widget_theme_search(&mut self) {
+        self.widget_theme_search_query.clear();
+        self.widget_theme_search_focused = false;
+    }
+
+    fn reset_active_widget_theme_page(&mut self) {
+        match self.widget_page {
+            WidgetPage::DateTimeFolders | WidgetPage::DateTimeThemes => self.clock_theme_page = 0,
+            WidgetPage::MusicFolders | WidgetPage::MusicThemes => self.music_theme_page = 0,
+            WidgetPage::AppsFolders | WidgetPage::AppsThemes => self.apps_theme_page = 0,
+            WidgetPage::VitalsFolders | WidgetPage::VitalsThemes => self.vitals_theme_page = 0,
+            WidgetPage::CcFolders | WidgetPage::CcThemes => self.cc_theme_page = 0,
+            WidgetPage::ExtFolders(_) | WidgetPage::ExtThemes(_) => self.ext_theme_page = 0,
+            _ => {}
+        }
+    }
+
+    fn gallery_search_page_info(&self) -> Option<(Vec<GalleryWidgetEntry>, usize, usize, usize)> {
+        if self.widget_search_query.trim().is_empty() {
+            return None;
+        }
+        let filtered = filter_gallery_widgets(&self.widget_search_query, &self.draft_cfg);
+        let total = filtered.len();
+        let max_p = total.saturating_sub(1) / 4;
+        let p = self.gallery_page.min(max_p);
+        let slice = filtered.into_iter().skip(p * 4).take(4).collect();
+        Some((slice, p, max_p, total))
+    }
+
     fn apply_mouse_wheel_delta(&mut self, delta: i16) -> bool {
         if self.active_tab == StudioTab::Taskbar && self.taskbar_page == TaskbarPage::Themes {
             let step = self.consume_wheel_step(delta, 180);
@@ -2514,7 +2902,7 @@ impl SettingsController {
             && self.widget_page == WidgetPage::DateTimeThemes
         {
             let step = self.consume_wheel_step(delta, 180);
-            let list = ClockStyle::in_folder(self.clock_folder);
+            let list = self.active_clock_themes();
             let max_page = list.len().saturating_sub(1) / 6;
             if step < 0 && self.clock_theme_page < max_page {
                 self.clock_theme_page += 1;
@@ -2527,7 +2915,7 @@ impl SettingsController {
             && self.widget_page == WidgetPage::MusicThemes
         {
             let step = self.consume_wheel_step(delta, 180);
-            let list = MusicStyle::in_folder(self.music_folder);
+            let list = self.active_music_themes();
             let max_page = list.len().saturating_sub(1) / 6;
             if step < 0 && self.music_theme_page < max_page {
                 self.music_theme_page += 1;
@@ -2540,7 +2928,7 @@ impl SettingsController {
             && self.widget_page == WidgetPage::AppsThemes
         {
             let step = self.consume_wheel_step(delta, 180);
-            let list = apps_styles_in_folder(self.apps_folder);
+            let list = self.active_apps_themes();
             let max_page = list.len().saturating_sub(1) / 6;
             if step < 0 && self.apps_theme_page < max_page {
                 self.apps_theme_page += 1;
@@ -2553,7 +2941,7 @@ impl SettingsController {
             && self.widget_page == WidgetPage::VitalsThemes
         {
             let step = self.consume_wheel_step(delta, 180);
-            let list = vitals_styles_in_folder(self.vitals_folder);
+            let list = self.active_vitals_themes();
             let max_page = list.len().saturating_sub(1) / 6;
             if step < 0 && self.vitals_theme_page < max_page {
                 self.vitals_theme_page += 1;
@@ -2566,7 +2954,7 @@ impl SettingsController {
             && self.widget_page == WidgetPage::CcThemes
         {
             let step = self.consume_wheel_step(delta, 180);
-            let list = cc_styles_in_folder(self.cc_folder);
+            let list = self.active_cc_themes();
             let max_page = list.len().saturating_sub(1) / 6;
             if step < 0 && self.cc_theme_page < max_page {
                 self.cc_theme_page += 1;
@@ -2579,7 +2967,7 @@ impl SettingsController {
             && matches!(self.widget_page, WidgetPage::ExtThemes(_))
         {
             let step = self.consume_wheel_step(delta, 180);
-            let list = ExtWidgetTheme::in_folder(self.ext_folder);
+            let list = self.active_ext_themes();
             let max_page = list.len().saturating_sub(1) / 6;
             if step < 0 && self.ext_theme_page < max_page {
                 self.ext_theme_page += 1;
@@ -2592,7 +2980,12 @@ impl SettingsController {
             && self.widget_page == WidgetPage::Gallery
         {
             let step = self.consume_wheel_step(delta, 180);
-            let (_, _, p, max_p) = self.gallery_view_info();
+            let (p, max_p) = if let Some((_, p, max_p, _)) = self.gallery_search_page_info() {
+                (p, max_p)
+            } else {
+                let (_, _, p, max_p) = self.gallery_view_info();
+                (p, max_p)
+            };
             if step < 0 && p < max_p {
                 self.gallery_page = p + 1;
                 return true;
@@ -4148,6 +4541,73 @@ impl SettingsController {
                         _ => {}
                     }
                 } else if self.active_tab == StudioTab::DesktopWidgets
+                    && self.widget_page == WidgetPage::Gallery
+                    && self.widget_search_focused
+                {
+                    match wparam.0 {
+                        VK_ESCAPE_CODE => {
+                            if !self.widget_search_query.is_empty() {
+                                self.widget_search_query.clear();
+                                self.gallery_page = 0;
+                            } else {
+                                self.widget_search_focused = false;
+                            }
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                            return Some((LRESULT(0), SettingsCommand::None));
+                        }
+                        VK_RETURN_CODE => {
+                            self.widget_search_focused = false;
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                            return Some((LRESULT(0), SettingsCommand::None));
+                        }
+                        VK_BACK_CODE => {
+                            if self.widget_search_query.pop().is_some() {
+                                self.gallery_page = 0;
+                                unsafe {
+                                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                                }
+                            }
+                            return Some((LRESULT(0), SettingsCommand::None));
+                        }
+                        _ => {}
+                    }
+                } else if self.is_widget_theme_search_page() && self.widget_theme_search_focused {
+                    match wparam.0 {
+                        VK_ESCAPE_CODE => {
+                            if !self.widget_theme_search_query.is_empty() {
+                                self.widget_theme_search_query.clear();
+                                self.reset_active_widget_theme_page();
+                            } else {
+                                self.widget_theme_search_focused = false;
+                            }
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                            return Some((LRESULT(0), SettingsCommand::None));
+                        }
+                        VK_RETURN_CODE => {
+                            self.widget_theme_search_focused = false;
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                            return Some((LRESULT(0), SettingsCommand::None));
+                        }
+                        VK_BACK_CODE => {
+                            if self.widget_theme_search_query.pop().is_some() {
+                                self.reset_active_widget_theme_page();
+                                unsafe {
+                                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                                }
+                            }
+                            return Some((LRESULT(0), SettingsCommand::None));
+                        }
+                        _ => {}
+                    }
+                } else if self.active_tab == StudioTab::DesktopWidgets
                     && self.widget_page == WidgetPage::PickInstalledApp
                     && self.app_search_focused
                 {
@@ -4311,6 +4771,46 @@ impl SettingsController {
                                 if self.suite_gallery_page == SuiteGalleryPage::Folders {
                                     self.suite_gallery_page = SuiteGalleryPage::Collection;
                                 }
+                            }
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                        }
+                    }
+                    return Some((LRESULT(0), SettingsCommand::None));
+                } else if self.active_tab == StudioTab::DesktopWidgets
+                    && self.widget_page == WidgetPage::Gallery
+                    && self.widget_search_focused
+                {
+                    let ch = (wparam.0 & 0xFFFF) as u16;
+                    if ch >= 32 && ch != 127 {
+                        if let Some(c) = char::from_u32(ch as u32) {
+                            if self.widget_search_query.chars().count() < 36 {
+                                self.widget_search_query.push(c);
+                                self.gallery_page = 0;
+                            }
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                        }
+                    }
+                    return Some((LRESULT(0), SettingsCommand::None));
+                } else if self.is_widget_theme_search_page() && self.widget_theme_search_focused {
+                    let ch = (wparam.0 & 0xFFFF) as u16;
+                    if ch >= 32 && ch != 127 {
+                        if let Some(c) = char::from_u32(ch as u32) {
+                            if self.widget_theme_search_query.chars().count() < 36 {
+                                self.widget_theme_search_query.push(c);
+                                self.reset_active_widget_theme_page();
+                                self.widget_page = match self.widget_page {
+                                    WidgetPage::DateTimeFolders => WidgetPage::DateTimeThemes,
+                                    WidgetPage::MusicFolders => WidgetPage::MusicThemes,
+                                    WidgetPage::AppsFolders => WidgetPage::AppsThemes,
+                                    WidgetPage::VitalsFolders => WidgetPage::VitalsThemes,
+                                    WidgetPage::CcFolders => WidgetPage::CcThemes,
+                                    WidgetPage::ExtFolders(id) => WidgetPage::ExtThemes(id),
+                                    other => other,
+                                };
                             }
                             unsafe {
                                 let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -4502,6 +5002,15 @@ impl SettingsController {
                 }
                 if !matches!(zone, HitZone::SearchSuiteFocus | HitZone::ClearSearchSuite) {
                     self.suite_search_focused = false;
+                }
+                if !matches!(zone, HitZone::SearchWidgetFocus | HitZone::ClearSearchWidget) {
+                    self.widget_search_focused = false;
+                }
+                if !matches!(
+                    zone,
+                    HitZone::SearchWidgetThemeFocus | HitZone::ClearSearchWidgetTheme
+                ) {
+                    self.widget_theme_search_focused = false;
                 }
 
                 match zone {
@@ -6027,6 +6536,10 @@ impl SettingsController {
                 | HitZone::ClearSearchTaskbar
                 | HitZone::SearchSuiteFocus
                 | HitZone::ClearSearchSuite
+                | HitZone::SearchWidgetFocus
+                | HitZone::ClearSearchWidget
+                | HitZone::SearchWidgetThemeFocus
+                | HitZone::ClearSearchWidgetTheme
                 | HitZone::DockModColorToggleTarget
                 | HitZone::NativeTbColorToggleTarget
                 | HitZone::ScrollFontUp
@@ -7077,6 +7590,7 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::OpenClockFolder(folder) => {
+                self.clear_widget_theme_search();
                 self.clock_folder = folder;
                 self.clock_theme_page = ClockStyle::in_folder(folder)
                     .iter()
@@ -7093,7 +7607,7 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::ScrollClockThemesNext => {
-                let list = ClockStyle::in_folder(self.clock_folder);
+                let list = self.active_clock_themes();
                 let max_page = list.len().saturating_sub(1) / 6;
                 if self.clock_theme_page < max_page {
                     self.clock_theme_page += 1;
@@ -7687,6 +8201,7 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::OpenAppsFolder(folder) => {
+                self.clear_widget_theme_search();
                 self.apps_folder = folder;
                 self.apps_theme_page = apps_styles_in_folder(folder)
                     .iter()
@@ -7697,7 +8212,7 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::OpenAppsThemes => {
-                let list = apps_styles_in_folder(self.apps_folder);
+                let list = self.active_apps_themes();
                 let max_p = list.len().saturating_sub(1) / 6;
                 if self.apps_theme_page > max_p {
                     self.apps_theme_page = 0;
@@ -7712,7 +8227,7 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::ScrollAppsThemesNext => {
-                let list = apps_styles_in_folder(self.apps_folder);
+                let list = self.active_apps_themes();
                 let max_page = list.len().saturating_sub(1) / 6;
                 if self.apps_theme_page < max_page {
                     self.apps_theme_page += 1;
@@ -7744,12 +8259,14 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::OpenVitalsFolders => {
+                self.clear_widget_theme_search();
                 let _ = ensure_wallpaper_palette_for_config(&self.draft_cfg, false);
                 self.widget_page = WidgetPage::VitalsFolders;
                 self.applied_flash = false;
                 SettingsCommand::None
             }
             HitZone::OpenVitalsFolder(folder) => {
+                self.clear_widget_theme_search();
                 self.vitals_folder = folder;
                 self.vitals_theme_page = vitals_styles_in_folder(folder)
                     .iter()
@@ -7760,7 +8277,7 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::OpenVitalsThemes => {
-                let list = vitals_styles_in_folder(self.vitals_folder);
+                let list = self.active_vitals_themes();
                 let max_p = list.len().saturating_sub(1) / 6;
                 if self.vitals_theme_page > max_p {
                     self.vitals_theme_page = 0;
@@ -7775,7 +8292,7 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::ScrollVitalsThemesNext => {
-                let list = vitals_styles_in_folder(self.vitals_folder);
+                let list = self.active_vitals_themes();
                 let max_page = list.len().saturating_sub(1) / 6;
                 if self.vitals_theme_page < max_page {
                     self.vitals_theme_page += 1;
@@ -7813,7 +8330,7 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::OpenMusicThemes => {
-                let list = MusicStyle::in_folder(self.music_folder);
+                let list = self.active_music_themes();
                 let max_p = list.len().saturating_sub(1) / 6;
                 if self.music_theme_page > max_p {
                     self.music_theme_page = 0;
@@ -7822,6 +8339,7 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::OpenMusicFolder(folder) => {
+                self.clear_widget_theme_search();
                 self.music_folder = folder;
                 self.music_theme_page = MusicStyle::in_folder(folder)
                     .iter()
@@ -7838,7 +8356,7 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::ScrollMusicThemesNext => {
-                let list = MusicStyle::in_folder(self.music_folder);
+                let list = self.active_music_themes();
                 let max_page = list.len().saturating_sub(1) / 6;
                 if self.music_theme_page < max_page {
                     self.music_theme_page += 1;
@@ -7884,12 +8402,14 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::OpenCcFolders => {
+                self.clear_widget_theme_search();
                 let _ = ensure_wallpaper_palette_for_config(&self.draft_cfg, false);
                 self.widget_page = WidgetPage::CcFolders;
                 self.applied_flash = false;
                 SettingsCommand::None
             }
             HitZone::OpenCcFolder(folder) => {
+                self.clear_widget_theme_search();
                 self.cc_folder = folder;
                 self.cc_theme_page = cc_styles_in_folder(folder)
                     .iter()
@@ -7900,7 +8420,7 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::OpenCcThemes => {
-                let list = cc_styles_in_folder(self.cc_folder);
+                let list = self.active_cc_themes();
                 let max_p = list.len().saturating_sub(1) / 6;
                 if self.cc_theme_page > max_p {
                     self.cc_theme_page = 0;
@@ -7915,7 +8435,7 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::ScrollCcThemesNext => {
-                let list = cc_styles_in_folder(self.cc_folder);
+                let list = self.active_cc_themes();
                 let max_page = list.len().saturating_sub(1) / 6;
                 if self.cc_theme_page < max_page {
                     self.cc_theme_page += 1;
@@ -8028,20 +8548,51 @@ impl SettingsController {
                 }
                 SettingsCommand::None
             }
+            HitZone::SearchWidgetFocus => {
+                self.widget_search_focused = true;
+                SettingsCommand::None
+            }
+            HitZone::ClearSearchWidget => {
+                self.widget_search_query.clear();
+                self.gallery_page = 0;
+                self.widget_search_focused = true;
+                SettingsCommand::None
+            }
+            HitZone::SearchWidgetThemeFocus => {
+                self.widget_theme_search_focused = true;
+                SettingsCommand::None
+            }
+            HitZone::ClearSearchWidgetTheme => {
+                self.widget_theme_search_query.clear();
+                self.reset_active_widget_theme_page();
+                self.widget_theme_search_focused = true;
+                SettingsCommand::None
+            }
             HitZone::SelectGalleryCat(cat) => {
+                self.widget_search_query.clear();
+                self.widget_search_focused = false;
                 self.gallery_cat = cat;
                 self.gallery_page = 0;
                 SettingsCommand::None
             }
             HitZone::GalleryPrevPage => {
-                let (_, _, p, _) = self.gallery_view_info();
+                let p = if let Some((_, p, _, _)) = self.gallery_search_page_info() {
+                    p
+                } else {
+                    self.gallery_view_info().2
+                };
                 if p > 0 {
                     self.gallery_page = p - 1;
                 }
                 SettingsCommand::None
             }
             HitZone::GalleryNextPage => {
-                let (_, _, p, max_p) = self.gallery_view_info();
+                let (p, max_p) = if let Some((_, p, max_p, _)) = self.gallery_search_page_info() {
+                    (p, max_p)
+                } else {
+                    let (_, _, p, max_p) = self.gallery_view_info();
+                    (p, max_p)
+                };
                 if p < max_p {
                     self.gallery_page = p + 1;
                 }
@@ -8059,12 +8610,14 @@ impl SettingsController {
                 SettingsCommand::WidgetsConfigUpdated
             }
             HitZone::OpenExtFolders(id) => {
+                self.clear_widget_theme_search();
                 let _ = ensure_wallpaper_palette_for_config(&self.draft_cfg, false);
                 self.widget_page = WidgetPage::ExtFolders(id);
                 self.applied_flash = false;
                 SettingsCommand::None
             }
             HitZone::OpenExtFolder(id, folder) => {
+                self.clear_widget_theme_search();
                 self.ext_folder = folder;
                 self.ext_theme_page = ExtWidgetTheme::in_folder(folder)
                     .iter()
@@ -8075,10 +8628,7 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::OpenExtThemes(id) => {
-                let max_p = ExtWidgetTheme::in_folder(self.ext_folder)
-                    .len()
-                    .saturating_sub(1)
-                    / 6;
+                let max_p = self.active_ext_themes().len().saturating_sub(1) / 6;
                 if self.ext_theme_page > max_p {
                     self.ext_theme_page = 0;
                 }
@@ -8092,7 +8642,7 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::ScrollExtThemesNext => {
-                let list = ExtWidgetTheme::in_folder(self.ext_folder);
+                let list = self.active_ext_themes();
                 let max_page = list.len().saturating_sub(1) / 6;
                 if self.ext_theme_page < max_page {
                     self.ext_theme_page += 1;
@@ -8396,6 +8946,7 @@ impl SettingsController {
                 self.editing_app_name = None;
                 self.editing_note_slot = None;
                 self.font_search_focused = false;
+                self.clear_widget_theme_search();
                 self.applied_flash = false;
                 SettingsCommand::None
             }
@@ -10041,59 +10592,28 @@ impl SettingsController {
 
             StudioTab::DesktopWidgets => match self.widget_page {
                 WidgetPage::Gallery => {
-                    for (i, &cat) in GalleryCategory::ALL.iter().enumerate() {
-                        let cx0 = 26.0 + (i as f32) * 124.0;
-                        if in_rect(x, y, cx0, 92.0, cx0 + 118.0, 118.0) {
+                    for i in 0..GalleryCategory::ALL.len() {
+                        let (cat, _, cx0, cx1) = gallery_cat_pill_meta(i);
+                        if in_rect(x, y, cx0, 92.0, cx1, 118.0) {
                             return HitZone::SelectGalleryCat(cat);
                         }
                     }
-                    let (is_core, ext_slice, _p, max_p) = self.gallery_view_info();
-                    if max_p > 0 {
-                        if in_rect(x, y, 650.0, 92.0, 676.0, 118.0) {
-                            return HitZone::GalleryPrevPage;
-                        }
-                        if in_rect(x, y, 708.0, 92.0, 734.0, 118.0) {
-                            return HitZone::GalleryNextPage;
-                        }
+                    if !self.widget_search_query.is_empty() && in_rect(x, y, 618.0, 92.0, 644.0, 118.0) {
+                        return HitZone::ClearSearchWidget;
                     }
-                    if is_core {
-                        // Card 1: Date & Time
-                        if in_rect(x, y, 304.0, 242.0, 368.0, 284.0) {
-                            return HitZone::ToggleDateTimeQuick;
+                    if in_rect(x, y, 376.0, 92.0, 644.0, 118.0) {
+                        return HitZone::SearchWidgetFocus;
+                    }
+                    if let Some((matches, _p, max_p, _total)) = self.gallery_search_page_info() {
+                        if max_p > 0 {
+                            if in_rect(x, y, 650.0, 92.0, 676.0, 118.0) {
+                                return HitZone::GalleryPrevPage;
+                            }
+                            if in_rect(x, y, 708.0, 92.0, 734.0, 118.0) {
+                                return HitZone::GalleryNextPage;
+                            }
                         }
-                        if in_rect(x, y, 26.0, 124.0, 374.0, 290.0) {
-                            return HitZone::OpenCustomizeDateTime;
-                        }
-                        // Card 2: Quick Control Center -> opens Console Theme Folders
-                        if in_rect(x, y, 664.0, 242.0, 728.0, 284.0) {
-                            return HitZone::ToggleCcQuick;
-                        }
-                        if in_rect(x, y, 386.0, 124.0, 734.0, 290.0) {
-                            return HitZone::OpenCcFolders;
-                        }
-                        // Card 3: App Launchers Dock -> opens Dock Theme Folders
-                        if in_rect(x, y, 304.0, 386.0, 368.0, 426.0) {
-                            return HitZone::ToggleAppsQuick;
-                        }
-                        if in_rect(x, y, 26.0, 298.0, 374.0, 430.0) {
-                            return HitZone::OpenAppsFolders;
-                        }
-                        // Card 4: NowPlaying Music Bar -> opens Music Theme Folders
-                        if in_rect(x, y, 664.0, 386.0, 728.0, 426.0) {
-                            return HitZone::ToggleMusicQuick;
-                        }
-                        if in_rect(x, y, 386.0, 298.0, 734.0, 430.0) {
-                            return HitZone::OpenMusicFolders;
-                        }
-                        // Card 5: System Vitals & Power -> opens Vitals Theme Folders
-                        if in_rect(x, y, 666.0, 446.0, 730.0, 484.0) {
-                            return HitZone::ToggleVitalsQuick;
-                        }
-                        if in_rect(x, y, 26.0, 440.0, 734.0, 570.0) {
-                            return HitZone::OpenVitalsFolders;
-                        }
-                    } else {
-                        for (i, id) in ext_slice.into_iter().enumerate() {
+                        for (i, entry) in matches.into_iter().enumerate() {
                             let col = i % 2;
                             let row = i / 2;
                             let x0 = if col == 0 { 26.0 } else { 386.0 };
@@ -10101,10 +10621,86 @@ impl SettingsController {
                             let y0 = 124.0 + (row as f32) * 224.0;
                             let y1 = y0 + 214.0;
                             if in_rect(x, y, x1 - 70.0, y0 + 164.0, x1 - 6.0, y1 - 6.0) {
-                                return HitZone::ToggleExtQuick(id);
+                                return match entry {
+                                    GalleryWidgetEntry::DateTime => HitZone::ToggleDateTimeQuick,
+                                    GalleryWidgetEntry::ControlCenter => HitZone::ToggleCcQuick,
+                                    GalleryWidgetEntry::AppLaunchers => HitZone::ToggleAppsQuick,
+                                    GalleryWidgetEntry::MusicBar => HitZone::ToggleMusicQuick,
+                                    GalleryWidgetEntry::SystemVitals => HitZone::ToggleVitalsQuick,
+                                    GalleryWidgetEntry::Ext(id) => HitZone::ToggleExtQuick(id),
+                                };
                             }
                             if in_rect(x, y, x0, y0, x1, y1) {
-                                return HitZone::OpenExtFolders(id);
+                                return match entry {
+                                    GalleryWidgetEntry::DateTime => HitZone::OpenCustomizeDateTime,
+                                    GalleryWidgetEntry::ControlCenter => HitZone::OpenCcFolders,
+                                    GalleryWidgetEntry::AppLaunchers => HitZone::OpenAppsFolders,
+                                    GalleryWidgetEntry::MusicBar => HitZone::OpenMusicFolders,
+                                    GalleryWidgetEntry::SystemVitals => HitZone::OpenVitalsFolders,
+                                    GalleryWidgetEntry::Ext(id) => HitZone::OpenExtFolders(id),
+                                };
+                            }
+                        }
+                    } else {
+                        let (is_core, ext_slice, _p, max_p) = self.gallery_view_info();
+                        if max_p > 0 {
+                            if in_rect(x, y, 650.0, 92.0, 676.0, 118.0) {
+                                return HitZone::GalleryPrevPage;
+                            }
+                            if in_rect(x, y, 708.0, 92.0, 734.0, 118.0) {
+                                return HitZone::GalleryNextPage;
+                            }
+                        }
+                        if is_core {
+                            // Card 1: Date & Time
+                            if in_rect(x, y, 304.0, 242.0, 368.0, 284.0) {
+                                return HitZone::ToggleDateTimeQuick;
+                            }
+                            if in_rect(x, y, 26.0, 124.0, 374.0, 290.0) {
+                                return HitZone::OpenCustomizeDateTime;
+                            }
+                            // Card 2: Quick Control Center -> opens Console Theme Folders
+                            if in_rect(x, y, 664.0, 242.0, 728.0, 284.0) {
+                                return HitZone::ToggleCcQuick;
+                            }
+                            if in_rect(x, y, 386.0, 124.0, 734.0, 290.0) {
+                                return HitZone::OpenCcFolders;
+                            }
+                            // Card 3: App Launchers Dock -> opens Dock Theme Folders
+                            if in_rect(x, y, 304.0, 386.0, 368.0, 426.0) {
+                                return HitZone::ToggleAppsQuick;
+                            }
+                            if in_rect(x, y, 26.0, 298.0, 374.0, 430.0) {
+                                return HitZone::OpenAppsFolders;
+                            }
+                            // Card 4: NowPlaying Music Bar -> opens Music Theme Folders
+                            if in_rect(x, y, 664.0, 386.0, 728.0, 426.0) {
+                                return HitZone::ToggleMusicQuick;
+                            }
+                            if in_rect(x, y, 386.0, 298.0, 734.0, 430.0) {
+                                return HitZone::OpenMusicFolders;
+                            }
+                            // Card 5: System Vitals & Power -> opens Vitals Theme Folders
+                            if in_rect(x, y, 666.0, 446.0, 730.0, 484.0) {
+                                return HitZone::ToggleVitalsQuick;
+                            }
+                            if in_rect(x, y, 26.0, 440.0, 734.0, 570.0) {
+                                return HitZone::OpenVitalsFolders;
+                            }
+                        } else {
+                            for (i, id) in ext_slice.into_iter().enumerate() {
+                                let col = i % 2;
+                                let row = i / 2;
+                                let x0 = if col == 0 { 26.0 } else { 386.0 };
+                                let x1 = x0 + 348.0;
+                                let y0 = 124.0 + (row as f32) * 224.0;
+                                let y1 = y0 + 214.0;
+                                if in_rect(x, y, x1 - 70.0, y0 + 164.0, x1 - 6.0, y1 - 6.0) {
+                                    return HitZone::ToggleExtQuick(id);
+                                }
+                                if in_rect(x, y, x0, y0, x1, y1) {
+                                    return HitZone::OpenExtFolders(id);
+                                }
                             }
                         }
                     }
@@ -10172,6 +10768,9 @@ impl SettingsController {
                     if in_rect(x, y, 26.0, 584.0, 184.0, 622.0) {
                         return HitZone::BtnResampleWallpaper;
                     }
+                    if let Some(hz) = self.hit_test_widget_theme_search(x, y) {
+                        return hz;
+                    }
                     if in_rect(x, y, 422.0, 584.0, 546.0, 622.0) {
                         return HitZone::OpenCustomizeDateTimeDirect;
                     }
@@ -10184,7 +10783,7 @@ impl SettingsController {
                     if in_rect(x, y, 26.0, 94.0, 126.0, 124.0) {
                         return HitZone::OpenDateTimeFolders;
                     }
-                    let list = ClockStyle::in_folder(self.clock_folder);
+                    let list = self.active_clock_themes();
                     if list.len() > 6 {
                         if in_rect(x, y, 278.0, 96.0, 304.0, 122.0) {
                             return HitZone::ScrollClockThemesPrev;
@@ -10217,6 +10816,9 @@ impl SettingsController {
                     }
                     if in_rect(x, y, 26.0, 584.0, 184.0, 622.0) {
                         return HitZone::BtnResampleWallpaper;
+                    }
+                    if let Some(hz) = self.hit_test_widget_theme_search(x, y) {
+                        return hz;
                     }
                     if in_rect(x, y, 422.0, 584.0, 546.0, 622.0) {
                         return HitZone::OpenCustomizeDateTimeDirect;
@@ -10263,6 +10865,9 @@ impl SettingsController {
                     if in_rect(x, y, 26.0, 584.0, 184.0, 622.0) {
                         return HitZone::BtnResampleWallpaper;
                     }
+                    if let Some(hz) = self.hit_test_widget_theme_search(x, y) {
+                        return hz;
+                    }
                     if in_rect(x, y, 422.0, 584.0, 546.0, 622.0) {
                         return HitZone::OpenCustomizeMusic;
                     }
@@ -10275,7 +10880,7 @@ impl SettingsController {
                     if in_rect(x, y, 26.0, 94.0, 126.0, 124.0) {
                         return HitZone::OpenMusicFolders;
                     }
-                    let list = MusicStyle::in_folder(self.music_folder);
+                    let list = self.active_music_themes();
                     if list.len() > 6 {
                         if in_rect(x, y, 278.0, 96.0, 304.0, 122.0) {
                             return HitZone::ScrollMusicThemesPrev;
@@ -10308,6 +10913,9 @@ impl SettingsController {
                     }
                     if in_rect(x, y, 26.0, 584.0, 184.0, 622.0) {
                         return HitZone::BtnResampleWallpaper;
+                    }
+                    if let Some(hz) = self.hit_test_widget_theme_search(x, y) {
+                        return hz;
                     }
                     if in_rect(x, y, 422.0, 584.0, 546.0, 622.0) {
                         return HitZone::OpenCustomizeMusic;
@@ -10342,6 +10950,9 @@ impl SettingsController {
                     if in_rect(x, y, 26.0, 584.0, 184.0, 622.0) {
                         return HitZone::BtnResampleWallpaper;
                     }
+                    if let Some(hz) = self.hit_test_widget_theme_search(x, y) {
+                        return hz;
+                    }
                     if in_rect(x, y, 422.0, 584.0, 546.0, 622.0) {
                         return HitZone::OpenCustomizeApps;
                     }
@@ -10354,7 +10965,7 @@ impl SettingsController {
                     if in_rect(x, y, 26.0, 94.0, 126.0, 124.0) {
                         return HitZone::OpenAppsFolders;
                     }
-                    let list = apps_styles_in_folder(self.apps_folder);
+                    let list = self.active_apps_themes();
                     if list.len() > 6 {
                         if in_rect(x, y, 278.0, 96.0, 304.0, 122.0) {
                             return HitZone::ScrollAppsThemesPrev;
@@ -10385,6 +10996,9 @@ impl SettingsController {
                     }
                     if in_rect(x, y, 26.0, 584.0, 184.0, 622.0) {
                         return HitZone::BtnResampleWallpaper;
+                    }
+                    if let Some(hz) = self.hit_test_widget_theme_search(x, y) {
+                        return hz;
                     }
                     if in_rect(x, y, 422.0, 584.0, 546.0, 622.0) {
                         return HitZone::OpenCustomizeApps;
@@ -10419,6 +11033,9 @@ impl SettingsController {
                     if in_rect(x, y, 26.0, 584.0, 184.0, 622.0) {
                         return HitZone::BtnResampleWallpaper;
                     }
+                    if let Some(hz) = self.hit_test_widget_theme_search(x, y) {
+                        return hz;
+                    }
                     if in_rect(x, y, 422.0, 584.0, 546.0, 622.0) {
                         return HitZone::OpenCustomizeVitals;
                     }
@@ -10431,7 +11048,7 @@ impl SettingsController {
                     if in_rect(x, y, 26.0, 94.0, 126.0, 124.0) {
                         return HitZone::OpenVitalsFolders;
                     }
-                    let list = vitals_styles_in_folder(self.vitals_folder);
+                    let list = self.active_vitals_themes();
                     if list.len() > 6 {
                         if in_rect(x, y, 278.0, 96.0, 304.0, 122.0) {
                             return HitZone::ScrollVitalsThemesPrev;
@@ -10462,6 +11079,9 @@ impl SettingsController {
                     }
                     if in_rect(x, y, 26.0, 584.0, 184.0, 622.0) {
                         return HitZone::BtnResampleWallpaper;
+                    }
+                    if let Some(hz) = self.hit_test_widget_theme_search(x, y) {
+                        return hz;
                     }
                     if in_rect(x, y, 422.0, 584.0, 546.0, 622.0) {
                         return HitZone::OpenCustomizeVitals;
@@ -10496,6 +11116,9 @@ impl SettingsController {
                     if in_rect(x, y, 26.0, 584.0, 184.0, 622.0) {
                         return HitZone::BtnResampleWallpaper;
                     }
+                    if let Some(hz) = self.hit_test_widget_theme_search(x, y) {
+                        return hz;
+                    }
                     if in_rect(x, y, 422.0, 584.0, 546.0, 622.0) {
                         return HitZone::OpenCustomizeCc;
                     }
@@ -10508,7 +11131,7 @@ impl SettingsController {
                     if in_rect(x, y, 26.0, 94.0, 126.0, 124.0) {
                         return HitZone::OpenCcFolders;
                     }
-                    let list = cc_styles_in_folder(self.cc_folder);
+                    let list = self.active_cc_themes();
                     if list.len() > 6 {
                         if in_rect(x, y, 278.0, 96.0, 304.0, 122.0) {
                             return HitZone::ScrollCcThemesPrev;
@@ -10539,6 +11162,9 @@ impl SettingsController {
                     }
                     if in_rect(x, y, 26.0, 584.0, 184.0, 622.0) {
                         return HitZone::BtnResampleWallpaper;
+                    }
+                    if let Some(hz) = self.hit_test_widget_theme_search(x, y) {
+                        return hz;
                     }
                     if in_rect(x, y, 422.0, 584.0, 546.0, 622.0) {
                         return HitZone::OpenCustomizeCc;
@@ -11515,6 +12141,9 @@ impl SettingsController {
                     if in_rect(x, y, 26.0, 584.0, 184.0, 622.0) {
                         return HitZone::BtnResampleWallpaper;
                     }
+                    if let Some(hz) = self.hit_test_widget_theme_search(x, y) {
+                        return hz;
+                    }
                     if in_rect(x, y, 422.0, 584.0, 546.0, 622.0) {
                         return HitZone::OpenCustomizeExt(id);
                     }
@@ -11527,7 +12156,7 @@ impl SettingsController {
                     if in_rect(x, y, 26.0, 94.0, 126.0, 124.0) {
                         return HitZone::OpenExtFolders(id);
                     }
-                    let list = ExtWidgetTheme::in_folder(self.ext_folder);
+                    let list = self.active_ext_themes();
                     let max_page = list.len().saturating_sub(1) / 6;
                     if max_page > 0 {
                         if in_rect(x, y, 278.0, 96.0, 304.0, 122.0) {
@@ -11560,6 +12189,9 @@ impl SettingsController {
                     }
                     if in_rect(x, y, 26.0, 584.0, 184.0, 622.0) {
                         return HitZone::BtnResampleWallpaper;
+                    }
+                    if let Some(hz) = self.hit_test_widget_theme_search(x, y) {
+                        return hz;
                     }
                     if in_rect(x, y, 422.0, 584.0, 546.0, 622.0) {
                         return HitZone::OpenCustomizeExt(id);
@@ -15841,6 +16473,376 @@ impl SettingsController {
         }
     }
 
+    unsafe fn draw_widget_theme_footer(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        r: &PaintResources,
+        _cfg: &AppConfig,
+        u: f32,
+        customize_zone: HitZone,
+        search_placeholder: &str,
+    ) {
+        let res_rr = rrect(26.0, 584.0, 184.0, 622.0, 9.0, u);
+        let res_hov = self.hovered == HitZone::BtnResampleWallpaper;
+        rt.FillRoundedRectangle(&res_rr, if res_hov { &r.card_hover } else { &r.card_bg });
+        rt.DrawRoundedRectangle(
+            &res_rr,
+            if res_hov { &r.sun_gold } else { &r.card_border },
+            1.0 * u,
+            None,
+        );
+        draw_txt(
+            rt,
+            "↻ Sample Wallpaper",
+            &r.tf_btn,
+            res_rr.rect,
+            if res_hov { &r.sun_gold } else { &r.warm_sub },
+        );
+
+        self.draw_inline_search_box(
+            rt,
+            r,
+            u,
+            194.0,
+            587.0,
+            414.0,
+            619.0,
+            &self.widget_theme_search_query,
+            self.widget_theme_search_focused,
+            search_placeholder,
+            HitZone::SearchWidgetThemeFocus,
+            HitZone::ClearSearchWidgetTheme,
+        );
+
+        let bk_rr = rrect(422.0, 584.0, 546.0, 622.0, 9.0, u);
+        let b_hov = self.hovered == customize_zone;
+        rt.FillRoundedRectangle(&bk_rr, if b_hov { &r.card_hover } else { &r.card_bg });
+        rt.DrawRoundedRectangle(
+            &bk_rr,
+            if b_hov { &r.sun_gold } else { &r.card_border },
+            1.0 * u,
+            None,
+        );
+        draw_txt(rt, "Customize →", &r.tf_btn, bk_rr.rect, &r.cream);
+
+        let app_rr = rrect(558.0, 584.0, 734.0, 622.0, 9.0, u);
+        let a_hov = self.hovered == HitZone::BtnApplyWidgets;
+        rt.FillRoundedRectangle(
+            &app_rr,
+            if a_hov {
+                &r.cream
+            } else if self.applied_flash {
+                &r.sage
+            } else {
+                &r.sun_gold
+            },
+        );
+        draw_txt(
+            rt,
+            if self.applied_flash { "Applied ✓" } else { "Apply" },
+            &r.tf_btn,
+            app_rr.rect,
+            &r.dark_ink,
+        );
+    }
+
+    unsafe fn draw_widget_theme_empty_state(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        r: &PaintResources,
+        u: f32,
+    ) {
+        let empty_rr = rrect(26.0, 146.0, 734.0, 560.0, 14.0, u);
+        rt.FillRoundedRectangle(&empty_rr, &r.card_bg);
+        rt.DrawRoundedRectangle(&empty_rr, &r.card_border, 1.0 * u, None);
+        draw_txt(
+            rt,
+            &format!("No themes match \"{}\"", self.widget_theme_search_query.trim()),
+            &r.tf_btn,
+            rect_f(60.0, 316.0, 700.0, 346.0, u),
+            &r.cream,
+        );
+        draw_txt(
+            rt,
+            "Try: horology, marble, titanium, neon, vinyl, glass, or click × to reset",
+            &r.tf_badge,
+            rect_f(60.0, 348.0, 700.0, 374.0, u),
+            &r.warm_sub,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn render_gallery_search_card(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        dw: &IDWriteFactory,
+        d2d: &ID2D1Factory,
+        r: &PaintResources,
+        u: f32,
+        cover_bmp: Option<&ID2D1Bitmap>,
+        x0: f32,
+        y0: f32,
+        entry: GalleryWidgetEntry,
+    ) {
+        let custom_fonts = self.custom_fonts.as_ref();
+        let x1 = x0 + 348.0;
+        let y1 = y0 + 214.0;
+        let hov = match entry {
+            GalleryWidgetEntry::DateTime => matches!(
+                self.hovered,
+                HitZone::OpenCustomizeDateTime | HitZone::ToggleDateTimeQuick
+            ),
+            GalleryWidgetEntry::ControlCenter => matches!(
+                self.hovered,
+                HitZone::OpenCcFolders | HitZone::OpenCustomizeCc | HitZone::ToggleCcQuick
+            ),
+            GalleryWidgetEntry::AppLaunchers => matches!(
+                self.hovered,
+                HitZone::OpenAppsFolders | HitZone::OpenCustomizeApps | HitZone::ToggleAppsQuick
+            ),
+            GalleryWidgetEntry::MusicBar => matches!(
+                self.hovered,
+                HitZone::OpenMusicFolders | HitZone::OpenCustomizeMusic | HitZone::ToggleMusicQuick
+            ),
+            GalleryWidgetEntry::SystemVitals => matches!(
+                self.hovered,
+                HitZone::OpenVitalsFolders
+                    | HitZone::OpenCustomizeVitals
+                    | HitZone::ToggleVitalsQuick
+            ),
+            GalleryWidgetEntry::Ext(id) => matches!(
+                self.hovered,
+                HitZone::OpenExtFolders(hid) | HitZone::ToggleExtQuick(hid) if hid == id
+            ),
+        };
+        let c_rr = rrect(x0, y0, x1, y1, 14.0, u);
+        rt.FillRoundedRectangle(&c_rr, if hov { &r.card_hover } else { &r.card_bg });
+        rt.DrawRoundedRectangle(
+            &c_rr,
+            if hov { &r.sun_gold } else { &r.card_border },
+            if hov { 1.35 * u } else { 1.0 * u },
+            None,
+        );
+
+        let pv = rrect(x0 + 10.0, y0 + 8.0, x1 - 10.0, y0 + 160.0, 10.0, u);
+        let (title, sub_info, enabled) = match entry {
+            GalleryWidgetEntry::DateTime => {
+                let pal = resolve_clock_palette(&self.draft_cfg);
+                draw_palette_preview_backdrop(rt, pv, u, &pal);
+                rt.PushAxisAlignedClip(&pv.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                let (lw, lh) = dt_logical_size(&self.draft_cfg);
+                let sc = (132.0 / lh).min(308.0 / lw).min(0.84);
+                let wx = (x0 + 174.0 - lw * sc * 0.5) * u;
+                let wy = (y0 + 84.0 - lh * sc * 0.5) * u;
+                draw_datetime_widget_full(
+                    rt,
+                    dw,
+                    custom_fonts,
+                    wx,
+                    wy,
+                    sc * u,
+                    &self.draft_cfg,
+                    false,
+                    None,
+                    self.widget_sim(0),
+                );
+                rt.PopAxisAlignedClip();
+                (
+                    entry.title(),
+                    format!("{} • Clock Folders →", self.draft_cfg.dt_style.label()),
+                    self.draft_cfg.show_datetime,
+                )
+            }
+            GalleryWidgetEntry::ControlCenter => {
+                draw_theme_preview_backdrop(rt, pv, u, &self.draft_cfg, self.draft_cfg.cc_match_wallpaper);
+                rt.PushAxisAlignedClip(&pv.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                draw_control_center_widget_live_with_viz(
+                    rt,
+                    dw,
+                    Some(d2d),
+                    custom_fonts,
+                    (x0 + 106.0) * u,
+                    (y0 + 16.0) * u,
+                    0.42 * u,
+                    &self.draft_cfg,
+                    &self.preview_cc,
+                    0.0,
+                    WidgetHitZone::None,
+                    None,
+                    None,
+                    self.widget_sim(4),
+                );
+                rt.PopAxisAlignedClip();
+                (
+                    entry.title(),
+                    format!("{} • Console Folders →", cc_style_label(self.draft_cfg.cc_tile_style)),
+                    self.draft_cfg.show_cc,
+                )
+            }
+            GalleryWidgetEntry::AppLaunchers => {
+                let pal = resolve_apps_palette(&self.draft_cfg);
+                draw_palette_preview_backdrop(rt, pv, u, &pal);
+                rt.PushAxisAlignedClip(&pv.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                let show_cnt = self.draft_cfg.apps.len().min(4);
+                let show_add = self.draft_cfg.apps_show_add_tile && self.draft_cfg.apps.len() < 12;
+                let total_tiles = show_cnt + usize::from(show_add);
+                if total_tiles == 0 {
+                    draw_txt(rt, "No shortcuts • Click to add apps", &r.tf_btn, pv.rect, &r.warm_sub);
+                } else {
+                    let (offsets, total_w, _) = apps_layout_offsets(total_tiles, 5);
+                    let sf = (290.0 / total_w).min(0.76);
+                    let ax = (x0 + 174.0 - total_w * sf * 0.5) * u;
+                    let ay = (y0 + 84.0 - 47.0 * sf) * u;
+                    let mut tiles: Vec<AppTileDrawItem<'_>> = self
+                        .draft_cfg
+                        .apps
+                        .iter()
+                        .take(show_cnt)
+                        .enumerate()
+                        .map(|(i, a)| AppTileDrawItem {
+                            label: &a.name,
+                            bmp: self.preview_icons.slot(i),
+                            rel_x: offsets[i].0,
+                            rel_y: offsets[i].1,
+                            hovered: false,
+                            is_add_tile: false,
+                        })
+                        .collect();
+                    if show_add {
+                        tiles.push(AppTileDrawItem {
+                            label: "Add",
+                            bmp: None,
+                            rel_x: offsets[show_cnt].0,
+                            rel_y: offsets[show_cnt].1,
+                            hovered: false,
+                            is_add_tile: true,
+                        });
+                    }
+                    draw_apps_widget_with_viz(
+                        rt,
+                        dw,
+                        custom_fonts,
+                        ax,
+                        ay,
+                        sf * u,
+                        &self.draft_cfg,
+                        &tiles,
+                        self.widget_sim(1),
+                    );
+                }
+                rt.PopAxisAlignedClip();
+                (
+                    entry.title(),
+                    format!("{} • Dock Folders →", apps_style_label(self.draft_cfg.apps_tile_shape)),
+                    self.draft_cfg.show_apps,
+                )
+            }
+            GalleryWidgetEntry::MusicBar => {
+                let pal = resolve_music_palette(&self.draft_cfg);
+                draw_palette_preview_backdrop(rt, pv, u, &pal);
+                rt.PushAxisAlignedClip(&pv.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                let preview_bands = effective_preview_bands(&self.preview_bands);
+                let (mlw, mlh) = music_logical_size(&self.draft_cfg);
+                let sc = (118.0 / mlh).min(308.0 / mlw).min(0.84);
+                let mx = (x0 + 174.0 - mlw * sc * 0.5) * u;
+                let my = (y0 + 84.0 - mlh * sc * 0.5) * u;
+                draw_music_widget_with_viz(
+                    rt,
+                    dw,
+                    Some(d2d),
+                    custom_fonts,
+                    mx,
+                    my,
+                    sc * u,
+                    &self.draft_cfg,
+                    &self.preview_media,
+                    &preview_bands,
+                    cover_bmp,
+                    WidgetHitZone::None,
+                    self.widget_sim(3),
+                );
+                rt.PopAxisAlignedClip();
+                (
+                    entry.title(),
+                    format!("{} • Music Folders →", self.draft_cfg.music_style.label()),
+                    self.draft_cfg.show_music,
+                )
+            }
+            GalleryWidgetEntry::SystemVitals => {
+                draw_theme_preview_backdrop(rt, pv, u, &self.draft_cfg, self.draft_cfg.vitals_match_wallpaper);
+                rt.PushAxisAlignedClip(&pv.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                let (vw, vh) = vitals_logical_size(&self.draft_cfg);
+                let sc = (128.0 / vh).min(308.0 / vw).min(0.84);
+                let vx = (x0 + 174.0 - vw * sc * 0.5) * u;
+                let vy = (y0 + 84.0 - vh * sc * 0.5) * u;
+                draw_vitals_widget_with_telemetry_and_viz(
+                    rt,
+                    dw,
+                    Some(d2d),
+                    custom_fonts,
+                    vx,
+                    vy,
+                    sc * u,
+                    &self.draft_cfg,
+                    self.telemetry_ext.0,
+                    self.telemetry_ext.1,
+                    self.telemetry_ext.2,
+                    self.telemetry_ext.3,
+                    self.telemetry_ext.4,
+                    WidgetHitZone::None,
+                    self.widget_sim(2),
+                );
+                rt.PopAxisAlignedClip();
+                (
+                    entry.title(),
+                    format!("{} • Vitals Folders →", vitals_style_label(self.draft_cfg.vitals_style)),
+                    self.draft_cfg.show_vitals,
+                )
+            }
+            GalleryWidgetEntry::Ext(id) => {
+                let wcfg = &self.draft_cfg.ext_widgets[id.idx()];
+                let ext_pv_pal = if wcfg.match_wallpaper {
+                    resolve_palette_for(&self.draft_cfg, true)
+                } else if wcfg.use_custom_color {
+                    ThemePalette::from_accent_rgb(wcfg.accent_rgb)
+                } else {
+                    ThemePalette::for_ext_widget_theme(wcfg.theme)
+                };
+                draw_palette_preview_backdrop(rt, pv, u, &ext_pv_pal);
+                rt.PushAxisAlignedClip(&pv.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                let (lw, lh) = wcfg.logical_size(id);
+                let sc = (138.0 / lh).min(308.0 / lw).min(0.92);
+                let wx = (x0 + 174.0 - lw * sc * 0.5) * u;
+                let wy = (y0 + 84.0 - lh * sc * 0.5) * u;
+                draw_ext_widget_with_viz(
+                    rt,
+                    dw,
+                    Some(d2d),
+                    custom_fonts,
+                    wx,
+                    wy,
+                    sc * u,
+                    id,
+                    &self.draft_cfg,
+                    &self.preview_ext_state,
+                    &self.preview_cc,
+                    WidgetHitZone::None,
+                    self.widget_sim(5 + id.idx()),
+                );
+                rt.PopAxisAlignedClip();
+                (
+                    id.title(),
+                    format!("{} • Folders & Customize →", wcfg.theme.label()),
+                    wcfg.enabled,
+                )
+            }
+        };
+
+        draw_txt(rt, title, &r.tf_title, rect_f(x0 + 14.0, y0 + 164.0, x1 - 74.0, y0 + 186.0, u), &r.cream);
+        draw_txt(rt, &sub_info, &r.tf_sub, rect_f(x0 + 14.0, y0 + 186.0, x1 - 74.0, y1 - 6.0, u), &r.sun_gold);
+        draw_switch_r(rt, r, x1 - 60.0, y0 + 174.0, u, enabled);
+    }
+
     unsafe fn render_widgets_tab(
         &self,
         rt: &ID2D1DCRenderTarget,
@@ -15854,11 +16856,11 @@ impl SettingsController {
         let custom_fonts = self.custom_fonts.as_ref();
         match self.widget_page {
             WidgetPage::Gallery => {
-                // Category Filter Strip & Pager (92..118)
-                for (i, &cat) in GalleryCategory::ALL.iter().enumerate() {
-                    let cx0 = 26.0 + (i as f32) * 124.0;
-                    let cx1 = cx0 + 118.0;
-                    let act = self.gallery_cat == cat;
+                let searching_widgets = !self.widget_search_query.trim().is_empty();
+                // Compact Category Filter Strip (26..370), Live Search Bar (376..644) & Pager (650..734)
+                for i in 0..GalleryCategory::ALL.len() {
+                    let (cat, short_lbl, cx0, cx1) = gallery_cat_pill_meta(i);
+                    let act = !searching_widgets && self.gallery_cat == cat;
                     let hov = self.hovered == HitZone::SelectGalleryCat(cat);
                     let c_rr = rrect(cx0, 92.0, cx1, 118.0, 7.0, u);
                     rt.FillRoundedRectangle(
@@ -15881,14 +16883,35 @@ impl SettingsController {
                     }
                     draw_txt(
                         rt,
-                        cat.label(),
+                        short_lbl,
                         &r.tf_badge,
                         c_rr.rect,
                         if act { &r.dark_ink } else { &r.cream },
                     );
                 }
 
-                let (is_core, ext_slice, page, max_p) = self.gallery_view_info();
+                self.draw_inline_search_box(
+                    rt,
+                    r,
+                    u,
+                    376.0,
+                    92.0,
+                    644.0,
+                    118.0,
+                    &self.widget_search_query,
+                    self.widget_search_focused,
+                    "Search 19 widgets...",
+                    HitZone::SearchWidgetFocus,
+                    HitZone::ClearSearchWidget,
+                );
+
+                let search_info = self.gallery_search_page_info();
+                let (page, max_p) = if let Some((_, p, mp, _)) = &search_info {
+                    (*p, *mp)
+                } else {
+                    let (_, _, p, mp) = self.gallery_view_info();
+                    (p, mp)
+                };
                 if max_p > 0 {
                     let p_hov = self.hovered == HitZone::GalleryPrevPage;
                     let p_rr = rrect(650.0, 92.0, 676.0, 118.0, 6.0, u);
@@ -15911,6 +16934,36 @@ impl SettingsController {
                     draw_txt(rt, "▶", &r.tf_badge, n_rr.rect, if page < max_p { &r.sun_gold } else { &r.muted_txt });
                 }
 
+                if let Some((matches, _, _, _)) = search_info {
+                    if matches.is_empty() {
+                        let empty_rr = rrect(26.0, 124.0, 734.0, 566.0, 14.0, u);
+                        rt.FillRoundedRectangle(&empty_rr, &r.card_bg);
+                        rt.DrawRoundedRectangle(&empty_rr, &r.card_border, 1.0 * u, None);
+                        draw_txt(
+                            rt,
+                            &format!("No widgets match \"{}\"", self.widget_search_query.trim()),
+                            &r.tf_btn,
+                            rect_f(60.0, 314.0, 700.0, 344.0, u),
+                            &r.cream,
+                        );
+                        draw_txt(
+                            rt,
+                            "Try: clock, music, weather, notes, cpu, pomodoro, audio, or trash",
+                            &r.tf_badge,
+                            rect_f(60.0, 346.0, 700.0, 372.0, u),
+                            &r.warm_sub,
+                        );
+                    } else {
+                        for (i, entry) in matches.into_iter().enumerate() {
+                            let col = i % 2;
+                            let row = i / 2;
+                            let x0 = if col == 0 { 26.0 } else { 386.0 };
+                            let y0 = 124.0 + (row as f32) * 224.0;
+                            self.render_gallery_search_card(rt, dw, d2d, r, u, cover_bmp, x0, y0, entry);
+                        }
+                    }
+                } else {
+                let (is_core, ext_slice, _, _) = self.gallery_view_info();
                 if is_core {
                     // =============================================================
                     // ROW 1 LEFT: DATE & TIME CARD (26..374, 124..290)
@@ -16217,6 +17270,7 @@ impl SettingsController {
                         draw_switch_r(rt, r, x1 - 60.0, y0 + 174.0, u, wcfg.enabled);
                     }
                 }
+                }
 
                 // Global Match Wallpaper (All Widgets) + Live Extracted Swatch Pill + Global Engine Switches + Apply / Exit Footer
                 let all_wp_on = self.draft_cfg.dt_match_wallpaper
@@ -16509,38 +17563,14 @@ impl SettingsController {
                 }
 
                 // Footer (584..622)
-                let res_rr = rrect(26.0, 584.0, 184.0, 622.0, 9.0, u);
-                let res_hov = self.hovered == HitZone::BtnResampleWallpaper;
-                rt.FillRoundedRectangle(&res_rr, if res_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&res_rr, if res_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "↻ Sample Wallpaper", &r.tf_btn, res_rr.rect, if res_hov { &r.sun_gold } else { &r.warm_sub });
-
-                let dirty = self.draft_cfg != *cfg;
-                let st_txt = if self.applied_flash {
-                    "✓ Applied & saved"
-                } else if dirty {
-                    "Unsaved changes — click Apply"
-                } else {
-                    "Saved in Themes/Clock_Themes"
-                };
-                draw_txt(
+                self.draw_widget_theme_footer(
                     rt,
-                    st_txt,
-                    &r.tf_sub,
-                    rect_f(196.0, 584.0, 414.0, 622.0, u),
-                    if self.applied_flash { &r.sage } else if dirty { &r.sun_gold } else { &r.muted_txt },
+                    r,
+                    cfg,
+                    u,
+                    HitZone::OpenCustomizeDateTimeDirect,
+                    "Search Clock themes...",
                 );
-
-                let bk_rr = rrect(422.0, 584.0, 546.0, 622.0, 9.0, u);
-                let b_hov = self.hovered == HitZone::OpenCustomizeDateTimeDirect;
-                rt.FillRoundedRectangle(&bk_rr, if b_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&bk_rr, if b_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "Customize →", &r.tf_btn, bk_rr.rect, &r.cream);
-
-                let app_rr = rrect(558.0, 584.0, 734.0, 622.0, 9.0, u);
-                let a_hov = self.hovered == HitZone::BtnApplyWidgets;
-                rt.FillRoundedRectangle(&app_rr, if a_hov { &r.cream } else { &r.sun_gold });
-                draw_txt(rt, "Apply", &r.tf_btn, app_rr.rect, &r.dark_ink);
             }
 
             WidgetPage::DateTimeThemes => {
@@ -16551,14 +17581,19 @@ impl SettingsController {
                 rt.DrawRoundedRectangle(&back_rr, if bhov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
                 draw_txt(rt, "← Folders", &r.tf_btn, back_rr.rect, &r.cream);
 
-                let list = ClockStyle::in_folder(self.clock_folder);
+                let list = self.active_clock_themes();
                 let max_page = list.len().saturating_sub(1) / 6;
                 let page = self.clock_theme_page.min(max_page);
                 let title_x1 = if max_page > 0 { 274.0 } else { 366.0 };
+                let searching = !self.widget_theme_search_query.trim().is_empty();
 
                 draw_txt(
                     rt,
-                    &format!("Clock • {}", self.clock_folder.label()),
+                    &if searching {
+                        format!("Search ({})", list.len())
+                    } else {
+                        format!("Clock • {}", self.clock_folder.label())
+                    },
                     &r.tf_title,
                     rect_f(134.0, 94.0, title_x1, 124.0, u),
                     &r.cream,
@@ -16670,40 +17705,19 @@ impl SettingsController {
                     draw_txt(rt, style.label(), &r.tf_title, rect_f(x0 + 12.0, y0 + 95.0, title_max_x, y0 + 115.0, u), &r.cream);
                     draw_txt(rt, style.subtitle(), &r.tf_sub, rect_f(x0 + 12.0, y0 + 114.0, x1 - 12.0, y1 - 2.0, u), &r.warm_sub);
                 }
+                if list.is_empty() {
+                    self.draw_widget_theme_empty_state(rt, r, u);
+                }
 
                 // Footer (584..622)
-                let res_rr = rrect(26.0, 584.0, 184.0, 622.0, 9.0, u);
-                let res_hov = self.hovered == HitZone::BtnResampleWallpaper;
-                rt.FillRoundedRectangle(&res_rr, if res_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&res_rr, if res_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "↻ Sample Wallpaper", &r.tf_btn, res_rr.rect, if res_hov { &r.sun_gold } else { &r.warm_sub });
-
-                let dirty = self.draft_cfg != *cfg;
-                let st_txt = if self.applied_flash {
-                    "✓ Applied & saved"
-                } else if dirty {
-                    "Unsaved changes — click Apply"
-                } else {
-                    "Saved in Themes/Clock_Themes"
-                };
-                draw_txt(
+                self.draw_widget_theme_footer(
                     rt,
-                    st_txt,
-                    &r.tf_sub,
-                    rect_f(196.0, 584.0, 414.0, 622.0, u),
-                    if self.applied_flash { &r.sage } else if dirty { &r.sun_gold } else { &r.muted_txt },
+                    r,
+                    cfg,
+                    u,
+                    HitZone::OpenCustomizeDateTimeDirect,
+                    "Search Clock themes...",
                 );
-
-                let bk_rr = rrect(422.0, 584.0, 546.0, 622.0, 9.0, u);
-                let b_hov = self.hovered == HitZone::OpenCustomizeDateTimeDirect;
-                rt.FillRoundedRectangle(&bk_rr, if b_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&bk_rr, if b_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "Customize →", &r.tf_btn, bk_rr.rect, &r.cream);
-
-                let app_rr = rrect(558.0, 584.0, 734.0, 622.0, 9.0, u);
-                let a_hov = self.hovered == HitZone::BtnApplyWidgets;
-                rt.FillRoundedRectangle(&app_rr, if a_hov { &r.cream } else { &r.sun_gold });
-                draw_txt(rt, "Apply", &r.tf_btn, app_rr.rect, &r.dark_ink);
             }
 
             WidgetPage::MusicFolders => {
@@ -16910,38 +17924,14 @@ impl SettingsController {
                 }
 
                 // Footer (584..622)
-                let res_rr = rrect(26.0, 584.0, 184.0, 622.0, 9.0, u);
-                let res_hov = self.hovered == HitZone::BtnResampleWallpaper;
-                rt.FillRoundedRectangle(&res_rr, if res_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&res_rr, if res_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "↻ Sample Wallpaper", &r.tf_btn, res_rr.rect, if res_hov { &r.sun_gold } else { &r.warm_sub });
-
-                let dirty = self.draft_cfg != *cfg;
-                let st_txt = if self.applied_flash {
-                    "✓ Applied & saved"
-                } else if dirty {
-                    "Unsaved changes — click Apply"
-                } else {
-                    "Saved in Themes/Music_Themes"
-                };
-                draw_txt(
+                self.draw_widget_theme_footer(
                     rt,
-                    st_txt,
-                    &r.tf_sub,
-                    rect_f(196.0, 584.0, 414.0, 622.0, u),
-                    if self.applied_flash { &r.sage } else if dirty { &r.sun_gold } else { &r.muted_txt },
+                    r,
+                    cfg,
+                    u,
+                    HitZone::OpenCustomizeMusic,
+                    "Search Music themes...",
                 );
-
-                let bk_rr = rrect(422.0, 584.0, 546.0, 622.0, 9.0, u);
-                let b_hov = self.hovered == HitZone::OpenCustomizeMusic;
-                rt.FillRoundedRectangle(&bk_rr, if b_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&bk_rr, if b_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "Customize →", &r.tf_btn, bk_rr.rect, &r.cream);
-
-                let app_rr = rrect(558.0, 584.0, 734.0, 622.0, 9.0, u);
-                let a_hov = self.hovered == HitZone::BtnApplyWidgets;
-                rt.FillRoundedRectangle(&app_rr, if a_hov { &r.cream } else { &r.sun_gold });
-                draw_txt(rt, "Apply", &r.tf_btn, app_rr.rect, &r.dark_ink);
             }
 
             WidgetPage::MusicThemes => {
@@ -16952,14 +17942,19 @@ impl SettingsController {
                 rt.DrawRoundedRectangle(&back_rr, if bhov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
                 draw_txt(rt, "← Folders", &r.tf_btn, back_rr.rect, &r.cream);
 
-                let list = MusicStyle::in_folder(self.music_folder);
+                let list = self.active_music_themes();
                 let max_page = list.len().saturating_sub(1) / 6;
                 let page = self.music_theme_page.min(max_page);
                 let title_x1 = if max_page > 0 { 274.0 } else { 366.0 };
+                let searching = !self.widget_theme_search_query.trim().is_empty();
 
                 draw_txt(
                     rt,
-                    &format!("Music • {}", self.music_folder.label()),
+                    &if searching {
+                        format!("Search ({})", list.len())
+                    } else {
+                        format!("Music • {}", self.music_folder.label())
+                    },
                     &r.tf_title,
                     rect_f(134.0, 94.0, title_x1, 124.0, u),
                     &r.cream,
@@ -17092,39 +18087,19 @@ impl SettingsController {
                     );
                 }
 
+                if list.is_empty() {
+                    self.draw_widget_theme_empty_state(rt, r, u);
+                }
+
                 // Footer (584..622)
-                let res_rr = rrect(26.0, 584.0, 184.0, 622.0, 9.0, u);
-                let res_hov = self.hovered == HitZone::BtnResampleWallpaper;
-                rt.FillRoundedRectangle(&res_rr, if res_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&res_rr, if res_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "↻ Sample Wallpaper", &r.tf_btn, res_rr.rect, if res_hov { &r.sun_gold } else { &r.warm_sub });
-
-                let dirty = self.draft_cfg != *cfg;
-                let st_txt = if self.applied_flash {
-                    "✓ Applied & saved"
-                } else if dirty {
-                    "Unsaved changes — click Apply"
-                } else {
-                    "Saved in Themes/Music_Themes"
-                };
-                draw_txt(
+                self.draw_widget_theme_footer(
                     rt,
-                    st_txt,
-                    &r.tf_sub,
-                    rect_f(196.0, 584.0, 414.0, 622.0, u),
-                    if self.applied_flash { &r.sage } else if dirty { &r.sun_gold } else { &r.muted_txt },
+                    r,
+                    cfg,
+                    u,
+                    HitZone::OpenCustomizeMusic,
+                    "Search Music themes...",
                 );
-
-                let bk_rr = rrect(422.0, 584.0, 546.0, 622.0, 9.0, u);
-                let b_hov = self.hovered == HitZone::OpenCustomizeMusic;
-                rt.FillRoundedRectangle(&bk_rr, if b_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&bk_rr, if b_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "Customize →", &r.tf_btn, bk_rr.rect, &r.cream);
-
-                let app_rr = rrect(558.0, 584.0, 734.0, 622.0, 9.0, u);
-                let a_hov = self.hovered == HitZone::BtnApplyWidgets;
-                rt.FillRoundedRectangle(&app_rr, if a_hov { &r.cream } else { &r.sun_gold });
-                draw_txt(rt, "Apply", &r.tf_btn, app_rr.rect, &r.dark_ink);
             }
 
             WidgetPage::AppsFolders => {
@@ -17244,32 +18219,14 @@ impl SettingsController {
                 rt.PopAxisAlignedClip();
 
                 // Footer (584..622)
-                let res_rr = rrect(26.0, 584.0, 184.0, 622.0, 9.0, u);
-                let res_hov = self.hovered == HitZone::BtnResampleWallpaper;
-                rt.FillRoundedRectangle(&res_rr, if res_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&res_rr, if res_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "↻ Sample Wallpaper", &r.tf_btn, res_rr.rect, if res_hov { &r.sun_gold } else { &r.warm_sub });
-
-                let dirty = self.draft_cfg != *cfg;
-                let st_txt = if self.applied_flash {
-                    "✓ Applied & saved"
-                } else if dirty {
-                    "Unsaved changes — click Apply"
-                } else {
-                    "Click a folder to browse Dock themes"
-                };
-                draw_txt(rt, st_txt, &r.tf_sub, rect_f(196.0, 584.0, 414.0, 622.0, u), if self.applied_flash { &r.sage } else if dirty { &r.sun_gold } else { &r.muted_txt });
-
-                let bk_rr = rrect(422.0, 584.0, 546.0, 622.0, 9.0, u);
-                let b_hov = self.hovered == HitZone::OpenCustomizeApps;
-                rt.FillRoundedRectangle(&bk_rr, if b_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&bk_rr, if b_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "Customize →", &r.tf_btn, bk_rr.rect, &r.cream);
-
-                let app_rr = rrect(558.0, 584.0, 734.0, 622.0, 9.0, u);
-                let a_hov = self.hovered == HitZone::BtnApplyWidgets;
-                rt.FillRoundedRectangle(&app_rr, if a_hov { &r.cream } else { &r.sun_gold });
-                draw_txt(rt, "Apply", &r.tf_btn, app_rr.rect, &r.dark_ink);
+                self.draw_widget_theme_footer(
+                    rt,
+                    r,
+                    cfg,
+                    u,
+                    HitZone::OpenCustomizeApps,
+                    "Search Apps themes...",
+                );
             }
 
             WidgetPage::AppsThemes => {
@@ -17279,11 +18236,22 @@ impl SettingsController {
                 rt.DrawRoundedRectangle(&back_rr, if bhov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
                 draw_txt(rt, "← Folders", &r.tf_btn, back_rr.rect, &r.cream);
 
-                let list = apps_styles_in_folder(self.apps_folder);
+                let list = self.active_apps_themes();
                 let max_page = list.len().saturating_sub(1) / 6;
                 let page = self.apps_theme_page.min(max_page);
                 let title_x1 = if max_page > 0 { 274.0 } else { 366.0 };
-                draw_txt(rt, &format!("Dock • {}", self.apps_folder.label()), &r.tf_title, rect_f(134.0, 94.0, title_x1, 124.0, u), &r.cream);
+                let searching = !self.widget_theme_search_query.trim().is_empty();
+                draw_txt(
+                    rt,
+                    &if searching {
+                        format!("Search ({})", list.len())
+                    } else {
+                        format!("Dock • {}", self.apps_folder.label())
+                    },
+                    &r.tf_title,
+                    rect_f(134.0, 94.0, title_x1, 124.0, u),
+                    &r.cream,
+                );
 
                 if max_page > 0 {
                     let p_hov = self.hovered == HitZone::ScrollAppsThemesPrev;
@@ -17377,25 +18345,19 @@ impl SettingsController {
                     draw_txt(rt, apps_style_label(sh), &r.tf_title, rect_f(x0 + 12.0, y0 + 95.0, title_max_x, y0 + 115.0, u), &r.cream);
                     draw_txt(rt, apps_style_subtitle(sh), &r.tf_sub, rect_f(x0 + 12.0, y0 + 114.0, x1 - 12.0, y1 - 2.0, u), &r.warm_sub);
                 }
+                if list.is_empty() {
+                    self.draw_widget_theme_empty_state(rt, r, u);
+                }
 
                 // Footer (584..622)
-                let res_rr = rrect(26.0, 584.0, 184.0, 622.0, 9.0, u);
-                let res_hov = self.hovered == HitZone::BtnResampleWallpaper;
-                rt.FillRoundedRectangle(&res_rr, if res_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&res_rr, if res_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "↻ Sample Wallpaper", &r.tf_btn, res_rr.rect, if res_hov { &r.sun_gold } else { &r.warm_sub });
-                let dirty = self.draft_cfg != *cfg;
-                let st_txt = if self.applied_flash { "✓ Applied & saved" } else if dirty { "Unsaved changes — click Apply" } else { "Click active card again to customize" };
-                draw_txt(rt, st_txt, &r.tf_sub, rect_f(196.0, 584.0, 414.0, 622.0, u), if self.applied_flash { &r.sage } else if dirty { &r.sun_gold } else { &r.muted_txt });
-                let bk_rr = rrect(422.0, 584.0, 546.0, 622.0, 9.0, u);
-                let b_hov = self.hovered == HitZone::OpenCustomizeApps;
-                rt.FillRoundedRectangle(&bk_rr, if b_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&bk_rr, if b_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "Customize →", &r.tf_btn, bk_rr.rect, &r.cream);
-                let app_rr = rrect(558.0, 584.0, 734.0, 622.0, 9.0, u);
-                let a_hov = self.hovered == HitZone::BtnApplyWidgets;
-                rt.FillRoundedRectangle(&app_rr, if a_hov { &r.cream } else { &r.sun_gold });
-                draw_txt(rt, "Apply", &r.tf_btn, app_rr.rect, &r.dark_ink);
+                self.draw_widget_theme_footer(
+                    rt,
+                    r,
+                    cfg,
+                    u,
+                    HitZone::OpenCustomizeApps,
+                    "Search Apps themes...",
+                );
             }
 
             WidgetPage::VitalsFolders => {
@@ -17479,23 +18441,14 @@ impl SettingsController {
                 rt.PopAxisAlignedClip();
 
                 // Footer
-                let res_rr = rrect(26.0, 584.0, 184.0, 622.0, 9.0, u);
-                let res_hov = self.hovered == HitZone::BtnResampleWallpaper;
-                rt.FillRoundedRectangle(&res_rr, if res_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&res_rr, if res_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "↻ Sample Wallpaper", &r.tf_btn, res_rr.rect, if res_hov { &r.sun_gold } else { &r.warm_sub });
-                let dirty = self.draft_cfg != *cfg;
-                let st_txt = if self.applied_flash { "✓ Applied & saved" } else if dirty { "Unsaved changes — click Apply" } else { "Click a folder to browse Vitals themes" };
-                draw_txt(rt, st_txt, &r.tf_sub, rect_f(196.0, 584.0, 414.0, 622.0, u), if self.applied_flash { &r.sage } else if dirty { &r.sun_gold } else { &r.muted_txt });
-                let bk_rr = rrect(422.0, 584.0, 546.0, 622.0, 9.0, u);
-                let b_hov = self.hovered == HitZone::OpenCustomizeVitals;
-                rt.FillRoundedRectangle(&bk_rr, if b_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&bk_rr, if b_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "Customize →", &r.tf_btn, bk_rr.rect, &r.cream);
-                let app_rr = rrect(558.0, 584.0, 734.0, 622.0, 9.0, u);
-                let a_hov = self.hovered == HitZone::BtnApplyWidgets;
-                rt.FillRoundedRectangle(&app_rr, if a_hov { &r.cream } else { &r.sun_gold });
-                draw_txt(rt, "Apply", &r.tf_btn, app_rr.rect, &r.dark_ink);
+                self.draw_widget_theme_footer(
+                    rt,
+                    r,
+                    cfg,
+                    u,
+                    HitZone::OpenCustomizeVitals,
+                    "Search Vitals themes...",
+                );
             }
 
             WidgetPage::VitalsThemes => {
@@ -17505,11 +18458,22 @@ impl SettingsController {
                 rt.DrawRoundedRectangle(&back_rr, if bhov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
                 draw_txt(rt, "← Folders", &r.tf_btn, back_rr.rect, &r.cream);
 
-                let list = vitals_styles_in_folder(self.vitals_folder);
+                let list = self.active_vitals_themes();
                 let max_page = list.len().saturating_sub(1) / 6;
                 let page = self.vitals_theme_page.min(max_page);
                 let title_x1 = if max_page > 0 { 274.0 } else { 366.0 };
-                draw_txt(rt, &format!("Vitals • {}", self.vitals_folder.label()), &r.tf_title, rect_f(134.0, 94.0, title_x1, 124.0, u), &r.cream);
+                let searching = !self.widget_theme_search_query.trim().is_empty();
+                draw_txt(
+                    rt,
+                    &if searching {
+                        format!("Search ({})", list.len())
+                    } else {
+                        format!("Vitals • {}", self.vitals_folder.label())
+                    },
+                    &r.tf_title,
+                    rect_f(134.0, 94.0, title_x1, 124.0, u),
+                    &r.cream,
+                );
 
                 if max_page > 0 {
                     let p_hov = self.hovered == HitZone::ScrollVitalsThemesPrev;
@@ -17579,25 +18543,19 @@ impl SettingsController {
                     draw_txt(rt, vitals_style_label(st), &r.tf_title, rect_f(x0 + 12.0, y0 + 95.0, title_max_x, y0 + 115.0, u), &r.cream);
                     draw_txt(rt, vitals_style_subtitle(st), &r.tf_sub, rect_f(x0 + 12.0, y0 + 114.0, x1 - 12.0, y1 - 2.0, u), &r.warm_sub);
                 }
+                if list.is_empty() {
+                    self.draw_widget_theme_empty_state(rt, r, u);
+                }
 
                 // Footer
-                let res_rr = rrect(26.0, 584.0, 184.0, 622.0, 9.0, u);
-                let res_hov = self.hovered == HitZone::BtnResampleWallpaper;
-                rt.FillRoundedRectangle(&res_rr, if res_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&res_rr, if res_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "↻ Sample Wallpaper", &r.tf_btn, res_rr.rect, if res_hov { &r.sun_gold } else { &r.warm_sub });
-                let dirty = self.draft_cfg != *cfg;
-                let st_txt = if self.applied_flash { "✓ Applied & saved" } else if dirty { "Unsaved changes — click Apply" } else { "Click active card again to customize" };
-                draw_txt(rt, st_txt, &r.tf_sub, rect_f(196.0, 584.0, 414.0, 622.0, u), if self.applied_flash { &r.sage } else if dirty { &r.sun_gold } else { &r.muted_txt });
-                let bk_rr = rrect(422.0, 584.0, 546.0, 622.0, 9.0, u);
-                let b_hov = self.hovered == HitZone::OpenCustomizeVitals;
-                rt.FillRoundedRectangle(&bk_rr, if b_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&bk_rr, if b_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "Customize →", &r.tf_btn, bk_rr.rect, &r.cream);
-                let app_rr = rrect(558.0, 584.0, 734.0, 622.0, 9.0, u);
-                let a_hov = self.hovered == HitZone::BtnApplyWidgets;
-                rt.FillRoundedRectangle(&app_rr, if a_hov { &r.cream } else { &r.sun_gold });
-                draw_txt(rt, "Apply", &r.tf_btn, app_rr.rect, &r.dark_ink);
+                self.draw_widget_theme_footer(
+                    rt,
+                    r,
+                    cfg,
+                    u,
+                    HitZone::OpenCustomizeVitals,
+                    "Search Vitals themes...",
+                );
             }
 
             WidgetPage::CcFolders => {
@@ -17678,23 +18636,14 @@ impl SettingsController {
                 rt.PopAxisAlignedClip();
 
                 // Footer
-                let res_rr = rrect(26.0, 584.0, 184.0, 622.0, 9.0, u);
-                let res_hov = self.hovered == HitZone::BtnResampleWallpaper;
-                rt.FillRoundedRectangle(&res_rr, if res_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&res_rr, if res_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "↻ Sample Wallpaper", &r.tf_btn, res_rr.rect, if res_hov { &r.sun_gold } else { &r.warm_sub });
-                let dirty = self.draft_cfg != *cfg;
-                let st_txt = if self.applied_flash { "✓ Applied & saved" } else if dirty { "Unsaved changes — click Apply" } else { "Click a folder to browse Console themes" };
-                draw_txt(rt, st_txt, &r.tf_sub, rect_f(196.0, 584.0, 414.0, 622.0, u), if self.applied_flash { &r.sage } else if dirty { &r.sun_gold } else { &r.muted_txt });
-                let bk_rr = rrect(422.0, 584.0, 546.0, 622.0, 9.0, u);
-                let b_hov = self.hovered == HitZone::OpenCustomizeCc;
-                rt.FillRoundedRectangle(&bk_rr, if b_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&bk_rr, if b_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "Customize →", &r.tf_btn, bk_rr.rect, &r.cream);
-                let app_rr = rrect(558.0, 584.0, 734.0, 622.0, 9.0, u);
-                let a_hov = self.hovered == HitZone::BtnApplyWidgets;
-                rt.FillRoundedRectangle(&app_rr, if a_hov { &r.cream } else { &r.sun_gold });
-                draw_txt(rt, "Apply", &r.tf_btn, app_rr.rect, &r.dark_ink);
+                self.draw_widget_theme_footer(
+                    rt,
+                    r,
+                    cfg,
+                    u,
+                    HitZone::OpenCustomizeCc,
+                    "Search Console themes...",
+                );
             }
 
             WidgetPage::CcThemes => {
@@ -17704,11 +18653,22 @@ impl SettingsController {
                 rt.DrawRoundedRectangle(&back_rr, if bhov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
                 draw_txt(rt, "← Folders", &r.tf_btn, back_rr.rect, &r.cream);
 
-                let list = cc_styles_in_folder(self.cc_folder);
+                let list = self.active_cc_themes();
                 let max_page = list.len().saturating_sub(1) / 6;
                 let page = self.cc_theme_page.min(max_page);
                 let title_x1 = if max_page > 0 { 274.0 } else { 366.0 };
-                draw_txt(rt, &format!("Console • {}", self.cc_folder.label()), &r.tf_title, rect_f(134.0, 94.0, title_x1, 124.0, u), &r.cream);
+                let searching = !self.widget_theme_search_query.trim().is_empty();
+                draw_txt(
+                    rt,
+                    &if searching {
+                        format!("Search ({})", list.len())
+                    } else {
+                        format!("Console • {}", self.cc_folder.label())
+                    },
+                    &r.tf_title,
+                    rect_f(134.0, 94.0, title_x1, 124.0, u),
+                    &r.cream,
+                );
 
                 if max_page > 0 {
                     let p_hov = self.hovered == HitZone::ScrollCcThemesPrev;
@@ -17776,25 +18736,19 @@ impl SettingsController {
                     draw_txt(rt, cc_style_label(st), &r.tf_title, rect_f(x0 + 12.0, y0 + 95.0, title_max_x, y0 + 115.0, u), &r.cream);
                     draw_txt(rt, cc_style_subtitle(st), &r.tf_sub, rect_f(x0 + 12.0, y0 + 114.0, x1 - 12.0, y1 - 2.0, u), &r.warm_sub);
                 }
+                if list.is_empty() {
+                    self.draw_widget_theme_empty_state(rt, r, u);
+                }
 
                 // Footer
-                let res_rr = rrect(26.0, 584.0, 184.0, 622.0, 9.0, u);
-                let res_hov = self.hovered == HitZone::BtnResampleWallpaper;
-                rt.FillRoundedRectangle(&res_rr, if res_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&res_rr, if res_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "↻ Sample Wallpaper", &r.tf_btn, res_rr.rect, if res_hov { &r.sun_gold } else { &r.warm_sub });
-                let dirty = self.draft_cfg != *cfg;
-                let st_txt = if self.applied_flash { "✓ Applied & saved" } else if dirty { "Unsaved changes — click Apply" } else { "Click active card again to customize" };
-                draw_txt(rt, st_txt, &r.tf_sub, rect_f(196.0, 584.0, 414.0, 622.0, u), if self.applied_flash { &r.sage } else if dirty { &r.sun_gold } else { &r.muted_txt });
-                let bk_rr = rrect(422.0, 584.0, 546.0, 622.0, 9.0, u);
-                let b_hov = self.hovered == HitZone::OpenCustomizeCc;
-                rt.FillRoundedRectangle(&bk_rr, if b_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&bk_rr, if b_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "Customize →", &r.tf_btn, bk_rr.rect, &r.cream);
-                let app_rr = rrect(558.0, 584.0, 734.0, 622.0, 9.0, u);
-                let a_hov = self.hovered == HitZone::BtnApplyWidgets;
-                rt.FillRoundedRectangle(&app_rr, if a_hov { &r.cream } else { &r.sun_gold });
-                draw_txt(rt, "Apply", &r.tf_btn, app_rr.rect, &r.dark_ink);
+                self.draw_widget_theme_footer(
+                    rt,
+                    r,
+                    cfg,
+                    u,
+                    HitZone::OpenCustomizeCc,
+                    "Search Console themes...",
+                );
             }
 
             WidgetPage::CustomizeDateTime => {
@@ -20501,38 +21455,14 @@ impl SettingsController {
                 rt.PopAxisAlignedClip();
 
                 // Footer (584..622)
-                let res_rr = rrect(26.0, 584.0, 184.0, 622.0, 9.0, u);
-                let res_hov = self.hovered == HitZone::BtnResampleWallpaper;
-                rt.FillRoundedRectangle(&res_rr, if res_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&res_rr, if res_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "↻ Sample Wallpaper", &r.tf_btn, res_rr.rect, if res_hov { &r.sun_gold } else { &r.warm_sub });
-
-                let dirty = self.draft_cfg != *cfg;
-                let st_txt = if self.applied_flash {
-                    "✓ Applied & saved"
-                } else if dirty {
-                    "Unsaved changes — click Apply"
-                } else {
-                    "Click any folder card to browse themes"
-                };
-                draw_txt(
+                self.draw_widget_theme_footer(
                     rt,
-                    st_txt,
-                    &r.tf_sub,
-                    rect_f(196.0, 584.0, 414.0, 622.0, u),
-                    if self.applied_flash { &r.sage } else if dirty { &r.sun_gold } else { &r.muted_txt },
+                    r,
+                    cfg,
+                    u,
+                    HitZone::OpenCustomizeExt(id),
+                    "Search 35 widget themes...",
                 );
-
-                let bk_rr = rrect(422.0, 584.0, 546.0, 622.0, 9.0, u);
-                let b_hov = self.hovered == HitZone::OpenCustomizeExt(id);
-                rt.FillRoundedRectangle(&bk_rr, if b_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&bk_rr, if b_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "Customize →", &r.tf_btn, bk_rr.rect, &r.cream);
-
-                let app_rr = rrect(558.0, 584.0, 734.0, 622.0, 9.0, u);
-                let a_hov = self.hovered == HitZone::BtnApplyWidgets;
-                rt.FillRoundedRectangle(&app_rr, if a_hov { &r.cream } else { &r.sun_gold });
-                draw_txt(rt, "Apply", &r.tf_btn, app_rr.rect, &r.dark_ink);
             }
 
             WidgetPage::ExtThemes(id) => {
@@ -20543,14 +21473,19 @@ impl SettingsController {
                 rt.DrawRoundedRectangle(&back_rr, if bhov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
                 draw_txt(rt, "← Folders", &r.tf_btn, back_rr.rect, &r.cream);
 
-                let list = ExtWidgetTheme::in_folder(self.ext_folder);
+                let list = self.active_ext_themes();
                 let max_page = list.len().saturating_sub(1) / 6;
                 let page = self.ext_theme_page.min(max_page);
                 let title_x1 = if max_page > 0 { 274.0 } else { 366.0 };
+                let searching = !self.widget_theme_search_query.trim().is_empty();
 
                 draw_txt(
                     rt,
-                    &format!("{} • {}", id.short_title(), self.ext_folder.label()),
+                    &if searching {
+                        format!("Search ({})", list.len())
+                    } else {
+                        format!("{} • {}", id.short_title(), self.ext_folder.label())
+                    },
                     &r.tf_title,
                     rect_f(134.0, 94.0, title_x1, 124.0, u),
                     &r.cream,
@@ -20670,40 +21605,19 @@ impl SettingsController {
                     draw_txt(rt, theme.label(), &r.tf_title, rect_f(x0 + 12.0, y0 + 95.0, title_max_x, y0 + 115.0, u), &r.cream);
                     draw_txt(rt, theme.subtitle(), &r.tf_sub, rect_f(x0 + 12.0, y0 + 114.0, x1 - 12.0, y1 - 2.0, u), &r.warm_sub);
                 }
+                if list.is_empty() {
+                    self.draw_widget_theme_empty_state(rt, r, u);
+                }
 
                 // Footer (584..622)
-                let res_rr = rrect(26.0, 584.0, 184.0, 622.0, 9.0, u);
-                let res_hov = self.hovered == HitZone::BtnResampleWallpaper;
-                rt.FillRoundedRectangle(&res_rr, if res_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&res_rr, if res_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "↻ Sample Wallpaper", &r.tf_btn, res_rr.rect, if res_hov { &r.sun_gold } else { &r.warm_sub });
-
-                let dirty = self.draft_cfg != *cfg;
-                let st_txt = if self.applied_flash {
-                    "✓ Applied & saved"
-                } else if dirty {
-                    "Unsaved changes — click Apply"
-                } else {
-                    "Click card to apply • Hover ACTIVE for Customize →"
-                };
-                draw_txt(
+                self.draw_widget_theme_footer(
                     rt,
-                    st_txt,
-                    &r.tf_sub,
-                    rect_f(196.0, 584.0, 414.0, 622.0, u),
-                    if self.applied_flash { &r.sage } else if dirty { &r.sun_gold } else { &r.muted_txt },
+                    r,
+                    cfg,
+                    u,
+                    HitZone::OpenCustomizeExt(id),
+                    "Search 35 widget themes...",
                 );
-
-                let bk_rr = rrect(422.0, 584.0, 546.0, 622.0, 9.0, u);
-                let b_hov = self.hovered == HitZone::OpenCustomizeExt(id);
-                rt.FillRoundedRectangle(&bk_rr, if b_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(&bk_rr, if b_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-                draw_txt(rt, "Customize →", &r.tf_btn, bk_rr.rect, &r.cream);
-
-                let app_rr = rrect(558.0, 584.0, 734.0, 622.0, 9.0, u);
-                let a_hov = self.hovered == HitZone::BtnApplyWidgets;
-                rt.FillRoundedRectangle(&app_rr, if a_hov { &r.cream } else { &r.sun_gold });
-                draw_txt(rt, "Apply", &r.tf_btn, app_rr.rect, &r.dark_ink);
             }
 
             WidgetPage::CustomizeExt(id) => {
@@ -30162,6 +31076,544 @@ mod tests {
         assert!(cfg.store_review_dismissed);
         assert!(sc.draft_cfg.store_review_dismissed);
         assert!(!sc.store_rating_card_visible());
+
+        sc.release_idle_resources();
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn widget_gallery_and_theme_search_and_preview_export() {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+
+        let mut sc = SettingsController::new(HINSTANCE::default());
+        sc.win_w = 760;
+        sc.win_h = 640;
+        sc.u = 1.0;
+        sc.ensure_graphics_init();
+        assert!(sc.backbuf.ensure_size(760, 640));
+
+        let mut cfg = AppConfig::default();
+        cfg.onboarding_done = true;
+        sc.draft_cfg = cfg.clone();
+        sc.active_tab = StudioTab::DesktopWidgets;
+        sc.widget_page = WidgetPage::Gallery;
+
+        // 1. Live Widget Search filter logic across all 19 widgets (5 Core + 14 Extended)
+        assert_eq!(filter_gallery_widgets("", &cfg).len(), 19);
+        let clk = filter_gallery_widgets("clock", &cfg);
+        assert!(clk.contains(&GalleryWidgetEntry::DateTime));
+        assert!(clk.contains(&GalleryWidgetEntry::Ext(ExtWidgetId::WorldClock)));
+        let pom = filter_gallery_widgets("pomodoro", &cfg);
+        assert_eq!(pom, vec![GalleryWidgetEntry::Ext(ExtWidgetId::Pomodoro)]);
+        let mus = filter_gallery_widgets("spotify", &cfg);
+        assert_eq!(mus, vec![GalleryWidgetEntry::MusicBar]);
+        let bin = filter_gallery_widgets("trash", &cfg);
+        assert_eq!(bin, vec![GalleryWidgetEntry::Ext(ExtWidgetId::RecycleBin)]);
+        assert!(filter_gallery_widgets("zzz_nonexistent_widget", &cfg).is_empty());
+
+        // 2. Gallery header category pills + search box hit-testing & live results render
+        assert_eq!(sc.hit_test(55.0, 105.0), HitZone::SelectGalleryCat(GalleryCategory::All));
+        assert_eq!(sc.hit_test(480.0, 105.0), HitZone::SearchWidgetFocus);
+        let _ = sc.activate_zone(HitZone::SearchWidgetFocus, &mut cfg);
+        assert!(sc.widget_search_focused);
+        assert!(sc.render_d2d(&cfg), "Widget Gallery with focused search bar must render");
+
+        sc.widget_search_query = "clock".to_string();
+        assert_eq!(sc.hit_test(630.0, 105.0), HitZone::ClearSearchWidget);
+        assert_eq!(sc.hit_test(120.0, 200.0), HitZone::OpenCustomizeDateTime);
+        assert_eq!(sc.hit_test(340.0, 310.0), HitZone::ToggleDateTimeQuick);
+        assert_eq!(sc.hit_test(460.0, 200.0), HitZone::OpenExtFolders(ExtWidgetId::WorldClock));
+        assert!(sc.render_d2d(&cfg), "Widget Gallery search results grid must render");
+
+        sc.widget_search_query = "zzz_no_widget".to_string();
+        assert!(sc.render_d2d(&cfg), "Widget Gallery empty search state must render");
+
+        let _ = sc.activate_zone(HitZone::ClearSearchWidget, &mut cfg);
+        assert!(sc.widget_search_query.is_empty());
+        assert!(sc.widget_search_focused);
+
+        // Selecting a category pill clears active widget search
+        sc.widget_search_query = "notes".to_string();
+        let _ = sc.activate_zone(HitZone::SelectGalleryCat(GalleryCategory::Productivity), &mut cfg);
+        assert!(sc.widget_search_query.is_empty());
+        assert!(!sc.widget_search_focused);
+
+        // 3. Widget Theme Search across Clock, Music, Apps, Vitals, Console & Extended Themes
+        assert!(!filter_clock_themes("royal").is_empty());
+        assert!(!filter_music_themes("vinyl").is_empty());
+        assert!(!filter_apps_themes("horo").is_empty());
+        assert!(!filter_vitals_themes("royal").is_empty());
+        assert!(!filter_cc_themes("patek").is_empty());
+        assert!(!filter_ext_widget_themes("marble").is_empty());
+
+        sc.widget_page = WidgetPage::DateTimeFolders;
+        assert_eq!(sc.hit_test(300.0, 603.0), HitZone::SearchWidgetThemeFocus);
+        assert!(sc.render_d2d(&cfg), "Clock Folders with footer theme search must render");
+        sc.widget_theme_search_query = "royal".to_string();
+        sc.widget_page = WidgetPage::DateTimeThemes;
+        assert_eq!(sc.hit_test(400.0, 603.0), HitZone::ClearSearchWidgetTheme);
+        assert!(sc.render_d2d(&cfg), "Clock Themes filtered search must render");
+
+        sc.widget_theme_search_query = "zzz_no_theme".to_string();
+        assert!(sc.render_d2d(&cfg), "Clock Themes empty search state must render");
+
+        sc.widget_page = WidgetPage::ExtThemes(ExtWidgetId::Weather);
+        sc.widget_theme_search_query = "marble".to_string();
+        assert!(sc.active_ext_themes().contains(&ExtWidgetTheme::CarraraMarble));
+        assert!(sc.render_d2d(&cfg), "Ext Themes filtered search must render");
+        let _ = sc.activate_zone(HitZone::ClearSearchWidgetTheme, &mut cfg);
+        assert!(sc.widget_theme_search_query.is_empty());
+
+        // 4. Optional GitHub README Widget Preview Contact Sheet Exporter (AUTUMN_EXPORT_WIDGET_PREVIEWS=1)
+        if std::env::var("AUTUMN_EXPORT_WIDGET_PREVIEWS").ok().as_deref() == Some("1") {
+            let save_dib_png = |backbuf: &DibBuffer, path: &str, w: i32, h: i32| {
+                use windows::core::PCWSTR;
+                use windows::Win32::Graphics::Imaging::{
+                    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
+                    IWICImagingFactory, WICBitmapEncoderNoCache,
+                };
+                use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+                unsafe {
+                    let wic: IWICImagingFactory =
+                        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+                    let stream = wic.CreateStream().unwrap();
+                    let wpath = crate::config::to_wide(path);
+                    stream.InitializeFromFilename(PCWSTR(wpath.as_ptr()), 0x4000_0000).unwrap();
+                    let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).unwrap();
+                    encoder.Initialize(&stream, WICBitmapEncoderNoCache).unwrap();
+                    let mut frame_opt = None;
+                    encoder.CreateNewFrame(&mut frame_opt, std::ptr::null_mut()).unwrap();
+                    let frame = frame_opt.unwrap();
+                    frame.Initialize(None).unwrap();
+                    frame.SetSize(w as u32, h as u32).unwrap();
+                    let mut fmt = GUID_WICPixelFormat32bppBGRA;
+                    frame.SetPixelFormat(&mut fmt).unwrap();
+                    let stride = (w as u32) * 4;
+                    let total_bytes = (stride as usize) * (h as usize);
+                    let mut pixels = vec![255u8; total_bytes];
+                    let src = std::slice::from_raw_parts(backbuf.bits as *const u8, total_bytes);
+                    pixels.copy_from_slice(src);
+                    for px in pixels.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                    frame.WritePixels(h as u32, stride, &pixels).unwrap();
+                    frame.Commit().unwrap();
+                    encoder.Commit().unwrap();
+                }
+            };
+
+            let out_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("assets")
+                .join("screenshots");
+            let _ = std::fs::create_dir_all(&out_dir);
+            let preview_bands = [0.28, 0.56, 0.84, 0.94, 0.72, 0.62, 0.86, 0.96, 0.74, 0.52, 0.40, 0.24];
+            sc.preview_ext_state.user_name = "Creator".to_string();
+            if let Some(first) = sc.preview_ext_state.clip_items.first_mut() {
+                first.0 = "AutumnDeck Studio v2.1.1".to_string();
+            }
+            sc.preview_media.title = "Midnight Jazz Suite".to_string();
+            sc.preview_media.artist = "Autumn Quartet".to_string();
+            sc.preview_media.is_playing = true;
+            let custom_fonts = sc.custom_fonts.as_ref();
+
+            // Helper: draw one card shell (316 x 176) and return preview rect
+            let card_w = 316.0f32;
+            let card_h = 176.0f32;
+            let gap = 14.0f32;
+            let pad = 22.0f32;
+            let header_h = 46.0f32;
+
+            // --- Sheet 1: All 19 Modular Desktop Widgets (+ Horology Highlight) ---
+            {
+                let cols = 4usize;
+                let rows = 5usize;
+                let w = (pad * 2.0 + cols as f32 * card_w + (cols - 1) as f32 * gap).ceil() as i32;
+                let h = (pad * 2.0 + header_h + rows as f32 * card_h + (rows - 1) as f32 * gap).ceil() as i32;
+                assert!(sc.backbuf.ensure_size(w, h));
+                let mut apps_sample_cfg = AppConfig::default();
+                apps_sample_cfg.apps_tile_shape = 0;
+                apps_sample_cfg.apps = vec![
+                    AppShortcut {
+                        name: "Explorer".to_string(),
+                        path: r"C:\Windows\explorer.exe".to_string(),
+                        offset_x: 0,
+                        offset_y: 0,
+                    },
+                    AppShortcut {
+                        name: "Edge".to_string(),
+                        path: r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_string(),
+                        offset_x: 0,
+                        offset_y: 0,
+                    },
+                    AppShortcut {
+                        name: "Notepad".to_string(),
+                        path: r"C:\Windows\System32\notepad.exe".to_string(),
+                        offset_x: 0,
+                        offset_y: 0,
+                    },
+                    AppShortcut {
+                        name: "Paint".to_string(),
+                        path: r"C:\Windows\System32\mspaint.exe".to_string(),
+                        offset_x: 0,
+                        offset_y: 0,
+                    },
+                ];
+                {
+                    let dc_rt = sc.dc_rt.as_ref().unwrap();
+                    let bind_rc_init = RECT { left: 0, top: 0, right: w, bottom: h };
+                    unsafe {
+                        let _ = dc_rt.BindDC(sc.backbuf.mem_dc, &bind_rc_init);
+                        sc.preview_icons.sync_apps(
+                            &apps_sample_cfg.apps,
+                            sc.wic_factory.as_ref(),
+                            dc_rt,
+                            resolve_apps_icon_tint(&apps_sample_cfg),
+                        );
+                    }
+                }
+                let dc_rt = sc.dc_rt.as_ref().unwrap();
+                let dw = sc.dwrite_factory.as_ref().unwrap();
+                let d2d = sc.d2d_factory.as_ref().unwrap();
+                let r = sc.res.as_ref().unwrap();
+                let bind_rc = RECT { left: 0, top: 0, right: w, bottom: h };
+
+                #[derive(Clone, Copy)]
+                enum ShowcaseSlot {
+                    Clock(ClockStyle, &'static str, &'static str),
+                    Music(MusicStyle, &'static str, &'static str),
+                    ControlCenter(u8, &'static str, &'static str),
+                    AppDock(&'static str, &'static str),
+                    Vitals(u8, &'static str, &'static str),
+                    Ext(ExtWidgetId, ExtWidgetTheme),
+                }
+
+                let slots: [ShowcaseSlot; 20] = [
+                    ShowcaseSlot::Clock(ClockStyle::Signature, "Date & Time Card", "40 Themes • Script, Analog & Horology"),
+                    ShowcaseSlot::Music(MusicStyle::DynamicIslandCapsule, "NowPlaying Music Bar", "39 Themes • Dynamic Island, Vinyl & VU"),
+                    ShowcaseSlot::ControlCenter(0, "Quick Control Center", "13 Themes • Wi-Fi, Bluetooth, Volume & Display"),
+                    ShowcaseSlot::AppDock("App Launchers Dock", "14 Themes • Pinned Apps & Custom Icons"),
+                    ShowcaseSlot::Vitals(0, "System Vitals & Power", "15 Themes • CPU, GPU, RAM, Temp & Battery"),
+                    ShowcaseSlot::Ext(ExtWidgetId::Weather, ExtWidgetTheme::CelestialSunDial),
+                    ShowcaseSlot::Ext(ExtWidgetId::SearchBar, ExtWidgetTheme::FloatingIsland),
+                    ShowcaseSlot::Ext(ExtWidgetId::Greeting, ExtWidgetTheme::EditorialSerif),
+                    ShowcaseSlot::Ext(ExtWidgetId::Network, ExtWidgetTheme::CyberHud),
+                    ShowcaseSlot::Ext(ExtWidgetId::Gpu, ExtWidgetTheme::CarbonStealth),
+                    ShowcaseSlot::Ext(ExtWidgetId::AudioSwitcher, ExtWidgetTheme::WarmHiFiBrass),
+                    ShowcaseSlot::Ext(ExtWidgetId::Notes, ExtWidgetTheme::CarraraMarble),
+                    ShowcaseSlot::Ext(ExtWidgetId::Calendar, ExtWidgetTheme::NordicMinimal),
+                    ShowcaseSlot::Ext(ExtWidgetId::Pomodoro, ExtWidgetTheme::HearthFire),
+                    ShowcaseSlot::Ext(ExtWidgetId::WorldClock, ExtWidgetTheme::SwissChronograph),
+                    ShowcaseSlot::Ext(ExtWidgetId::Clipboard, ExtWidgetTheme::GlacierIce),
+                    ShowcaseSlot::Ext(ExtWidgetId::Drives, ExtWidgetTheme::BrushedTitanium),
+                    ShowcaseSlot::Ext(ExtWidgetId::Processes, ExtWidgetTheme::NeonMatrix),
+                    ShowcaseSlot::Ext(ExtWidgetId::RecycleBin, ExtWidgetTheme::AutumnCrystal),
+                    ShowcaseSlot::Clock(ClockStyle::HoroRoyalOak, "Haute Horlogerie Suite", "10 Bespoke Mechanical Instrument Themes"),
+                ];
+
+                unsafe {
+                    dc_rt.BindDC(sc.backbuf.mem_dc, &bind_rc).unwrap();
+                    dc_rt.BeginDraw();
+                    dc_rt.Clear(Some(&D2D1_COLOR_F { r: 0.055, g: 0.058, b: 0.072, a: 1.0 }));
+                    draw_txt(
+                        dc_rt,
+                        "AUTUMNDECK — ALL 19 MODULAR DESKTOP WIDGETS (PEN & CANVAS 2.0)",
+                        &r.tf_sec,
+                        rect_f(pad, 14.0, w as f32 - pad, 44.0, 1.0),
+                        &r.sun_gold,
+                    );
+                    for (idx, slot) in slots.into_iter().enumerate() {
+                        let c = idx % cols;
+                        let rw = idx / cols;
+                        let x0 = pad + c as f32 * (card_w + gap);
+                        let y0 = pad + header_h + rw as f32 * (card_h + gap);
+                        let rr = rrect(x0, y0, x0 + card_w, y0 + card_h, 12.0, 1.0);
+                        dc_rt.FillRoundedRectangle(&rr, &r.card_bg);
+                        dc_rt.DrawRoundedRectangle(&rr, &r.card_border, 1.0, None);
+                        let pv = rrect(x0 + 8.0, y0 + 8.0, x0 + card_w - 8.0, y0 + 130.0, 9.0, 1.0);
+
+                        let (title, subtitle): (&str, String) = match slot {
+                            ShowcaseSlot::Clock(st, t, sub) => {
+                                let mut s_cfg = AppConfig::default();
+                                s_cfg.apply_clock_style_preset(st);
+                                let pal = ThemePalette::for_clock_style(st);
+                                draw_palette_preview_backdrop(dc_rt, pv, 1.0, &pal);
+                                dc_rt.PushAxisAlignedClip(&pv.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                                let (lw, lh) = dt_logical_size(&s_cfg);
+                                let sc_f = (106.0 / lh).min(282.0 / lw).min(0.86);
+                                let wx = x0 + card_w * 0.5 - lw * sc_f * 0.5;
+                                let wy = y0 + 69.0 - lh * sc_f * 0.5;
+                                draw_datetime_widget_full(dc_rt, dw, custom_fonts, wx, wy, sc_f, &s_cfg, false, None, None);
+                                dc_rt.PopAxisAlignedClip();
+                                (t, sub.to_string())
+                            }
+                            ShowcaseSlot::Music(st, t, sub) => {
+                                let mut s_cfg = AppConfig::default();
+                                s_cfg.apply_music_style_preset(st);
+                                let pal = ThemePalette::for_music_style(st);
+                                draw_palette_preview_backdrop(dc_rt, pv, 1.0, &pal);
+                                dc_rt.PushAxisAlignedClip(&pv.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                                let (lw, lh) = music_logical_size(&s_cfg);
+                                let sc_f = (100.0 / lh).min(282.0 / lw).min(0.86);
+                                let wx = x0 + card_w * 0.5 - lw * sc_f * 0.5;
+                                let wy = y0 + 69.0 - lh * sc_f * 0.5;
+                                draw_music_widget_with_viz(dc_rt, dw, Some(d2d), custom_fonts, wx, wy, sc_f, &s_cfg, &sc.preview_media, &preview_bands, None, WidgetHitZone::None, None);
+                                dc_rt.PopAxisAlignedClip();
+                                (t, sub.to_string())
+                            }
+                            ShowcaseSlot::ControlCenter(st, t, sub) => {
+                                let mut s_cfg = AppConfig::default();
+                                s_cfg.cc_tile_style = st;
+                                draw_theme_preview_backdrop(dc_rt, pv, 1.0, &s_cfg, false);
+                                dc_rt.PushAxisAlignedClip(&pv.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                                draw_control_center_widget_live_with_viz(dc_rt, dw, Some(d2d), custom_fonts, x0 + 96.0, y0 + 13.0, 0.36, &s_cfg, &sc.preview_cc, 0.0, WidgetHitZone::None, None, None, None);
+                                dc_rt.PopAxisAlignedClip();
+                                (t, sub.to_string())
+                            }
+                            ShowcaseSlot::AppDock(t, sub) => {
+                                let pal = resolve_apps_palette(&apps_sample_cfg);
+                                draw_palette_preview_backdrop(dc_rt, pv, 1.0, &pal);
+                                dc_rt.PushAxisAlignedClip(&pv.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                                let show_cnt = apps_sample_cfg.apps.len().min(4);
+                                let (offsets, total_w, _) = apps_layout_offsets(show_cnt, 5);
+                                let sf = (276.0 / total_w).min(0.76);
+                                let ax = x0 + card_w * 0.5 - total_w * sf * 0.5;
+                                let ay = y0 + 69.0 - 47.0 * sf;
+                                let tiles: Vec<AppTileDrawItem<'_>> = apps_sample_cfg
+                                    .apps
+                                    .iter()
+                                    .take(show_cnt)
+                                    .enumerate()
+                                    .map(|(i, a)| AppTileDrawItem {
+                                        label: &a.name,
+                                        bmp: sc.preview_icons.slot(i),
+                                        rel_x: offsets[i].0,
+                                        rel_y: offsets[i].1,
+                                        hovered: false,
+                                        is_add_tile: false,
+                                    })
+                                    .collect();
+                                draw_apps_widget_with_viz(dc_rt, dw, custom_fonts, ax, ay, sf, &apps_sample_cfg, &tiles, None);
+                                dc_rt.PopAxisAlignedClip();
+                                (t, sub.to_string())
+                            }
+                            ShowcaseSlot::Vitals(st, t, sub) => {
+                                let mut s_cfg = AppConfig::default();
+                                s_cfg.vitals_style = st;
+                                draw_theme_preview_backdrop(dc_rt, pv, 1.0, &s_cfg, false);
+                                dc_rt.PushAxisAlignedClip(&pv.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                                let (vw, vh) = vitals_logical_size(&s_cfg);
+                                let sc_f = (104.0 / vh).min(282.0 / vw).min(0.84);
+                                let vx = x0 + card_w * 0.5 - vw * sc_f * 0.5;
+                                let vy = y0 + 69.0 - vh * sc_f * 0.5;
+                                draw_vitals_widget_with_telemetry_and_viz(dc_rt, dw, Some(d2d), custom_fonts, vx, vy, sc_f, &s_cfg, 18.0, 24.0, 54.0, 48.0, 86.0, WidgetHitZone::None, None);
+                                dc_rt.PopAxisAlignedClip();
+                                (t, sub.to_string())
+                            }
+                            ShowcaseSlot::Ext(id, th) => {
+                                let mut s_cfg = AppConfig::default();
+                                s_cfg.ext_widgets[id.idx()].apply_theme_preset(th);
+                                let pal = ThemePalette::for_ext_widget_theme(th);
+                                draw_palette_preview_backdrop(dc_rt, pv, 1.0, &pal);
+                                dc_rt.PushAxisAlignedClip(&pv.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                                let (lw, lh) = s_cfg.ext_widgets[id.idx()].logical_size(id);
+                                let sc_f = (110.0 / lh).min(284.0 / lw).min(0.88);
+                                let wx = x0 + card_w * 0.5 - lw * sc_f * 0.5;
+                                let wy = y0 + 69.0 - lh * sc_f * 0.5;
+                                draw_ext_widget_with_viz(dc_rt, dw, Some(d2d), custom_fonts, wx, wy, sc_f, id, &s_cfg, &sc.preview_ext_state, &sc.preview_cc, WidgetHitZone::None, None);
+                                dc_rt.PopAxisAlignedClip();
+                                (id.title(), format!("Shown in {} • 35 Themes", th.label()))
+                            }
+                        };
+
+                        draw_txt(dc_rt, title, &r.tf_title, rect_f(x0 + 10.0, y0 + 134.0, x0 + card_w - 10.0, y0 + 154.0, 1.0), &r.cream);
+                        draw_txt(dc_rt, &subtitle, &r.tf_sub, rect_f(x0 + 10.0, y0 + 154.0, x0 + card_w - 10.0, y0 + 172.0, 1.0), &r.warm_sub);
+                    }
+                    dc_rt.EndDraw(None, None).unwrap();
+                }
+                save_dib_png(&sc.backbuf, &out_dir.join("widgets-all-19-showcase.png").to_string_lossy(), w, h);
+            }
+
+            // --- Sheet 2: Flagship Clock (40) & Music Player (39) Themes ---
+            {
+                let cols = 4usize;
+                let rows = 4usize;
+                let w = (pad * 2.0 + cols as f32 * card_w + (cols - 1) as f32 * gap).ceil() as i32;
+                let h = (pad * 2.0 + header_h + rows as f32 * card_h + (rows - 1) as f32 * gap).ceil() as i32;
+                assert!(sc.backbuf.ensure_size(w, h));
+                let dc_rt = sc.dc_rt.as_ref().unwrap();
+                let dw = sc.dwrite_factory.as_ref().unwrap();
+                let d2d = sc.d2d_factory.as_ref().unwrap();
+                let r = sc.res.as_ref().unwrap();
+                let bind_rc = RECT { left: 0, top: 0, right: w, bottom: h };
+
+                let clocks = [
+                    ClockStyle::HoroRoyalOak,
+                    ClockStyle::HoroPatekMoon,
+                    ClockStyle::HoroTourbillonGold,
+                    ClockStyle::HoroWalnutRegulator,
+                    ClockStyle::FlipMech,
+                    ClockStyle::ChronoDial,
+                    ClockStyle::NixieTube,
+                    ClockStyle::SunDialHorizon,
+                ];
+                let musics = [
+                    MusicStyle::DynamicIslandCapsule,
+                    MusicStyle::TurntablePro,
+                    MusicStyle::HoroRoyalOakDeck,
+                    MusicStyle::HoroTourbillonDeck,
+                    MusicStyle::VacuumTubeAmp,
+                    MusicStyle::AnalogVuMeter,
+                    MusicStyle::CassetteDeck,
+                    MusicStyle::SpectrumDeck,
+                ];
+
+                unsafe {
+                    dc_rt.BindDC(sc.backbuf.mem_dc, &bind_rc).unwrap();
+                    dc_rt.BeginDraw();
+                    dc_rt.Clear(Some(&D2D1_COLOR_F { r: 0.055, g: 0.058, b: 0.072, a: 1.0 }));
+                    draw_txt(
+                        dc_rt,
+                        "AUTUMNDECK — FLAGSHIP CLOCK (40 THEMES) & MUSIC PLAYER (39 THEMES)",
+                        &r.tf_sec,
+                        rect_f(pad, 14.0, w as f32 - pad, 44.0, 1.0),
+                        &r.sun_gold,
+                    );
+                    for (idx, &st) in clocks.iter().enumerate() {
+                        let c = idx % cols;
+                        let rw = idx / cols;
+                        let x0 = pad + c as f32 * (card_w + gap);
+                        let y0 = pad + header_h + rw as f32 * (card_h + gap);
+                        let rr = rrect(x0, y0, x0 + card_w, y0 + card_h, 12.0, 1.0);
+                        dc_rt.FillRoundedRectangle(&rr, &r.card_bg);
+                        dc_rt.DrawRoundedRectangle(&rr, &r.card_border, 1.0, None);
+                        let pv = rrect(x0 + 8.0, y0 + 8.0, x0 + card_w - 8.0, y0 + 130.0, 9.0, 1.0);
+                        let mut s_cfg = AppConfig::default();
+                        s_cfg.apply_clock_style_preset(st);
+                        let pal = ThemePalette::for_clock_style(st);
+                        draw_palette_preview_backdrop(dc_rt, pv, 1.0, &pal);
+                        dc_rt.PushAxisAlignedClip(&pv.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        let (lw, lh) = dt_logical_size(&s_cfg);
+                        let sc_f = (108.0 / lh).min(284.0 / lw).min(0.90);
+                        let wx = x0 + card_w * 0.5 - lw * sc_f * 0.5;
+                        let wy = y0 + 69.0 - lh * sc_f * 0.5;
+                        draw_datetime_widget_full(dc_rt, dw, custom_fonts, wx, wy, sc_f, &s_cfg, false, None, None);
+                        dc_rt.PopAxisAlignedClip();
+                        draw_txt(dc_rt, st.label(), &r.tf_title, rect_f(x0 + 10.0, y0 + 134.0, x0 + card_w - 10.0, y0 + 154.0, 1.0), &r.cream);
+                        draw_txt(dc_rt, st.subtitle(), &r.tf_sub, rect_f(x0 + 10.0, y0 + 154.0, x0 + card_w - 10.0, y0 + 172.0, 1.0), &r.warm_sub);
+                    }
+                    for (idx, &st) in musics.iter().enumerate() {
+                        let slot_idx = 8 + idx;
+                        let c = slot_idx % cols;
+                        let rw = slot_idx / cols;
+                        let x0 = pad + c as f32 * (card_w + gap);
+                        let y0 = pad + header_h + rw as f32 * (card_h + gap);
+                        let rr = rrect(x0, y0, x0 + card_w, y0 + card_h, 12.0, 1.0);
+                        dc_rt.FillRoundedRectangle(&rr, &r.card_bg);
+                        dc_rt.DrawRoundedRectangle(&rr, &r.card_border, 1.0, None);
+                        let pv = rrect(x0 + 8.0, y0 + 8.0, x0 + card_w - 8.0, y0 + 130.0, 9.0, 1.0);
+                        let mut s_cfg = AppConfig::default();
+                        s_cfg.apply_music_style_preset(st);
+                        let pal = ThemePalette::for_music_style(st);
+                        draw_palette_preview_backdrop(dc_rt, pv, 1.0, &pal);
+                        dc_rt.PushAxisAlignedClip(&pv.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        let (lw, lh) = music_logical_size(&s_cfg);
+                        let sc_f = (104.0 / lh).min(284.0 / lw).min(0.88);
+                        let wx = x0 + card_w * 0.5 - lw * sc_f * 0.5;
+                        let wy = y0 + 69.0 - lh * sc_f * 0.5;
+                        draw_music_widget_with_viz(dc_rt, dw, Some(d2d), custom_fonts, wx, wy, sc_f, &s_cfg, &sc.preview_media, &preview_bands, None, WidgetHitZone::None, None);
+                        dc_rt.PopAxisAlignedClip();
+                        draw_txt(dc_rt, st.label(), &r.tf_title, rect_f(x0 + 10.0, y0 + 134.0, x0 + card_w - 10.0, y0 + 154.0, 1.0), &r.cream);
+                        draw_txt(dc_rt, st.subtitle(), &r.tf_sub, rect_f(x0 + 10.0, y0 + 154.0, x0 + card_w - 10.0, y0 + 172.0, 1.0), &r.warm_sub);
+                    }
+                    dc_rt.EndDraw(None, None).unwrap();
+                }
+                save_dib_png(&sc.backbuf, &out_dir.join("widgets-clocks-and-music.png").to_string_lossy(), w, h);
+            }
+
+            // --- Sheet 3: Photorealistic Horology & True Realism PBR Widget Themes ---
+            {
+                let cols = 4usize;
+                let rows = 3usize;
+                let w = (pad * 2.0 + cols as f32 * card_w + (cols - 1) as f32 * gap).ceil() as i32;
+                let h = (pad * 2.0 + header_h + rows as f32 * card_h + (rows - 1) as f32 * gap).ceil() as i32;
+                assert!(sc.backbuf.ensure_size(w, h));
+                let dc_rt = sc.dc_rt.as_ref().unwrap();
+                let dw = sc.dwrite_factory.as_ref().unwrap();
+                let d2d = sc.d2d_factory.as_ref().unwrap();
+                let r = sc.res.as_ref().unwrap();
+                let bind_rc = RECT { left: 0, top: 0, right: w, bottom: h };
+
+                let pbr_cards: [(ExtWidgetId, ExtWidgetTheme); 12] = [
+                    (ExtWidgetId::Weather, ExtWidgetTheme::HoroRoyalOak),
+                    (ExtWidgetId::Calendar, ExtWidgetTheme::HoroPatekMoon),
+                    (ExtWidgetId::Pomodoro, ExtWidgetTheme::HoroTourbillonGold),
+                    (ExtWidgetId::WorldClock, ExtWidgetTheme::HoroDaytonaCeramic),
+                    (ExtWidgetId::Notes, ExtWidgetTheme::CarraraMarble),
+                    (ExtWidgetId::Drives, ExtWidgetTheme::BrushedTitanium),
+                    (ExtWidgetId::Gpu, ExtWidgetTheme::CarbonStealth),
+                    (ExtWidgetId::AudioSwitcher, ExtWidgetTheme::SaddleLeather),
+                    (ExtWidgetId::Network, ExtWidgetTheme::WarmHiFiBrass),
+                    (ExtWidgetId::Clipboard, ExtWidgetTheme::GlacierIce),
+                    (ExtWidgetId::Greeting, ExtWidgetTheme::SakuraWind),
+                    (ExtWidgetId::Processes, ExtWidgetTheme::LiquidWater),
+                ];
+
+                unsafe {
+                    dc_rt.BindDC(sc.backbuf.mem_dc, &bind_rc).unwrap();
+                    dc_rt.BeginDraw();
+                    dc_rt.Clear(Some(&D2D1_COLOR_F { r: 0.055, g: 0.058, b: 0.072, a: 1.0 }));
+                    draw_txt(
+                        dc_rt,
+                        "AUTUMNDECK — HAUTE HORLOGERIE (10), PBR MATERIALS (12) & INTERACTIVE PHYSICS (6)",
+                        &r.tf_sec,
+                        rect_f(pad, 14.0, w as f32 - pad, 44.0, 1.0),
+                        &r.sun_gold,
+                    );
+                    for (idx, (id, th)) in pbr_cards.into_iter().enumerate() {
+                        let c = idx % cols;
+                        let rw = idx / cols;
+                        let x0 = pad + c as f32 * (card_w + gap);
+                        let y0 = pad + header_h + rw as f32 * (card_h + gap);
+                        let rr = rrect(x0, y0, x0 + card_w, y0 + card_h, 12.0, 1.0);
+                        dc_rt.FillRoundedRectangle(&rr, &r.card_bg);
+                        dc_rt.DrawRoundedRectangle(&rr, &r.card_border, 1.0, None);
+                        let pv = rrect(x0 + 8.0, y0 + 8.0, x0 + card_w - 8.0, y0 + 130.0, 9.0, 1.0);
+                        let mut s_cfg = AppConfig::default();
+                        s_cfg.ext_widgets[id.idx()].apply_theme_preset(th);
+                        let pal = ThemePalette::for_ext_widget_theme(th);
+                        draw_palette_preview_backdrop(dc_rt, pv, 1.0, &pal);
+                        dc_rt.PushAxisAlignedClip(&pv.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        let (lw, lh) = s_cfg.ext_widgets[id.idx()].logical_size(id);
+                        let sc_f = (110.0 / lh).min(284.0 / lw).min(0.88);
+                        let wx = x0 + card_w * 0.5 - lw * sc_f * 0.5;
+                        let wy = y0 + 69.0 - lh * sc_f * 0.5;
+                        draw_ext_widget_with_viz(dc_rt, dw, Some(d2d), custom_fonts, wx, wy, sc_f, id, &s_cfg, &sc.preview_ext_state, &sc.preview_cc, WidgetHitZone::None, None);
+                        dc_rt.PopAxisAlignedClip();
+                        draw_txt(
+                            dc_rt,
+                            &format!("{} — {}", th.label(), id.short_title()),
+                            &r.tf_title,
+                            rect_f(x0 + 10.0, y0 + 134.0, x0 + card_w - 10.0, y0 + 154.0, 1.0),
+                            &r.cream,
+                        );
+                        draw_txt(
+                            dc_rt,
+                            th.subtitle(),
+                            &r.tf_sub,
+                            rect_f(x0 + 10.0, y0 + 154.0, x0 + card_w - 10.0, y0 + 172.0, 1.0),
+                            &r.warm_sub,
+                        );
+                    }
+                    dc_rt.EndDraw(None, None).unwrap();
+                }
+                save_dib_png(&sc.backbuf, &out_dir.join("widgets-horology-pbr.png").to_string_lossy(), w, h);
+            }
+        }
 
         sc.release_idle_resources();
         unsafe {

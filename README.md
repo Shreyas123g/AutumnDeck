@@ -46,7 +46,7 @@
 
 ## Theme Previews (90 Taskbar & Dock Themes)
 
-Browse and filter all **90 themes** instantly in-app using the built-in **Live Theme Search** bar in Taskbar Studio and Suite Gallery.
+Browse and filter all **90 themes** instantly in-app using the built-in **Live Theme Search** bar in Taskbar Studio, Desktop Widgets, and Suite Gallery.
 
 <p align="center">
   <img src="assets/screenshots/themes-clean-minimal.png" alt="AutumnDeck Clean & Minimal Docks — All 20 Themes" width="100%" /><br/>
@@ -65,10 +65,32 @@ Browse and filter all **90 themes** instantly in-app using the built-in **Live T
 
 ---
 
+## Widget Previews (19 Modular Desktop Widgets)
+
+Search across all **19 Desktop Widgets** and filter every widget's **Clock (40)**, **Music Player (39)**, and **Extended Widget (35)** theme galleries live in **Desktop Widgets Studio**.
+
+<p align="center">
+  <img src="assets/screenshots/widgets-all-19-showcase.png" alt="AutumnDeck All 19 Modular Desktop Widgets" width="100%" /><br/>
+  <sub><b>All 19 Modular Desktop Widgets</b> — Clock, Music, Control Center, App Launchers, Vitals, Weather, Search, Daily Quote, Network, GPU, Audio Switcher, Sticky Notes, Calendar, Pomodoro, World Clock, Clipboard, Drives, Process Killer &amp; Recycle Bin</sub>
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/widgets-clocks-and-music.png" alt="AutumnDeck Flagship Clock and Music Player Themes" width="100%" /><br/>
+  <sub><b>Flagship Clock (40 Themes) &amp; Music Player (39 Themes)</b> — Royal Oak, Patek Moonphase, Tourbillon Gold, Split-Flap, Nixie Tubes, Dynamic Island, Pro Turntable, 12AX7 Tube Amp, VU Meters &amp; Chrome Cassette</sub>
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/widgets-horology-pbr.png" alt="AutumnDeck Haute Horlogerie, PBR Materials and Physics Widget Themes" width="100%" /><br/>
+  <sub><b>Haute Horlogerie (10), True Realism PBR Materials (12) &amp; Interactive Physics (6)</b> — Octagonal steel, Carrara marble, brushed titanium, carbon fiber, saddle leather, walnut brass, glacial ice, sakura breeze &amp; liquid water across every widget</sub>
+</p>
+
+---
+
 ## Features
 - **Native Windows 11 Taskbar Styler:** Blur, Acrylic, Clear, Split Pill, Unified Pill, and **Autumn Crystal** via lightweight XAML TAP composition, with **custom Main Pill & Right Tray background color pickers** and automatic Light/Dark mode system-tray contrast protection.
 - **Interactive & PBR Realistic Docks:** 90 curated themes with **Live Theme Search**, including **20 Clean & Minimal** macOS Liquid Glass / Windhawk themes (Paired Top Menu Bar with Control Center & Calendar Popovers, Desktop-Only mode, Smart Titlebar Dodge, Pure Bottom Dock), **24–96 px Dock Icon Scaling**, **auto-trimmed crisp shell icons**, **custom per-item dock icons** (`Right-Click → Change Icon...`), **Frame Padding / Icon Spacing / Edge Offset sliders**, **per-module custom background, tile, right-tray & font colors** with auto-contrast protection, **32 pinned apps** with drag-and-drop pinning & reorder, locale-independent **Show Hidden Icons (`^`)**, and 12 baked PBR surface materials.
 - **Modular Desktop Widgets + Pen & Canvas 2.0:**
+  - **Live Widget & Theme Search** across all 19 Desktop Widgets and every widget's Clock (40), Music (39), and Extended (35) theme galleries
   - Clock & Script Date
   - Dynamic Island Capsule Music Player & Turntable with Live Visualizer
   - Celestial Sun-Dial Weather Dashboard (7-day Open-Meteo + auto IP geolocation)

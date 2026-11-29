@@ -1615,11 +1615,11 @@ impl TaskbarTheme {
             || Self::REALISTIC_FOLDER.contains(&self)
     }
 
-    /// True for native-taskbar folders (`Live & Crystal` and `OS & Iconic Docks`) that also
-    /// unlock optional Super-Dock mode (24-96 px icon scaling, App Name font size, custom icons,
-    /// centered Unified Pill, and Top Bar) without breaking native Windows taskbar defaults.
+    /// True for all native-taskbar themes (`Hover FX`, `Kinetic FX`, `Live & Crystal`, `Music Visualizer`,
+    /// and `OS & Iconic Docks`) that unlock optional Super-Dock mode (24-96 px icon scaling, centered
+    /// Unified Pill with Apps + Tray + Clock together, and Top Bar) without altering native taskbar defaults.
     pub fn supports_super_dock(self) -> bool {
-        Self::LIVE_FOLDER.contains(&self) || Self::OS_DOCKS_FOLDER.contains(&self)
+        !self.uses_virtual_dock()
     }
 
     pub fn is_clean_minimal(self) -> bool {

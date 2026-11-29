@@ -1780,6 +1780,7 @@ fn ext_layout_toggles(id: ExtWidgetId, wcfg: &ExtWidgetConfig) -> Vec<(&'static 
 enum HitZone {
     None,
     TitleDrag,
+    BtnHeaderRazorpay,
     BtnHeaderKofi,
     BtnMinimize,
     BtnClose,
@@ -2227,6 +2228,9 @@ struct PaintResources {
     muted_txt: ID2D1SolidColorBrush,
     sun_gold: ID2D1SolidColorBrush,
     amber_dim: ID2D1SolidColorBrush,
+    rzp_blue: ID2D1SolidColorBrush,
+    rzp_dim: ID2D1SolidColorBrush,
+    rzp_ice: ID2D1SolidColorBrush,
     sage: ID2D1SolidColorBrush,
     coral: ID2D1SolidColorBrush,
     card_bg: ID2D1SolidColorBrush,
@@ -2288,6 +2292,9 @@ impl PaintResources {
                 muted_txt: solid(rt, rgb_u8(160, 144, 126, 0.65))?,
                 sun_gold: solid(rt, rgb_u8(245, 172, 72, 1.0))?,
                 amber_dim: solid(rt, rgb_u8(245, 166, 66, 0.22))?,
+                rzp_blue: solid(rt, rgb_u8(51, 149, 255, 1.0))?,
+                rzp_dim: solid(rt, rgb_u8(51, 149, 255, 0.22))?,
+                rzp_ice: solid(rt, rgb_u8(168, 222, 255, 0.96))?,
                 sage: solid(rt, rgb_u8(140, 192, 132, 0.96))?,
                 coral: solid(rt, rgb_u8(242, 109, 82, 0.95))?,
                 card_bg: solid(rt, rgb_u8(29, 23, 20, 0.92))?,
@@ -6556,6 +6563,7 @@ impl SettingsController {
             zone,
             HitZone::None
                 | HitZone::TitleDrag
+                | HitZone::BtnHeaderRazorpay
                 | HitZone::BtnHeaderKofi
                 | HitZone::BtnRateStore
                 | HitZone::BtnSupportKofi
@@ -6790,7 +6798,7 @@ impl SettingsController {
                 ));
                 SettingsCommand::None
             }
-            HitZone::BtnSupportRazorpay => {
+            HitZone::BtnSupportRazorpay | HitZone::BtnHeaderRazorpay => {
                 open_razorpay_support_page();
                 self.setup_feedback = Some((
                     true,
@@ -10183,7 +10191,10 @@ impl SettingsController {
             }
             return HitZone::None;
         }
-        // Header-integrated Ko-fi icon, settings gear & master toggles (keeps top 4-tab bar 100% overlap-free)
+        // Header-integrated Razorpay + Ko-fi icons, settings gear & master toggles (keeps top 4-tab bar 100% overlap-free)
+        if in_rect(x, y, 548.0, 14.0, 580.0, 44.0) {
+            return HitZone::BtnHeaderRazorpay;
+        }
         if in_rect(x, y, 586.0, 14.0, 618.0, 44.0) {
             return HitZone::BtnHeaderKofi;
         }
@@ -10191,14 +10202,14 @@ impl SettingsController {
             return HitZone::TabSettings;
         }
         if self.active_tab == StudioTab::DesktopWidgets {
-            if in_rect(x, y, 356.0, 15.0, 464.0, 45.0) {
+            if in_rect(x, y, 336.0, 15.0, 442.0, 45.0) {
                 return HitZone::ToggleWidgetsLock;
             }
-            if in_rect(x, y, 470.0, 15.0, 580.0, 45.0) {
+            if in_rect(x, y, 448.0, 15.0, 542.0, 45.0) {
                 return HitZone::ToggleWidgetsMaster;
             }
         } else if self.active_tab == StudioTab::Wallpaper {
-            if in_rect(x, y, 440.0, 15.0, 580.0, 45.0) {
+            if in_rect(x, y, 426.0, 15.0, 542.0, 45.0) {
                 return HitZone::ToggleWallpaperMaster;
             }
         }
@@ -12995,11 +13006,11 @@ impl SettingsController {
             let (st_x0, st_x1) = if self.onboarding_active {
                 (404.0, 648.0)
             } else if is_widgets_gallery {
-                (252.0, 350.0)
+                (250.0, 330.0)
             } else if is_wallpaper_tab {
-                (262.0, 434.0)
+                (254.0, 420.0)
             } else {
-                (338.0, 580.0)
+                (280.0, 542.0)
             };
 
             let status_rr = rrect(st_x0, 14.0, st_x1, 46.0, 16.0, u);
@@ -13108,10 +13119,10 @@ impl SettingsController {
             };
             draw_txt(rt, &st_label, &r.tf_sub, rect_f(st_x0 + 26.0, 13.0, st_x1 - 8.0, 46.0, u), &r.cream);
 
-            // Header-integrated master switches, Ko-fi coffee button & Settings gear button
+            // Header-integrated master switches, Razorpay & Ko-fi icons & Settings gear button
             if is_widgets_gallery {
                 let lk_hov = self.hovered == HitZone::ToggleWidgetsLock;
-                let lk_rr = rrect(356.0, 15.0, 464.0, 45.0, 8.0, u);
+                let lk_rr = rrect(336.0, 15.0, 442.0, 45.0, 8.0, u);
                 rt.FillRoundedRectangle(&lk_rr, if lk_hov { &r.card_hover } else { &r.card_bg });
                 rt.DrawRoundedRectangle(
                     &lk_rr,
@@ -13123,13 +13134,13 @@ impl SettingsController {
                     rt,
                     if self.draft_cfg.widgets_locked { "Locked" } else { "Lock" },
                     &r.tf_btn,
-                    rect_f(360.0, 15.0, 414.0, 45.0, u),
+                    rect_f(339.0, 15.0, 392.0, 45.0, u),
                     if self.draft_cfg.widgets_locked { &r.sun_gold } else { &r.warm_sub },
                 );
-                draw_switch_r(rt, r, 416.0, 19.0, u, self.draft_cfg.widgets_locked);
+                draw_switch_r(rt, r, 394.0, 19.0, u, self.draft_cfg.widgets_locked);
 
                 let m_hov = self.hovered == HitZone::ToggleWidgetsMaster;
-                let m_rr = rrect(470.0, 15.0, 580.0, 45.0, 8.0, u);
+                let m_rr = rrect(448.0, 15.0, 542.0, 45.0, 8.0, u);
                 rt.FillRoundedRectangle(&m_rr, if m_hov { &r.card_hover } else { &r.card_bg });
                 rt.DrawRoundedRectangle(
                     &m_rr,
@@ -13141,13 +13152,13 @@ impl SettingsController {
                     rt,
                     "Engine",
                     &r.tf_btn,
-                    rect_f(474.0, 15.0, 530.0, 45.0, u),
+                    rect_f(451.0, 15.0, 493.0, 45.0, u),
                     if self.draft_cfg.widgets_enabled { &r.sun_gold } else { &r.warm_sub },
                 );
-                draw_switch_r(rt, r, 532.0, 19.0, u, self.draft_cfg.widgets_enabled);
+                draw_switch_r(rt, r, 495.0, 19.0, u, self.draft_cfg.widgets_enabled);
             } else if is_wallpaper_tab {
                 let m_hov = self.hovered == HitZone::ToggleWallpaperMaster;
-                let m_rr = rrect(440.0, 15.0, 580.0, 45.0, 8.0, u);
+                let m_rr = rrect(426.0, 15.0, 542.0, 45.0, 8.0, u);
                 rt.FillRoundedRectangle(&m_rr, if m_hov { &r.card_hover } else { &r.card_bg });
                 rt.DrawRoundedRectangle(
                     &m_rr,
@@ -13166,13 +13177,27 @@ impl SettingsController {
                     rt,
                     wp_toggle_lbl,
                     &r.tf_btn,
-                    rect_f(444.0, 15.0, 528.0, 45.0, u),
+                    rect_f(429.0, 15.0, 493.0, 45.0, u),
                     if self.draft_cfg.wallpaper_enabled { &r.sun_gold } else { &r.warm_sub },
                 );
-                draw_switch_r(rt, r, 530.0, 19.0, u, self.draft_cfg.wallpaper_enabled);
+                draw_switch_r(rt, r, 495.0, 19.0, u, self.draft_cfg.wallpaper_enabled);
             }
 
             if !self.onboarding_active {
+                let rzp_hov = self.hovered == HitZone::BtnHeaderRazorpay;
+                let rzp_rr = rrect(548.0, 14.0, 580.0, 44.0, 8.0, u);
+                rt.FillRoundedRectangle(
+                    &rzp_rr,
+                    if rzp_hov { &r.rzp_dim } else { &r.card_bg },
+                );
+                rt.DrawRoundedRectangle(
+                    &rzp_rr,
+                    if rzp_hov { &r.rzp_blue } else { &r.card_border },
+                    if rzp_hov { 1.25 * u } else { 1.0 * u },
+                    None,
+                );
+                draw_razorpay_header_icon(rt, r, 564.0, 29.0, u, rzp_hov);
+
                 let kofi_hov = self.hovered == HitZone::BtnHeaderKofi;
                 let kofi_rr = rrect(586.0, 14.0, 618.0, 44.0, 8.0, u);
                 rt.FillRoundedRectangle(
@@ -25208,6 +25233,100 @@ unsafe fn draw_kofi_coffee_icon(
     );
 }
 
+unsafe fn draw_razorpay_header_icon(
+    rt: &ID2D1DCRenderTarget,
+    r: &PaintResources,
+    cx: f32,
+    cy: f32,
+    u: f32,
+    hovered: bool,
+) {
+    // Subtle azure emblem plate inside the 32x30 header tile
+    let badge = rrect(cx - 9.4, cy - 8.2, cx + 9.4, cy + 8.2, 4.8, u);
+    rt.FillRoundedRectangle(&badge, &r.rzp_dim);
+    rt.DrawRoundedRectangle(
+        &badge,
+        if hovered { &r.rzp_ice } else { &r.rzp_blue },
+        if hovered { 1.05 * u } else { 0.85 * u },
+        None,
+    );
+
+    // Crisp vector Rupee symbol (₹) on the left-center
+    let inr_br = if hovered { &r.cream } else { &r.cream };
+    rt.DrawLine(
+        Vector2 { X: (cx - 6.0) * u, Y: (cy - 4.7) * u },
+        Vector2 { X: (cx - 0.1) * u, Y: (cy - 4.7) * u },
+        inr_br,
+        1.45 * u,
+        r.round_cap.as_ref(),
+    );
+    rt.DrawLine(
+        Vector2 { X: (cx - 6.0) * u, Y: (cy - 2.0) * u },
+        Vector2 { X: (cx - 0.1) * u, Y: (cy - 2.0) * u },
+        inr_br,
+        1.35 * u,
+        r.round_cap.as_ref(),
+    );
+    rt.DrawLine(
+        Vector2 { X: (cx - 3.6) * u, Y: (cy - 4.7) * u },
+        Vector2 { X: (cx - 1.5) * u, Y: (cy - 3.3) * u },
+        inr_br,
+        1.45 * u,
+        r.round_cap.as_ref(),
+    );
+    rt.DrawLine(
+        Vector2 { X: (cx - 1.5) * u, Y: (cy - 3.3) * u },
+        Vector2 { X: (cx - 1.5) * u, Y: (cy - 0.6) * u },
+        inr_br,
+        1.45 * u,
+        r.round_cap.as_ref(),
+    );
+    rt.DrawLine(
+        Vector2 { X: (cx - 1.5) * u, Y: (cy - 0.6) * u },
+        Vector2 { X: (cx - 3.4) * u, Y: (cy + 0.8) * u },
+        inr_br,
+        1.45 * u,
+        r.round_cap.as_ref(),
+    );
+    rt.DrawLine(
+        Vector2 { X: (cx - 5.6) * u, Y: (cy + 0.8) * u },
+        Vector2 { X: (cx - 3.4) * u, Y: (cy + 0.8) * u },
+        inr_br,
+        1.45 * u,
+        r.round_cap.as_ref(),
+    );
+    rt.DrawLine(
+        Vector2 { X: (cx - 5.6) * u, Y: (cy + 0.8) * u },
+        Vector2 { X: (cx - 1.2) * u, Y: (cy + 5.2) * u },
+        inr_br,
+        1.55 * u,
+        r.round_cap.as_ref(),
+    );
+
+    // Signature Razorpay electric-blue upward diagonal lightning blades on the right
+    rt.DrawLine(
+        Vector2 { X: (cx + 1.2) * u, Y: (cy + 4.8) * u },
+        Vector2 { X: (cx + 4.0) * u, Y: (cy - 1.2) * u },
+        if hovered { &r.rzp_ice } else { &r.rzp_blue },
+        1.8 * u,
+        r.round_cap.as_ref(),
+    );
+    rt.DrawLine(
+        Vector2 { X: (cx + 3.2) * u, Y: (cy + 5.2) * u },
+        Vector2 { X: (cx + 6.9) * u, Y: (cy - 5.3) * u },
+        &r.rzp_blue,
+        2.15 * u,
+        r.round_cap.as_ref(),
+    );
+    rt.DrawLine(
+        Vector2 { X: (cx + 4.6) * u, Y: (cy + 1.2) * u },
+        Vector2 { X: (cx + 6.9) * u, Y: (cy - 5.3) * u },
+        if hovered { &r.cream } else { &r.rzp_ice },
+        1.25 * u,
+        r.round_cap.as_ref(),
+    );
+}
+
 fn in_rect(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
     x >= x0 && x <= x1 && y >= y0 && y <= y1
 }
@@ -28457,8 +28576,22 @@ mod tests {
         sc.draft_cfg = cfg.clone();
         sc.active_tab = StudioTab::Wallpaper;
 
-        // 1. Clicking header Ko-fi coffee icon links directly to Ko-fi without changing tabs or draft edits;
+        // 1. Clicking header Razorpay or Ko-fi icon opens the support URL without changing tabs or draft edits;
         //    clicking header gear opens Settings and remembers previous tab; clicking again returns
+        assert_eq!(sc.hit_test(564.0, 29.0), HitZone::BtnHeaderRazorpay);
+        sc.hovered = HitZone::BtnHeaderRazorpay;
+        assert!(sc.render_d2d(&cfg), "Header Razorpay icon must render cleanly on hover");
+        let hz_cmd = sc.activate_zone(HitZone::BtnHeaderRazorpay, &mut cfg);
+        assert!(matches!(hz_cmd, SettingsCommand::None));
+        assert!(
+            sc.setup_feedback
+                .as_ref()
+                .map(|(ok, msg)| *ok && msg.contains(RAZORPAY_SUPPORT_URL))
+                .unwrap_or(false),
+            "Clicking header Razorpay icon must open Razorpay feedback with RAZORPAY_SUPPORT_URL"
+        );
+        assert_eq!(sc.active_tab, StudioTab::Wallpaper);
+
         assert_eq!(sc.hit_test(602.0, 29.0), HitZone::BtnHeaderKofi);
         sc.hovered = HitZone::BtnHeaderKofi;
         assert!(sc.render_d2d(&cfg), "Header Ko-fi coffee icon must render cleanly on hover");
@@ -28477,22 +28610,28 @@ mod tests {
         assert_eq!(sc.hit_test(510.0, 30.0), HitZone::ToggleWallpaperMaster);
         assert_eq!(sc.hit_test(300.0, 29.0), HitZone::TitleDrag);
 
-        // Header Ko-fi button works in DesktopWidgets Customize without committing unsaved draft edits,
-        // and stays hidden behind TitleDrag during onboarding
+        // Header Razorpay & Ko-fi buttons work in DesktopWidgets Customize without committing unsaved draft edits,
+        // and stay hidden behind TitleDrag during onboarding
         sc.active_tab = StudioTab::DesktopWidgets;
         sc.widget_page = WidgetPage::CustomizeDateTime;
         let orig_dt_alpha = cfg.dt_glass_alpha;
         sc.draft_cfg.dt_glass_alpha = orig_dt_alpha.wrapping_add(17);
         assert_eq!(sc.hit_test(410.0, 30.0), HitZone::ToggleWidgetsLock);
         assert_eq!(sc.hit_test(525.0, 30.0), HitZone::ToggleWidgetsMaster);
+        assert_eq!(sc.hit_test(564.0, 29.0), HitZone::BtnHeaderRazorpay);
         assert_eq!(sc.hit_test(602.0, 29.0), HitZone::BtnHeaderKofi);
-        assert!(sc.render_d2d(&cfg), "DesktopWidgets header with Ko-fi icon must render cleanly");
+        assert!(sc.render_d2d(&cfg), "DesktopWidgets header with Razorpay & Ko-fi icons must render cleanly");
+        assert!(matches!(
+            sc.activate_zone(HitZone::BtnHeaderRazorpay, &mut cfg),
+            SettingsCommand::None
+        ));
         assert!(matches!(
             sc.activate_zone(HitZone::BtnHeaderKofi, &mut cfg),
             SettingsCommand::None
         ));
         assert_eq!(cfg.dt_glass_alpha, orig_dt_alpha, "Header Ko-fi click must not auto-commit widget drafts");
         sc.onboarding_active = true;
+        assert_eq!(sc.hit_test(564.0, 29.0), HitZone::TitleDrag);
         assert_eq!(sc.hit_test(602.0, 29.0), HitZone::TitleDrag);
         sc.onboarding_active = false;
         sc.draft_cfg = cfg.clone();
@@ -30429,7 +30568,8 @@ mod tests {
 
         // Top header Lock & Engine switches must ALWAYS be reachable on theme sub-pages
         assert_eq!(sc.hit_test(436.0, 32.0), HitZone::ToggleWidgetsLock);
-        assert_eq!(sc.hit_test(558.0, 32.0), HitZone::ToggleWidgetsMaster);
+        assert_eq!(sc.hit_test(505.0, 32.0), HitZone::ToggleWidgetsMaster);
+        assert_eq!(sc.hit_test(564.0, 29.0), HitZone::BtnHeaderRazorpay);
 
         // Selecting any Clock theme auto-wakes widgets_enabled on both draft and live cfg
         let cmd = sc.activate_zone(HitZone::SelectClockTheme(ClockStyle::HoroRoyalOak), &mut cfg);

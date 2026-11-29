@@ -1773,6 +1773,8 @@ pub struct MacDockEngine {
     tf_tip: Option<IDWriteTextFormat>,
     tf_left: Option<IDWriteTextFormat>,
     tf_left_key: (u8, u16),
+    tf_clock: Option<IDWriteTextFormat>,
+    tf_clock_key: (u8, u8, u16),
     tf_mono: Option<IDWriteTextFormat>,
     tf_top_bold: Option<IDWriteTextFormat>,
     tf_top_reg: Option<IDWriteTextFormat>,
@@ -2121,6 +2123,8 @@ impl MacDockEngine {
             tf_tip: None,
             tf_left: None,
             tf_left_key: (0, 0),
+            tf_clock: None,
+            tf_clock_key: (0, 0, 0),
             tf_mono: None,
             tf_top_bold: None,
             tf_top_reg: None,
@@ -3092,6 +3096,8 @@ impl MacDockEngine {
         self.tf_tip = None;
         self.tf_left = None;
         self.tf_left_key = (0, 0);
+        self.tf_clock = None;
+        self.tf_clock_key = (0, 0, 0);
         self.tf_mono = None;
         self.tf_top_bold = None;
         self.tf_top_reg = None;
@@ -3995,14 +4001,14 @@ impl MacDockEngine {
                     if is_vertical {
                         (base_sz.min(34.0 * u).max(28.0 * u), false, false)
                     } else {
-                        ((base_sz * 0.84).clamp(28.0 * u, 38.0 * u), false, false)
+                        ((base_sz * 0.84).clamp(24.0 * u, 72.0 * u), false, false)
                     }
                 }
                 DockSlotKind::InputIndicator { .. } => {
                     if is_vertical {
                         (base_sz.min(34.0 * u).max(28.0 * u), false, false)
                     } else {
-                        (36.0 * u, false, false)
+                        (36.0 * dock_clock_icon_scale(cfg) * u, false, false)
                     }
                 }
                 DockSlotKind::TrayStatusCluster => {
@@ -8620,7 +8626,14 @@ impl MacDockEngine {
         let size_px = cfg.w_apps.label_font_size_px.clamp(10, 20);
         let dpi_q100 = (u.clamp(0.75, 3.0) * 100.0).round() as u16;
         let key = (size_px, dpi_q100);
-        if self.tf_left.is_some() && self.tf_tip.is_some() && self.tf_left_key == key {
+        let clock_key = (
+            cfg.mac_dock_icon_size.clamp(24, 96),
+            cfg.w_clock.font_scale_pct.clamp(75, 135),
+            dpi_q100,
+        );
+        let labels_ready = self.tf_left.is_some() && self.tf_tip.is_some() && self.tf_left_key == key;
+        let clock_ready = self.tf_clock.is_some() && self.tf_clock_key == clock_key;
+        if labels_ready && clock_ready {
             return;
         }
         let Some(ref dw) = self.dw else {
@@ -8629,79 +8642,99 @@ impl MacDockEngine {
         let dpi_f = dpi_q100 as f32 / 100.0;
         let eff_px = (size_px as f32 * dpi_f).clamp(10.0, 52.0);
         let mono_px = (11.5 * dpi_f).clamp(10.0, 32.0);
+        let clock_px = dock_clock_font_px(cfg, dpi_f);
         let top_px = (12.5 * dpi_f).clamp(10.5, 34.0);
         unsafe {
-            if let Ok(tft) = dw.CreateTextFormat(
-                w!("Segoe UI Variable Text"),
-                None,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                eff_px,
-                w!("en-US"),
-            ) {
-                let _ = tft.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                let _ = tft.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                let _ = tft.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                self.tf_tip = Some(tft);
+            if !labels_ready {
+                if let Ok(tft) = dw.CreateTextFormat(
+                    w!("Segoe UI Variable Text"),
+                    None,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    eff_px,
+                    w!("en-US"),
+                ) {
+                    let _ = tft.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    let _ = tft.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    let _ = tft.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    self.tf_tip = Some(tft);
+                }
+                if let Ok(tfl) = dw.CreateTextFormat(
+                    w!("Segoe UI Variable Text"),
+                    None,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    eff_px,
+                    w!("en-US"),
+                ) {
+                    let _ = tfl.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                    let _ = tfl.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    let _ = tfl.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    self.tf_left = Some(tfl);
+                }
+                if let Ok(tfm) = dw.CreateTextFormat(
+                    w!("Consolas"),
+                    None,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    mono_px,
+                    w!("en-US"),
+                ) {
+                    let _ = tfm.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    let _ = tfm.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    let _ = tfm.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    self.tf_mono = Some(tfm);
+                }
+                if let Ok(tfb) = dw.CreateTextFormat(
+                    w!("Segoe UI Variable Text"),
+                    None,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    top_px,
+                    w!("en-US"),
+                ) {
+                    let _ = tfb.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    let _ = tfb.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    let _ = tfb.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    self.tf_top_bold = Some(tfb);
+                }
+                if let Ok(tfr) = dw.CreateTextFormat(
+                    w!("Segoe UI Variable Text"),
+                    None,
+                    DWRITE_FONT_WEIGHT_REGULAR,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    top_px,
+                    w!("en-US"),
+                ) {
+                    let _ = tfr.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    let _ = tfr.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    let _ = tfr.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    self.tf_top_reg = Some(tfr);
+                }
+                self.tf_left_key = key;
             }
-            if let Ok(tfl) = dw.CreateTextFormat(
-                w!("Segoe UI Variable Text"),
-                None,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                eff_px,
-                w!("en-US"),
-            ) {
-                let _ = tfl.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-                let _ = tfl.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                let _ = tfl.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                self.tf_left = Some(tfl);
+            if !clock_ready {
+                if let Ok(tfc) = dw.CreateTextFormat(
+                    w!("Segoe UI Variable Text"),
+                    None,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    clock_px,
+                    w!("en-US"),
+                ) {
+                    let _ = tfc.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    let _ = tfc.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    let _ = tfc.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    self.tf_clock = Some(tfc);
+                }
+                self.tf_clock_key = clock_key;
             }
-            if let Ok(tfm) = dw.CreateTextFormat(
-                w!("Consolas"),
-                None,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                mono_px,
-                w!("en-US"),
-            ) {
-                let _ = tfm.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                let _ = tfm.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                let _ = tfm.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                self.tf_mono = Some(tfm);
-            }
-            if let Ok(tfb) = dw.CreateTextFormat(
-                w!("Segoe UI Variable Text"),
-                None,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                top_px,
-                w!("en-US"),
-            ) {
-                let _ = tfb.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                let _ = tfb.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                let _ = tfb.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                self.tf_top_bold = Some(tfb);
-            }
-            if let Ok(tfr) = dw.CreateTextFormat(
-                w!("Segoe UI Variable Text"),
-                None,
-                DWRITE_FONT_WEIGHT_REGULAR,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                top_px,
-                w!("en-US"),
-            ) {
-                let _ = tfr.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                let _ = tfr.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                let _ = tfr.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                self.tf_top_reg = Some(tfr);
-            }
-            self.tf_left_key = key;
         }
     }
 
@@ -9433,7 +9466,7 @@ impl MacDockEngine {
                         draw_input_indicator_badge(
                             rt,
                             &br,
-                            self.tf_mono.as_ref().or(self.tf_tip.as_ref()),
+                            self.tf_clock.as_ref().or(self.tf_mono.as_ref()),
                             item.slot_rect,
                             tag,
                             tray_fg,
@@ -9541,11 +9574,7 @@ impl MacDockEngine {
                         minute,
                         second,
                     } => {
-                        let clock_tf = if cfg.tb_theme.is_clean_minimal() {
-                            self.tf_tip.as_ref().or(self.tf_mono.as_ref())
-                        } else {
-                            self.tf_mono.as_ref()
-                        };
+                        let clock_tf = self.tf_clock.as_ref().or(self.tf_mono.as_ref());
                         draw_dock_clock_module(
                             rt,
                             &br,
@@ -10081,10 +10110,10 @@ fn slot_meta(s: &DockSlotKind, fg_hwnd: HWND) -> (String, usize, bool) {
         DockSlotKind::SearchButton => ("Search Windows".to_string(), 0, false),
         DockSlotKind::TaskViewButton => ("Task View / Desktops".to_string(), 0, false),
         DockSlotKind::HiddenTrayChevron => ("Show Hidden Icons".to_string(), 0, false),
-        DockSlotKind::EmojiButton => ("Emoji & Symbols (Win + .)".to_string(), 0, false),
+        DockSlotKind::EmojiButton => ("Emoji & Symbols".to_string(), 0, false),
         DockSlotKind::TrayStatusCluster => ("Quick Settings & Volume".to_string(), 0, false),
         DockSlotKind::InputIndicator { tag } => {
-            (format!("Input Language: {} (Win + Space)", tag), 0, false)
+            (format!("Input Language: {}", tag), 0, false)
         }
         DockSlotKind::ActiveAppChip { title } => (title.clone(), 0, true),
         DockSlotKind::TrashBin { items } => (
@@ -11313,6 +11342,17 @@ fn dock_safe_max_scale(
     raw_scale.min(cross_cap)
 }
 
+pub(crate) fn dock_clock_icon_scale(cfg: &AppConfig) -> f32 {
+    (cfg.mac_dock_icon_size.clamp(24, 96) as f32 / 36.0).clamp(0.75, 2.25)
+}
+
+pub(crate) fn dock_clock_font_px(cfg: &AppConfig, dpi_u: f32) -> f32 {
+    let base_pt = 11.5
+        * dock_clock_icon_scale(cfg)
+        * (cfg.w_clock.font_scale_pct.clamp(75, 135) as f32 / 100.0);
+    (base_pt * dpi_u).clamp(8.5, 42.0)
+}
+
 fn dock_clock_slot_span(cfg: &AppConfig, u: f32) -> f32 {
     let use_24h = cfg.w_clock.use_24h.unwrap_or(cfg.widgets_24h);
     let base_clk = match cfg.w_clock.engine {
@@ -11328,7 +11368,9 @@ fn dock_clock_slot_span(cfg: &AppConfig, u: f32) -> f32 {
         _ => 82.0 * u,
     };
     let sec_extra = if cfg.w_clock.show_seconds { 14.0 * u } else { 0.0 };
-    base_clk + sec_extra
+    let scale = dock_clock_icon_scale(cfg)
+        * (cfg.w_clock.font_scale_pct.clamp(75, 135) as f32 / 100.0);
+    (base_clk + sec_extra) * scale
 }
 
 fn compress_wide_app_slots_for_span(
@@ -17254,5 +17296,72 @@ mod tests {
             eng.panes[0].unified_tray_rect_local.is_none(),
             "Individual tray/clock card_style must suppress unified wrapper"
         );
+    }
+
+    #[test]
+    fn dock_clock_scales_with_base_icon_size_clean_tray_tooltips_and_inferno_super_dock() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_taskbar_theme_preset(TaskbarTheme::Os26LiquidGlassDark);
+        cfg.mac_dock_icon_size = 36;
+        cfg.w_apps.label_font_size_px = 12;
+
+        let mut eng = MacDockEngine::new(HINSTANCE::default());
+        assert!(eng.ensure_graphics());
+        eng.ensure_label_text_format(&cfg, 1.0);
+        let clk_fs_36 = unsafe { eng.tf_clock.as_ref().expect("tf_clock").GetFontSize() };
+        let clk_w_36 = dock_clock_slot_span(&cfg, 1.0);
+
+        // Changing App Name Font Size changes app/tooltip text, NOT Date & Time clock font size
+        cfg.w_apps.label_font_size_px = 20;
+        eng.ensure_label_text_format(&cfg, 1.0);
+        let clk_fs_after_app_font = unsafe { eng.tf_clock.as_ref().expect("tf_clock").GetFontSize() };
+        let tip_fs_after_app_font = unsafe { eng.tf_tip.as_ref().expect("tf_tip").GetFontSize() };
+        assert!((tip_fs_after_app_font - 20.0).abs() < 0.05);
+        assert!(
+            (clk_fs_after_app_font - clk_fs_36).abs() < 0.01,
+            "Date & Time font size must ignore App Name Font Size"
+        );
+
+        // Changing Base Icon Size scales Date & Time font size and slot width proportionally
+        let small_cfg = {
+            let mut c = cfg.clone();
+            c.mac_dock_icon_size = 24;
+            c
+        };
+        eng.ensure_label_text_format(&small_cfg, 1.0);
+        let clk_fs_24 = unsafe { eng.tf_clock.as_ref().expect("tf_clock").GetFontSize() };
+        assert!(clk_fs_24 < clk_fs_36, "24px dock must scale clock down ({} vs {})", clk_fs_24, clk_fs_36);
+
+        cfg.mac_dock_icon_size = 72;
+        eng.ensure_label_text_format(&cfg, 1.0);
+        let clk_fs_72 = unsafe { eng.tf_clock.as_ref().expect("tf_clock").GetFontSize() };
+        let clk_w_72 = dock_clock_slot_span(&cfg, 1.0);
+        assert!(clk_fs_72 > clk_fs_36 * 1.8, "72px dock must scale clock up ({} vs {})", clk_fs_72, clk_fs_36);
+        assert!(clk_w_72 > clk_w_36 * 1.8, "72px dock must widen clock slot ({} vs {})", clk_w_72, clk_w_36);
+
+        // Tray hover tooltips on Emoji & Input Language omit keyboard shortcut hints
+        let emoji_tip = slot_meta(&DockSlotKind::EmojiButton, HWND::default()).0;
+        let input_tip = slot_meta(&DockSlotKind::InputIndicator { tag: "ENG".to_string() }, HWND::default()).0;
+        assert_eq!(emoji_tip, "Emoji & Symbols");
+        assert_eq!(input_tip, "Input Language: ENG");
+        assert!(!emoji_tip.contains("Win +") && !input_tip.contains("Win +"));
+
+        // Hearth Inferno & all Interactive/Kinetic/Music native folders unlock centered Super-Dock
+        for &th in TaskbarTheme::INTERACTIVE_FOLDER
+            .iter()
+            .chain(TaskbarTheme::KINETIC_FOLDER.iter())
+            .chain(TaskbarTheme::MUSIC_FOLDER.iter())
+        {
+            assert!(th.supports_super_dock(), "{:?} must unlock Super-Dock", th);
+        }
+        let mut inf_cfg = AppConfig::default();
+        inf_cfg.apply_taskbar_theme_preset(TaskbarTheme::HoverInferno);
+        inf_cfg.pill_mode = crate::config::PillMode::UnifiedPill;
+        inf_cfg.set_super_dock_mode(true);
+        assert!(inf_cfg.mac_dock_enabled);
+        let spec = crate::dock_themes::resolve_shelf_spec(&inf_cfg);
+        assert_eq!(spec.layout, DockLayoutKind::FishEyeShelf);
+        assert_eq!(spec.indicator, crate::config::DockIndicatorStyle::EmberSpark);
+        assert_eq!(spec.dot_active, (255, 118, 34));
     }
 }

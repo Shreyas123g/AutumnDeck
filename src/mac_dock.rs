@@ -1877,9 +1877,13 @@ pub struct MacDockEngine {
     tf_left_key: (u8, u16),
     tf_clock: Option<IDWriteTextFormat>,
     tf_clock_key: (u8, u8, u16),
+    tf_clock_fit: Option<IDWriteTextFormat>,
+    tf_clock_fit_key: (u8, u8, u16),
     tf_input: Option<IDWriteTextFormat>,
     tf_input_sub: Option<IDWriteTextFormat>,
     tf_mono: Option<IDWriteTextFormat>,
+    tf_tray: Option<IDWriteTextFormat>,
+    tf_tray_key: (u16, u16),
     tf_top_bold: Option<IDWriteTextFormat>,
     tf_top_reg: Option<IDWriteTextFormat>,
     liquid_ctx: LiquidBackdropContext,
@@ -2231,9 +2235,13 @@ impl MacDockEngine {
             tf_left_key: (0, 0),
             tf_clock: None,
             tf_clock_key: (0, 0, 0),
+            tf_clock_fit: None,
+            tf_clock_fit_key: (0, 0, 0),
             tf_input: None,
             tf_input_sub: None,
             tf_mono: None,
+            tf_tray: None,
+            tf_tray_key: (0, 0),
             tf_top_bold: None,
             tf_top_reg: None,
             liquid_ctx: LiquidBackdropContext::new(),
@@ -3258,9 +3266,13 @@ impl MacDockEngine {
         self.tf_left_key = (0, 0);
         self.tf_clock = None;
         self.tf_clock_key = (0, 0, 0);
+        self.tf_clock_fit = None;
+        self.tf_clock_fit_key = (0, 0, 0);
         self.tf_input = None;
         self.tf_input_sub = None;
         self.tf_mono = None;
+        self.tf_tray = None;
+        self.tf_tray_key = (0, 0);
         self.tf_top_bold = None;
         self.tf_top_reg = None;
         self.d2d = None;
@@ -4394,6 +4406,28 @@ impl MacDockEngine {
                 rest_fit_total,
                 max_mon_span,
             );
+            // When oversized Clock/Tray/Input modules (`96px`) force app icons to shrink,
+            // trim excess module scale above a comfortable floor before shrinking all apps equally.
+            if rest_fit_total > max_mon_span {
+                let mut overflow = rest_fit_total - max_mon_span;
+                for (i, s) in self.slots.iter().enumerate() {
+                    if overflow <= 0.5 {
+                        break;
+                    }
+                    let floor_w = match s {
+                        DockSlotKind::ClockModule { .. } => (136.0 * u * 1.28).min(rest_fit_widths[i]),
+                        DockSlotKind::TrayStatusCluster => (96.0 * u * 1.25).min(rest_fit_widths[i]),
+                        _ => continue,
+                    };
+                    let avail = (rest_fit_widths[i] - floor_w).max(0.0);
+                    let take = avail.min(overflow);
+                    if take > 0.01 {
+                        rest_fit_widths[i] -= take;
+                        rest_fit_total -= take;
+                        overflow -= take;
+                    }
+                }
+            }
         }
         let (rest_fit_k, base_spare_span, eff_shelf_cross) = compute_static_rest_fit_metrics(
             rest_fit_total,
@@ -4912,7 +4946,8 @@ impl MacDockEngine {
                     ) && !(!is_vertical && rw > base_sz * 1.35)
                         && !(spec.layout == DockLayoutKind::InlineMorphRail && !is_vertical);
                     if is_square_ico {
-                        let eff_ico_s = 1.0 + (sm_s - 1.0) * (0.28 + 0.72 * expand_budget);
+                        let vis_floor = if sm_s > 1.0 { 0.46 } else { 1.0 };
+                        let eff_ico_s = 1.0 + (sm_s - 1.0) * (vis_floor + (1.0 - vis_floor) * expand_budget);
                         icon_sizes[idx] = base_sz * eff_ico_s;
                     }
                 }
@@ -5096,12 +5131,14 @@ impl MacDockEngine {
             let is_div = rest_is_div[idx];
             let is_sp = rest_is_sp[idx];
             let ico_cap = if !is_div && !is_sp && !slot_steady_wides[idx] {
-                w * 1.24
+                let mag_extra = (icon_sizes[idx] / base_sz.max(1.0) - 1.0).clamp(0.0, 1.50);
+                let cap_mul = 1.24 + 0.62 * (mag_extra / 1.50) * (1.0 - expand_budget * 0.45);
+                w * cap_mul
             } else {
                 w
             };
             let ico_sz = (icon_sizes[idx] * fit_k).min(ico_cap);
-            let lift = lifts[idx];
+            let lift = lifts[idx] * if fit_k < 0.999 { (0.62 + 0.38 * fit_k).clamp(0.55, 1.0) } else { 1.0 };
 
             let (slot_rect, rest_cx, rest_cy) = match cfg.mac_dock_edge {
                 MacDockEdge::Bottom => {
@@ -9372,11 +9409,21 @@ impl MacDockEngine {
                 })
             });
             let _guard = bind_active_dock_backdrop_full(fallback_ctx, live_hw, cfg.tint_alpha, 100);
+            let use_mono_lead = self.tf_left_key.0 > 13 && self.tf_mono.is_some();
+            if use_mono_lead {
+                if let Some(ref tfm) = self.tf_mono {
+                    let _ = tfm.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                }
+            }
             if let (Some(br), Some(tf_b), Some(tf_r), Some(tf_l)) = (
                 self.solid_brush.clone(),
                 self.tf_top_bold.as_ref().or(self.tf_tip.as_ref()),
                 self.tf_top_reg.as_ref().or(self.tf_tip.as_ref()),
-                self.tf_left.as_ref().or(self.tf_tip.as_ref()),
+                if use_mono_lead {
+                    self.tf_mono.as_ref()
+                } else {
+                    self.tf_left.as_ref().or(self.tf_tip.as_ref())
+                },
             ) {
                 draw_top_bar_popover(
                     rt,
@@ -9390,6 +9437,11 @@ impl MacDockEngine {
                     cfg,
                     u,
                 );
+            }
+            if use_mono_lead {
+                if let Some(ref tfm) = self.tf_mono {
+                    let _ = tfm.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                }
             }
             if rt.EndDraw(None, None).is_err() {
                 return;
@@ -9635,11 +9687,129 @@ impl MacDockEngine {
         }
     }
 
+    fn ensure_tray_text_format(
+        &mut self,
+        slot_w: f32,
+        slot_h: f32,
+        vis_count: usize,
+        is_vertical: bool,
+        u: f32,
+    ) {
+        let Some(ref dw) = self.dw else {
+            return;
+        };
+        let col_w = if is_vertical {
+            slot_w
+        } else {
+            slot_w / (vis_count.max(1) as f32)
+        };
+        let max_w_px = (col_w - 4.0 * u).max(10.0) / 2.35;
+        let max_h_px = if is_vertical {
+            (slot_h / (vis_count.max(1) as f32)) * 0.40
+        } else {
+            slot_h * 0.26
+        };
+        let tray_px = max_w_px.min(max_h_px).clamp(8.5 * u, 13.5 * u);
+        let key = ((tray_px * 10.0).round() as u16, (u * 100.0).round() as u16);
+        if self.tf_tray.is_some() && self.tf_tray_key == key {
+            return;
+        }
+        unsafe {
+            if let Ok(tf) = dw.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                tray_px,
+                w!("en-US"),
+            ) {
+                let _ = tf.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                self.tf_tray = Some(tf);
+                self.tf_tray_key = key;
+            }
+        }
+    }
+
+    fn ensure_clock_text_format_for_fit(
+        &mut self,
+        cfg: &AppConfig,
+        dpi_f: f32,
+        fit_icon_sz: u8,
+    ) -> bool {
+        let clamped_fit = fit_icon_sz.clamp(24, 96);
+        if clamped_fit >= cfg.mac_dock_icon_size.clamp(24, 96) {
+            return false;
+        }
+        let Some(ref dw) = self.dw else {
+            return false;
+        };
+        let key = (
+            clamped_fit,
+            cfg.w_clock.font_scale_pct.clamp(75, 135),
+            (dpi_f * 100.0).round() as u16,
+        );
+        if self.tf_clock_fit.is_some() && self.tf_clock_fit_key == key {
+            return true;
+        }
+        let mut fit_cfg = cfg.clone();
+        fit_cfg.mac_dock_icon_size = clamped_fit;
+        let clock_px = dock_clock_font_px(&fit_cfg, dpi_f);
+        unsafe {
+            if let Ok(tfc) = dw.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                clock_px,
+                w!("en-US"),
+            ) {
+                let _ = tfc.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                let _ = tfc.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let _ = tfc.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                self.tf_clock_fit = Some(tfc);
+                self.tf_clock_fit_key = key;
+                return true;
+            }
+        }
+        false
+    }
+
     fn render_pane(&mut self, pane: &mut DockMonitorPane, cfg: &AppConfig, shelf_r: D2D_RECT_F) {
         if !self.ensure_graphics() {
             return;
         }
         self.ensure_label_text_format(cfg, pane.dpi_u);
+        let is_vert_pre = matches!(cfg.mac_dock_edge, MacDockEdge::Left | MacDockEdge::Right);
+        let base_clock_h = ((cfg.mac_dock_icon_size.clamp(24, 96) as f32) * pane.dpi_u).max(16.0);
+        let full_clk_w_pre = dock_clock_slot_span(cfg, pane.dpi_u).max(16.0);
+        for item in &pane.layout {
+            match &self.slots[item.slot_idx] {
+                DockSlotKind::TrayStatusCluster => {
+                    let rw_t = (item.slot_rect.right - item.slot_rect.left).max(16.0);
+                    let rh_t = (item.slot_rect.bottom - item.slot_rect.top).max(16.0);
+                    let t_cnt = usize::from(cfg.w_tray.eff_show_audio())
+                        + usize::from(cfg.w_tray.eff_show_net())
+                        + usize::from(self.tray_bat_pct.filter(|_| cfg.w_tray.eff_show_battery()).is_some());
+                    self.ensure_tray_text_format(rw_t, rh_t, t_cnt.max(1), is_vert_pre, pane.dpi_u);
+                }
+                DockSlotKind::ClockModule { .. } if !is_vert_pre => {
+                    let slot_w = (item.slot_rect.right - item.slot_rect.left).max(16.0);
+                    let slot_h = (item.slot_rect.bottom - item.slot_rect.top).max(16.0);
+                    let clk_fit = (slot_w / full_clk_w_pre).min(slot_h / base_clock_h).clamp(0.35, 1.0);
+                    if clk_fit < 0.96 {
+                        let fit_sz = ((cfg.mac_dock_icon_size.clamp(24, 96) as f32) * clk_fit)
+                            .round()
+                            .clamp(24.0, 96.0) as u8;
+                        self.ensure_clock_text_format_for_fit(cfg, pane.dpi_u, fit_sz);
+                    }
+                }
+                _ => {}
+            }
+        }
         let cw = (pane.canvas_rect.right - pane.canvas_rect.left).max(4);
         let ch = (pane.canvas_rect.bottom - pane.canvas_rect.top).max(4);
         if !pane.surface.ensure_size(cw, ch) {
@@ -10477,7 +10647,7 @@ impl MacDockEngine {
                             rt,
                             self.d2d.as_ref(),
                             &br,
-                            self.tf_clock.as_ref().or(self.tf_mono.as_ref()),
+                            self.tf_tray.as_ref().or(self.tf_mono.as_ref()),
                             item.slot_rect,
                             self.tray_vol_pct,
                             self.tray_vol_muted,
@@ -10566,13 +10736,38 @@ impl MacDockEngine {
                         minute,
                         second,
                     } => {
-                        let clock_tf = self.tf_clock.as_ref().or(self.tf_mono.as_ref());
+                        let slot_w = (item.slot_rect.right - item.slot_rect.left).max(16.0);
+                        let slot_h = (item.slot_rect.bottom - item.slot_rect.top).max(16.0);
+                        let full_clk_w = dock_clock_slot_span(cfg, u).max(16.0);
+                        let full_clk_h = ((cfg.mac_dock_icon_size.clamp(24, 96) as f32) * u).max(16.0);
+                        let clk_fit = (slot_w / full_clk_w).min(slot_h / full_clk_h).clamp(0.35, 1.0);
+                        let fit_sz = ((cfg.mac_dock_icon_size.clamp(24, 96) as f32) * clk_fit)
+                            .round()
+                            .clamp(24.0, 96.0) as u8;
+                        let use_fit = clk_fit < 0.96
+                            && !is_vertical
+                            && self.tf_clock_fit.is_some()
+                            && self.tf_clock_fit_key.0 == fit_sz;
+                        let fit_cfg_owned = if use_fit {
+                            let mut c = cfg.clone();
+                            c.mac_dock_icon_size = fit_sz;
+                            Some(c)
+                        } else {
+                            None
+                        };
+                        let eff_clk_cfg = fit_cfg_owned.as_ref().unwrap_or(cfg);
+                        let clock_tf = if use_fit {
+                            self.tf_clock_fit.as_ref().or(self.tf_clock.as_ref()).or(self.tf_mono.as_ref())
+                        } else {
+                            self.tf_clock.as_ref().or(self.tf_mono.as_ref())
+                        };
+                        rt.PushAxisAlignedClip(&item.slot_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                         draw_dock_clock_module(
                             rt,
                             &br,
                             clock_tf,
                             item.slot_rect,
-                            cfg,
+                            eff_clk_cfg,
                             pal,
                             time_str,
                             date_str,
@@ -10583,6 +10778,7 @@ impl MacDockEngine {
                             is_vertical,
                             u,
                         );
+                        rt.PopAxisAlignedClip();
                     }
                     DockSlotKind::ShowDesktopSliver => {
                         br.SetColor(&rgba(
@@ -16800,7 +16996,7 @@ unsafe fn draw_tray_cluster(
                     bottom: rect.bottom - 1.0 * u,
                 }
             };
-            br.SetColor(&rgba(12, 16, 22, 0.86 * fade));
+            br.SetColor(&rgba(12, 16, 22, 0.94 * fade));
             rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT { rect: pill_rc, radiusX: 4.5 * u, radiusY: 4.5 * u },
                 br,
@@ -16874,18 +17070,28 @@ fn tray_cluster_slot_span_cfg(
     if count == 0 {
         return 0.0;
     }
+    let text_slots = usize::from(
+        show_audio && cfg.w_tray.audio_style == crate::config::TrayAudioMeterStyle::VolumePercentText,
+    ) + usize::from(
+        show_net && cfg.w_tray.net_style == crate::config::TrayNetMeterStyle::LiveThroughputText,
+    ) + usize::from(
+        show_bat && cfg.w_tray.battery_style == crate::config::TrayBatteryMeterStyle::PercentOnly,
+    );
+    let s = (base_sz / (36.0 * u.max(0.5))).clamp(0.78, 2.05);
     if is_vertical {
+        let bonus = (text_slots as f32) * 4.0 * u * s;
         match count {
-            3 => (base_sz * 1.48).max(66.0 * u),
-            2 => base_sz.max(44.0 * u),
-            _ => base_sz,
+            3 => (base_sz * 1.48).max(66.0 * u) + bonus,
+            2 => base_sz.max(44.0 * u) + bonus,
+            _ => base_sz + bonus,
         }
     } else {
-        let s = (base_sz / (36.0 * u.max(0.5))).clamp(0.78, 2.05);
+        let bonus = (text_slots as f32) * 10.0 * u * s;
         match count {
-            3 => 82.0 * u * s,
-            2 => 58.0 * u * s,
-            _ => base_sz.clamp(30.0 * u, 76.0 * u),
+            3 => 82.0 * u * s + bonus,
+            2 => 58.0 * u * s + bonus,
+            _ => (base_sz.clamp(30.0 * u, 76.0 * u) + bonus)
+                .max(if text_slots > 0 { 42.0 * u * s } else { 0.0 }),
         }
     }
 }
@@ -20111,5 +20317,137 @@ mod tests {
         let light_theme = compute_dock_glass_menu_theme(&light_cfg);
         assert_eq!(light_theme.bg_rgb, Some((0xF2, 0xF5, 0xFA)));
         assert!(light_theme.is_light);
+    }
+
+    #[test]
+    fn dock_96px_250mag_keeps_tray_clock_crisp_and_scales_hovered_apps_cleanly() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_taskbar_theme_preset(TaskbarTheme::DockLikeLight);
+        cfg.dock_bar_enabled = false;
+        cfg.clean_top_bar_enabled = false;
+        cfg.mac_dock_enabled = true;
+        cfg.mac_dock_icon_size = 96;
+        cfg.mac_dock_mag_pct = 250;
+        cfg.tb_hover_react = true;
+        cfg.w_tray.show_hidden_chevron = true;
+        cfg.w_tray.show_net = true;
+        cfg.w_tray.show_audio = true;
+        cfg.w_tray.show_battery = true;
+        cfg.w_tray.net_style = crate::config::TrayNetMeterStyle::LiveThroughputText;
+        cfg.w_tray.audio_style = crate::config::TrayAudioMeterStyle::VolumePercentText;
+        cfg.w_tray.battery_style = crate::config::TrayBatteryMeterStyle::PercentOnly;
+        cfg.mac_dock_pinned = (0..17)
+            .map(|i| crate::config::AppShortcut {
+                name: format!("App{}", i),
+                path: format!(r"C:\Windows\System32\app{}.exe", i),
+                offset_x: 0,
+                offset_y: 0,
+            })
+            .collect();
+
+        // 1. Text-mode tray cluster reserves wider span than icon-only mode when uncrowded
+        let mut icon_only_cfg = cfg.clone();
+        icon_only_cfg.w_tray.net_style = crate::config::TrayNetMeterStyle::SignalBars;
+        icon_only_cfg.w_tray.audio_style = crate::config::TrayAudioMeterStyle::SpeakerGlyph;
+        icon_only_cfg.w_tray.battery_style = crate::config::TrayBatteryMeterStyle::HorizontalCell;
+        let span_text = tray_cluster_slot_span_cfg(false, 54.0, true, &cfg, 1.5);
+        let span_icon = tray_cluster_slot_span_cfg(false, 54.0, true, &icon_only_cfg, 1.5);
+        assert!(
+            span_text > span_icon + 20.0,
+            "Text tray widgets must reserve extra horizontal column width ({} vs {})",
+            span_text,
+            span_icon
+        );
+
+        // 2. Crowded 1920x1200 @ 150% DPI (1280 logical px) simulation matching user config
+        let mut eng = MacDockEngine::new(HINSTANCE::default());
+        assert!(eng.ensure_graphics());
+        eng.tray_bat_pct = Some(66);
+        eng.tray_vol_pct = 46;
+        eng.rebuild_slots(&cfg);
+        let mut pane = DockMonitorPane::new(RECT { left: 0, top: 0, right: 1920, bottom: 1200 }, true);
+        pane.hwnd = HWND(1 as *mut c_void);
+        pane.dpi_u = 1.5;
+        pane.window_shown = true;
+        pane.dock_inited = true;
+        pane.slide_t = 1.0;
+
+        let t0 = Instant::now();
+        eng.tick_pane(&mut pane, &cfg, POINT { x: 960, y: 100 }, true, 0.016, t0);
+        let eff_u = pane.dpi_u;
+        let max_expected_span = 1920.0 - 16.0 * eff_u + 1.0;
+        assert!(
+            pane.last_dock_span <= max_expected_span,
+            "last_dock_span {} exceeded max_expected_span {} (dpi_u={})",
+            pane.last_dock_span,
+            max_expected_span,
+            eff_u
+        );
+
+        // Tray font must scale to fit TrayStatusCluster without using giant Clock font!
+        let tray_idx = eng
+            .slots
+            .iter()
+            .position(|s| matches!(s, DockSlotKind::TrayStatusCluster))
+            .expect("tray slot");
+        let clk_idx = eng
+            .slots
+            .iter()
+            .position(|s| matches!(s, DockSlotKind::ClockModule { .. }))
+            .expect("clock slot");
+        let tray_r = pane.layout[tray_idx].slot_rect;
+        let clk_r = pane.layout[clk_idx].slot_rect;
+        assert!(
+            tray_r.right <= clk_r.left + 0.05,
+            "Tray slot must never overlap Clock slot ({:?} vs {:?})",
+            tray_r,
+            clk_r
+        );
+        eng.ensure_tray_text_format(
+            tray_r.right - tray_r.left,
+            tray_r.bottom - tray_r.top,
+            3,
+            false,
+            1.5,
+        );
+        let tray_fs = unsafe { eng.tf_tray.as_ref().expect("tf_tray").GetFontSize() };
+        assert!(
+            tray_fs >= 12.0 && tray_fs <= 21.0,
+            "Tray text font must stay bounded at 96px/150%DPI (got {})",
+            tray_fs
+        );
+
+        // Hover at 250% max magnification must pop hovered icon substantially above 1.24x
+        let app_rest_w = pane.layout[3].slot_rect.right - pane.layout[3].slot_rect.left;
+        let rest_ico = pane.layout[3].icon_size;
+        assert!(
+            rest_ico >= 58.0,
+            "Trimming excess Clock/Tray bloat must preserve generous app icon size (got {})",
+            rest_ico
+        );
+        let hov_pt = POINT {
+            x: pane.canvas_rect.left + pane.layout[3].center_x.round() as i32,
+            y: (pane.shelf_rect.top + pane.shelf_rect.bottom) / 2,
+        };
+        for f in 1..=35 {
+            eng.tick_pane(
+                &mut pane,
+                &cfg,
+                hov_pt,
+                true,
+                0.016,
+                t0 + Duration::from_millis(f * 16),
+            );
+        }
+        assert!(
+            pane.layout[3].icon_size > app_rest_w * 1.45,
+            "250% max mag must zoom hovered icon well past 1.24x cap ({} vs base {})",
+            pane.layout[3].icon_size,
+            app_rest_w
+        );
+
+        // Quick Settings ControlCenter dims & layout provide ample space for full text
+        let (cc_w, cc_h, _pad) = crate::dock_themes::top_bar_popover_dims(TopBarPopoverKind::ControlCenter);
+        assert!(cc_w >= 360.0 && cc_h >= 320.0);
     }
 }

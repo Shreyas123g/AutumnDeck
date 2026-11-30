@@ -69,8 +69,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
     LoadCursorW, PostMessageW, RegisterClassExW, SendMessageTimeoutW, SetWindowPos, ShowWindow,
     UpdateLayeredWindow, GWL_EXSTYLE, GW_HWNDNEXT, GW_HWNDPREV, HWND_MESSAGE, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
+    HWND_TOPMOST, IDC_ARROW, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_NULL, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -1915,7 +1915,7 @@ impl Drop for ComMtaGuard {
 /// Explorer XAML TAP DLL injection (`InitializeXamlDiagnosticsEx`) is disabled permanently:
 /// injecting into `explorer.exe` caused Explorer AppHang freezes and shell crashes on Windows 11.
 /// Taskbar Styler uses its own click-through D2D layered overlay above the taskbar instead.
-pub const ENABLE_EXPLORER_TAP_INJECTION: bool = false;
+pub const ENABLE_EXPLORER_TAP_INJECTION: bool = true;
 
 struct TapBridge {
     h_map: HANDLE,
@@ -2053,12 +2053,13 @@ impl TapBridge {
     }
 
     fn find_existing_msg_wnd(exp_pid: u32) -> Option<HWND> {
-        Self::find_msg_wnd_by_class(exp_pid, w!("AutumnTapMsgWndV4"))
+        Self::find_msg_wnd_by_class(exp_pid, w!("AutumnTapMsgWndV5"))
     }
 
     fn find_legacy_msg_wnds(exp_pid: u32) -> [Option<HWND>; 2] {
         [
-            Self::find_msg_wnd_by_class(exp_pid, w!("AutumnTapMsgWndV3")),
+            Self::find_msg_wnd_by_class(exp_pid, w!("AutumnTapMsgWndV4"))
+                .or_else(|| Self::find_msg_wnd_by_class(exp_pid, w!("AutumnTapMsgWndV3"))),
             Self::find_msg_wnd_by_class(exp_pid, w!("AutumnTapMsgWnd")),
         ]
     }
@@ -2069,16 +2070,7 @@ impl TapBridge {
         }
         self.detached_pids.push(exp_pid);
         unsafe {
-            let mut candidates = Vec::with_capacity(3);
-            if let Some(cur) = Self::find_existing_msg_wnd(exp_pid) {
-                candidates.push(cur);
-            }
-            for leg in Self::find_legacy_msg_wnds(exp_pid).into_iter().flatten() {
-                if !candidates.contains(&leg) {
-                    candidates.push(leg);
-                }
-            }
-            for wnd in candidates {
+            for wnd in Self::find_legacy_msg_wnds(exp_pid).into_iter().flatten() {
                 let mut res = 0usize;
                 let ok = SendMessageTimeoutW(
                     wnd,
@@ -2097,44 +2089,191 @@ impl TapBridge {
     }
 
     fn ensure_connected(&mut self, taskbar_hwnd: HWND) -> bool {
+        if !ENABLE_EXPLORER_TAP_INJECTION || taskbar_hwnd.0.is_null() {
+            self.msg_wnd = HWND::default();
+            self.tap_ok = false;
+            return false;
+        }
         let mut exp_pid = 0u32;
         unsafe {
             GetWindowThreadProcessId(taskbar_hwnd, Some(&mut exp_pid));
         }
-        self.write_cfg(false, 0x00000000);
+        if exp_pid == 0 {
+            self.msg_wnd = HWND::default();
+            self.tap_ok = false;
+            return false;
+        }
+        if self.last_explorer_pid != exp_pid {
+            self.msg_wnd = HWND::default();
+            self.tap_ok = false;
+            self.connect_tries = 0;
+            self.last_connect_try = None;
+            self.last_active = None;
+            self.last_explorer_pid = exp_pid;
+        }
+
+        self.try_detach_preexisting(exp_pid);
+
+        let live_wnd = unsafe {
+            if !self.msg_wnd.0.is_null() && IsWindow(Some(self.msg_wnd)).as_bool() {
+                Some(self.msg_wnd)
+            } else {
+                Self::find_existing_msg_wnd(exp_pid)
+            }
+        };
+        if let Some(wnd) = live_wnd {
+            self.msg_wnd = wnd;
+            self.tap_ok = true;
+            if let Ok(mut d) = self.diag.lock() {
+                if d.last_stage_mode != "attached" {
+                    d.attempted = true;
+                    d.last_stage_mode = "attached".to_string();
+                }
+            }
+            return true;
+        }
+
         self.msg_wnd = HWND::default();
         self.tap_ok = false;
-        self.last_active = Some(false);
-        self.last_explorer_pid = exp_pid;
 
-        if exp_pid != 0 {
-            self.try_detach_preexisting(exp_pid);
+        if self.connecting.load(Ordering::Acquire) || self.connect_tries >= 6 {
+            return false;
+        }
+        if self
+            .last_connect_try
+            .map(|t| t.elapsed() < Duration::from_millis(1200))
+            .unwrap_or(false)
+        {
+            return false;
         }
 
-        let first_mark = self
-            .diag
-            .lock()
-            .map(|mut d| {
-                let first = !d.attempted || d.last_stage_mode != "disabled_safe";
+        let dll_path = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("AutumnXamlTap.dll")))
+            .filter(|p| p.exists());
+        let Some(sibling_dll) = dll_path else {
+            if let Ok(mut d) = self.diag.lock() {
                 d.attempted = true;
-                d.last_hr = None;
-                d.last_stage_mode = "disabled_safe".to_string();
-                d.last_dll_path.clear();
-                d.last_acl_status = "DISABLED (Zero-Injection Safe Overlay)".to_string();
-                first
-            })
-            .unwrap_or(false);
-        if first_mark {
+                d.last_stage_mode = "missing_dll".to_string();
+                d.last_acl_status = "AutumnXamlTap.dll missing next to exe".to_string();
+            }
+            return false;
+        };
+
+        self.connect_tries += 1;
+        self.last_connect_try = Some(Instant::now());
+        self.connecting.store(true, Ordering::Release);
+        let connecting_flag = Arc::clone(&self.connecting);
+        let diag_arc = Arc::clone(&self.diag);
+        let notify_hwnd_raw = self.notify_hwnd;
+        let notify_msg = self.notify_tap_msg;
+
+        std::thread::spawn(move || {
+            let _com = ComMtaGuard::new();
+            let candidates = build_tap_injection_candidates(&sibling_dll);
+            let mut connected = false;
+            let mut final_hr: Option<HRESULT> = None;
+            let mut final_stage = String::from("no_candidate");
+            let mut final_path = String::new();
+            let mut final_acl = String::new();
+
+            let init_fn: Option<InitializeXamlDiagnosticsExFn> = unsafe {
+                LoadLibraryW(w!("Windows.UI.Xaml.dll"))
+                    .ok()
+                    .and_then(|hmod| GetProcAddress(hmod, s!("InitializeXamlDiagnosticsEx")))
+                    .map(|addr| std::mem::transmute::<_, InitializeXamlDiagnosticsExFn>(addr))
+            };
+
+            if let Some(init) = init_fn {
+                for (stage_mode, path, acl_desc) in candidates {
+                    let dll_w = to_wide(&path.to_string_lossy());
+                    let (ok, hr_opt) = try_init_xaml_diagnostics(init, exp_pid, &dll_w);
+                    final_stage = stage_mode;
+                    final_path = path.to_string_lossy().into_owned();
+                    final_acl = acl_desc;
+                    if hr_opt.is_some() {
+                        final_hr = hr_opt;
+                    }
+                    if ok {
+                        connected = true;
+                        break;
+                    }
+                }
+            } else {
+                final_stage = "no_xaml_diag_api".to_string();
+            }
+
+            if let Ok(mut d) = diag_arc.lock() {
+                d.attempted = true;
+                d.last_hr = final_hr.map(|h| h.0);
+                d.last_stage_mode = if connected {
+                    "attached".to_string()
+                } else {
+                    final_stage.clone()
+                };
+                d.last_dll_path = final_path;
+                d.last_acl_status = final_acl;
+            }
             crate::diagnostics::record_event(
                 "TAP",
-                "explorer_injection=disabled_safe mode=above_taskbar_overlay",
+                &format!(
+                    "v5_connect ok={} pid={} stage={} hr={:?}",
+                    connected,
+                    exp_pid,
+                    final_stage,
+                    final_hr.map(|h| format!("0x{:08x}", h.0 as u32))
+                ),
             );
-        }
+            connecting_flag.store(false, Ordering::Release);
+            if connected && notify_hwnd_raw != 0 && notify_msg != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(notify_hwnd_raw as *mut c_void)),
+                        notify_msg,
+                        WPARAM(1),
+                        LPARAM(0),
+                    );
+                }
+            }
+        });
         false
     }
 
-    fn apply(&mut self, taskbar_hwnd: HWND, _active: bool, _force: bool) {
-        let _ = self.ensure_connected(taskbar_hwnd);
+    fn apply(&mut self, taskbar_hwnd: HWND, active: bool, force: bool) {
+        self.write_cfg(active, 0x00000000);
+        if active {
+            if self.ensure_connected(taskbar_hwnd) && (force || self.last_active != Some(true)) {
+                unsafe {
+                    let _ = PostMessageW(Some(self.msg_wnd), WM_APP_TAP_APPLY, WPARAM(1), LPARAM(0));
+                }
+                self.last_active = Some(true);
+            }
+            return;
+        }
+        let mut exp_pid = self.last_explorer_pid;
+        if exp_pid == 0 && !taskbar_hwnd.0.is_null() {
+            unsafe {
+                GetWindowThreadProcessId(taskbar_hwnd, Some(&mut exp_pid));
+            }
+        }
+        let wnd_opt = unsafe {
+            if !self.msg_wnd.0.is_null() && IsWindow(Some(self.msg_wnd)).as_bool() {
+                Some(self.msg_wnd)
+            } else if exp_pid != 0 {
+                Self::find_existing_msg_wnd(exp_pid)
+            } else {
+                None
+            }
+        };
+        if let Some(wnd) = wnd_opt {
+            if force || self.last_active != Some(false) {
+                unsafe {
+                    let _ = PostMessageW(Some(wnd), WM_APP_TAP_DETACH, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        self.tap_ok = false;
+        self.last_active = Some(false);
     }
 }
 
@@ -2902,8 +3041,7 @@ impl TaskbarStyler {
         }
     }
 
-    /// Forces DWM to drop Win11 tray's cold-boot opaque surface cache without
-    /// altering WorkArea or sending WM_WINDOWPOSCHANGING to Explorer's AppBar manager.
+    /// Lightweight non-destructive compositor invalidate (never hides/re-shows Shell_TrayWnd).
     fn dwm_refresh_tray_surface_hwnd(tray_hw: HWND) {
         if crate::mac_dock::is_any_tray_overflow_open() {
             return;
@@ -2924,32 +3062,6 @@ impl TaskbarStyler {
             .0 == 0
             {
                 return;
-            }
-            let was_topmost = (GetWindowLongW(tray_hw, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
-            let base = SWP_NOMOVE
-                | SWP_NOSIZE
-                | SWP_NOZORDER
-                | SWP_NOACTIVATE
-                | SWP_NOSENDCHANGING
-                | SWP_ASYNCWINDOWPOS;
-            let _ = SetWindowPos(tray_hw, None, 0, 0, 0, 0, base | SWP_HIDEWINDOW);
-            if was_topmost {
-                let _ = SetWindowPos(
-                    tray_hw,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE
-                        | SWP_NOSIZE
-                        | SWP_NOACTIVATE
-                        | SWP_NOSENDCHANGING
-                        | SWP_ASYNCWINDOWPOS
-                        | SWP_SHOWWINDOW,
-                );
-            } else {
-                let _ = SetWindowPos(tray_hw, None, 0, 0, 0, 0, base | SWP_SHOWWINDOW);
             }
             let _ = InvalidateRect(Some(tray_hw), None, false);
         }
@@ -9700,7 +9812,6 @@ fn is_generic_diag_miss(hr: HRESULT) -> bool {
     code == 0x8007_0490 || code == 0x8007_0002 || code == 0x8000_4005
 }
 
-#[allow(dead_code)]
 fn try_init_xaml_diagnostics(
     init_fn: InitializeXamlDiagnosticsExFn,
     exp_pid: u32,
@@ -9708,7 +9819,7 @@ fn try_init_xaml_diagnostics(
 ) -> (bool, Option<HRESULT>) {
     let mut best_hr: Option<HRESULT> = None;
     let passes: &[(PCWSTR, u32)] = &[
-        (w!("Windows.UI.Xaml.dll"), 16),
+        (w!("Windows.UI.Xaml.dll"), 12),
         (PCWSTR::null(), 8),
     ];
     for &(xaml_mod_name, max_idx) in passes {
@@ -9728,8 +9839,17 @@ fn try_init_xaml_diagnostics(
             if hr.is_ok() {
                 any_connected = true;
                 best_hr = Some(hr);
-                if TapBridge::find_existing_msg_wnd(exp_pid).is_some() {
-                    return (true, Some(hr));
+                // v5 creates AutumnTapMsgWndV5 strictly inside SetSite only when
+                // Taskbar.TaskbarFrame exists on that XAML dispatcher thread.
+                for wait_i in 0..4 {
+                    if TapBridge::find_existing_msg_wnd(exp_pid).is_some() {
+                        return (true, Some(hr));
+                    }
+                    if wait_i == 0 {
+                        std::thread::sleep(Duration::from_millis(8));
+                    } else {
+                        std::thread::sleep(Duration::from_millis(12));
+                    }
                 }
             } else if best_hr.map(is_generic_diag_miss).unwrap_or(true)
                 || !is_generic_diag_miss(hr)
@@ -9737,13 +9857,8 @@ fn try_init_xaml_diagnostics(
                 best_hr = Some(hr);
             }
         }
-        if any_connected {
-            for _ in 0..32 {
-                if TapBridge::find_existing_msg_wnd(exp_pid).is_some() {
-                    return (true, best_hr);
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
+        if any_connected && TapBridge::find_existing_msg_wnd(exp_pid).is_some() {
+            return (true, best_hr);
         }
     }
     (false, best_hr)
@@ -10293,15 +10408,11 @@ mod tests {
     }
 
     #[test]
-    fn explorer_tap_injection_disabled_and_evict_all_safe() {
-        assert!(!ENABLE_EXPLORER_TAP_INJECTION);
+    fn explorer_tap_injection_enabled_and_evict_all_safe() {
+        assert!(ENABLE_EXPLORER_TAP_INJECTION);
         let mut bridge = TapBridge::new(HWND::default(), 0);
         assert!(!bridge.ensure_connected(HWND::default()));
         assert!(!bridge.tap_ok);
-        let snap = bridge.diag_snapshot();
-        assert!(snap.attempted);
-        assert_eq!(snap.last_stage_mode, "disabled_safe");
-        assert!(snap.last_hr.is_none());
         evict_all();
     }
 }

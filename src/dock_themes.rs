@@ -11870,7 +11870,7 @@ pub struct TopBarPopoverLayout {
 /// Returns `(canvas_w_dip, canvas_h_dip, pad_dip)` for a macOS Top Bar Sub-UI Popover.
 pub fn top_bar_popover_dims(kind: TopBarPopoverKind) -> (f32, f32, f32) {
     match kind {
-        TopBarPopoverKind::ControlCenter => (316.0, 310.0, 10.0),
+        TopBarPopoverKind::ControlCenter => (372.0, 326.0, 10.0),
         TopBarPopoverKind::ClockCalendar => (288.0, 296.0, 10.0),
     }
 }
@@ -12106,8 +12106,8 @@ pub unsafe fn draw_top_bar_popover(
             // 3 Connectivity rows inside Left Card
             let wifi_sub = if info.wifi_on {
                 let nm = if info.wifi_name.trim().is_empty() { "Connected" } else { info.wifi_name.trim() };
-                if nm.chars().count() > 11 {
-                    nm.chars().take(10).collect::<String>() + "…"
+                if nm.chars().count() > 19 {
+                    nm.chars().take(18).collect::<String>() + "…"
                 } else {
                     nm.to_string()
                 }
@@ -12351,7 +12351,7 @@ pub unsafe fn draw_top_bar_popover(
                 None => "AC Power".to_string(),
             };
             br.SetColor(&rgba(ink.0, ink.1, ink.2, 0.94));
-            draw_d2d_text(rt, &bat_title, tf_left, &D2D_RECT_F { left: bat_card.left + 10.0 * u, top: bat_card.top + 6.0 * u, right: bat_card.right - 8.0 * u, bottom: bat_card.top + 24.0 * u }, br);
+            draw_d2d_text(rt, &bat_title, tf_left, &D2D_RECT_F { left: bat_card.left + 10.0 * u, top: bat_card.top + 5.0 * u, right: bat_card.right - 8.0 * u, bottom: bat_card.top + 27.0 * u }, br);
             let bar_r = D2D_RECT_F {
                 left: bat_card.left + 10.0 * u,
                 top: bat_card.bottom - 15.0 * u,

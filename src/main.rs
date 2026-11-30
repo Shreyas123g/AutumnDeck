@@ -836,6 +836,11 @@ fn main() {
             }
             let _ = CloseHandle(mutex_handle);
         }
+        crate::taskbar_styler::evict_all();
+        crate::dock_themes::clear_luxury_hud_caches();
+        crate::desktop_widgets::evict_tf_cache();
+        crate::realistic_pbr::evict_all();
+        crate::horology_pbr::evict_all();
         CoUninitialize();
         EXIT_CLEANUP_FINISHED.store(true, Ordering::SeqCst);
     }
@@ -1655,6 +1660,7 @@ unsafe extern "system" fn global_wnd_proc(
         }
         WM_APP_WIDGETS_SYNC => {
             state.config = state.widgets.cfg.clone();
+            refresh_widget_cover_state(state);
             schedule_config_save(state);
             state.settings.sync_from_config(&state.config);
             if wparam.0 != 0 {
@@ -1902,17 +1908,15 @@ unsafe extern "system" fn global_wnd_proc(
                             schedule_pill_rechecks(state.hidden_hwnd);
                         }
                     } else {
-                        if (state.config.wallpaper_enabled && state.config.wallpaper_pause_maximized)
+                        if state.config.widgets_enabled
+                            || (state.config.wallpaper_enabled && state.config.wallpaper_pause_maximized)
                             || state.config.game_mode_pause
                         {
                             let has_max = has_maximized_or_fullscreen_window();
-                            let widgets_max = has_maximized_or_fullscreen_on_monitor(
-                                state.widgets.target_mon_rect(),
-                            );
                             let game_fs = state.config.game_mode_pause
                                 && is_fullscreen_game_or_app_active();
                             state.game_mode_active = game_fs;
-                            state.widgets.set_covered_by_maximized(widgets_max || game_fs);
+                            refresh_widget_cover_state(state);
                             let prev_wp = state.wallpaper.is_active();
                             state.wallpaper.update_pause_for_cover(
                                 (has_max && state.config.wallpaper_pause_maximized) || game_fs,
@@ -2276,6 +2280,7 @@ unsafe extern "system" fn global_wnd_proc(
             state.last_dock_reserves.clear();
             state.last_workarea_watchdog = Instant::now() - Duration::from_secs(60);
             state.settings.refresh_win_prefs();
+            state.settings.invalidate_redraw();
             state.wallpaper.handle_display_change();
             if state.config.any_match_wallpaper() {
                 let _ = theme::ensure_wallpaper_palette_for_config(&state.config, true);
@@ -2759,6 +2764,7 @@ fn handle_settings_command(state: &mut AppState, cmd: SettingsCommand, prev_pill
             sync_clock_24h_if_changed(state);
             schedule_config_save(state);
             state.widgets.apply_config(&state.config);
+            refresh_widget_cover_state(state);
             if state.config.mac_dock_enabled {
                 state.mac_dock.force_clock_refresh(&state.config);
             }
@@ -3234,13 +3240,17 @@ fn sync_studio_live(state: &mut AppState) {
     );
 }
 
-fn evaluate_mode_and_apply(state: &mut AppState, force_style: bool) {
-    let has_max = has_maximized_or_fullscreen_window();
+fn refresh_widget_cover_state(state: &mut AppState) {
     let widgets_max = has_maximized_or_fullscreen_on_monitor(state.widgets.target_mon_rect());
-    state.game_mode_active = state.config.game_mode_pause && is_fullscreen_game_or_app_active();
     state
         .widgets
         .set_covered_by_maximized(widgets_max || state.game_mode_active);
+}
+
+fn evaluate_mode_and_apply(state: &mut AppState, force_style: bool) {
+    let has_max = has_maximized_or_fullscreen_window();
+    state.game_mode_active = state.config.game_mode_pause && is_fullscreen_game_or_app_active();
+    refresh_widget_cover_state(state);
     let prev_wp = state.wallpaper.is_active();
     state.wallpaper.update_pause_for_cover(
         (has_max && state.config.wallpaper_pause_maximized) || state.game_mode_active,
@@ -3627,6 +3637,7 @@ fn show_tray_menu(state: &mut AppState) {
                 state.config.widgets_monitor_idx = target_idx;
                 schedule_config_save(state);
                 state.widgets.apply_config(&state.config);
+                refresh_widget_cover_state(state);
                 state.settings.sync_from_config(&state.config);
                 evaluate_mode_and_apply(state, false);
             }
@@ -3713,6 +3724,9 @@ fn fast_os_session_shutdown(state: &mut AppState) {
     state.settings.cleanup();
     state.mac_dock.cleanup();
     state.widgets.cleanup();
+    crate::taskbar_styler::evict_all();
+    crate::dock_themes::clear_luxury_hud_caches();
+    crate::desktop_widgets::evict_tf_cache();
     crate::realistic_pbr::evict_all();
     crate::horology_pbr::evict_all();
 }
@@ -3772,6 +3786,9 @@ fn restore_on_exit(state: &mut AppState) {
     state.mac_dock.cleanup();
     state.widgets.cleanup();
     state.wallpaper.cleanup();
+    crate::taskbar_styler::evict_all();
+    crate::dock_themes::clear_luxury_hud_caches();
+    crate::desktop_widgets::evict_tf_cache();
     crate::realistic_pbr::evict_all();
     crate::horology_pbr::evict_all();
     if !state.clean_exit_event.0.is_null() {

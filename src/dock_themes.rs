@@ -10119,7 +10119,7 @@ pub fn evict_luxury_hud_rt(rt: &ID2D1RenderTarget) {
     evict_os26_keycap_cache_ptr(ptr);
 }
 
-#[cfg(test)]
+/// Clears thread-local D2D caches (`LUX_HUD_CACHE` and `OS26_KEYCAP_CACHE`) prior to COM teardown.
 pub fn clear_luxury_hud_caches() {
     LUX_HUD_CACHE.with(|c| {
         if let Ok(mut store) = c.try_borrow_mut() {

@@ -1839,6 +1839,7 @@ const DWMWCP_DONOTROUND_U32: u32 = 1;
 const DWMWCP_ROUND_U32: u32 = 2;
 const MAX_BLUR_PILLS: usize = 6;
 
+#[allow(dead_code)]
 const WM_APP_TAP_APPLY: u32 = 0x0400 + 77;
 const WM_APP_TAP_DETACH: u32 = 0x0400 + 78;
 
@@ -1871,6 +1872,7 @@ struct WindowCompositionAttribData {
 type SetWindowCompositionAttributeFn =
     unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
 
+#[allow(dead_code)]
 type InitializeXamlDiagnosticsExFn = unsafe extern "system" fn(
     PCWSTR,
     u32,
@@ -1889,8 +1891,10 @@ pub struct TapDiagSnapshot {
     pub last_acl_status: String,
 }
 
+#[allow(dead_code)]
 struct ComMtaGuard(bool);
 
+#[allow(dead_code)]
 impl ComMtaGuard {
     fn new() -> Self {
         let ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
@@ -1908,18 +1912,28 @@ impl Drop for ComMtaGuard {
     }
 }
 
+/// Explorer XAML TAP DLL injection (`InitializeXamlDiagnosticsEx`) is disabled permanently:
+/// injecting into `explorer.exe` caused Explorer AppHang freezes and shell crashes on Windows 11.
+/// Taskbar Styler uses its own click-through D2D layered overlay above the taskbar instead.
+pub const ENABLE_EXPLORER_TAP_INJECTION: bool = false;
+
 struct TapBridge {
     h_map: HANDLE,
     view: MEMORY_MAPPED_VIEW_ADDRESS,
     msg_wnd: HWND,
     last_explorer_pid: u32,
     last_active: Option<bool>,
+    #[allow(dead_code)]
     last_connect_try: Option<Instant>,
+    #[allow(dead_code)]
     connect_tries: u32,
+    #[allow(dead_code)]
     notify_hwnd: isize,
+    #[allow(dead_code)]
     notify_tap_msg: u32,
     connecting: Arc<AtomicBool>,
     diag: Arc<Mutex<TapDiagSnapshot>>,
+    detached_pids: Vec<u32>,
     pub tap_ok: bool,
     pub needs_explorer_restart: bool,
 }
@@ -1987,6 +2001,7 @@ impl TapBridge {
             notify_tap_msg,
             connecting: Arc::new(AtomicBool::new(false)),
             diag: Arc::new(Mutex::new(TapDiagSnapshot::default())),
+            detached_pids: Vec::new(),
             tap_ok: false,
             needs_explorer_restart: false,
         }
@@ -2048,272 +2063,78 @@ impl TapBridge {
         ]
     }
 
-    fn ensure_connected(&mut self, taskbar_hwnd: HWND) -> bool {
+    fn try_detach_preexisting(&mut self, exp_pid: u32) {
+        if exp_pid == 0 || self.detached_pids.contains(&exp_pid) {
+            return;
+        }
+        self.detached_pids.push(exp_pid);
         unsafe {
-            let mut exp_pid = 0u32;
-            GetWindowThreadProcessId(taskbar_hwnd, Some(&mut exp_pid));
-            if exp_pid == 0 {
-                return false;
+            let mut candidates = Vec::with_capacity(3);
+            if let Some(cur) = Self::find_existing_msg_wnd(exp_pid) {
+                candidates.push(cur);
             }
-
-            if !self.msg_wnd.0.is_null()
-                && IsWindow(Some(self.msg_wnd)).as_bool()
-                && self.last_explorer_pid == exp_pid
-            {
-                self.tap_ok = true;
-                return true;
-            }
-            if self.last_explorer_pid != exp_pid {
-                self.last_connect_try = None;
-                self.connect_tries = 0;
-                self.last_active = None;
-            }
-            self.msg_wnd = HWND::default();
-
-            if let Some(existing) = Self::find_existing_msg_wnd(exp_pid) {
-                self.msg_wnd = existing;
-                self.last_explorer_pid = exp_pid;
-                self.connect_tries = 0;
-                self.last_active = None;
-                self.tap_ok = true;
-                if let Ok(mut d) = self.diag.lock() {
-                    d.attempted = true;
-                    if d.last_hr.is_none() {
-                        d.last_hr = Some(0);
-                    }
-                    if d.last_stage_mode.is_empty() {
-                        d.last_stage_mode = "attached".to_string();
-                    }
+            for leg in Self::find_legacy_msg_wnds(exp_pid).into_iter().flatten() {
+                if !candidates.contains(&leg) {
+                    candidates.push(leg);
                 }
-                return true;
             }
-            // If an older v1/v2/v3 TAP DLL is still loaded inside explorer.exe from a prior
-            // AutumnDeck release, tell it to detach cleanly before we inject v4.
-            for legacy in Self::find_legacy_msg_wnds(exp_pid).into_iter().flatten() {
+            for wnd in candidates {
                 let mut res = 0usize;
-                let _ = SendMessageTimeoutW(
-                    legacy,
+                let ok = SendMessageTimeoutW(
+                    wnd,
                     WM_APP_TAP_DETACH,
                     WPARAM(0),
                     LPARAM(0),
                     SMTO_ABORTIFHUNG,
-                    120,
+                    150,
                     Some(&mut res),
                 );
-            }
-
-            if self.connecting.load(Ordering::Relaxed) {
-                return false;
-            }
-            if let Some(last_t) = self.last_connect_try {
-                let cooldown = if self.connect_tries < 3 {
-                    1200
-                } else if self.connect_tries < 6 {
-                    6000
-                } else {
-                    30_000
-                };
-                if last_t.elapsed() < Duration::from_millis(cooldown) {
-                    return false;
+                if ok.0 == 0 || res == 2 {
+                    self.needs_explorer_restart = true;
                 }
             }
-            self.connect_tries = self.connect_tries.saturating_add(1);
-            self.last_connect_try = Some(Instant::now());
-            self.last_explorer_pid = exp_pid;
+        }
+    }
 
-            // Locate AutumnXamlTap.dll next to AutumnDeck.exe
-            let mut exe_buf = [0u16; 1024];
-            let n = GetModuleFileNameW(None, &mut exe_buf) as usize;
-            let exe_path = PathBuf::from(String::from_utf16_lossy(&exe_buf[..n]));
-            let Some(dir) = exe_path.parent() else {
-                return false;
-            };
-            let dll_path = dir.join("AutumnXamlTap.dll");
-            if !dll_path.exists() {
-                let first_miss = self
-                    .diag
-                    .lock()
-                    .map(|mut d| {
-                        let first = !d.attempted;
-                        d.attempted = true;
-                        d.last_stage_mode = "missing_dll".to_string();
-                        d.last_dll_path = dll_path.to_string_lossy().into_owned();
-                        d.last_acl_status = "MISSING".to_string();
-                        first
-                    })
-                    .unwrap_or(false);
-                if first_miss {
-                    crate::diagnostics::record_event(
-                        "TAP",
-                        &format!("missing sibling DLL at {}", dll_path.display()),
-                    );
-                }
-                return false;
-            }
+    fn ensure_connected(&mut self, taskbar_hwnd: HWND) -> bool {
+        let mut exp_pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(taskbar_hwnd, Some(&mut exp_pid));
+        }
+        self.write_cfg(false, 0x00000000);
+        self.msg_wnd = HWND::default();
+        self.tap_ok = false;
+        self.last_active = Some(false);
+        self.last_explorer_pid = exp_pid;
 
-            // Connect XAML Diagnostics on a background thread so cold start & bootup stay instant.
-            self.connecting.store(true, Ordering::Relaxed);
-            let conn_flag = Arc::clone(&self.connecting);
-            let diag_arc = Arc::clone(&self.diag);
-            let notify_raw = self.notify_hwnd;
-            let notify_msg = self.notify_tap_msg;
-            std::thread::spawn(move || {
-                let _com = ComMtaGuard::new();
-                let candidates = build_tap_injection_candidates(&dll_path);
-                let mut ok_hwnd = false;
-                let mut recorded_hr: Option<i32> = None;
-                let mut recorded_mode = String::from("unattempted");
-                let mut recorded_path = dll_path.to_string_lossy().into_owned();
-                let mut recorded_acl = String::from("UNKNOWN");
+        if exp_pid != 0 {
+            self.try_detach_preexisting(exp_pid);
+        }
 
-                match LoadLibraryW(w!("Windows.UI.Xaml.dll")) {
-                    Ok(xaml_mod) => {
-                        if let Some(proc_addr) = GetProcAddress(
-                            xaml_mod,
-                            windows::core::s!("InitializeXamlDiagnosticsEx"),
-                        ) {
-                            let init_fn: InitializeXamlDiagnosticsExFn =
-                                std::mem::transmute(proc_addr);
-                            for (mode, cand_path, acl_status) in &candidates {
-                                recorded_mode = mode.clone();
-                                recorded_path = cand_path.to_string_lossy().into_owned();
-                                recorded_acl = acl_status.clone();
-                                let dll_w = to_wide(&recorded_path);
-                                let (connected, hr_opt) =
-                                    try_init_xaml_diagnostics(init_fn, exp_pid, &dll_w);
-                                if let Some(hr) = hr_opt {
-                                    recorded_hr = Some(hr.0);
-                                }
-                                if connected {
-                                    ok_hwnd = true;
-                                    recorded_hr = Some(0);
-                                    break;
-                                }
-                            }
-                            // Lazy Portable rescue: if both sibling and <PortableDir>\Data\TapCache
-                            // failed to inject (e.g. parent folder under Downloads/OneDrive lacks
-                            // AppContainer traverse permission), retry once via local NTFS TapCache.
-                            if !ok_hwnd && crate::config::is_portable_mode() {
-                                if let Ok((fb_path, fb_acl)) =
-                                    stage_tap_dll_to_local_fallback(&dll_path)
-                                {
-                                    let fb_str = fb_path.to_string_lossy().into_owned();
-                                    let already_tried = candidates
-                                        .iter()
-                                        .any(|(_, p, _)| p.to_string_lossy().eq_ignore_ascii_case(&fb_str));
-                                    if !already_tried {
-                                        recorded_mode = "portable_local_fallback".to_string();
-                                        recorded_path = fb_str;
-                                        recorded_acl = fb_acl;
-                                        let dll_w = to_wide(&recorded_path);
-                                        let (connected, hr_opt) =
-                                            try_init_xaml_diagnostics(init_fn, exp_pid, &dll_w);
-                                        if let Some(hr) = hr_opt {
-                                            recorded_hr = Some(hr.0);
-                                        }
-                                        if connected {
-                                            ok_hwnd = true;
-                                            recorded_hr = Some(0);
-                                            set_tap_portable_fallback_note(Some(
-                                                "Portable folder could not be traversed by Explorer XAML; TapCache fell back to local NTFS cache."
-                                                    .to_string(),
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            recorded_mode = "no_xaml_diag_proc".to_string();
-                        }
-                    }
-                    Err(e) => {
-                        recorded_mode = "load_xaml_dll_failed".to_string();
-                        recorded_hr = Some(e.code().0);
-                    }
-                }
-
-                let (first_done, hr_changed) = diag_arc
-                    .lock()
-                    .map(|mut d| {
-                        let first = !d.attempted;
-                        let changed = d.last_hr != recorded_hr || d.last_stage_mode != recorded_mode;
-                        d.attempted = true;
-                        d.last_hr = recorded_hr;
-                        d.last_stage_mode = recorded_mode.clone();
-                        d.last_dll_path = recorded_path.clone();
-                        d.last_acl_status = recorded_acl.clone();
-                        (first, changed)
-                    })
-                    .unwrap_or((false, false));
-
-                if ok_hwnd || first_done || hr_changed {
-                    let hr_hex = recorded_hr
-                        .map(|h| format!("0x{:08X}", h as u32))
-                        .unwrap_or_else(|| "none".to_string());
-                    crate::diagnostics::record_event(
-                        "TAP",
-                        &format!(
-                            "connected={} mode={} hr={} acl={} dll={}",
-                            ok_hwnd, recorded_mode, hr_hex, recorded_acl, recorded_path
-                        ),
-                    );
-                }
-
-                conn_flag.store(false, Ordering::Relaxed);
-                if (ok_hwnd || first_done) && notify_raw != 0 && notify_msg != 0 {
-                    let _ = PostMessageW(
-                        Some(HWND(notify_raw as *mut c_void)),
-                        notify_msg,
-                        WPARAM(if ok_hwnd { 1 } else { 0 }),
-                        LPARAM(0),
-                    );
-                }
-            });
+        let first_mark = self
+            .diag
+            .lock()
+            .map(|mut d| {
+                let first = !d.attempted || d.last_stage_mode != "disabled_safe";
+                d.attempted = true;
+                d.last_hr = None;
+                d.last_stage_mode = "disabled_safe".to_string();
+                d.last_dll_path.clear();
+                d.last_acl_status = "DISABLED (Zero-Injection Safe Overlay)".to_string();
+                first
+            })
+            .unwrap_or(false);
+        if first_mark {
+            crate::diagnostics::record_event(
+                "TAP",
+                "explorer_injection=disabled_safe mode=above_taskbar_overlay",
+            );
         }
         false
     }
 
-    fn apply(&mut self, taskbar_hwnd: HWND, active: bool, force: bool) {
-        self.write_cfg(active, 0x00000000);
-        if !active && self.msg_wnd.0.is_null() {
-            return;
-        }
-        if !self.ensure_connected(taskbar_hwnd) {
-            return;
-        }
-        if !force && self.last_active == Some(active) {
-            return;
-        }
-        self.last_active = Some(active);
-        unsafe {
-            let mut res = 0usize;
-            if active {
-                let _ = SendMessageTimeoutW(
-                    self.msg_wnd,
-                    WM_APP_TAP_APPLY,
-                    WPARAM(1),
-                    LPARAM(0),
-                    SMTO_ABORTIFHUNG,
-                    150,
-                    Some(&mut res),
-                );
-            } else {
-                // Synchronous bounded detach so Explorer finishes clearing BackgroundFill before exit.
-                let ok = SendMessageTimeoutW(
-                    self.msg_wnd,
-                    WM_APP_TAP_DETACH,
-                    WPARAM(0),
-                    LPARAM(0),
-                    SMTO_ABORTIFHUNG,
-                    150,
-                    Some(&mut res),
-                );
-                if (ok.0 == 0 && self.tap_ok) || res == 2 {
-                    self.needs_explorer_restart = true;
-                }
-            }
-            let _ = InvalidateRect(Some(taskbar_hwnd), None, false);
-        }
+    fn apply(&mut self, taskbar_hwnd: HWND, _active: bool, _force: bool) {
+        let _ = self.ensure_connected(taskbar_hwnd);
     }
 }
 
@@ -2978,6 +2799,8 @@ impl TaskbarStyler {
     /// the injected TAP stops touching Explorer XAML elements while the native taskbar is hidden.
     pub fn deactivate_tap_for_dock(&mut self) {
         self.tap.write_cfg(false, 0x00000000);
+        self.tap_connected = false;
+        self.tap.tap_ok = false;
         if self.tap.last_active == Some(false) {
             return;
         }
@@ -2994,6 +2817,12 @@ impl TaskbarStyler {
                     80,
                     Some(&mut res),
                 );
+            }
+        }
+        self.tap.msg_wnd = HWND::default();
+        if let Ok(mut d) = self.tap.diag.lock() {
+            if d.last_stage_mode == "attached" {
+                d.last_stage_mode = "disabled_safe".to_string();
             }
         }
     }
@@ -3241,11 +3070,14 @@ impl TaskbarStyler {
         for mut sec in self.secondaries.drain(..) {
             sec.destroy();
         }
-        // Release render targets before their owning D2D factory to prevent WARP teardown races.
+        // Release TLS layers/geometries and render targets before their owning D2D factory
+        // to prevent D3D10Warp / TpReleaseTimer TLS teardown crashes (0xc000000d).
+        evict_all();
         self.dc_rt = None;
         self.d2d_factory = None;
     }
 
+    #[allow(dead_code)]
     pub fn has_stale_locked_old_tap_dll() -> bool {
         Self::try_cleanup_stale_old_tap_dll();
         let mut buf = [0u16; 1024];
@@ -3261,7 +3093,9 @@ impl TaskbarStyler {
     }
 
     pub fn needs_explorer_restart(&self) -> bool {
-        self.tap.needs_explorer_restart || Self::has_stale_locked_old_tap_dll()
+        Self::try_cleanup_stale_old_tap_dll();
+        self.tap.needs_explorer_restart
+            || (ENABLE_EXPLORER_TAP_INJECTION && Self::has_stale_locked_old_tap_dll())
     }
 
     pub fn spawn_detached_self(args: &[&str]) {
@@ -6973,7 +6807,19 @@ thread_local! {
 pub fn evict_styler_rt(rt: &ID2D1RenderTarget) {
     let key = rt.as_raw() as usize;
     STYLER_CLIP_CACHE.with(|c| {
-        c.borrow_mut().layers.retain(|(k, _)| *k != key);
+        if let Ok(mut cache) = c.try_borrow_mut() {
+            cache.layers.retain(|(k, _)| *k != key);
+        }
+    });
+}
+
+/// Clears all thread-local Direct2D layers and geometries prior to COM teardown.
+pub fn evict_all() {
+    STYLER_CLIP_CACHE.with(|c| {
+        if let Ok(mut cache) = c.try_borrow_mut() {
+            cache.layers.clear();
+            cache.geos.clear();
+        }
     });
 }
 
@@ -9571,6 +9417,7 @@ pub fn is_packaged_windowsapps_path(path: &std::path::Path) -> bool {
 
 static TAP_PORTABLE_FALLBACK_NOTE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
+#[allow(dead_code)]
 fn set_tap_portable_fallback_note(note: Option<String>) {
     let lock = TAP_PORTABLE_FALLBACK_NOTE.get_or_init(|| Mutex::new(None));
     if let Ok(mut g) = lock.lock() {
@@ -9647,6 +9494,7 @@ fn format_acl_summary(res: Result<bool, u32>) -> String {
 /// Removes NTFS `:Zone.Identifier` (Mark of the Web) Alternate Data Stream from a downloaded
 /// Portable ZIP binary using pure Win32 `DeleteFileW` so Explorer XAML never blocks loading
 /// `AutumnXamlTap.dll` after a plain zip extraction.
+#[allow(dead_code)]
 fn strip_zone_identifier(path: &std::path::Path) {
     let raw = path.to_string_lossy();
     if raw.is_empty() {
@@ -9659,6 +9507,7 @@ fn strip_zone_identifier(path: &std::path::Path) {
     }
 }
 
+#[allow(dead_code)]
 fn ensure_tap_rx_acls(path: &std::path::Path) -> Result<bool, u32> {
     strip_zone_identifier(path);
     let a = sid_rx_acl_impl(path, "S-1-15-2-1", true)?;
@@ -9666,6 +9515,7 @@ fn ensure_tap_rx_acls(path: &std::path::Path) -> Result<bool, u32> {
     Ok(a || b)
 }
 
+#[allow(dead_code)]
 fn stage_tap_dll_to_local_fallback(
     sibling_dll: &std::path::Path,
 ) -> Result<(PathBuf, String), String> {
@@ -9684,6 +9534,7 @@ fn stage_tap_dll_to_local_fallback(
     Ok((fb_dll, format_acl_summary(fb_acl)))
 }
 
+#[allow(dead_code)]
 fn stage_tap_dll_into_dir(
     cache_dir: &std::path::Path,
     src_bytes: &[u8],
@@ -9743,6 +9594,7 @@ fn stage_tap_dll_into_dir(
     Ok((real_dll, combined_acl))
 }
 
+#[allow(dead_code)]
 fn stage_tap_dll_to_writable_cache(
     sibling_dll: &std::path::Path,
 ) -> Result<(PathBuf, String), String> {
@@ -9803,6 +9655,7 @@ pub fn tap_cache_dll_diagnostics(sibling_dll: &std::path::Path) -> Option<(Strin
     None
 }
 
+#[allow(dead_code)]
 fn build_tap_injection_candidates(sibling_dll: &std::path::Path) -> Vec<(String, PathBuf, String)> {
     let mut out = Vec::new();
     let is_winapps = is_packaged_windowsapps_path(sibling_dll);
@@ -9841,11 +9694,13 @@ fn build_tap_injection_candidates(sibling_dll: &std::path::Path) -> Vec<(String,
     out
 }
 
+#[allow(dead_code)]
 fn is_generic_diag_miss(hr: HRESULT) -> bool {
     let code = hr.0 as u32;
     code == 0x8007_0490 || code == 0x8007_0002 || code == 0x8000_4005
 }
 
+#[allow(dead_code)]
 fn try_init_xaml_diagnostics(
     init_fn: InitializeXamlDiagnosticsExFn,
     exp_pid: u32,
@@ -10435,5 +10290,18 @@ mod tests {
         // System tray controls must NOT be misclassified as app items
         assert!(!is_taskbar_app_uia_control("SystemTrayIcon", "SystemTray.ChevronIconView", "Show hidden icons"));
         assert!(!is_taskbar_app_uia_control("ClockButton", "SystemTray.ClockButton", "12:00"));
+    }
+
+    #[test]
+    fn explorer_tap_injection_disabled_and_evict_all_safe() {
+        assert!(!ENABLE_EXPLORER_TAP_INJECTION);
+        let mut bridge = TapBridge::new(HWND::default(), 0);
+        assert!(!bridge.ensure_connected(HWND::default()));
+        assert!(!bridge.tap_ok);
+        let snap = bridge.diag_snapshot();
+        assert!(snap.attempted);
+        assert_eq!(snap.last_stage_mode, "disabled_safe");
+        assert!(snap.last_hr.is_none());
+        evict_all();
     }
 }

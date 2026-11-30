@@ -286,6 +286,15 @@ thread_local! {
         std::cell::RefCell::new(HashMap::with_capacity(96));
 }
 
+/// Clears thread-local DirectWrite text format COM references prior to `CoUninitialize`.
+pub fn evict_tf_cache() {
+    TF_CACHE.with(|c| {
+        if let Ok(mut map) = c.try_borrow_mut() {
+            map.clear();
+        }
+    });
+}
+
 #[inline]
 unsafe fn pcwstr_wide_units<'a>(p: PCWSTR) -> &'a [u16] {
     if p.0.is_null() {
@@ -14097,7 +14106,7 @@ impl DesktopWidgets {
                 self.dcomp_win_rect = None;
                 self.fg_bmp_cache.clear();
                 self.render();
-                self.ensure_above_desktop();
+                self.rebind_desktop_host();
                 self.notify_sync(0);
             }
             CtxAction::OpenStudioApps => {
@@ -14185,7 +14194,11 @@ impl DesktopWidgets {
                 }
                 if cur == self.hwnd {
                     seen_self = true;
-                } else if cur == self.desktop_host || (!video_hwnd.0.is_null() && cur == video_hwnd) {
+                } else if cur == self.desktop_host
+                    || (!video_hwnd.0.is_null()
+                        && IsWindowVisible(video_hwnd).as_bool()
+                        && cur == video_hwnd)
+                {
                     seen_desktop = true;
                     break;
                 } else {
@@ -14246,6 +14259,7 @@ impl DesktopWidgets {
             crate::taskbar_styler::evict_styler_rt(dcomp.render_target());
             crate::dock_themes::evict_luxury_hud_rt(dcomp.render_target());
         }
+        evict_tf_cache();
         if let Some(ref rt) = self.dc_rt {
             crate::realistic_pbr::evict_rt(rt);
             crate::horology_pbr::evict_rt(rt);
@@ -17348,5 +17362,22 @@ mod fg_cache_tests {
         assert_eq!(widget_monitor_short_label(0, 1), "Screen 1");
         assert_eq!(widget_monitor_short_label(2, 2), "Screen 2 \u{25BE}");
         assert_eq!(widget_monitor_short_label(3, 2), "Screen 1 \u{25BE}");
+    }
+
+    #[test]
+    fn viewport_layout_handles_negative_and_positive_secondary_monitors_and_evict() {
+        let cfg = AppConfig::default();
+        let left_sec = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let left_work = RECT { left: -1920, top: 0, right: 0, bottom: 1032 };
+        let vl_left = ViewportLayout::compute(left_sec, left_work, &cfg);
+        assert!(vl_left.u >= 0.5 && vl_left.safe_l >= 0.0 && vl_left.safe_r <= 1920.0);
+
+        let right_sec = RECT { left: 1920, top: 0, right: 4480, bottom: 1440 };
+        let right_work = RECT { left: 1920, top: 0, right: 4480, bottom: 1392 };
+        let vl_right = ViewportLayout::compute(right_sec, right_work, &cfg);
+        assert!(vl_right.u >= 0.5 && vl_right.safe_r <= 2560.0 && vl_right.safe_b <= 1440.0);
+
+        evict_tf_cache();
+        crate::dock_themes::clear_luxury_hud_caches();
     }
 }

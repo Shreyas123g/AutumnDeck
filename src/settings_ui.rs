@@ -4340,6 +4340,7 @@ impl SettingsController {
         if let Some(ref rt) = self.dc_rt {
             crate::realistic_pbr::evict_rt(rt);
             crate::horology_pbr::evict_rt(rt);
+            crate::taskbar_styler::evict_styler_rt(rt);
             crate::dock_themes::evict_luxury_hud_rt(rt);
         }
         self.dc_rt = None;
@@ -10405,7 +10406,7 @@ impl SettingsController {
             return HitZone::TabSettings;
         }
         if self.active_tab == StudioTab::DesktopWidgets {
-            if in_rect(x, y, 250.0, 14.0, 330.0, 46.0) {
+            if in_rect(x, y, 246.0, 14.0, 332.0, 46.0) {
                 return HitZone::CycleWidgetsMonitor;
             }
             if in_rect(x, y, 336.0, 15.0, 442.0, 45.0) {
@@ -13305,7 +13306,7 @@ impl SettingsController {
             let (st_x0, st_x1) = if self.onboarding_active {
                 (404.0, 648.0)
             } else if is_widgets_gallery {
-                (250.0, 330.0)
+                (246.0, 332.0)
             } else if is_wallpaper_tab {
                 (254.0, 420.0)
             } else {
@@ -13333,7 +13334,7 @@ impl SettingsController {
                 &r.sun_gold
             } else {
                 match self.active_tab {
-                    StudioTab::Taskbar => if self.taskbar_hidden || (self.tap_fallback_active && !cfg.mac_dock_enabled) { &r.sun_gold } else { &r.sage },
+                    StudioTab::Taskbar => if self.taskbar_hidden { &r.sun_gold } else { &r.sage },
                     StudioTab::DesktopWidgets => if mon_pill_sec { &r.sun_gold } else if self.draft_cfg.widgets_enabled { &r.sage } else { &r.muted_txt },
                     StudioTab::Wallpaper => match classify_wallpaper_status(&self.wallpaper_status) {
                         WallpaperStatusKind::Active => &r.sage,
@@ -13363,7 +13364,7 @@ impl SettingsController {
                     } else if self.taskbar_hidden {
                         format!("Hidden • {}", cfg.mode.short_label())
                     } else if self.tap_fallback_active {
-                        format!("{} • Overlay FX", cfg.tb_theme.label())
+                        format!("{} • Safe Overlay", cfg.tb_theme.label())
                     } else if cfg.tb_viz_style != TaskbarVizStyle::Off {
                         format!("{} • Viz: {}", cfg.tb_theme.label(), cfg.tb_viz_style.label())
                     } else {
@@ -14870,7 +14871,7 @@ impl SettingsController {
             TaskbarPage::Folders => {
                 draw_txt(rt, "TASKBAR THEMES", &r.tf_sec, rect_f(28.0, 93.0, 204.0, 109.0, u), &r.sun_gold);
                 let folders_sub = if self.tap_fallback_active && !cfg.mac_dock_enabled {
-                    "Overlay FX on"
+                    "8 Folders • Safe Overlay"
                 } else {
                     "8 Folders • 90 Themes"
                 };
@@ -14879,11 +14880,7 @@ impl SettingsController {
                     folders_sub,
                     &r.tf_sub,
                     rect_f(28.0, 108.0, 204.0, 126.0, u),
-                    if self.tap_fallback_active && !cfg.mac_dock_enabled {
-                        &r.sun_gold
-                    } else {
-                        &r.warm_sub
-                    },
+                    &r.warm_sub,
                 );
 
                 self.draw_inline_search_box(

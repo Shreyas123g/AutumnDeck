@@ -64,8 +64,9 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
     IUIAutomationInvokePattern, IUIAutomationTogglePattern, TreeScope_Element, TreeScope_Subtree,
-    UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId, UIA_ClassNamePropertyId,
-    UIA_ControlTypePropertyId, UIA_InvokePatternId, UIA_NamePropertyId, UIA_TogglePatternId,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
+    UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_InvokePatternId, UIA_NamePropertyId,
+    UIA_SplitButtonControlTypeId, UIA_TogglePatternId,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -94,7 +95,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterWindowMessageW,
     SendMessageTimeoutW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync,
     SwitchToThisWindow, TrackPopupMenu, UpdateLayeredWindow, ASFW_ANY, GCLP_HICON, GCLP_HICONSM,
-    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HICON, HMENU, HWND_TOPMOST, ICON_BIG, ICON_SMALL2,
+    GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GW_OWNER, HICON, HMENU, HWND_TOPMOST, ICON_BIG, ICON_SMALL2,
     IDC_ARROW, IDC_HAND, MENUITEMINFOW, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MIIM_ID, MIIM_STRING, SC_CLOSE, SC_MAXIMIZE,
     SC_MINIMIZE, SC_RESTORE,
@@ -13697,16 +13698,16 @@ pub(crate) fn resolve_tray_overflow_surface_colors(
     (bg, rim, fg, theme.is_light)
 }
 
-unsafe fn apply_dock_theme_to_tray_overflow(ov: HWND, theme: crate::glass_menu::GlassMenuTheme) {
+unsafe fn apply_dock_theme_to_tray_overflow(ov: HWND, _theme: crate::glass_menu::GlassMenuTheme) {
     use windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE;
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-    use windows::core::s;
 
     if ov.0.is_null() || !IsWindow(Some(ov)).as_bool() {
         return;
     }
-    let (bg, rim, fg, is_light) = resolve_tray_overflow_surface_colors(theme);
-    let dark_mode: u32 = if is_light { 0 } else { 1 };
+    // Keep Explorer's native overflow window matching Windows' system theme so white/light-ink
+    // tray icons remain razor-sharp inside each recessed cutout well, while suppressing Windows'
+    // own outer frame border (`DWMWA_COLOR_NONE = 0xFFFFFFFE`) so our front glass bar owns the rim.
+    let dark_mode: u32 = if crate::config::windows_system_uses_light_theme() { 0 } else { 1 };
     let _ = DwmSetWindowAttribute(
         ov,
         DWMWINDOWATTRIBUTE(20), // DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -13720,73 +13721,279 @@ unsafe fn apply_dock_theme_to_tray_overflow(ov: HWND, theme: crate::glass_menu::
         (&corner_round as *const u32) as *const c_void,
         size_of::<u32>() as u32,
     );
-    let rim_colorref: u32 = ((rim.2 as u32) << 16) | ((rim.1 as u32) << 8) | (rim.0 as u32);
+    let no_border: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
     let _ = DwmSetWindowAttribute(
         ov,
         DWMWINDOWATTRIBUTE(34), // DWMWA_BORDER_COLOR
-        (&rim_colorref as *const u32) as *const c_void,
+        (&no_border as *const u32) as *const c_void,
         size_of::<u32>() as u32,
     );
-    let bg_colorref: u32 = ((bg.2 as u32) << 16) | ((bg.1 as u32) << 8) | (bg.0 as u32);
-    let _ = DwmSetWindowAttribute(
-        ov,
-        DWMWINDOWATTRIBUTE(35), // DWMWA_CAPTION_COLOR
-        (&bg_colorref as *const u32) as *const c_void,
-        size_of::<u32>() as u32,
-    );
-    let fg_colorref: u32 = ((fg.2 as u32) << 16) | ((fg.1 as u32) << 8) | (fg.0 as u32);
-    let _ = DwmSetWindowAttribute(
-        ov,
-        DWMWINDOWATTRIBUTE(36), // DWMWA_TEXT_COLOR
-        (&fg_colorref as *const u32) as *const c_void,
-        size_of::<u32>() as u32,
-    );
-    let transient_backdrop: u32 = 3; // DWMSBT_TRANSIENTWINDOW (Acrylic)
-    let _ = DwmSetWindowAttribute(
-        ov,
-        DWMWINDOWATTRIBUTE(38), // DWMWA_SYSTEMBACKDROP_TYPE
-        (&transient_backdrop as *const u32) as *const c_void,
-        size_of::<u32>() as u32,
-    );
+    let _ = InvalidateRect(Some(ov), None, false);
+}
 
-    #[repr(C)]
-    struct AccentPolicy {
-        accent_state: u32,
-        accent_flags: u32,
-        gradient_color: u32,
-        animation_id: u32,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TrayCutoutWell {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+/// Computes local physical-pixel rounded keycap cutout wells inside `ov_rc` for each
+/// UIA-discovered native tray button rectangle. Empty slots and outer padding stay covered
+/// by our front glass overlay.
+pub(crate) fn compute_tray_overflow_cutout_wells(
+    ov_rc: RECT,
+    btn_rects: &[RECT],
+    u: f32,
+) -> Vec<TrayCutoutWell> {
+    let ov_w = (ov_rc.right - ov_rc.left) as f32;
+    let ov_h = (ov_rc.bottom - ov_rc.top) as f32;
+    if ov_w < 16.0 || ov_h < 16.0 {
+        return Vec::new();
     }
-    #[repr(C)]
-    struct WcaData {
-        attrib: u32,
-        pv_data: *mut c_void,
-        cb_data: usize,
-    }
-    type SwcaFn = unsafe extern "system" fn(HWND, *mut WcaData) -> BOOL;
-    if let Ok(u32_mod) = GetModuleHandleW(w!("user32.dll")).or_else(|_| LoadLibraryW(w!("user32.dll"))) {
-        if let Some(proc_addr) = GetProcAddress(u32_mod, s!("SetWindowCompositionAttribute")) {
-            let swca: SwcaFn = std::mem::transmute(proc_addr);
-            let abgr: u32 = (0xE6u32 << 24) | ((bg.2 as u32) << 16) | ((bg.1 as u32) << 8) | (bg.0 as u32);
-            let mut pol = AccentPolicy {
-                accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
-                accent_flags: 2,
-                gradient_color: abgr,
-                animation_id: 0,
-            };
-            let mut data = WcaData {
-                attrib: 19, // WCA_ACCENT_POLICY
-                pv_data: (&mut pol as *mut AccentPolicy) as *mut c_void,
-                cb_data: size_of::<AccentPolicy>(),
-            };
-            let _ = swca(ov, &mut data);
+    let scale = u.clamp(1.0, 4.0);
+    let mut wells: Vec<TrayCutoutWell> = Vec::with_capacity(btn_rects.len().min(32));
+    for &b in btn_rects {
+        if b.right <= b.left || b.bottom <= b.top {
+            continue;
+        }
+        if b.right <= ov_rc.left + 2
+            || b.left >= ov_rc.right - 2
+            || b.bottom <= ov_rc.top + 2
+            || b.top >= ov_rc.bottom - 2
+        {
+            continue;
+        }
+        let bw = (b.right - b.left) as f32;
+        let bh = (b.bottom - b.top) as f32;
+        if bw < 14.0 * scale || bh < 14.0 * scale || bw > 76.0 * scale || bh > 76.0 * scale {
+            continue;
+        }
+        let cx = ((b.left + b.right) as f32) * 0.5 - ov_rc.left as f32;
+        let cy = ((b.top + b.bottom) as f32) * 0.5 - ov_rc.top as f32;
+        if cx < 4.0 * scale || cx > ov_w - 4.0 * scale || cy < 4.0 * scale || cy > ov_h - 4.0 * scale {
+            continue;
+        }
+        let dup = wells.iter().any(|w| {
+            let wcx = (w.left + w.right) * 0.5;
+            let wcy = (w.top + w.bottom) * 0.5;
+            (cx - wcx).abs() < 10.0 * scale && (cy - wcy).abs() < 10.0 * scale
+        });
+        if dup {
+            continue;
+        }
+        let inset = (bw.min(bh) * 0.13).clamp(2.5 * scale, 6.0 * scale);
+        let side = (bw.min(bh) - inset * 2.0)
+            .clamp(22.0 * scale, 38.0 * scale)
+            .min(bw.min(bh));
+        let half = side * 0.5;
+        let left = (cx - half).max(2.0 * scale);
+        let top = (cy - half).max(2.0 * scale);
+        let right = (cx + half).min(ov_w - 2.0 * scale);
+        let bottom = (cy + half).min(ov_h - 2.0 * scale);
+        if right > left + 10.0 * scale && bottom > top + 10.0 * scale {
+            wells.push(TrayCutoutWell {
+                left,
+                top,
+                right,
+                bottom,
+            });
         }
     }
-    let _ = InvalidateRect(Some(ov), None, false);
+    wells.sort_by_key(|w| (w.top.round() as i32, w.left.round() as i32));
+    wells
+}
+
+/// Renders premultiplied BGRA pixels for our front glass bar with anti-aliased transparent
+/// rounded cutout wells (`alpha = 0` inside each live icon well, sculpted bezel rim around wells).
+pub(crate) fn render_tray_overflow_front_bits(
+    bits: &mut [u8],
+    w: i32,
+    h: i32,
+    wells: &[TrayCutoutWell],
+    bg: (u8, u8, u8),
+    rim: (u8, u8, u8),
+    is_light: bool,
+    u: f32,
+) {
+    if w <= 0 || h <= 0 || bits.len() < (w as usize) * (h as usize) * 4 {
+        return;
+    }
+    let scale = u.clamp(1.0, 4.0);
+    let wf = w as f32;
+    let hf = h as f32;
+    let outer_rad = (10.0 * scale).min(wf * 0.25).min(hf * 0.25);
+    let fill_a: f32 = if wells.is_empty() { 232.0 } else { 246.0 };
+    let rim_a: f32 = 224.0;
+    let well_rad_base = 7.5 * scale;
+    let bevel_col: (f32, f32, f32) = if is_light {
+        (
+            (rim.0 as f32 * 0.72),
+            (rim.1 as f32 * 0.74),
+            (rim.2 as f32 * 0.78),
+        )
+    } else {
+        (
+            (rim.0 as f32 + 28.0).min(255.0),
+            (rim.1 as f32 + 28.0).min(255.0),
+            (rim.2 as f32 + 32.0).min(255.0),
+        )
+    };
+
+    #[inline]
+    fn rbox_sdf(px: f32, py: f32, l: f32, t: f32, r: f32, b: f32, rad: f32) -> f32 {
+        let cx = (l + r) * 0.5;
+        let cy = (t + b) * 0.5;
+        let hx = ((r - l) * 0.5 - rad).max(0.0);
+        let hy = ((b - t) * 0.5 - rad).max(0.0);
+        let qx = (px - cx).abs() - hx;
+        let qy = (py - cy).abs() - hy;
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad
+    }
+
+    for y in 0..h {
+        let py = y as f32 + 0.5;
+        let dy = (outer_rad - py).max(py - (hf - outer_rad)).max(0.0);
+        let grad_t = py / hf.max(1.0);
+        let sheen = 9.0 - 15.0 * grad_t;
+        let fb_r = (bg.0 as f32 + sheen).clamp(0.0, 255.0);
+        let fb_g = (bg.1 as f32 + sheen).clamp(0.0, 255.0);
+        let fb_b = (bg.2 as f32 + sheen * 1.05).clamp(0.0, 255.0);
+
+        for x in 0..w {
+            let px = x as f32 + 0.5;
+            let dx = (outer_rad - px).max(px - (wf - outer_rad)).max(0.0);
+            let dist = dx.hypot(dy) - outer_rad;
+            let off = ((y * w + x) * 4) as usize;
+
+            if dist > 0.6 * scale {
+                bits[off] = 0;
+                bits[off + 1] = 0;
+                bits[off + 2] = 0;
+                bits[off + 3] = 0;
+                continue;
+            }
+
+            // Compute minimum rounded-rect distance to any live icon cutout well
+            let mut min_wd = f32::MAX;
+            for well in wells {
+                let wrad = well_rad_base
+                    .min((well.right - well.left) * 0.36)
+                    .min((well.bottom - well.top) * 0.36);
+                let pad = 2.0 * scale;
+                if px >= well.left - pad
+                    && px <= well.right + pad
+                    && py >= well.top - pad
+                    && py <= well.bottom + pad
+                {
+                    let wd = rbox_sdf(px, py, well.left, well.top, well.right, well.bottom, wrad);
+                    if wd < min_wd {
+                        min_wd = wd;
+                    }
+                }
+            }
+
+            // Interior of live cutout well -> 100% transparent so underlying Explorer icon shows cleanly
+            let aa = 0.85 * scale;
+            if min_wd <= -aa {
+                bits[off] = 0;
+                bits[off + 1] = 0;
+                bits[off + 2] = 0;
+                bits[off + 3] = 0;
+                continue;
+            }
+
+            // Outer glass surface color & outer rim blend
+            let outer_cov = ((0.6 * scale - dist) / (1.1 * scale)).clamp(0.0, 1.0);
+            let rim_mix = if dist > -1.35 * scale {
+                ((dist + 1.35 * scale) / (1.35 * scale)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut cr = fb_r + (rim.0 as f32 - fb_r) * rim_mix;
+            let mut cg = fb_g + (rim.1 as f32 - fb_g) * rim_mix;
+            let mut cb = fb_b + (rim.2 as f32 - fb_b) * rim_mix;
+            let mut ca = (fill_a + (rim_a - fill_a) * rim_mix) * outer_cov;
+
+            // Smooth cutout AA + sculpted inner keycap socket bezel
+            if min_wd < 1.35 * scale {
+                let hole_cov = ((min_wd + aa) / (2.0 * aa)).clamp(0.0, 1.0);
+                let inner_rim_w = ((1.35 * scale - min_wd) / (1.35 * scale)).clamp(0.0, 1.0) * 0.72;
+                cr += (bevel_col.0 - cr) * inner_rim_w;
+                cg += (bevel_col.1 - cg) * inner_rim_w;
+                cb += (bevel_col.2 - cb) * inner_rim_w;
+                ca *= hole_cov;
+            }
+
+            let af = (ca / 255.0).clamp(0.0, 1.0);
+            bits[off] = (cb * af).round().clamp(0.0, 255.0) as u8;
+            bits[off + 1] = (cg * af).round().clamp(0.0, 255.0) as u8;
+            bits[off + 2] = (cr * af).round().clamp(0.0, 255.0) as u8;
+            bits[off + 3] = ca.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+struct TrayOverflowUia {
+    uia: IUIAutomation,
+    cond: IUIAutomationCondition,
+    cache: IUIAutomationCacheRequest,
+}
+
+impl TrayOverflowUia {
+    unsafe fn new() -> Option<Self> {
+        let uia: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let btn_c = uia
+            .CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_ButtonControlTypeId.0),
+            )
+            .ok()?;
+        let cond = uia
+            .CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_SplitButtonControlTypeId.0),
+            )
+            .ok()
+            .and_then(|sp_c| uia.CreateOrCondition(&btn_c, &sp_c).ok())
+            .unwrap_or(btn_c);
+        let cache = uia.CreateCacheRequest().ok()?;
+        let _ = cache.AddProperty(UIA_BoundingRectanglePropertyId);
+        let _ = cache.SetTreeScope(TreeScope_Element);
+        Some(Self { uia, cond, cache })
+    }
+
+    unsafe fn query_icon_rects(&self, ov: HWND) -> Vec<RECT> {
+        let Ok(root) = self.uia.ElementFromHandle(ov) else {
+            return Vec::new();
+        };
+        let Ok(arr) = root.FindAllBuildCache(TreeScope_Subtree, &self.cond, &self.cache) else {
+            return Vec::new();
+        };
+        let cnt = arr.Length().unwrap_or(0).min(64);
+        let mut out = Vec::with_capacity(cnt as usize);
+        for i in 0..cnt {
+            if let Ok(el) = arr.GetElement(i) {
+                if let Ok(r) = el.CachedBoundingRectangle() {
+                    if r.right > r.left && r.bottom > r.top {
+                        out.push(r);
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 struct TrayOverflowBackdrop {
     hwnd: HWND,
+    uia: Option<TrayOverflowUia>,
     last_rc: RECT,
+    last_wells: Vec<TrayCutoutWell>,
+    last_theme_key: Option<((u8, u8, u8), (u8, u8, u8), bool)>,
+    last_uia_poll: Instant,
 }
 
 impl TrayOverflowBackdrop {
@@ -13834,7 +14041,11 @@ impl TrayOverflowBackdrop {
         .unwrap_or_default();
         let mut this = Self {
             hwnd,
+            uia: TrayOverflowUia::new(),
             last_rc: RECT::default(),
+            last_wells: Vec::new(),
+            last_theme_key: None,
+            last_uia_poll: Instant::now() - Duration::from_secs(1),
         };
         this.sync_behind(ov, theme);
         this
@@ -13861,49 +14072,53 @@ impl TrayOverflowBackdrop {
         }
         let w = (rc.right - rc.left).max(16);
         let h = (rc.bottom - rc.top).max(16);
-        if rc != self.last_rc {
+        let dpi_raw = GetDpiForWindow(ov);
+        let u = if dpi_raw >= 96 {
+            (dpi_raw as f32 / 96.0).clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+
+        let size_changed = rc != self.last_rc;
+        let should_poll_uia = size_changed
+            || self.last_wells.is_empty()
+            || self.last_uia_poll.elapsed() >= Duration::from_millis(240);
+        let next_wells = if should_poll_uia {
+            self.last_uia_poll = Instant::now();
+            if self.uia.is_none() {
+                self.uia = TrayOverflowUia::new();
+            }
+            if let Some(ref uia_ctx) = self.uia {
+                let raw_btns = uia_ctx.query_icon_rects(ov);
+                compute_tray_overflow_cutout_wells(rc, &raw_btns, u)
+            } else {
+                Vec::new()
+            }
+        } else {
+            self.last_wells.clone()
+        };
+
+        let (bg, rim, _, is_light) = resolve_tray_overflow_surface_colors(theme);
+        let tkey = (bg, rim, is_light);
+        let wells_changed = next_wells != self.last_wells;
+        let theme_changed = self.last_theme_key != Some(tkey);
+
+        if size_changed || wells_changed || theme_changed {
             self.last_rc = rc;
-            let (bg, rim, _, _) = resolve_tray_overflow_surface_colors(theme);
+            self.last_wells = next_wells;
+            self.last_theme_key = Some(tkey);
             let mut dib = DibSurface::new();
             if dib.ensure_size(w, h) {
-                let bits = dib.bits_mut();
-                let rad = 9.0f32.min(w as f32 * 0.25).min(h as f32 * 0.25);
-                let fill_a: u8 = 236;
-                let rim_a: u8 = 210;
-                let premul = |c: u8, a: u8| -> u8 { ((c as u16 * a as u16 + 127) / 255) as u8 };
-                let (fb, fg, fr) = (premul(bg.2, fill_a), premul(bg.1, fill_a), premul(bg.0, fill_a));
-                let (rb, rg, rr) = (premul(rim.2, rim_a), premul(rim.1, rim_a), premul(rim.0, rim_a));
-                let wf = w as f32;
-                let hf = h as f32;
-                for y in 0..h {
-                    let py = y as f32 + 0.5;
-                    let dy = (rad - py).max(py - (hf - rad)).max(0.0);
-                    for x in 0..w {
-                        let px = x as f32 + 0.5;
-                        let dx = (rad - px).max(px - (wf - rad)).max(0.0);
-                        let dist = (dx * dx + dy * dy).sqrt() - rad;
-                        let off = ((y * w + x) * 4) as usize;
-                        if off + 3 >= bits.len() {
-                            continue;
-                        }
-                        if dist > 0.5 {
-                            bits[off] = 0;
-                            bits[off + 1] = 0;
-                            bits[off + 2] = 0;
-                            bits[off + 3] = 0;
-                        } else if dist > -1.1 {
-                            bits[off] = rb;
-                            bits[off + 1] = rg;
-                            bits[off + 2] = rr;
-                            bits[off + 3] = rim_a;
-                        } else {
-                            bits[off] = fb;
-                            bits[off + 1] = fg;
-                            bits[off + 2] = fr;
-                            bits[off + 3] = fill_a;
-                        }
-                    }
-                }
+                render_tray_overflow_front_bits(
+                    dib.bits_mut(),
+                    w,
+                    h,
+                    &self.last_wells,
+                    bg,
+                    rim,
+                    is_light,
+                    u,
+                );
                 let dst = POINT { x: rc.left, y: rc.top };
                 let sz = SIZE { cx: w, cy: h };
                 let src = POINT { x: 0, y: 0 };
@@ -13926,16 +14141,62 @@ impl TrayOverflowBackdrop {
                 );
             }
         }
-        // Keep backdrop directly behind `ov` in Z-order so `ov` stays interactive on top.
-        let _ = SetWindowPos(
-            self.hwnd,
-            Some(ov),
-            rc.left,
-            rc.top,
-            w,
-            h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
-        );
+
+        if self.last_wells.is_empty() {
+            // Safety fallback: never place an un-cut solid glass layer in front of icons!
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(ov),
+                rc.left,
+                rc.top,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+            );
+        } else {
+            // Live-cutout front overlay sits immediately ABOVE `ov` (`GW_HWNDPREV` boundary) so it
+            // stays strictly below any Windows tooltip or context menu spawned above `ov`.
+            let prev_above_ov = GetWindow(ov, GW_HWNDPREV).unwrap_or_default();
+            if prev_above_ov != self.hwnd {
+                let ov_topmost = (GetWindowLongW(ov, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+                let insert_after = if !prev_above_ov.0.is_null() {
+                    let prev_topmost =
+                        (GetWindowLongW(prev_above_ov, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+                    if prev_topmost == ov_topmost {
+                        prev_above_ov
+                    } else if ov_topmost {
+                        HWND_TOPMOST
+                    } else {
+                        ov
+                    }
+                } else if ov_topmost {
+                    HWND_TOPMOST
+                } else {
+                    prev_above_ov
+                };
+                if insert_after != ov {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        Some(insert_after),
+                        rc.left,
+                        rc.top,
+                        w,
+                        h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+                    );
+                }
+            } else if size_changed {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    rc.left,
+                    rc.top,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+                );
+            }
+        }
     }
 }
 
@@ -14052,6 +14313,7 @@ fn retry_hidden_tray_overflow_win_b(
         }
         let _guard = BusyGuard;
 
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
         let was_tray_hidden = !tray.0.is_null() && !IsWindowVisible(tray).as_bool();
         let saved_wa = if was_tray_hidden {
@@ -14084,6 +14346,9 @@ fn retry_hidden_tray_overflow_win_b(
                 let _ = crate::taskbar_hide::TaskbarHider::restore_work_areas_and_refit(&saved_wa);
             }
             TRAY_OVERFLOW_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        if com_ok {
+            CoUninitialize();
         }
     });
 }
@@ -20449,5 +20714,90 @@ mod tests {
         // Quick Settings ControlCenter dims & layout provide ample space for full text
         let (cc_w, cc_h, _pad) = crate::dock_themes::top_bar_popover_dims(TopBarPopoverKind::ControlCenter);
         assert!(cc_w >= 360.0 && cc_h >= 320.0);
+    }
+
+    #[test]
+    fn tray_overflow_front_cutout_wells_and_live_transparent_holes() {
+        let ov_rc = RECT {
+            left: 1000,
+            top: 900,
+            right: 1220, // 220px wide (5 columns * 40px + 10px margin each side)
+            bottom: 1000, // 100px tall (2 rows * 40px + 10px margin each side)
+        };
+        let mut btn_rects = Vec::new();
+        // Add container noise + offscreen noise + duplicate inner child that must be ignored
+        btn_rects.push(ov_rc);
+        btn_rects.push(RECT { left: 950, top: 910, right: 990, bottom: 950 });
+        for idx in 0..9 {
+            let col = idx % 5;
+            let row = idx / 5;
+            let l = 1010 + col * 40;
+            let t = 910 + row * 40;
+            btn_rects.push(RECT {
+                left: l,
+                top: t,
+                right: l + 40,
+                bottom: t + 40,
+            });
+        }
+        // Nested child duplicate inside icon 0
+        btn_rects.push(RECT {
+            left: 1014,
+            top: 914,
+            right: 1046,
+            bottom: 946,
+        });
+
+        let wells = compute_tray_overflow_cutout_wells(ov_rc, &btn_rects, 1.0);
+        assert_eq!(wells.len(), 9, "Must produce 9 unique icon cutout wells");
+        assert!(wells[0].left >= 12.0 && wells[0].right <= 48.0);
+        assert!((wells[0].right - wells[0].left - (wells[0].bottom - wells[0].top)).abs() < 0.5);
+
+        let w = ov_rc.right - ov_rc.left;
+        let h = ov_rc.bottom - ov_rc.top;
+        let mut bits = vec![0u8; (w as usize) * (h as usize) * 4];
+        render_tray_overflow_front_bits(
+            &mut bits,
+            w,
+            h,
+            &wells,
+            (238, 244, 252),
+            (180, 198, 224),
+            true,
+            1.0,
+        );
+
+        let px_alpha = |x: i32, y: i32| -> u8 {
+            bits[((y * w + x) * 4 + 3) as usize]
+        };
+
+        // Center of every live cutout well must be 100% transparent (alpha == 0)
+        for (idx, well) in wells.iter().enumerate() {
+            let cx = ((well.left + well.right) * 0.5).round() as i32;
+            let cy = ((well.top + well.bottom) * 0.5).round() as i32;
+            assert_eq!(
+                px_alpha(cx, cy),
+                0,
+                "Center of live icon well {} ({}, {}) must be transparent",
+                idx,
+                cx,
+                cy
+            );
+        }
+
+        // Divider between icon 0 and icon 1 (`x = 50, y = 30`) and unused 10th slot (`x = 190, y = 70`)
+        // must be cleanly covered by our front glass bar (high opacity!)
+        assert!(
+            px_alpha(50, 30) >= 220,
+            "Divider between icon wells must be opaque glass (got {})",
+            px_alpha(50, 30)
+        );
+        assert!(
+            px_alpha(190, 70) >= 220,
+            "Unused trailing empty slot must be cleanly covered by front bar (got {})",
+            px_alpha(190, 70)
+        );
+        // Outer rounded corner pixel (0, 0) must stay transparent
+        assert_eq!(px_alpha(0, 0), 0);
     }
 }

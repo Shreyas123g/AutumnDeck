@@ -79,11 +79,12 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
-    EnumDisplaySettingsW, GetDIBits, GetMonitorInfoW, GetObjectW, InvalidateRect, MonitorFromPoint,
-    RedrawWindow, SelectObject, SetStretchBltMode, StretchBlt, UpdateWindow, BITMAP, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DEVMODEW, DIB_RGB_COLORS, ENUM_CURRENT_SETTINGS, HALFTONE, HBITMAP,
-    HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, RDW_ERASE, RDW_FRAME,
-    RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY,
+    EnumDisplayMonitors, EnumDisplaySettingsW, GetDIBits, GetMonitorInfoW, GetObjectW,
+    InvalidateRect, MonitorFromPoint, RedrawWindow, SelectObject, SetStretchBltMode, StretchBlt,
+    UpdateWindow, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEVMODEW, DIB_RGB_COLORS,
+    ENUM_CURRENT_SETTINGS, HALFTONE, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
+    SRCCOPY,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, IWICImagingFactory,
@@ -121,15 +122,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW,
-    GetLayeredWindowAttributes, GetParent, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
-    IsWindow, IsWindowVisible, KillTimer, PostMessageW, RegisterClassExW, SendMessageTimeoutW,
-    SetLayeredWindowAttributes, SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, HWND_BOTTOM, HWND_TOP,
-    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SMTO_NORMAL, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOW, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    GetLayeredWindowAttributes, GetParent, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, KillTimer, PostMessageW,
+    RegisterClassExW, SendMessageTimeoutW, SetLayeredWindowAttributes, SetParent, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE,
+    GW_HWNDNEXT, HWND_BOTTOM, HWND_TOP, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SMTO_NORMAL,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_SIZE,
+    WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::config::{
@@ -1113,6 +1114,178 @@ pub fn stop_external_lively() {
     }
 }
 
+struct SecWallpaperPane {
+    mon_rect: RECT,
+    backdrop_hwnd: HWND,
+    video_hwnd: HWND,
+    swap_chain: Option<IDXGISwapChain1>,
+    swap_chain_flags: DXGI_SWAP_CHAIN_FLAG,
+    swap_chain_buffers: u32,
+    swap_chain_has_frame: bool,
+    has_presented_frame: bool,
+    cached_crop: Option<(i32, i32, u32, u32, MFVideoNormalizedRect)>,
+}
+
+impl SecWallpaperPane {
+    fn dims(&self) -> (i32, i32) {
+        (
+            (self.mon_rect.right - self.mon_rect.left).max(2),
+            (self.mon_rect.bottom - self.mon_rect.top).max(2),
+        )
+    }
+
+    fn swap_dims(&self) -> (u32, u32) {
+        let (w, h) = self.dims();
+        swap_dims_for(w, h)
+    }
+
+    fn drop_swap_chain(&mut self) {
+        self.swap_chain = None;
+        self.swap_chain_has_frame = false;
+        self.swap_chain_flags = DXGI_SWAP_CHAIN_FLAG(0);
+        self.swap_chain_buffers = 2;
+    }
+}
+
+pub(crate) fn swap_dims_for(screen_w: i32, screen_h: i32) -> (u32, u32) {
+    let w = screen_w.max(2) as f32;
+    let h = screen_h.max(2) as f32;
+    let scale = (1920.0f32 / w.max(h)).min(1.0);
+    let sw = (((w * scale).round() as u32).max(2)) & !1;
+    let sh = (((h * scale).round() as u32).max(2)) & !1;
+    (sw.max(2), sh.max(2))
+}
+
+pub(crate) fn compute_aspect_crop_norm(
+    vw: u32,
+    vh: u32,
+    dst_w: i32,
+    dst_h: i32,
+) -> MFVideoNormalizedRect {
+    if vw == 0 || vh == 0 || dst_w <= 0 || dst_h <= 0 {
+        return MFVideoNormalizedRect {
+            left: 0.0,
+            top: 0.0,
+            right: 1.0,
+            bottom: 1.0,
+        };
+    }
+    let va = vw as f32 / vh as f32;
+    let ma = dst_w as f32 / dst_h as f32;
+    if (va - ma).abs() < 0.01 {
+        MFVideoNormalizedRect {
+            left: 0.0,
+            top: 0.0,
+            right: 1.0,
+            bottom: 1.0,
+        }
+    } else if va > ma {
+        let keep = (ma / va).clamp(0.1, 1.0);
+        let pad = (1.0 - keep) * 0.5;
+        MFVideoNormalizedRect {
+            left: pad,
+            top: 0.0,
+            right: 1.0 - pad,
+            bottom: 1.0,
+        }
+    } else {
+        let keep = (va / ma).clamp(0.1, 1.0);
+        let pad = (1.0 - keep) * 0.5;
+        MFVideoNormalizedRect {
+            left: 0.0,
+            top: pad,
+            right: 1.0,
+            bottom: 1.0 - pad,
+        }
+    }
+}
+
+pub(crate) fn compute_cover_crop_src_rect(
+    src_w: i32,
+    src_h: i32,
+    dst_w: i32,
+    dst_h: i32,
+) -> (i32, i32, i32, i32) {
+    if src_w <= 1 || src_h <= 1 || dst_w <= 1 || dst_h <= 1 {
+        return (0, 0, src_w.max(1), src_h.max(1));
+    }
+    let sa = src_w as f32 / src_h as f32;
+    let da = dst_w as f32 / dst_h as f32;
+    if (sa - da).abs() < 0.01 {
+        (0, 0, src_w, src_h)
+    } else if sa > da {
+        let crop_w = ((src_h as f32 * da).round() as i32).clamp(1, src_w);
+        ((src_w - crop_w) / 2, 0, crop_w, src_h)
+    } else {
+        let crop_h = ((src_w as f32 / da).round() as i32).clamp(1, src_h);
+        (0, (src_h - crop_h) / 2, src_w, crop_h)
+    }
+}
+
+pub(crate) fn host_relative_rect(mon: RECT, host_screen_rect: Option<RECT>) -> (i32, i32, i32, i32) {
+    let w = (mon.right - mon.left).max(2);
+    let h = (mon.bottom - mon.top).max(2);
+    if let Some(hrc) = host_screen_rect {
+        (mon.left - hrc.left, mon.top - hrc.top, w, h)
+    } else {
+        (mon.left, mon.top, w, h)
+    }
+}
+
+fn resample_bgra_cover(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let dw = dw.max(2);
+    let dh = dh.max(2);
+    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    if sw == 0 || sh == 0 || src.len() < (sw as usize) * (sh as usize) * 4 {
+        return out;
+    }
+    let (sx0, sy0, cw, ch) = compute_cover_crop_src_rect(sw as i32, sh as i32, dw as i32, dh as i32);
+    let sw_i = sw as i32;
+    let sh_i = sh as i32;
+    for y in 0..dh {
+        let sy = (sy0 + (((y as f32 + 0.5) * ch as f32) / dh as f32).floor() as i32).clamp(0, sh_i - 1);
+        let row_src = (sy as usize) * (sw as usize) * 4;
+        let row_dst = (y as usize) * (dw as usize) * 4;
+        for x in 0..dw {
+            let sx = (sx0 + (((x as f32 + 0.5) * cw as f32) / dw as f32).floor() as i32).clamp(0, sw_i - 1);
+            let si = row_src + (sx as usize) * 4;
+            let di = row_dst + (x as usize) * 4;
+            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    out
+}
+
+fn enumerate_display_monitors() -> Vec<(bool, RECT)> {
+    let mut out: Vec<(bool, RECT)> = Vec::new();
+    unsafe extern "system" fn enum_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let vec = &mut *(lparam.0 as *mut Vec<(bool, RECT)>);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let r = mi.rcMonitor;
+            if r.right > r.left && r.bottom > r.top {
+                let is_primary = (mi.dwFlags & 1) != 0;
+                vec.push((is_primary, r));
+            }
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let ptr = (&mut out as *mut Vec<(bool, RECT)>) as isize;
+        let _ = EnumDisplayMonitors(None, None, Some(enum_proc), LPARAM(ptr));
+    }
+    out.sort_by_key(|(is_p, _)| !*is_p);
+    out
+}
+
 pub struct VideoWallpaperEngine {
     hinst: HINSTANCE,
     /// Persistent pure-GDI backdrop window behind SHELLDLL_DefView: hosts static fallback DIBs
@@ -1122,6 +1295,8 @@ pub struct VideoWallpaperEngine {
     /// Non-layered sibling HWND in `Progman`/`WorkerW` dedicated to the DXGI Flip-Model SwapChain
     /// for both active video playback and zero-CPU/zero-GPU static image wallpapers.
     video_hwnd: HWND,
+    sec_panes: Vec<SecWallpaperPane>,
+    screen_rect: RECT,
     backdrop_dib: Option<StaticDib>,
     static_mode: bool,
     static_load_gen: u64,
@@ -1202,6 +1377,13 @@ impl VideoWallpaperEngine {
             hinst,
             hwnd: HWND::default(),
             video_hwnd: HWND::default(),
+            sec_panes: Vec::new(),
+            screen_rect: RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1200,
+            },
             backdrop_dib: None,
             static_mode: false,
             static_load_gen: 0,
@@ -1468,6 +1650,13 @@ impl VideoWallpaperEngine {
             sc.hInstance = hinst;
             sc.lpszClassName = w!("AutumnVideoWallpaperSurface");
             let _ = RegisterClassExW(&sc);
+
+            let mut sec_wc = WNDCLASSEXW::default();
+            sec_wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
+            sec_wc.lpfnWndProc = Some(wp_wnd_proc);
+            sec_wc.hInstance = hinst;
+            sec_wc.lpszClassName = w!("AutumnSecWallpaperWnd");
+            let _ = RegisterClassExW(&sec_wc);
         }
     }
 
@@ -1723,19 +1912,29 @@ impl VideoWallpaperEngine {
             return;
         }
         unsafe {
-            if self.backdrop_dib.is_some() {
-                ensure_backdrop_layered_opaque(self.hwnd);
-                let _ = ShowWindow(self.hwnd, SW_SHOW);
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-                let _ = RedrawWindow(
-                    Some(self.hwnd),
-                    None,
-                    None,
-                    RDW_INVALIDATE | RDW_UPDATENOW | RDW_ERASE | RDW_FRAME,
-                );
-                let _ = UpdateWindow(self.hwnd);
-            } else if IsWindowVisible(self.hwnd).as_bool() {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            let paint_one = |hw: HWND, has_dib: bool| {
+                if hw.0.is_null() || !IsWindow(Some(hw)).as_bool() {
+                    return;
+                }
+                if has_dib {
+                    ensure_backdrop_layered_opaque(hw);
+                    let _ = ShowWindow(hw, SW_SHOW);
+                    let _ = InvalidateRect(Some(hw), None, false);
+                    let _ = RedrawWindow(
+                        Some(hw),
+                        None,
+                        None,
+                        RDW_INVALIDATE | RDW_UPDATENOW | RDW_ERASE | RDW_FRAME,
+                    );
+                    let _ = UpdateWindow(hw);
+                } else if IsWindowVisible(hw).as_bool() {
+                    let _ = ShowWindow(hw, SW_HIDE);
+                }
+            };
+            let has_dib = self.backdrop_dib.is_some();
+            paint_one(self.hwnd, has_dib);
+            for pane in &self.sec_panes {
+                paint_one(pane.backdrop_hwnd, has_dib);
             }
         }
     }
@@ -1751,23 +1950,34 @@ impl VideoWallpaperEngine {
             }
             self.frame_latency_waitable = HANDLE::default();
         }
+        for pane in &mut self.sec_panes {
+            pane.drop_swap_chain();
+        }
     }
 
     fn destroy_video_surface(&mut self) {
         self.drop_swap_chain();
-        if !self.video_hwnd.0.is_null() {
-            unsafe {
-                let _ = ShowWindow(self.video_hwnd, SW_HIDE);
-                if !self.is_in_mf_call() {
-                    if let Ok(p) = GetParent(self.video_hwnd) {
-                        if !p.0.is_null() {
-                            let _ = SetParent(self.video_hwnd, None);
+        let reentrant = self.is_in_mf_call();
+        let destroy_vid = |hw: &mut HWND| {
+            if !hw.0.is_null() {
+                unsafe {
+                    let _ = ShowWindow(*hw, SW_HIDE);
+                    if !reentrant {
+                        if let Ok(p) = GetParent(*hw) {
+                            if !p.0.is_null() {
+                                let _ = SetParent(*hw, None);
+                            }
                         }
+                        let _ = DestroyWindow(*hw);
                     }
-                    let _ = DestroyWindow(self.video_hwnd);
                 }
+                *hw = HWND::default();
             }
-            self.video_hwnd = HWND::default();
+        };
+        destroy_vid(&mut self.video_hwnd);
+        for pane in &mut self.sec_panes {
+            destroy_vid(&mut pane.video_hwnd);
+            pane.has_presented_frame = false;
         }
     }
 
@@ -2126,24 +2336,36 @@ impl VideoWallpaperEngine {
     }
 
     fn ensure_window(&mut self) {
-        let mut mon = RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1200,
-        };
-        unsafe {
-            let hmon = MonitorFromPoint(windows::Win32::Foundation::POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            let mut mi = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
+        let mut mons = enumerate_display_monitors();
+        if mons.is_empty() {
+            let mut mon = RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1200,
             };
-            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                mon = mi.rcMonitor;
+            unsafe {
+                let hmon = MonitorFromPoint(
+                    windows::Win32::Foundation::POINT { x: 0, y: 0 },
+                    MONITOR_DEFAULTTOPRIMARY,
+                );
+                let mut mi = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    mon = mi.rcMonitor;
+                }
             }
+            mons.push((true, mon));
         }
-        self.screen_w = mon.right - mon.left;
-        self.screen_h = mon.bottom - mon.top;
+
+        let primary_rect = mons[0].1;
+        self.screen_rect = primary_rect;
+        self.screen_w = (primary_rect.right - primary_rect.left).max(2);
+        self.screen_h = (primary_rect.bottom - primary_rect.top).max(2);
+
+        let sec_rects: Vec<RECT> = mons.iter().skip(1).map(|(_, r)| *r).collect();
 
         unsafe {
             if self.hwnd.0.is_null() || !IsWindow(Some(self.hwnd)).as_bool() {
@@ -2156,8 +2378,8 @@ impl VideoWallpaperEngine {
                     w!("AutumnVideoWallpaperWnd"),
                     w!("Autumn Video Wallpaper"),
                     WS_POPUP | WS_CLIPSIBLINGS,
-                    0,
-                    0,
+                    primary_rect.left,
+                    primary_rect.top,
                     self.screen_w,
                     self.screen_h,
                     None,
@@ -2171,6 +2393,73 @@ impl VideoWallpaperEngine {
                     GLOBAL_WP_PTR = self as *mut _;
                 }
             }
+
+            // Reconcile secondary monitor panes (`sec_panes`) cleanly
+            let mut next_panes: Vec<SecWallpaperPane> = Vec::with_capacity(sec_rects.len());
+            let mut old_panes = std::mem::take(&mut self.sec_panes);
+            for mon in sec_rects {
+                let (mw, mh) = (
+                    (mon.right - mon.left).max(2),
+                    (mon.bottom - mon.top).max(2),
+                );
+                if let Some(pos) = old_panes.iter().position(|p| {
+                    p.mon_rect == mon
+                        && !p.backdrop_hwnd.0.is_null()
+                        && IsWindow(Some(p.backdrop_hwnd)).as_bool()
+                }) {
+                    let mut p = old_panes.swap_remove(pos);
+                    p.cached_crop = None;
+                    next_panes.push(p);
+                } else {
+                    let mut bd_hw = HWND::default();
+                    if let Ok(hwnd) = CreateWindowExW(
+                        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                        w!("AutumnSecWallpaperWnd"),
+                        w!("Autumn Video Wallpaper"),
+                        WS_POPUP | WS_CLIPSIBLINGS,
+                        mon.left,
+                        mon.top,
+                        mw,
+                        mh,
+                        None,
+                        None,
+                        Some(self.hinst),
+                        None,
+                    ) {
+                        bd_hw = hwnd;
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, self as *mut _ as isize);
+                        ensure_backdrop_layered_opaque(hwnd);
+                    }
+                    next_panes.push(SecWallpaperPane {
+                        mon_rect: mon,
+                        backdrop_hwnd: bd_hw,
+                        video_hwnd: HWND::default(),
+                        swap_chain: None,
+                        swap_chain_flags: DXGI_SWAP_CHAIN_FLAG(0),
+                        swap_chain_buffers: 2,
+                        swap_chain_has_frame: false,
+                        has_presented_frame: false,
+                        cached_crop: None,
+                    });
+                }
+            }
+            for mut unused in old_panes {
+                unused.drop_swap_chain();
+                for hw in [unused.video_hwnd, unused.backdrop_hwnd] {
+                    if !hw.0.is_null() && IsWindow(Some(hw)).as_bool() {
+                        let _ = ShowWindow(hw, SW_HIDE);
+                        if !self.is_in_mf_call() {
+                            if let Ok(p) = GetParent(hw) {
+                                if !p.0.is_null() {
+                                    let _ = SetParent(hw, None);
+                                }
+                            }
+                            let _ = DestroyWindow(hw);
+                        }
+                    }
+                }
+            }
+            self.sec_panes = next_panes;
             self.place_behind_icons();
         }
     }
@@ -2179,7 +2468,7 @@ impl VideoWallpaperEngine {
         let _ = self.place_behind_icons_tracked();
     }
 
-    /// Places `video_hwnd` and `hwnd` behind `SHELLDLL_DefView` (above `WorkerW`).
+    /// Places primary and secondary `video_hwnd` and `backdrop_hwnd` behind `SHELLDLL_DefView`.
     /// Returns `true` when `video_hwnd` was reparented to a different host HWND.
     fn place_behind_icons_tracked(&mut self) -> bool {
         if self.hwnd.0.is_null() || !self.enabled {
@@ -2196,167 +2485,201 @@ impl VideoWallpaperEngine {
                 HostPlacement::DesktopFallback => false,
             };
             let show_backdrop = self.backdrop_dib.is_some();
-            let has_video =
-                !self.video_hwnd.0.is_null() && IsWindow(Some(self.video_hwnd)).as_bool();
-            let show_video = has_video && (self.has_presented_frame || self.swap_chain_has_frame);
+            let bd_child_style = ((WS_CHILD.0 | WS_CLIPSIBLINGS.0)
+                | if show_backdrop { WS_VISIBLE.0 } else { 0 }) as isize;
 
-            let mut bd_child_style = (WS_CHILD.0 | WS_CLIPSIBLINGS.0) as isize;
-            if show_backdrop {
-                bd_child_style |= WS_VISIBLE.0 as isize;
-            }
-            let mut vid_child_style = (WS_CHILD.0 | WS_CLIPSIBLINGS.0 | WS_CLIPCHILDREN.0) as isize;
-            if show_video {
-                vid_child_style |= WS_VISIBLE.0 as isize;
-            }
-            let cur_parent = GetParent(self.hwnd).unwrap_or_default();
-            match placement {
-                HostPlacement::ProgmanChild { progman, after_defview, .. } => {
-                    // 1. Place non-layered DXGI sibling `video_hwnd` directly after SHELLDLL_DefView
-                    if has_video {
-                        let cur_v_style = GetWindowLongPtrW(self.video_hwnd, GWL_STYLE);
-                        let mut vflags = SWP_NOACTIVATE;
-                        if (cur_v_style & (WS_CHILD.0 as isize)) == 0 {
-                            let _ = SetWindowLongPtrW(self.video_hwnd, GWL_STYLE, vid_child_style);
-                            vflags |= SWP_FRAMECHANGED;
-                        }
-                        if GetParent(self.video_hwnd).unwrap_or_default() != progman {
-                            let _ = SetParent(self.video_hwnd, Some(progman));
-                            need_repump = true;
-                            video_reparented = true;
-                        }
-                        if show_video {
-                            vflags |= SWP_SHOWWINDOW;
-                        }
-                        if GetWindow(after_defview, GW_HWNDNEXT).unwrap_or_default() != self.video_hwnd {
-                            need_repump = true;
-                        }
-                        let _ = SetWindowPos(
-                            self.video_hwnd,
-                            Some(after_defview),
-                            0,
-                            0,
-                            self.screen_w,
-                            self.screen_h,
-                            vflags,
-                        );
-                    }
-                    // 2. Place WS_EX_LAYERED GDI `backdrop_hwnd` directly after `video_hwnd` (or `after_defview`
-                    // when no video surface is active), strictly in front of Progman's child WorkerW.
-                    let mut style_flags = SWP_NOACTIVATE;
-                    if cur_parent != progman {
-                        let _ = SetParent(self.hwnd, Some(progman));
-                        need_repump = true;
-                    }
-                    let cur_style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
-                    if (cur_style & (WS_CHILD.0 as isize)) == 0 {
-                        let _ = SetWindowLongPtrW(self.hwnd, GWL_STYLE, bd_child_style);
-                        style_flags |= SWP_FRAMECHANGED;
-                    }
-                    ensure_backdrop_layered_opaque(self.hwnd);
-                    if show_backdrop {
-                        style_flags |= SWP_SHOWWINDOW;
-                    }
-                    let insert_after = if has_video { self.video_hwnd } else { after_defview };
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        Some(insert_after),
-                        0,
-                        0,
-                        self.screen_w,
-                        self.screen_h,
-                        style_flags,
-                    );
+            let host_hw_opt = match placement {
+                HostPlacement::ProgmanChild { progman, .. } => Some(progman),
+                HostPlacement::WorkerWChild(worker) => Some(worker),
+                HostPlacement::DesktopFallback => None,
+            };
+            let host_screen_rect = host_hw_opt.and_then(|hw| {
+                let mut r = RECT::default();
+                if GetWindowRect(hw, &mut r).is_ok() {
+                    Some(r)
+                } else {
+                    None
                 }
-                HostPlacement::WorkerWChild(worker) => {
-                    if has_video {
-                        let cur_v_style = GetWindowLongPtrW(self.video_hwnd, GWL_STYLE);
-                        let mut vflags = SWP_NOACTIVATE;
-                        if (cur_v_style & (WS_CHILD.0 as isize)) == 0 {
-                            let _ = SetWindowLongPtrW(self.video_hwnd, GWL_STYLE, vid_child_style);
-                            vflags |= SWP_FRAMECHANGED;
+            });
+
+            let mut seat_pair = |vid_hw: HWND,
+                                 bd_hw: HWND,
+                                 mon: RECT,
+                                 vid_has_frame: bool,
+                                 track_primary: bool| {
+                let (rx, ry, rw, rh) = host_relative_rect(mon, host_screen_rect);
+                let has_video = !vid_hw.0.is_null() && IsWindow(Some(vid_hw)).as_bool();
+                let show_video = has_video && vid_has_frame;
+                let vid_child_style = ((WS_CHILD.0 | WS_CLIPSIBLINGS.0 | WS_CLIPCHILDREN.0)
+                    | if show_video { WS_VISIBLE.0 } else { 0 }) as isize;
+                let cur_parent = if !bd_hw.0.is_null() {
+                    GetParent(bd_hw).unwrap_or_default()
+                } else {
+                    HWND::default()
+                };
+
+                match placement {
+                    HostPlacement::ProgmanChild {
+                        progman,
+                        after_defview,
+                        ..
+                    } => {
+                        if has_video {
+                            let cur_v_style = GetWindowLongPtrW(vid_hw, GWL_STYLE);
+                            let mut vflags = SWP_NOACTIVATE;
+                            if (cur_v_style & (WS_CHILD.0 as isize)) == 0 {
+                                let _ = SetWindowLongPtrW(vid_hw, GWL_STYLE, vid_child_style);
+                                vflags |= SWP_FRAMECHANGED;
+                            }
+                            if GetParent(vid_hw).unwrap_or_default() != progman {
+                                let _ = SetParent(vid_hw, Some(progman));
+                                need_repump = true;
+                                if track_primary {
+                                    video_reparented = true;
+                                }
+                            }
+                            if show_video {
+                                vflags |= SWP_SHOWWINDOW;
+                            }
+                            if track_primary
+                                && GetWindow(after_defview, GW_HWNDNEXT).unwrap_or_default()
+                                    != vid_hw
+                            {
+                                need_repump = true;
+                            }
+                            let _ = SetWindowPos(
+                                vid_hw,
+                                Some(after_defview),
+                                rx,
+                                ry,
+                                rw,
+                                rh,
+                                vflags,
+                            );
                         }
-                        if GetParent(self.video_hwnd).unwrap_or_default() != worker {
-                            let _ = SetParent(self.video_hwnd, Some(worker));
-                            need_repump = true;
-                            video_reparented = true;
+                        if !bd_hw.0.is_null() && IsWindow(Some(bd_hw)).as_bool() {
+                            let mut style_flags = SWP_NOACTIVATE;
+                            if cur_parent != progman {
+                                let _ = SetParent(bd_hw, Some(progman));
+                                need_repump = true;
+                            }
+                            let cur_style = GetWindowLongPtrW(bd_hw, GWL_STYLE);
+                            if (cur_style & (WS_CHILD.0 as isize)) == 0 {
+                                let _ = SetWindowLongPtrW(bd_hw, GWL_STYLE, bd_child_style);
+                                style_flags |= SWP_FRAMECHANGED;
+                            }
+                            ensure_backdrop_layered_opaque(bd_hw);
+                            if show_backdrop {
+                                style_flags |= SWP_SHOWWINDOW;
+                            }
+                            let insert_after = if has_video { vid_hw } else { after_defview };
+                            let _ = SetWindowPos(
+                                bd_hw,
+                                Some(insert_after),
+                                rx,
+                                ry,
+                                rw,
+                                rh,
+                                style_flags,
+                            );
                         }
-                        if show_video {
-                            vflags |= SWP_SHOWWINDOW;
+                    }
+                    HostPlacement::WorkerWChild(worker) => {
+                        if has_video {
+                            let cur_v_style = GetWindowLongPtrW(vid_hw, GWL_STYLE);
+                            let mut vflags = SWP_NOACTIVATE;
+                            if (cur_v_style & (WS_CHILD.0 as isize)) == 0 {
+                                let _ = SetWindowLongPtrW(vid_hw, GWL_STYLE, vid_child_style);
+                                vflags |= SWP_FRAMECHANGED;
+                            }
+                            if GetParent(vid_hw).unwrap_or_default() != worker {
+                                let _ = SetParent(vid_hw, Some(worker));
+                                need_repump = true;
+                                if track_primary {
+                                    video_reparented = true;
+                                }
+                            }
+                            if show_video {
+                                vflags |= SWP_SHOWWINDOW;
+                            }
+                            let _ = SetWindowPos(vid_hw, Some(HWND_TOP), rx, ry, rw, rh, vflags);
                         }
-                        let _ = SetWindowPos(
-                            self.video_hwnd,
-                            Some(HWND_TOP),
-                            0,
-                            0,
-                            self.screen_w,
-                            self.screen_h,
-                            vflags,
-                        );
+                        if !bd_hw.0.is_null() && IsWindow(Some(bd_hw)).as_bool() {
+                            let mut style_flags = SWP_NOACTIVATE;
+                            if cur_parent != worker {
+                                let _ = SetParent(bd_hw, Some(worker));
+                                need_repump = true;
+                            }
+                            let cur_style = GetWindowLongPtrW(bd_hw, GWL_STYLE);
+                            if (cur_style & (WS_CHILD.0 as isize)) == 0 {
+                                let _ = SetWindowLongPtrW(bd_hw, GWL_STYLE, bd_child_style);
+                                style_flags |= SWP_FRAMECHANGED;
+                            }
+                            ensure_backdrop_layered_opaque(bd_hw);
+                            if show_backdrop {
+                                style_flags |= SWP_SHOWWINDOW;
+                            }
+                            let insert_after = if has_video { vid_hw } else { HWND_TOP };
+                            let _ = SetWindowPos(
+                                bd_hw,
+                                Some(insert_after),
+                                rx,
+                                ry,
+                                rw,
+                                rh,
+                                style_flags,
+                            );
+                        }
                     }
-                    let mut style_flags = SWP_NOACTIVATE;
-                    if cur_parent != worker {
-                        let _ = SetParent(self.hwnd, Some(worker));
-                        need_repump = true;
+                    HostPlacement::DesktopFallback => {
+                        if has_video {
+                            let mut vflags = SWP_NOACTIVATE;
+                            if show_video {
+                                vflags |= SWP_SHOWWINDOW;
+                            }
+                            let _ =
+                                SetWindowPos(vid_hw, Some(HWND_BOTTOM), rx, ry, rw, rh, vflags);
+                        }
+                        if !bd_hw.0.is_null() && IsWindow(Some(bd_hw)).as_bool() {
+                            ensure_backdrop_layered_opaque(bd_hw);
+                            let mut flags = SWP_NOACTIVATE;
+                            if show_backdrop {
+                                flags |= SWP_SHOWWINDOW;
+                            }
+                            let _ =
+                                SetWindowPos(bd_hw, Some(HWND_BOTTOM), rx, ry, rw, rh, flags);
+                        }
                     }
-                    let cur_style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
-                    if (cur_style & (WS_CHILD.0 as isize)) == 0 {
-                        let _ = SetWindowLongPtrW(self.hwnd, GWL_STYLE, bd_child_style);
-                        style_flags |= SWP_FRAMECHANGED;
-                    }
-                    ensure_backdrop_layered_opaque(self.hwnd);
-                    if show_backdrop {
-                        style_flags |= SWP_SHOWWINDOW;
-                    }
-                    let insert_after = if has_video { self.video_hwnd } else { HWND_TOP };
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        Some(insert_after),
-                        0,
-                        0,
-                        self.screen_w,
-                        self.screen_h,
-                        style_flags,
-                    );
                 }
-                HostPlacement::DesktopFallback => {
-                    if has_video {
-                        let mut vflags = SWP_NOACTIVATE;
-                        if show_video {
-                            vflags |= SWP_SHOWWINDOW;
-                        }
-                        let _ = SetWindowPos(
-                            self.video_hwnd,
-                            Some(HWND_BOTTOM),
-                            0,
-                            0,
-                            self.screen_w,
-                            self.screen_h,
-                            vflags,
-                        );
+                if !bd_hw.0.is_null() && IsWindow(Some(bd_hw)).as_bool() {
+                    if show_backdrop && !IsWindowVisible(bd_hw).as_bool() {
+                        let _ = ShowWindow(bd_hw, SW_SHOW);
+                    } else if !show_backdrop && IsWindowVisible(bd_hw).as_bool() {
+                        let _ = ShowWindow(bd_hw, SW_HIDE);
                     }
-                    ensure_backdrop_layered_opaque(self.hwnd);
-                    let mut flags = SWP_NOACTIVATE;
-                    if show_backdrop {
-                        flags |= SWP_SHOWWINDOW;
-                    }
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        Some(HWND_BOTTOM),
-                        0,
-                        0,
-                        self.screen_w,
-                        self.screen_h,
-                        flags,
-                    );
                 }
-            }
-            if show_backdrop && !IsWindowVisible(self.hwnd).as_bool() {
-                let _ = ShowWindow(self.hwnd, SW_SHOW);
-            } else if !show_backdrop && IsWindowVisible(self.hwnd).as_bool() {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
-            if show_video && !IsWindowVisible(self.video_hwnd).as_bool() {
-                let _ = ShowWindow(self.video_hwnd, SW_SHOW);
+                if show_video && !IsWindowVisible(vid_hw).as_bool() {
+                    let _ = ShowWindow(vid_hw, SW_SHOW);
+                }
+            };
+
+            let primary_has_frame = self.has_presented_frame || self.swap_chain_has_frame;
+            seat_pair(
+                self.video_hwnd,
+                self.hwnd,
+                self.screen_rect,
+                primary_has_frame,
+                true,
+            );
+            for pane in &self.sec_panes {
+                let sec_has_frame = pane.has_presented_frame || pane.swap_chain_has_frame;
+                seat_pair(
+                    pane.video_hwnd,
+                    pane.backdrop_hwnd,
+                    pane.mon_rect,
+                    sec_has_frame,
+                    false,
+                );
             }
         }
         if need_repump && !self.static_mode && self.engine.is_some() && !self.paused_by_cover {
@@ -2370,17 +2693,6 @@ impl VideoWallpaperEngine {
             return false;
         }
         unsafe {
-            if !self.video_hwnd.0.is_null() && IsWindow(Some(self.video_hwnd)).as_bool() {
-                if self.place_behind_icons_tracked() {
-                    // SwapChain HWND was reparented (e.g. Explorer restart): recreate swapchain cleanly.
-                    self.drop_swap_chain();
-                }
-                return true;
-            }
-            self.video_hwnd = HWND::default();
-            // Create `video_hwnd` as a non-layered SIBLING in the same desktop host (`Progman` or
-            // `WorkerW`) as `backdrop_hwnd` so DXGI Flip-Model SwapChain never lives under a
-            // `WS_EX_LAYERED` parent and never clips `backdrop_hwnd` via `WS_CLIPCHILDREN`.
             let placement = find_worker_behind_defview();
             let (parent_opt, style) = match placement {
                 HostPlacement::ProgmanChild { progman, .. } => {
@@ -2393,27 +2705,142 @@ impl VideoWallpaperEngine {
                     (None, WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN)
                 }
             };
-            if let Ok(vid) = CreateWindowExW(
-                WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                w!("AutumnVideoWallpaperSurface"),
-                w!("Autumn Video Surface"),
-                style,
-                0,
-                0,
-                self.screen_w,
-                self.screen_h,
-                parent_opt,
-                None,
-                Some(self.hinst),
-                None,
-            ) {
+            let host_rc = parent_opt.and_then(|hw| {
+                let mut r = RECT::default();
+                if GetWindowRect(hw, &mut r).is_ok() {
+                    Some(r)
+                } else {
+                    None
+                }
+            });
+
+            let mut need_place = false;
+            if self.video_hwnd.0.is_null() || !IsWindow(Some(self.video_hwnd)).as_bool() {
+                self.video_hwnd = HWND::default();
+                let (rx, ry, rw, rh) = host_relative_rect(self.screen_rect, host_rc);
+                let Ok(vid) = CreateWindowExW(
+                    WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("AutumnVideoWallpaperSurface"),
+                    w!("Autumn Video Surface"),
+                    style,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    parent_opt,
+                    None,
+                    Some(self.hinst),
+                    None,
+                ) else {
+                    return false;
+                };
                 self.video_hwnd = vid;
+                need_place = true;
+            }
+
+            for pane in &mut self.sec_panes {
+                if pane.video_hwnd.0.is_null() || !IsWindow(Some(pane.video_hwnd)).as_bool() {
+                    pane.video_hwnd = HWND::default();
+                    let (rx, ry, rw, rh) = host_relative_rect(pane.mon_rect, host_rc);
+                    if let Ok(vid) = CreateWindowExW(
+                        WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                        w!("AutumnVideoWallpaperSurface"),
+                        w!("Autumn Video Surface"),
+                        style,
+                        rx,
+                        ry,
+                        rw,
+                        rh,
+                        parent_opt,
+                        None,
+                        Some(self.hinst),
+                        None,
+                    ) {
+                        pane.video_hwnd = vid;
+                        need_place = true;
+                    }
+                }
+            }
+
+            if self.place_behind_icons_tracked() {
+                // SwapChain HWND was reparented (e.g. Explorer restart): recreate swapchains cleanly.
+                self.drop_swap_chain();
+            } else if need_place {
                 self.place_behind_icons();
-                true
+            }
+            true
+        }
+    }
+
+    fn create_swap_chain_on_hwnd(
+        dev: &ID3D11Device,
+        target_hwnd: HWND,
+        sw: u32,
+        sh: u32,
+        static_mode: bool,
+        use_waitable: bool,
+    ) -> Option<(IDXGISwapChain1, DXGI_SWAP_CHAIN_FLAG, u32, HANDLE)> {
+        if target_hwnd.0.is_null() {
+            return None;
+        }
+        unsafe {
+            let dxgi_dev = dev.cast::<IDXGIDevice>().ok()?;
+            let adapter = dxgi_dev.GetAdapter().ok()?;
+            let factory = adapter.GetParent::<IDXGIFactory2>().ok()?;
+            let candidates = if static_mode || !use_waitable {
+                vec![
+                    (2u32, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_CHAIN_FLAG(0)),
+                    (2u32, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_SWAP_CHAIN_FLAG(0)),
+                ]
             } else {
-                false
+                vec![
+                    (
+                        3u32,
+                        DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                    ),
+                    (3u32, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_CHAIN_FLAG(0)),
+                    (
+                        2u32,
+                        DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                        DXGI_SWAP_CHAIN_FLAG(0),
+                    ),
+                ]
+            };
+            for (buf_count, swap_effect, sc_flag) in candidates {
+                let desc = DXGI_SWAP_CHAIN_DESC1 {
+                    Width: sw.max(2),
+                    Height: sh.max(2),
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Stereo: BOOL(0),
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_BACK_BUFFER,
+                    BufferCount: buf_count,
+                    Scaling: DXGI_SCALING_STRETCH,
+                    SwapEffect: swap_effect,
+                    AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
+                    Flags: sc_flag.0 as u32,
+                };
+                if let Ok(sc) = factory.CreateSwapChainForHwnd(dev, target_hwnd, &desc, None, None) {
+                    let _ = factory.MakeWindowAssociation(target_hwnd, DXGI_MWA_NO_ALT_ENTER);
+                    let mut waitable_out = HANDLE::default();
+                    if sc_flag == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT {
+                        if let Ok(sc2) = sc.cast::<IDXGISwapChain2>() {
+                            let _ = sc2.SetMaximumFrameLatency(2);
+                            let waitable = sc2.GetFrameLatencyWaitableObject();
+                            if !waitable.is_invalid() && !waitable.0.is_null() {
+                                waitable_out = waitable;
+                            }
+                        }
+                    }
+                    return Some((sc, sc_flag, buf_count, waitable_out));
+                }
             }
         }
+        None
     }
 
     fn create_swap_chain_for_size(&mut self, sw: u32, sh: u32) -> bool {
@@ -2421,79 +2848,15 @@ impl VideoWallpaperEngine {
             return false;
         }
         self.drop_swap_chain();
-        unsafe {
-            if let Some(ref dev) = self.d3d_device {
-                if let Ok(dxgi_dev) = dev.cast::<IDXGIDevice>() {
-                    if let Ok(adapter) = dxgi_dev.GetAdapter() {
-                        if let Ok(factory) = adapter.GetParent::<IDXGIFactory2>() {
-                            // Prefer triple-buffered FLIP_DISCARD with a frame-latency waitable
-                            // object (2-frame max latency) for tear-free, stutter-free VSync
-                            // video playback without ever dropping frames on minor phase jitter.
-                            let candidates = if self.static_mode {
-                                vec![
-                                    (2u32, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_CHAIN_FLAG(0)),
-                                    (2u32, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_SWAP_CHAIN_FLAG(0)),
-                                ]
-                            } else {
-                                vec![
-                                    (
-                                        3u32,
-                                        DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                                        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-                                    ),
-                                    (3u32, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_CHAIN_FLAG(0)),
-                                    (
-                                        2u32,
-                                        DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                                        DXGI_SWAP_CHAIN_FLAG(0),
-                                    ),
-                                ]
-                            };
-                            for (buf_count, swap_effect, sc_flag) in candidates {
-                                let desc = DXGI_SWAP_CHAIN_DESC1 {
-                                    Width: sw.max(2),
-                                    Height: sh.max(2),
-                                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                    Stereo: BOOL(0),
-                                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT
-                                        | DXGI_USAGE_BACK_BUFFER,
-                                    BufferCount: buf_count,
-                                    Scaling: DXGI_SCALING_STRETCH,
-                                    SwapEffect: swap_effect,
-                                    AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
-                                    Flags: sc_flag.0 as u32,
-                                };
-                                if let Ok(sc) = factory.CreateSwapChainForHwnd(
-                                    dev,
-                                    self.video_hwnd,
-                                    &desc,
-                                    None,
-                                    None,
-                                ) {
-                                    let _ = factory.MakeWindowAssociation(
-                                        self.video_hwnd,
-                                        DXGI_MWA_NO_ALT_ENTER,
-                                    );
-                                    if sc_flag == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
-                                    {
-                                        if let Ok(sc2) = sc.cast::<IDXGISwapChain2>() {
-                                            let _ = sc2.SetMaximumFrameLatency(2);
-                                            let waitable = sc2.GetFrameLatencyWaitableObject();
-                                            if !waitable.is_invalid() && !waitable.0.is_null() {
-                                                self.frame_latency_waitable = waitable;
-                                            }
-                                        }
-                                    }
-                                    self.swap_chain_flags = sc_flag;
-                                    self.swap_chain_buffers = buf_count;
-                                    self.swap_chain = Some(sc);
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                }
+        if let Some(ref dev) = self.d3d_device {
+            if let Some((sc, flags, bufs, waitable)) =
+                Self::create_swap_chain_on_hwnd(dev, self.video_hwnd, sw, sh, self.static_mode, true)
+            {
+                self.swap_chain_flags = flags;
+                self.swap_chain_buffers = bufs;
+                self.frame_latency_waitable = waitable;
+                self.swap_chain = Some(sc);
+                return true;
             }
         }
         false
@@ -2846,9 +3209,11 @@ impl VideoWallpaperEngine {
                 continue;
             }
             if presented_ok {
+                self.present_bgra_on_sec_panes(bgra, w, h);
                 return PresentOutcome::Presented;
             }
             if saw_occluded {
+                self.present_bgra_on_sec_panes(bgra, w, h);
                 return PresentOutcome::Occluded;
             }
         }
@@ -2858,13 +3223,109 @@ impl VideoWallpaperEngine {
         PresentOutcome::Failed
     }
 
+    fn present_bgra_on_sec_panes(&mut self, bgra: &[u8], w: u32, h: u32) {
+        if self.sec_panes.is_empty() {
+            return;
+        }
+        let Some(dev) = self.d3d_device.clone() else {
+            return;
+        };
+        let Ok(ctx) = (unsafe { dev.GetImmediateContext() }) else {
+            return;
+        };
+        let mut any_new_show = false;
+        for pane in &mut self.sec_panes {
+            if pane.video_hwnd.0.is_null() || unsafe { !IsWindow(Some(pane.video_hwnd)).as_bool() } {
+                continue;
+            }
+            let (pw, ph) = pane.swap_dims();
+            let mut need_create = pane.swap_chain.is_none();
+            if let Some(ref sc) = pane.swap_chain {
+                if let Ok(desc) = unsafe { sc.GetDesc1() } {
+                    if desc.Width != pw || desc.Height != ph {
+                        if unsafe {
+                            sc.ResizeBuffers(0, pw, ph, DXGI_FORMAT_UNKNOWN, pane.swap_chain_flags)
+                        }
+                        .is_err()
+                        {
+                            need_create = true;
+                        }
+                    }
+                } else {
+                    need_create = true;
+                }
+            }
+            if need_create {
+                pane.drop_swap_chain();
+                if let Some((sc, fl, bc, _)) =
+                    Self::create_swap_chain_on_hwnd(&dev, pane.video_hwnd, pw, ph, true, false)
+                {
+                    pane.swap_chain_flags = fl;
+                    pane.swap_chain_buffers = bc;
+                    pane.swap_chain = Some(sc);
+                }
+            }
+            let Some(ref sc) = pane.swap_chain else {
+                continue;
+            };
+            let cropped = resample_bgra_cover(bgra, w, h, pw, ph);
+            let tex_desc = D3D11_TEXTURE2D_DESC {
+                Width: pw,
+                Height: ph,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_IMMUTABLE,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let init_data = D3D11_SUBRESOURCE_DATA {
+                pSysMem: cropped.as_ptr() as *const c_void,
+                SysMemPitch: pw * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut tex_opt: Option<ID3D11Texture2D> = None;
+            let src_res_opt = unsafe {
+                if dev
+                    .CreateTexture2D(&tex_desc, Some(&init_data), Some(&mut tex_opt))
+                    .is_ok()
+                {
+                    tex_opt.and_then(|t| t.cast::<ID3D11Resource>().ok())
+                } else {
+                    None
+                }
+            };
+            let Some(src_res) = src_res_opt else {
+                continue;
+            };
+            unsafe {
+                for _ in 0..pane.swap_chain_buffers.clamp(2, 3) {
+                    if let Ok(back_buf) = sc.GetBuffer::<ID3D11Texture2D>(0) {
+                        if let Ok(dst_res) = back_buf.cast::<ID3D11Resource>() {
+                            ctx.CopyResource(&dst_res, &src_res);
+                            let _ = sc.Present(0, DXGI_PRESENT(0));
+                        }
+                    }
+                }
+            }
+            pane.swap_chain_has_frame = true;
+            if !pane.has_presented_frame {
+                pane.has_presented_frame = true;
+                any_new_show = true;
+            }
+        }
+        if any_new_show {
+            self.place_behind_icons();
+        }
+    }
+
     fn swap_dims(&self) -> (u32, u32) {
-        let w = self.screen_w.max(2) as f32;
-        let h = self.screen_h.max(2) as f32;
-        let scale = (1920.0f32 / w.max(h)).min(1.0);
-        let sw = (((w * scale).round() as u32).max(2)) & !1;
-        let sh = (((h * scale).round() as u32).max(2)) & !1;
-        (sw.max(2), sh.max(2))
+        swap_dims_for(self.screen_w, self.screen_h)
     }
 
     pub fn trim_gpu_memory(&self) {
@@ -3294,6 +3755,24 @@ impl VideoWallpaperEngine {
                 }
             }
         }
+        let reentrant = self.is_in_mf_call();
+        for pane in &mut self.sec_panes {
+            if !pane.video_hwnd.0.is_null() {
+                unsafe {
+                    let _ = ShowWindow(pane.video_hwnd, SW_HIDE);
+                    if !reentrant {
+                        if let Ok(p) = GetParent(pane.video_hwnd) {
+                            if !p.0.is_null() {
+                                let _ = SetParent(pane.video_hwnd, None);
+                            }
+                        }
+                        let _ = DestroyWindow(pane.video_hwnd);
+                        pane.video_hwnd = HWND::default();
+                    }
+                }
+            }
+            pane.has_presented_frame = false;
+        }
         self.has_presented_frame = false;
         self.pending_cover_pause = false;
         // Now that the sibling video surface is gone, ensure the layered backdrop sits right behind
@@ -3479,6 +3958,7 @@ impl VideoWallpaperEngine {
             }
             return;
         }
+        let _ = self.ensure_video_child_window();
         let (sw, sh) = self.swap_dims();
         if let Some(ref sc) = self.swap_chain {
             unsafe {
@@ -3489,6 +3969,21 @@ impl VideoWallpaperEngine {
                     DXGI_FORMAT_UNKNOWN,
                     self.swap_chain_flags,
                 );
+            }
+        }
+        for pane in &mut self.sec_panes {
+            pane.cached_crop = None;
+            let (pw, ph) = pane.swap_dims();
+            if let Some(ref sc) = pane.swap_chain {
+                unsafe {
+                    let _ = sc.ResizeBuffers(
+                        0,
+                        pw,
+                        ph,
+                        DXGI_FORMAT_UNKNOWN,
+                        pane.swap_chain_flags,
+                    );
+                }
             }
         }
         self.pump_frame(true);
@@ -3612,13 +4107,98 @@ impl VideoWallpaperEngine {
                 }
                 // Wait strictly 1:1 right before Present() so the waitable swapchain semaphore
                 // can never leak if TransferVideoFrame returns an error on a seek frame.
+                // Wait strictly 1:1 right before Present() so the waitable swapchain semaphore
+                // can never leak if TransferVideoFrame returns an error on a seek frame.
                 if !waitable_h.0.is_null() {
                     let wait_ms = if force_current { 16 } else { 4 };
                     if WaitForSingleObject(waitable_h, wait_ms) != WAIT_OBJECT_0 {
                         return;
                     }
                 }
-                sc.Present(0, DXGI_PRESENT(0)).is_ok()
+                let primary_ok = sc.Present(0, DXGI_PRESENT(0)).is_ok();
+                if primary_ok && !self.sec_panes.is_empty() {
+                    let mut vw = self.native_video_size.0;
+                    let mut vh = self.native_video_size.1;
+                    if vw == 0 || vh == 0 {
+                        let _ = eng.GetNativeVideoSize(Some(&mut vw), Some(&mut vh));
+                        if vw > 0 && vh > 0 {
+                            self.native_video_size = (vw, vh);
+                        }
+                    }
+                    if let Some(ref dev) = self.d3d_device {
+                        for pane in &mut self.sec_panes {
+                            if pane.video_hwnd.0.is_null()
+                                || !IsWindow(Some(pane.video_hwnd)).as_bool()
+                            {
+                                continue;
+                            }
+                            let (pw, ph) = pane.swap_dims();
+                            if pane.swap_chain.is_none() {
+                                if let Some((ssc, fl, bc, _)) = Self::create_swap_chain_on_hwnd(
+                                    dev,
+                                    pane.video_hwnd,
+                                    pw,
+                                    ph,
+                                    false,
+                                    false,
+                                ) {
+                                    pane.swap_chain_flags = fl;
+                                    pane.swap_chain_buffers = bc;
+                                    pane.swap_chain = Some(ssc);
+                                }
+                            }
+                            if let Some(ref sec_sc) = pane.swap_chain {
+                                if let Ok(sec_bb) = sec_sc.GetBuffer::<ID3D11Texture2D>(0) {
+                                    let sec_crop = if let Some((cw, ch, tv_w, tv_h, cr)) =
+                                        pane.cached_crop
+                                    {
+                                        if cw == pw as i32
+                                            && ch == ph as i32
+                                            && tv_w == vw
+                                            && tv_h == vh
+                                        {
+                                            cr
+                                        } else {
+                                            let cr2 = compute_aspect_crop_norm(
+                                                vw,
+                                                vh,
+                                                pw as i32,
+                                                ph as i32,
+                                            );
+                                            pane.cached_crop =
+                                                Some((pw as i32, ph as i32, vw, vh, cr2));
+                                            cr2
+                                        }
+                                    } else {
+                                        let cr2 =
+                                            compute_aspect_crop_norm(vw, vh, pw as i32, ph as i32);
+                                        pane.cached_crop =
+                                            Some((pw as i32, ph as i32, vw, vh, cr2));
+                                        cr2
+                                    };
+                                    let sec_dst = RECT {
+                                        left: 0,
+                                        top: 0,
+                                        right: pw as i32,
+                                        bottom: ph as i32,
+                                    };
+                                    if eng
+                                        .TransferVideoFrame(&sec_bb, Some(&sec_crop), &sec_dst, None)
+                                        .is_ok()
+                                    {
+                                        let _ = sec_sc.Present(0, DXGI_PRESENT(0));
+                                        pane.swap_chain_has_frame = true;
+                                        pane.has_presented_frame = true;
+                                        if !IsWindowVisible(pane.video_hwnd).as_bool() {
+                                            let _ = ShowWindow(pane.video_hwnd, SW_SHOW);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                primary_ok
             }
         };
         if presented {
@@ -3867,6 +4447,30 @@ impl VideoWallpaperEngine {
                 }
                 self.hwnd = HWND::default();
             }
+            for mut pane in std::mem::take(&mut self.sec_panes) {
+                for hw in [pane.video_hwnd, pane.backdrop_hwnd] {
+                    if !hw.0.is_null() {
+                        let _ = ShowWindow(hw, SW_HIDE);
+                        if reentrant_mf {
+                            let _ = SetParent(hw, None);
+                        } else {
+                            if let Ok(p) = GetParent(hw) {
+                                if !p.0.is_null() {
+                                    let _ = SetParent(hw, None);
+                                }
+                            }
+                            let _ = DestroyWindow(hw);
+                        }
+                    }
+                }
+                if reentrant_mf {
+                    if let Some(sc) = pane.swap_chain.take() {
+                        std::mem::forget(sc);
+                    }
+                } else {
+                    pane.drop_swap_chain();
+                }
+            }
         }
         self.backdrop_dib = None;
         self.static_mode = false;
@@ -3929,8 +4533,16 @@ impl VideoWallpaperEngine {
         self.backdrop_dib = None;
         let vid_hw = self.video_hwnd;
         self.video_hwnd = HWND::default();
+        let mut hide_list = vec![vid_hw, self.hwnd];
+        for mut pane in std::mem::take(&mut self.sec_panes) {
+            hide_list.push(pane.video_hwnd);
+            hide_list.push(pane.backdrop_hwnd);
+            if let Some(sc) = pane.swap_chain.take() {
+                std::mem::forget(sc);
+            }
+        }
         unsafe {
-            for hw in [vid_hw, self.hwnd] {
+            for hw in hide_list {
                 if !hw.0.is_null() {
                     let _ = KillTimer(Some(hw), TIMER_WP_FRAME);
                     let _ = KillTimer(Some(hw), TIMER_WP_STATIC_RETRY);
@@ -4070,9 +4682,15 @@ unsafe extern "system" fn wp_wnd_proc(
                     let mem_dc = CreateCompatibleDC(Some(hdc));
                     if !mem_dc.0.is_null() {
                         let old = SelectObject(mem_dc, HGDIOBJ(dib.hbmp.0));
-                        let dst_w = wp.screen_w.max(1);
-                        let dst_h = wp.screen_h.max(1);
-                        let painted = if dib.w == dst_w && dib.h == dst_h {
+                        let (dst_w, dst_h) = wp
+                            .sec_panes
+                            .iter()
+                            .find(|p| p.backdrop_hwnd == hwnd)
+                            .map(|p| p.dims())
+                            .unwrap_or((wp.screen_w.max(1), wp.screen_h.max(1)));
+                        let (sx, sy, sw, sh) =
+                            compute_cover_crop_src_rect(dib.w, dib.h, dst_w, dst_h);
+                        let painted = if sx == 0 && sy == 0 && sw == dst_w && sh == dst_h && dib.w == sw && dib.h == sh {
                             BitBlt(hdc, 0, 0, dst_w, dst_h, Some(mem_dc), 0, 0, SRCCOPY).is_ok()
                         } else {
                             let _ = SetStretchBltMode(hdc, HALFTONE);
@@ -4083,10 +4701,10 @@ unsafe extern "system" fn wp_wnd_proc(
                                 dst_w,
                                 dst_h,
                                 Some(mem_dc),
-                                0,
-                                0,
-                                dib.w,
-                                dib.h,
+                                sx,
+                                sy,
+                                sw,
+                                sh,
                                 SRCCOPY,
                             )
                             .as_bool()
@@ -4105,14 +4723,22 @@ unsafe extern "system" fn wp_wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
         0x0010 => LRESULT(0),
         0x0002 => {
-            if let Some(stop) = wp.pacer_stop.take() {
-                stop.store(true, Ordering::Release);
+            if hwnd == wp.hwnd {
+                if let Some(stop) = wp.pacer_stop.take() {
+                    stop.store(true, Ordering::Release);
+                }
+                wp.pump_queued.store(false, Ordering::Release);
+                wp.timer_on = false;
+                wp.static_retry_timer_on = false;
+                wp.video_hwnd = HWND::default();
+                wp.hwnd = HWND::default();
+            } else {
+                for pane in &mut wp.sec_panes {
+                    if pane.backdrop_hwnd == hwnd {
+                        pane.backdrop_hwnd = HWND::default();
+                    }
+                }
             }
-            wp.pump_queued.store(false, Ordering::Release);
-            wp.timer_on = false;
-            wp.static_retry_timer_on = false;
-            wp.video_hwnd = HWND::default();
-            wp.hwnd = HWND::default();
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -4465,5 +5091,49 @@ mod tests {
             compute_effective_pacer_interval_us(WallpaperFpsCap::Fps30, 60, true),
             33_333
         );
+    }
+
+    #[test]
+    fn multi_monitor_wallpaper_coords_and_aspect_crop() {
+        // Negative extended virtual desktop origin (e.g. TV arranged above/left of laptop in Windows Settings)
+        let host_rc = RECT {
+            left: -1280,
+            top: -720,
+            right: 1920,
+            bottom: 1200,
+        };
+        let tv_mon = RECT {
+            left: -1280,
+            top: -720,
+            right: 0,
+            bottom: 0,
+        };
+        let laptop_mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1200,
+        };
+        assert_eq!(host_relative_rect(tv_mon, Some(host_rc)), (0, 0, 1280, 720));
+        assert_eq!(host_relative_rect(laptop_mon, Some(host_rc)), (1280, 720, 1920, 1200));
+
+        // 16:9 TV (`1280x720`) vs 16:10 laptop (`1920x1200`) receiving a 16:9 1920x1080 video:
+        let norm_tv = compute_aspect_crop_norm(1920, 1080, 1280, 720);
+        assert!((norm_tv.left - 0.0).abs() < 0.001 && (norm_tv.right - 1.0).abs() < 0.001);
+        let norm_laptop = compute_aspect_crop_norm(1920, 1080, 1920, 1200);
+        assert!(norm_laptop.left > 0.04 && norm_laptop.right < 0.96);
+
+        // Cover-crop resample produces exact target BGRA buffer size without distortion
+        let src = vec![42u8; 64 * 40 * 4];
+        let (sx, sy, cw, ch) = compute_cover_crop_src_rect(1920, 1200, 1280, 720);
+        assert_eq!((sx, sw_check(cw)), (0, 1920));
+        assert!(sy > 40 && ch < 1200);
+        let resampled = resample_bgra_cover(&src, 64, 40, 32, 18);
+        assert_eq!(resampled.len(), 32 * 18 * 4);
+        assert_eq!(&resampled[0..4], &[42, 42, 42, 42]);
+    }
+
+    fn sw_check(w: i32) -> i32 {
+        w
     }
 }

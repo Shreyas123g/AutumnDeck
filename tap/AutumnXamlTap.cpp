@@ -186,21 +186,14 @@ public:
             bool addedBgRect = false;
             if (IsTaskbarFrameType(element.Name, element.Type)) {
                 AddUnique(m_taskbarFrames, element.Handle);
+            } else if (IsTaskbarBgType(element.Name, element.Type)) {
+                AddUnique(m_bgControls, element.Handle);
+            } else if (element.Name && wcscmp(element.Name, L"ScreenEdgeStroke") == 0) {
+                AddUnique(m_bgRects, element.Handle);
+                addedBgRect = true;
             } else if (ContainsHandle(m_taskbarFrames, relation.Parent)) {
                 if (element.Name && wcscmp(element.Name, L"RootGrid") == 0) {
                     AddUnique(m_rootGrids, element.Handle);
-                } else if (IsTaskbarBgType(element.Name, element.Type)) {
-                    AddUnique(m_bgControls, element.Handle);
-                } else if (element.Name && wcscmp(element.Name, L"ScreenEdgeStroke") == 0) {
-                    AddUnique(m_bgRects, element.Handle);
-                    addedBgRect = true;
-                }
-            } else if (ContainsHandle(m_rootGrids, relation.Parent)) {
-                if (IsTaskbarBgType(element.Name, element.Type)) {
-                    AddUnique(m_bgControls, element.Handle);
-                } else if (element.Name && wcscmp(element.Name, L"ScreenEdgeStroke") == 0) {
-                    AddUnique(m_bgRects, element.Handle);
-                    addedBgRect = true;
                 }
             } else if (ContainsHandle(m_bgControls, relation.Parent)) {
                 if (element.Name && (wcscmp(element.Name, L"BackgroundFill") == 0 ||

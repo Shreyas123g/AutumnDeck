@@ -126,6 +126,7 @@ const TIMER_DOCK_TICK: usize = 112;
 const TIMER_BOOT_WP: usize = 113;
 const TIMER_DOCK_SYNC_DEBOUNCE: usize = 114;
 const TIMER_CONFIG_SAVE_DEBOUNCE: usize = 115;
+const TIMER_DISPLAY_SETTLE: usize = 116;
 
 static DOCK_SYNC_QUEUED: AtomicBool = AtomicBool::new(false);
 static EVAL_SCHED_QUEUED: AtomicBool = AtomicBool::new(false);
@@ -1963,6 +1964,24 @@ unsafe extern "system" fn global_wnd_proc(
                         update_dock_timer(state);
                     }
                 }
+                TIMER_DISPLAY_SETTLE => {
+                    let _ = KillTimer(Some(state.hidden_hwnd), TIMER_DISPLAY_SETTLE);
+                    if !state.hider.is_hidden {
+                        state.hider.clear_monitor_cache();
+                    } else {
+                        state.hider.refresh_geometry_cache();
+                    }
+                    state.styler.invalidate_for_layout_change();
+                    state.wallpaper.handle_display_change();
+                    state.widgets.handle_display_change();
+                    state.widgets.rebind_desktop_host();
+                    state.widgets.render();
+                    evaluate_mode_and_apply(state, true);
+                    if !state.config.mac_dock_enabled {
+                        schedule_pill_rechecks(state.hidden_hwnd);
+                    }
+                    write_status_snapshot("DISPLAY_SETTLE", state);
+                }
                 TIMER_DOCK_TICK => {
                     if state.config.mac_dock_enabled {
                         state.mac_dock.tick(&state.config);
@@ -2276,6 +2295,7 @@ unsafe extern "system" fn global_wnd_proc(
             } else {
                 state.hider.refresh_geometry_cache();
             }
+            state.styler.on_display_change();
             state.styler.invalidate_cache();
             state.last_dock_reserves.clear();
             state.last_workarea_watchdog = Instant::now() - Duration::from_secs(60);
@@ -2292,6 +2312,7 @@ unsafe extern "system" fn global_wnd_proc(
             if !state.config.mac_dock_enabled {
                 schedule_pill_rechecks(state.hidden_hwnd);
             }
+            let _ = SetTimer(Some(state.hidden_hwnd), TIMER_DISPLAY_SETTLE, 900, None);
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {

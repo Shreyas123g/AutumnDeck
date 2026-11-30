@@ -7228,24 +7228,17 @@ pub fn pill_cache_path() -> PathBuf {
     app_data_dir().join("pill_cache.ini")
 }
 
-pub fn load_pill_cache(bar_rect: RECT, pill_mode: PillMode, u: f32) -> Option<Vec<RECT>> {
-    let text = fs::read_to_string(pill_cache_path()).ok()?;
+pub fn pill_cache_entry_key(bar_rect: RECT, pill_mode: PillMode, u: f32) -> String {
     let dpi_key = (u * 100.0).round() as i32;
-    let expected = format!(
+    format!(
         "{},{},{},{}|{}|{}",
-        bar_rect.left,
-        bar_rect.top,
-        bar_rect.right,
-        bar_rect.bottom,
-        pill_mode.as_str(),
-        dpi_key
-    );
-    let mut lines = text.lines();
-    if lines.next()?.trim() != expected {
-        return None;
-    }
+        bar_rect.left, bar_rect.top, bar_rect.right, bar_rect.bottom, pill_mode.as_str(), dpi_key
+    )
+}
+
+fn parse_pill_cache_rects(raw: &str) -> Option<Vec<RECT>> {
     let mut out = Vec::new();
-    for part in lines.next()?.split(';') {
+    for part in raw.split(';') {
         let nums: Vec<i32> = part
             .split(',')
             .filter_map(|n| n.trim().parse::<i32>().ok())
@@ -7262,27 +7255,84 @@ pub fn load_pill_cache(bar_rect: RECT, pill_mode: PillMode, u: f32) -> Option<Ve
     if out.is_empty() { None } else { Some(out) }
 }
 
+pub fn load_pill_cache_from(text: &str, bar_rect: RECT, pill_mode: PillMode, u: f32) -> Option<Vec<RECT>> {
+    let expected = pill_cache_entry_key(bar_rect, pill_mode, u);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim() == expected {
+                return parse_pill_cache_rects(v);
+            }
+        }
+    }
+    // Backward compatibility with legacy single-bar 2-line format
+    let mut lines = text.lines();
+    if lines.next()?.trim() == expected {
+        return parse_pill_cache_rects(lines.next()?);
+    }
+    None
+}
+
+pub fn merge_pill_cache_text(
+    existing: &str,
+    bar_rect: RECT,
+    pill_mode: PillMode,
+    u: f32,
+    pills: &[RECT],
+) -> String {
+    let key = pill_cache_entry_key(bar_rect, pill_mode, u);
+    let rects: Vec<String> = pills
+        .iter()
+        .map(|r| format!("{},{},{},{}", r.left, r.top, r.right, r.bottom))
+        .collect();
+    let new_line = format!("{}={}", key, rects.join(";"));
+
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let raw_lines: Vec<&str> = existing.lines().collect();
+    if raw_lines.len() == 2 && !raw_lines[0].contains('=') && !raw_lines[1].contains('=') {
+        let k0 = raw_lines[0].trim();
+        let v0 = raw_lines[1].trim();
+        if !k0.is_empty() && !v0.is_empty() {
+            entries.push((k0.to_string(), format!("{}={}", k0, v0)));
+        }
+    } else {
+        for line in raw_lines {
+            let t = line.trim();
+            if let Some((k, _)) = t.split_once('=') {
+                let kt = k.trim();
+                if !kt.is_empty() && kt != key {
+                    entries.push((kt.to_string(), t.to_string()));
+                }
+            }
+        }
+    }
+    entries.retain(|(k, _)| k != &key);
+    entries.insert(0, (key, new_line));
+    entries.truncate(8);
+    let mut out: String = entries
+        .into_iter()
+        .map(|(_, l)| l)
+        .collect::<Vec<_>>()
+        .join("\n");
+    out.push('\n');
+    out
+}
+
+pub fn load_pill_cache(bar_rect: RECT, pill_mode: PillMode, u: f32) -> Option<Vec<RECT>> {
+    let text = fs::read_to_string(pill_cache_path()).ok()?;
+    load_pill_cache_from(&text, bar_rect, pill_mode, u)
+}
+
 pub fn save_pill_cache(bar_rect: RECT, pill_mode: PillMode, u: f32, pills: &[RECT]) {
     if pills.is_empty() {
         return;
     }
     let dir = app_data_dir();
     let _ = fs::create_dir_all(&dir);
-    let dpi_key = (u * 100.0).round() as i32;
-    let header = format!(
-        "{},{},{},{}|{}|{}",
-        bar_rect.left,
-        bar_rect.top,
-        bar_rect.right,
-        bar_rect.bottom,
-        pill_mode.as_str(),
-        dpi_key
-    );
-    let rects: Vec<String> = pills
-        .iter()
-        .map(|r| format!("{},{},{},{}", r.left, r.top, r.right, r.bottom))
-        .collect();
-    let _ = fs::write(pill_cache_path(), format!("{}\n{}\n", header, rects.join(";")));
+    let path = pill_cache_path();
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let updated = merge_pill_cache_text(&existing, bar_rect, pill_mode, u, pills);
+    let _ = fs::write(path, updated);
 }
 
 fn read_taskband_favorites_pins() -> Vec<AppShortcut> {

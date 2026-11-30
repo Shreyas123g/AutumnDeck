@@ -65,14 +65,14 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, FindWindowExW, FindWindowW, GetCursorPos, GetWindow,
-    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
-    LoadCursorW, PostMessageW, RegisterClassExW, SendMessageTimeoutW, SetWindowPos, ShowWindow,
-    UpdateLayeredWindow, GWL_EXSTYLE, GW_HWNDNEXT, GW_HWNDPREV, HWND_MESSAGE, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_NULL, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DestroyWindow, EnumChildWindows, FindWindowExW, FindWindowW, GetCursorPos,
+    GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
+    IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW, SendMessageTimeoutW,
+    SetWindowPos, ShowWindow, UpdateLayeredWindow, GWL_EXSTYLE, GW_HWNDNEXT, GW_HWNDPREV,
+    HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA,
+    WM_NULL, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_numerics::Vector2;
 
@@ -1917,10 +1917,40 @@ impl Drop for ComMtaGuard {
 /// Taskbar Styler uses its own click-through D2D layered overlay above the taskbar instead.
 pub const ENABLE_EXPLORER_TAP_INJECTION: bool = true;
 
+pub(crate) fn any_tid_matches(tray_tids: &[u32], tap_tids: &[u32]) -> bool {
+    tray_tids.iter().any(|t| *t != 0 && tap_tids.contains(t))
+}
+
+fn collect_tray_thread_ids(tray_hwnd: HWND) -> Vec<u32> {
+    let mut tids = Vec::new();
+    if tray_hwnd.0.is_null() {
+        return tids;
+    }
+    unsafe extern "system" fn enum_child_tid(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let out = &mut *(lparam.0 as *mut Vec<u32>);
+        let tid = GetWindowThreadProcessId(hwnd, None);
+        if tid != 0 && !out.contains(&tid) {
+            out.push(tid);
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let root_tid = GetWindowThreadProcessId(tray_hwnd, None);
+        if root_tid != 0 {
+            tids.push(root_tid);
+        }
+        let ptr = (&mut tids as *mut Vec<u32>) as isize;
+        let _ = EnumChildWindows(Some(tray_hwnd), Some(enum_child_tid), LPARAM(ptr));
+    }
+    tids
+}
+
 struct TapBridge {
     h_map: HANDLE,
     view: MEMORY_MAPPED_VIEW_ADDRESS,
-    msg_wnd: HWND,
+    msg_wnds: Vec<HWND>,
+    attached_slots: Arc<Mutex<Vec<(usize, u32, isize)>>>,
+    probed_tray_hwnds: Vec<HWND>,
     last_explorer_pid: u32,
     last_active: Option<bool>,
     #[allow(dead_code)]
@@ -1992,7 +2022,9 @@ impl TapBridge {
         Self {
             h_map,
             view,
-            msg_wnd: HWND::default(),
+            msg_wnds: Vec::new(),
+            attached_slots: Arc::new(Mutex::new(Vec::new())),
+            probed_tray_hwnds: Vec::new(),
             last_explorer_pid: 0,
             last_active: None,
             last_connect_try: None,
@@ -2005,6 +2037,13 @@ impl TapBridge {
             tap_ok: false,
             needs_explorer_restart: false,
         }
+    }
+
+    fn reset_hotplug_retries(&mut self) {
+        self.connect_tries = 0;
+        self.last_connect_try = None;
+        self.probed_tray_hwnds.clear();
+        self.last_active = None;
     }
 
     fn has_attempted_connect(&self) -> bool {
@@ -2028,7 +2067,11 @@ impl TapBridge {
         }
     }
 
-    fn find_msg_wnd_by_class(exp_pid: u32, cls: PCWSTR) -> Option<HWND> {
+    fn find_all_msg_wnds_by_class(exp_pid: u32, cls: PCWSTR) -> Vec<HWND> {
+        let mut out = Vec::new();
+        if exp_pid == 0 {
+            return out;
+        }
         unsafe {
             let mut cur = HWND::default();
             loop {
@@ -2044,24 +2087,32 @@ impl TapBridge {
                 }
                 let mut wpid = 0u32;
                 GetWindowThreadProcessId(cur, Some(&mut wpid));
-                if wpid == exp_pid {
-                    return Some(cur);
+                if wpid == exp_pid && !out.contains(&cur) {
+                    out.push(cur);
                 }
             }
         }
-        None
+        out
     }
 
-    fn find_existing_msg_wnd(exp_pid: u32) -> Option<HWND> {
-        Self::find_msg_wnd_by_class(exp_pid, w!("AutumnTapMsgWndV5"))
+    fn find_all_existing_msg_wnds(exp_pid: u32) -> Vec<HWND> {
+        Self::find_all_msg_wnds_by_class(exp_pid, w!("AutumnTapMsgWndV5"))
     }
 
-    fn find_legacy_msg_wnds(exp_pid: u32) -> [Option<HWND>; 2] {
-        [
-            Self::find_msg_wnd_by_class(exp_pid, w!("AutumnTapMsgWndV4"))
-                .or_else(|| Self::find_msg_wnd_by_class(exp_pid, w!("AutumnTapMsgWndV3"))),
-            Self::find_msg_wnd_by_class(exp_pid, w!("AutumnTapMsgWnd")),
-        ]
+    fn find_legacy_msg_wnds(exp_pid: u32) -> Vec<HWND> {
+        let mut out = Vec::new();
+        for cls in [
+            w!("AutumnTapMsgWndV4"),
+            w!("AutumnTapMsgWndV3"),
+            w!("AutumnTapMsgWnd"),
+        ] {
+            for hw in Self::find_all_msg_wnds_by_class(exp_pid, cls) {
+                if !out.contains(&hw) {
+                    out.push(hw);
+                }
+            }
+        }
+        out
     }
 
     fn try_detach_preexisting(&mut self, exp_pid: u32) {
@@ -2070,7 +2121,7 @@ impl TapBridge {
         }
         self.detached_pids.push(exp_pid);
         unsafe {
-            for wnd in Self::find_legacy_msg_wnds(exp_pid).into_iter().flatten() {
+            for wnd in Self::find_legacy_msg_wnds(exp_pid) {
                 let mut res = 0usize;
                 let ok = SendMessageTimeoutW(
                     wnd,
@@ -2088,23 +2139,68 @@ impl TapBridge {
         }
     }
 
+    fn msg_wnd_tids(&self) -> Vec<u32> {
+        let mut tids = Vec::with_capacity(self.msg_wnds.len());
+        unsafe {
+            for &hw in &self.msg_wnds {
+                if !hw.0.is_null() && IsWindow(Some(hw)).as_bool() {
+                    let tid = GetWindowThreadProcessId(hw, None);
+                    if tid != 0 && !tids.contains(&tid) {
+                        tids.push(tid);
+                    }
+                }
+            }
+        }
+        tids
+    }
+
+    pub fn is_tray_tapped(&self, tray_hwnd: HWND) -> bool {
+        if !self.tap_ok || self.msg_wnds.is_empty() || tray_hwnd.0.is_null() {
+            return false;
+        }
+        let tap_tids = self.msg_wnd_tids();
+        if tap_tids.is_empty() {
+            return false;
+        }
+        let tray_tids = collect_tray_thread_ids(tray_hwnd);
+        any_tid_matches(&tray_tids, &tap_tids)
+    }
+
+    #[cfg(test)]
     fn ensure_connected(&mut self, taskbar_hwnd: HWND) -> bool {
-        if !ENABLE_EXPLORER_TAP_INJECTION || taskbar_hwnd.0.is_null() {
-            self.msg_wnd = HWND::default();
+        if taskbar_hwnd.0.is_null() {
+            self.ensure_connected_for(&[])
+        } else {
+            self.ensure_connected_for(&[taskbar_hwnd])
+        }
+    }
+
+    fn ensure_connected_for(&mut self, trays: &[HWND]) -> bool {
+        let valid_trays: Vec<HWND> = trays
+            .iter()
+            .copied()
+            .filter(|h| !h.0.is_null() && unsafe { IsWindow(Some(*h)).as_bool() })
+            .collect();
+        if !ENABLE_EXPLORER_TAP_INJECTION || valid_trays.is_empty() {
+            self.msg_wnds.clear();
             self.tap_ok = false;
             return false;
         }
         let mut exp_pid = 0u32;
         unsafe {
-            GetWindowThreadProcessId(taskbar_hwnd, Some(&mut exp_pid));
+            GetWindowThreadProcessId(valid_trays[0], Some(&mut exp_pid));
         }
         if exp_pid == 0 {
-            self.msg_wnd = HWND::default();
+            self.msg_wnds.clear();
             self.tap_ok = false;
             return false;
         }
         if self.last_explorer_pid != exp_pid {
-            self.msg_wnd = HWND::default();
+            self.msg_wnds.clear();
+            if let Ok(mut slots) = self.attached_slots.lock() {
+                slots.clear();
+            }
+            self.probed_tray_hwnds.clear();
             self.tap_ok = false;
             self.connect_tries = 0;
             self.last_connect_try = None;
@@ -2114,37 +2210,52 @@ impl TapBridge {
 
         self.try_detach_preexisting(exp_pid);
 
-        let live_wnd = unsafe {
-            if !self.msg_wnd.0.is_null() && IsWindow(Some(self.msg_wnd)).as_bool() {
-                Some(self.msg_wnd)
-            } else {
-                Self::find_existing_msg_wnd(exp_pid)
-            }
-        };
-        if let Some(wnd) = live_wnd {
-            self.msg_wnd = wnd;
-            self.tap_ok = true;
+        self.msg_wnds = Self::find_all_existing_msg_wnds(exp_pid);
+        self.tap_ok = !self.msg_wnds.is_empty();
+        if self.tap_ok {
             if let Ok(mut d) = self.diag.lock() {
                 if d.last_stage_mode != "attached" {
                     d.attempted = true;
                     d.last_stage_mode = "attached".to_string();
                 }
             }
-            return true;
         }
 
-        self.msg_wnd = HWND::default();
-        self.tap_ok = false;
+        // Reset probe retries whenever a new taskbar HWND appears (e.g. HDMI TV extended mode hotplug).
+        let mut saw_new_tray = false;
+        for &tw in &valid_trays {
+            if !self.probed_tray_hwnds.contains(&tw) {
+                self.probed_tray_hwnds.push(tw);
+                saw_new_tray = true;
+            }
+        }
+        self.probed_tray_hwnds.retain(|h| valid_trays.contains(h));
+        if saw_new_tray && self.probed_tray_hwnds.len() > 1 {
+            self.connect_tries = 0;
+            self.last_connect_try = None;
+        }
+
+        let tap_tids = self.msg_wnd_tids();
+        let mut uncovered_groups: Vec<Vec<u32>> = Vec::new();
+        for &tw in &valid_trays {
+            let tids = collect_tray_thread_ids(tw);
+            if !tids.is_empty() && !any_tid_matches(&tids, &tap_tids) {
+                uncovered_groups.push(tids);
+            }
+        }
+        if uncovered_groups.is_empty() {
+            return self.tap_ok;
+        }
 
         if self.connecting.load(Ordering::Acquire) || self.connect_tries >= 6 {
-            return false;
+            return self.tap_ok;
         }
         if self
             .last_connect_try
             .map(|t| t.elapsed() < Duration::from_millis(1200))
             .unwrap_or(false)
         {
-            return false;
+            return self.tap_ok;
         }
 
         let dll_path = std::env::current_exe()
@@ -2157,7 +2268,7 @@ impl TapBridge {
                 d.last_stage_mode = "missing_dll".to_string();
                 d.last_acl_status = "AutumnXamlTap.dll missing next to exe".to_string();
             }
-            return false;
+            return self.tap_ok;
         };
 
         self.connect_tries += 1;
@@ -2165,6 +2276,7 @@ impl TapBridge {
         self.connecting.store(true, Ordering::Release);
         let connecting_flag = Arc::clone(&self.connecting);
         let diag_arc = Arc::clone(&self.diag);
+        let slots_arc = Arc::clone(&self.attached_slots);
         let notify_hwnd_raw = self.notify_hwnd;
         let notify_msg = self.notify_tap_msg;
 
@@ -2187,7 +2299,13 @@ impl TapBridge {
             if let Some(init) = init_fn {
                 for (stage_mode, path, acl_desc) in candidates {
                     let dll_w = to_wide(&path.to_string_lossy());
-                    let (ok, hr_opt) = try_init_xaml_diagnostics(init, exp_pid, &dll_w);
+                    let (ok, hr_opt) = try_init_xaml_diagnostics(
+                        init,
+                        exp_pid,
+                        &dll_w,
+                        &uncovered_groups,
+                        &slots_arc,
+                    );
                     final_stage = stage_mode;
                     final_path = path.to_string_lossy().into_owned();
                     final_acl = acl_desc;
@@ -2236,44 +2354,82 @@ impl TapBridge {
                 }
             }
         });
-        false
+        self.tap_ok
     }
 
-    fn apply(&mut self, taskbar_hwnd: HWND, active: bool, force: bool) {
+    fn apply_for_trays(&mut self, trays: &[HWND], active: bool, force: bool) {
+        let prev_cnt = self.msg_wnds.len();
         self.write_cfg(active, 0x00000000);
         if active {
-            if self.ensure_connected(taskbar_hwnd) && (force || self.last_active != Some(true)) {
+            if self.ensure_connected_for(trays)
+                && (force || self.last_active != Some(true) || self.msg_wnds.len() != prev_cnt)
+            {
                 unsafe {
-                    let _ = PostMessageW(Some(self.msg_wnd), WM_APP_TAP_APPLY, WPARAM(1), LPARAM(0));
+                    for &wnd in &self.msg_wnds {
+                        if !wnd.0.is_null() {
+                            let _ = PostMessageW(Some(wnd), WM_APP_TAP_APPLY, WPARAM(1), LPARAM(0));
+                        }
+                    }
                 }
                 self.last_active = Some(true);
             }
             return;
         }
         let mut exp_pid = self.last_explorer_pid;
-        if exp_pid == 0 && !taskbar_hwnd.0.is_null() {
-            unsafe {
-                GetWindowThreadProcessId(taskbar_hwnd, Some(&mut exp_pid));
+        if exp_pid == 0 {
+            if let Some(&hw) = trays.first() {
+                if !hw.0.is_null() {
+                    unsafe {
+                        GetWindowThreadProcessId(hw, Some(&mut exp_pid));
+                    }
+                }
             }
         }
-        let wnd_opt = unsafe {
-            if !self.msg_wnd.0.is_null() && IsWindow(Some(self.msg_wnd)).as_bool() {
-                Some(self.msg_wnd)
-            } else if exp_pid != 0 {
-                Self::find_existing_msg_wnd(exp_pid)
-            } else {
-                None
-            }
-        };
-        if let Some(wnd) = wnd_opt {
-            if force || self.last_active != Some(false) {
-                unsafe {
-                    let _ = PostMessageW(Some(wnd), WM_APP_TAP_DETACH, WPARAM(0), LPARAM(0));
+        self.msg_wnds = Self::find_all_existing_msg_wnds(exp_pid);
+        if !self.msg_wnds.is_empty() && (force || self.last_active != Some(false)) {
+            unsafe {
+                for &wnd in &self.msg_wnds {
+                    if !wnd.0.is_null() {
+                        let _ = PostMessageW(Some(wnd), WM_APP_TAP_DETACH, WPARAM(0), LPARAM(0));
+                    }
                 }
             }
         }
         self.tap_ok = false;
         self.last_active = Some(false);
+    }
+
+    fn detach_all(&mut self) {
+        self.write_cfg(false, 0x00000000);
+        self.tap_ok = false;
+        if self.last_active == Some(false) {
+            self.msg_wnds.clear();
+            return;
+        }
+        self.last_active = Some(false);
+        let mut targets = Self::find_all_existing_msg_wnds(self.last_explorer_pid);
+        for &hw in &self.msg_wnds {
+            if !hw.0.is_null() && !targets.contains(&hw) {
+                targets.push(hw);
+            }
+        }
+        unsafe {
+            for wnd in targets {
+                if !wnd.0.is_null() && IsWindow(Some(wnd)).as_bool() {
+                    let mut res = 0usize;
+                    let _ = SendMessageTimeoutW(
+                        wnd,
+                        WM_APP_TAP_DETACH,
+                        WPARAM(0),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG,
+                        80,
+                        Some(&mut res),
+                    );
+                }
+            }
+        }
+        self.msg_wnds.clear();
     }
 }
 
@@ -2655,6 +2811,7 @@ struct TrayOverlayState {
     refreshed_dwm_hwnd: HWND,
     last_dwm_rect: RECT,
     pending_dwm_settle: bool,
+    tap_connected: bool,
 }
 
 fn create_glass_hwnd(hinst: HINSTANCE) -> HWND {
@@ -2714,6 +2871,7 @@ impl TrayOverlayState {
             refreshed_dwm_hwnd: HWND::default(),
             last_dwm_rect: RECT::default(),
             pending_dwm_settle: false,
+            tap_connected: false,
         }
     }
 
@@ -2937,28 +3095,12 @@ impl TaskbarStyler {
     /// Deactivates Explorer XAML TAP cleanly when Dock / Super Taskbar mode takes over so
     /// the injected TAP stops touching Explorer XAML elements while the native taskbar is hidden.
     pub fn deactivate_tap_for_dock(&mut self) {
-        self.tap.write_cfg(false, 0x00000000);
         self.tap_connected = false;
-        self.tap.tap_ok = false;
-        if self.tap.last_active == Some(false) {
-            return;
+        self.primary.tap_connected = false;
+        for sec in &mut self.secondaries {
+            sec.tap_connected = false;
         }
-        self.tap.last_active = Some(false);
-        unsafe {
-            if !self.tap.msg_wnd.0.is_null() && IsWindow(Some(self.tap.msg_wnd)).as_bool() {
-                let mut res = 0usize;
-                let _ = SendMessageTimeoutW(
-                    self.tap.msg_wnd,
-                    WM_APP_TAP_DETACH,
-                    WPARAM(0),
-                    LPARAM(0),
-                    SMTO_ABORTIFHUNG,
-                    80,
-                    Some(&mut res),
-                );
-            }
-        }
-        self.tap.msg_wnd = HWND::default();
+        self.tap.detach_all();
         if let Ok(mut d) = self.tap.diag.lock() {
             if d.last_stage_mode == "attached" {
                 d.last_stage_mode = "disabled_safe".to_string();
@@ -3028,6 +3170,11 @@ impl TaskbarStyler {
         self.tap_connected && self.has_dwm_refreshed(cfg)
     }
 
+    pub fn on_display_change(&mut self) {
+        self.tap.reset_hotplug_retries();
+        self.invalidate_for_layout_change();
+    }
+
     pub fn note_tap_ready(&mut self) {
         self.tap.last_active = None;
         self.primary.refreshed_dwm_hwnd = HWND::default();
@@ -3036,8 +3183,14 @@ impl TaskbarStyler {
             sec.refreshed_dwm_hwnd = HWND::default();
             sec.last_dwm_rect = RECT::default();
         }
-        if !self.primary.last_tray_hwnd.0.is_null() {
-            self.tap_connected = self.tap.ensure_connected(self.primary.last_tray_hwnd);
+        let hws: Vec<HWND> = query_all_tray_geometries()
+            .into_iter()
+            .map(|(hw, _, _)| hw)
+            .collect();
+        if !hws.is_empty() {
+            let _ = self.tap.ensure_connected_for(&hws);
+            self.tap_connected = !self.primary.last_tray_hwnd.0.is_null()
+                && self.tap.is_tray_tapped(self.primary.last_tray_hwnd);
         }
     }
 
@@ -3152,7 +3305,7 @@ impl TaskbarStyler {
         }
         if self.styled_any_hwnd
             || self.tap_connected
-            || !self.tap.msg_wnd.0.is_null()
+            || !self.tap.msg_wnds.is_empty()
             || self.tap.last_active == Some(true)
         {
             unsafe {
@@ -3164,8 +3317,10 @@ impl TaskbarStyler {
                         }
                     }
                 }
-                if let Some(&main_hw) = hws.first() {
-                    self.tap.apply(main_hw, false, true);
+                if !hws.is_empty() {
+                    self.tap.apply_for_trays(&hws, false, true);
+                } else {
+                    self.tap.detach_all();
                 }
                 for hw in hws {
                     Self::reset_tray_hwnd_surface(hw, self.swca_fn);
@@ -3280,15 +3435,13 @@ impl TaskbarStyler {
                 let mut exp_pid = 0u32;
                 GetWindowThreadProcessId(hw, Some(&mut exp_pid));
                 if exp_pid != 0 {
-                    let [leg_v3, leg_v1] = TapBridge::find_legacy_msg_wnds(exp_pid);
-                    for msg_wnd in [
-                        TapBridge::find_existing_msg_wnd(exp_pid),
-                        leg_v3,
-                        leg_v1,
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
+                    let mut all_msg_wnds = TapBridge::find_all_existing_msg_wnds(exp_pid);
+                    for hw in TapBridge::find_legacy_msg_wnds(exp_pid) {
+                        if !all_msg_wnds.contains(&hw) {
+                            all_msg_wnds.push(hw);
+                        }
+                    }
+                    for msg_wnd in all_msg_wnds {
                         let mut res = 0usize;
                         let ok = SendMessageTimeoutW(
                             msg_wnd,
@@ -3452,10 +3605,10 @@ impl TaskbarStyler {
             }
         }
 
-        let tap_ok = self.tap_connected;
-        let want_blur = wants_blur_backdrop(cfg) && tap_ok;
         let d2d_opt = self.d2d_factory.as_ref();
         for ov in std::iter::once(&mut self.primary).chain(self.secondaries.iter_mut()) {
+            let tap_ok = ov.tap_connected;
+            let want_blur = wants_blur_backdrop(cfg) && tap_ok;
             let bar_rect = ov.last_bar_rect;
             if ov.last_tray_hwnd.0.is_null()
                 || ov.last_pills.is_empty()
@@ -3503,9 +3656,10 @@ impl TaskbarStyler {
         if !wants_overlay(cfg) {
             return;
         }
-        let tap_ok = self.tap_connected;
-        let want_blur = wants_blur_backdrop(cfg) && tap_ok;
+        let want_blur_cfg = wants_blur_backdrop(cfg);
         for (tray_hw, _, _) in query_all_tray_geometries() {
+            let tap_ok = self.tap.is_tray_tapped(tray_hw);
+            let want_blur = want_blur_cfg && tap_ok;
             if let Some(ov) = self.find_overlay_for_hwnd(tray_hw) {
                 ov.sync_overlay_zorder(tray_hw, want_blur, tap_ok);
             }
@@ -3555,23 +3709,25 @@ impl TaskbarStyler {
             return;
         }
         let use_tap = wants_overlay(cfg);
-        self.tap.apply(main_hw, use_tap, false);
-        self.tap_connected = self.tap.tap_ok;
+        let all_hws: Vec<HWND> = trays.iter().map(|t| t.0).collect();
+        self.tap.apply_for_trays(&all_hws, use_tap, false);
+        self.tap_connected = self.tap.is_tray_tapped(main_hw);
         if !use_tap {
             self.primary.pending_dwm_settle = false;
             for sec in &mut self.secondaries {
                 sec.pending_dwm_settle = false;
             }
         }
-        let tap_ok = self.tap_connected;
         let swca = self.swca_fn;
         let now = Instant::now();
         for (idx, (tray_hw, bar_rect, u)) in trays.into_iter().enumerate() {
+            let tap_ok = self.tap.is_tray_tapped(tray_hw);
             let ov = if idx == 0 {
                 &mut self.primary
             } else {
                 &mut self.secondaries[idx - 1]
             };
+            ov.tap_connected = tap_ok;
             if use_tap {
                 if !ov.swca_cleared || flush_dwm_if_settled {
                     clear_hw_accent_with(swca, tray_hw);
@@ -3624,13 +3780,13 @@ impl TaskbarStyler {
         }
         let mut any_changed = false;
         let mut hide_all = false;
-        let tap_ok = self.tap_connected;
         let sys_light = cached_system_uses_light_theme();
-        let want_blur = wants_blur_backdrop(cfg) && tap_ok;
+        let want_blur_cfg = wants_blur_backdrop(cfg);
         {
             let TaskbarStyler {
                 primary,
                 secondaries,
+                tap,
                 uia_worker,
                 swca_fn,
                 d2d_factory,
@@ -3648,6 +3804,8 @@ impl TaskbarStyler {
                 }
                 let target_hw = HWND(res.taskbar_hwnd as *mut c_void);
                 let is_primary = target_hw == primary.last_tray_hwnd;
+                let tap_ok = tap.is_tray_tapped(target_hw);
+                let want_blur = want_blur_cfg && tap_ok;
                 let Some(ov) = (if is_primary {
                     Some(&mut *primary)
                 } else {
@@ -3678,10 +3836,10 @@ impl TaskbarStyler {
                     );
                     continue;
                 }
+                if is_pill_mode {
+                    save_pill_cache(cur_bar, cfg.pill_mode, u, &res.pills);
+                }
                 if is_primary {
-                    if is_pill_mode {
-                        save_pill_cache(cur_bar, cfg.pill_mode, u, &res.pills);
-                    }
                     *last_pill_count = res.pills.len();
                     *last_bar_rect_str = format!(
                         "({},{},{},{})",
@@ -3693,9 +3851,11 @@ impl TaskbarStyler {
                 let icons_changed =
                     cfg.tb_theme.uses_icon_pads() && !pills_close(&ov.last_icons, &res.icons);
                 let changed = ov.last_bar_rect != cur_bar
+                    || ov.tap_connected != tap_ok
                     || !pills_close(&ov.last_pills, &res.pills)
                     || icons_changed
                     || !ov.glass_visible;
+                ov.tap_connected = tap_ok;
                 if changed {
                     let scaled_radius = if is_pill_mode {
                         ((cfg.corner_radius as f32) * u).round() as i32
@@ -3757,6 +3917,11 @@ impl TaskbarStyler {
         };
 
         let sec_trays = &trays[1..];
+        let sec_changed = sec_trays.len() != self.secondaries.len()
+            || sec_trays
+                .iter()
+                .zip(self.secondaries.iter())
+                .any(|((shw, _, _), ov)| ov.last_tray_hwnd != *shw);
         self.reconcile_secondaries(sec_trays);
 
         let main_changed = self.primary.last_tray_hwnd != main_hw
@@ -3765,13 +3930,15 @@ impl TaskbarStyler {
         if use_tap {
             self.styled_any_hwnd = true;
         }
+        let all_tray_hwnds: Vec<HWND> = trays.iter().map(|t| t.0).collect();
         self.tap
-            .apply(main_hw, use_tap, force_tap || main_changed);
-        self.tap_connected = self.tap.tap_ok;
+            .apply_for_trays(&all_tray_hwnds, use_tap, force_tap || main_changed || sec_changed);
+        let primary_tap = self.tap.is_tray_tapped(main_hw);
+        self.tap_connected = primary_tap;
 
         let pal = effective_taskbar_palette(cfg);
         let sys_light = cached_system_uses_light_theme();
-        let sig = StyleSig {
+        let make_sig = |tray_tap: bool| StyleSig {
             pill_mode: cfg.pill_mode as u8,
             surface_mode: cfg.surface_mode as u8,
             tint_alpha: cfg.tint_alpha,
@@ -3790,7 +3957,7 @@ impl TaskbarStyler {
             accent_deep: pal.accent_deep,
             tb_custom_bg_rgb: cfg.tb_custom_bg_rgb,
             tb_custom_tray_bg_rgb: cfg.tb_custom_tray_bg_rgb,
-            tap_connected: self.tap_connected,
+            tap_connected: tray_tap,
             sys_light,
         };
 
@@ -3802,8 +3969,8 @@ impl TaskbarStyler {
             main_u,
             true,
             use_tap,
-            self.tap_connected,
-            sig,
+            primary_tap,
+            make_sig(primary_tap),
             cfg,
             force_apply,
             allow_uia,
@@ -3820,6 +3987,7 @@ impl TaskbarStyler {
         );
 
         for ((sec_hw, sec_rect, sec_u), sec_ov) in sec_trays.iter().zip(self.secondaries.iter_mut()) {
+            let sec_tap = self.tap.is_tray_tapped(*sec_hw);
             Self::sync_overlay_target(
                 sec_ov,
                 *sec_hw,
@@ -3827,8 +3995,8 @@ impl TaskbarStyler {
                 *sec_u,
                 false,
                 use_tap,
-                self.tap_connected,
-                sig,
+                sec_tap,
+                make_sig(sec_tap),
                 cfg,
                 force_apply,
                 allow_uia,
@@ -3862,6 +4030,7 @@ impl TaskbarStyler {
     ) {
         let hwnd_changed = ov.last_tray_hwnd != tray_hw;
         let rect_moved = ov.last_bar_rect != bar_rect;
+        ov.tap_connected = tap_connected;
         if hwnd_changed || rect_moved {
             ov.refreshed_dwm_hwnd = HWND::default();
             ov.last_dwm_rect = RECT::default();
@@ -9816,15 +9985,55 @@ fn try_init_xaml_diagnostics(
     init_fn: InitializeXamlDiagnosticsExFn,
     exp_pid: u32,
     dll_w: &[u16],
+    uncovered_groups: &[Vec<u32>],
+    attached_slots: &Arc<Mutex<Vec<(usize, u32, isize)>>>,
 ) -> (bool, Option<HRESULT>) {
     let mut best_hr: Option<HRESULT> = None;
+    let mut known_wnds = TapBridge::find_all_existing_msg_wnds(exp_pid);
+    let initial_cnt = known_wnds.len();
+
+    let already_done: Vec<(usize, u32)> = attached_slots
+        .lock()
+        .map(|mut slots| {
+            slots.retain(|&(_, _, raw)| {
+                let hw = HWND(raw as *mut c_void);
+                !hw.0.is_null() && unsafe { IsWindow(Some(hw)).as_bool() }
+            });
+            slots.iter().map(|&(p, i, _)| (p, i)).collect()
+        })
+        .unwrap_or_default();
+
+    let all_groups_covered = |wnds: &[HWND]| -> bool {
+        if wnds.is_empty() {
+            return false;
+        }
+        let mut tap_tids = Vec::with_capacity(wnds.len());
+        unsafe {
+            for &hw in wnds {
+                let tid = GetWindowThreadProcessId(hw, None);
+                if tid != 0 && !tap_tids.contains(&tid) {
+                    tap_tids.push(tid);
+                }
+            }
+        }
+        if uncovered_groups.is_empty() {
+            return !tap_tids.is_empty();
+        }
+        uncovered_groups
+            .iter()
+            .all(|grp| any_tid_matches(grp, &tap_tids))
+    };
+
     let passes: &[(PCWSTR, u32)] = &[
         (w!("Windows.UI.Xaml.dll"), 12),
         (PCWSTR::null(), 8),
     ];
-    for &(xaml_mod_name, max_idx) in passes {
+    for (pass_idx, &(xaml_mod_name, max_idx)) in passes.iter().enumerate() {
         let mut any_connected = false;
         for idx in 1..=max_idx {
+            if already_done.contains(&(pass_idx, idx)) {
+                continue;
+            }
             let ep_w = to_wide(&format!("VisualDiagConnection{}", idx));
             let hr = unsafe {
                 init_fn(
@@ -9842,8 +10051,22 @@ fn try_init_xaml_diagnostics(
                 // v5 creates AutumnTapMsgWndV5 strictly inside SetSite only when
                 // Taskbar.TaskbarFrame exists on that XAML dispatcher thread.
                 for wait_i in 0..4 {
-                    if TapBridge::find_existing_msg_wnd(exp_pid).is_some() {
-                        return (true, Some(hr));
+                    let cur_wnds = TapBridge::find_all_existing_msg_wnds(exp_pid);
+                    let mut saw_new_wnd = false;
+                    for w in cur_wnds {
+                        if !known_wnds.contains(&w) {
+                            known_wnds.push(w);
+                            saw_new_wnd = true;
+                            if let Ok(mut slots) = attached_slots.lock() {
+                                slots.push((pass_idx, idx, w.0 as isize));
+                            }
+                        }
+                    }
+                    if saw_new_wnd {
+                        if all_groups_covered(&known_wnds) {
+                            return (true, Some(hr));
+                        }
+                        break;
                     }
                     if wait_i == 0 {
                         std::thread::sleep(Duration::from_millis(8));
@@ -9857,11 +10080,12 @@ fn try_init_xaml_diagnostics(
                 best_hr = Some(hr);
             }
         }
-        if any_connected && TapBridge::find_existing_msg_wnd(exp_pid).is_some() {
+        if any_connected && all_groups_covered(&known_wnds) {
             return (true, best_hr);
         }
     }
-    (false, best_hr)
+    let gained_wnd = known_wnds.len() > initial_cnt;
+    ((gained_wnd || (!known_wnds.is_empty() && all_groups_covered(&known_wnds))), best_hr)
 }
 
 /// Read & Execute (`RX`) access on `path`.
@@ -10414,5 +10638,44 @@ mod tests {
         assert!(!bridge.ensure_connected(HWND::default()));
         assert!(!bridge.tap_ok);
         evict_all();
+    }
+
+    #[test]
+    fn per_tray_thread_matching_and_multimon_pill_cache() {
+        // Primary taskbar XAML attached on tid=1001; secondary TV taskbar on tid=2002 not yet attached.
+        let tap_tids = vec![1001u32];
+        let primary_tids = vec![1001u32, 1005u32];
+        let tv_tids = vec![2002u32, 2008u32];
+        let primary_tapped = any_tid_matches(&primary_tids, &tap_tids);
+        let tv_tapped = any_tid_matches(&tv_tids, &tap_tids);
+        assert!(primary_tapped);
+        assert!(!tv_tapped);
+        // Crucial: untapped TV overlay must stay ABOVE Shell_SecondaryTrayWnd rather than hiding underneath!
+        assert!(!desired_overlay_is_above_taskbar(primary_tapped));
+        assert!(desired_overlay_is_above_taskbar(tv_tapped));
+
+        // Once VisualDiagConnection attaches to TV thread 2002, both become bottom-layered behind XAML frames.
+        let both_tap_tids = vec![1001u32, 2002u32];
+        assert!(any_tid_matches(&tv_tids, &both_tap_tids));
+        assert!(!desired_overlay_is_above_taskbar(any_tid_matches(&tv_tids, &both_tap_tids)));
+
+        // Multi-monitor pill cache must preserve both laptop (150% DPI) and extended TV (100% DPI).
+        let laptop_bar = RECT { left: 0, top: 1128, right: 1920, bottom: 1200 };
+        let laptop_pills = vec![RECT { left: 388, top: 1135, right: 1918, bottom: 1193 }];
+        let tv_bar = RECT { left: 2720, top: 672, right: 4000, bottom: 720 };
+        let tv_pills = vec![RECT { left: 2980, top: 677, right: 3995, bottom: 715 }];
+
+        let cache1 = crate::config::merge_pill_cache_text("", laptop_bar, PillMode::UnifiedPill, 1.5, &laptop_pills);
+        let cache2 = crate::config::merge_pill_cache_text(&cache1, tv_bar, PillMode::UnifiedPill, 1.0, &tv_pills);
+
+        let loaded_laptop = crate::config::load_pill_cache_from(&cache2, laptop_bar, PillMode::UnifiedPill, 1.5).unwrap();
+        let loaded_tv = crate::config::load_pill_cache_from(&cache2, tv_bar, PillMode::UnifiedPill, 1.0).unwrap();
+        assert_eq!(loaded_laptop[0].left, 388);
+        assert_eq!(loaded_tv[0].left, 2980);
+
+        // Legacy 2-line pill_cache.ini still loads and upgrades seamlessly.
+        let legacy = "0,1128,1920,1200|unified|150\n388,1135,1918,1193\n";
+        let loaded_legacy = crate::config::load_pill_cache_from(legacy, laptop_bar, PillMode::UnifiedPill, 1.5).unwrap();
+        assert_eq!(loaded_legacy[0].right, 1918);
     }
 }

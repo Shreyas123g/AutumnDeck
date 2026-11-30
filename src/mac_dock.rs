@@ -1262,6 +1262,7 @@ struct DockMonitorPane {
     surface: DibSurface,
     dpi_u: f32,
     last_dock_span: f32,
+    last_eff_shelf_cross: f32,
     last_canvas_span: i32,
     last_win_rect: RECT,
     canvas_rect: RECT,
@@ -1322,6 +1323,7 @@ impl DockMonitorPane {
             surface: DibSurface::new(),
             dpi_u: 1.0,
             last_dock_span: 320.0,
+            last_eff_shelf_cross: 0.0,
             last_canvas_span: 0,
             last_win_rect: RECT::default(),
             canvas_rect: RECT::default(),
@@ -2450,6 +2452,11 @@ impl MacDockEngine {
             if want_dock {
                 let (spec, is_vertical, _base_sz, shelf_cross, edge_gap, hud_wing_h) =
                     dock_cross_metrics(cfg, u);
+                let eff_shelf = if pane.last_eff_shelf_cross > 16.0 {
+                    pane.last_eff_shelf_cross
+                } else {
+                    shelf_cross
+                };
                 let extra = if spec.layout == DockLayoutKind::IndependentOrbs {
                     (8.0 * u).ceil() as i32
                 } else if spec.layout != DockLayoutKind::FullEdgeTaskbar {
@@ -2466,13 +2473,13 @@ impl MacDockEngine {
                     let max_combined =
                         ((mon_cross as f32 * 0.28).round() as i32).max((86.0 * u) as i32);
                     let combined =
-                        (top_h + (edge_gap + shelf_cross + hud_wing_h).ceil() as i32 + extra)
+                        (top_h + (edge_gap + eff_shelf + hud_wing_h).ceil() as i32 + extra)
                             .min(max_combined);
                     out.push((pane.mon_rect, dock_edge, combined));
                 } else {
                     let max_reserve =
                         ((mon_cross as f32 * 0.22).round() as i32).max((56.0 * u) as i32);
-                    let reserve_px = ((edge_gap + shelf_cross + hud_wing_h).ceil() as i32 + extra)
+                    let reserve_px = ((edge_gap + eff_shelf + hud_wing_h).ceil() as i32 + extra)
                         .min(max_reserve);
                     out.push((pane.mon_rect, dock_edge, reserve_px));
                 }
@@ -4437,6 +4444,12 @@ impl MacDockEngine {
             base_sz,
             u,
         );
+        pane.last_eff_shelf_cross = eff_shelf_cross;
+        let eff_max_scale = if rest_fit_k < 0.999 {
+            dock_safe_max_scale(cfg, &spec, (base_sz * rest_fit_k).max(20.0 * u), mon_cross, u)
+        } else {
+            max_scale
+        };
         let flex_slack: f32 = flex_indices
             .iter()
             .map(|&fi| (rest_fit_widths[fi] - 6.0 * u).max(0.0) * rest_fit_k)
@@ -4743,9 +4756,9 @@ impl MacDockEngine {
                 match spec.layout {
                     DockLayoutKind::FishEyeShelf => {
                         let d = (rest_centers[idx] - cursor_rest).abs();
-                        if pane.hover_mix > 0.01 && max_scale > 1.005 && d < mag_radius {
+                        if pane.hover_mix > 0.01 && eff_max_scale > 1.005 && d < mag_radius {
                             let c = (std::f32::consts::FRAC_PI_2 * (d / mag_radius)).cos();
-                            1.0 + pane.hover_mix * (max_scale - 1.0) * c * c
+                            1.0 + pane.hover_mix * (eff_max_scale - 1.0) * c * c
                         } else {
                             1.0
                         }
@@ -4753,19 +4766,36 @@ impl MacDockEngine {
                     DockLayoutKind::IndependentOrbs | DockLayoutKind::MultiIslandBar => {
                         let wave_r = base_sz * 2.55;
                         let d = (rest_centers[idx] - cursor_rest).abs();
-                        if pane.hover_mix > 0.01 && max_scale > 1.005 && d < wave_r {
+                        if pane.hover_mix > 0.01 && eff_max_scale > 1.005 && d < wave_r {
                             let c = (std::f32::consts::FRAC_PI_2 * (d / wave_r)).cos();
-                            1.0 + pane.hover_mix * (max_scale - 1.0) * c * c
+                            1.0 + pane.hover_mix * (eff_max_scale - 1.0) * c * c
                         } else {
                             1.0
                         }
                     }
                     DockLayoutKind::HudConsoleDeck => {
-                        if is_hov && max_scale > 1.005 { max_scale } else { 1.0 }
+                        if is_hov && eff_max_scale > 1.005 { eff_max_scale } else { 1.0 }
                     }
-                    DockLayoutKind::FullEdgeTaskbar | DockLayoutKind::InlineMorphRail => {
-                        if is_hov && max_scale > 1.005 {
-                            max_scale
+                    DockLayoutKind::FullEdgeTaskbar => {
+                        let allow_wave = cfg.w_apps.label_mode != DockRunningLabelMode::AllRunningApps;
+                        if allow_wave {
+                            let wave_r = base_sz * 1.95;
+                            let d = (rest_centers[idx] - cursor_rest).abs();
+                            if pane.hover_mix > 0.01 && eff_max_scale > 1.005 && d < wave_r {
+                                let c = (std::f32::consts::FRAC_PI_2 * (d / wave_r)).cos();
+                                1.0 + pane.hover_mix * (eff_max_scale - 1.0) * c * c
+                            } else {
+                                1.0
+                            }
+                        } else if is_hov && eff_max_scale > 1.005 {
+                            eff_max_scale
+                        } else {
+                            1.0
+                        }
+                    }
+                    DockLayoutKind::InlineMorphRail => {
+                        if is_hov && eff_max_scale > 1.005 {
+                            eff_max_scale
                         } else {
                             1.0
                         }
@@ -4858,7 +4888,7 @@ impl MacDockEngine {
                     (sm_s - 1.0).max(0.0) * base_sz * 0.30
                 }
                 DockLayoutKind::FullEdgeTaskbar if !steady_wide => {
-                    (sm_s - 1.0).max(0.0) * base_sz * 0.20
+                    (sm_s - 1.0).max(0.0) * base_sz * 0.38
                 }
                 _ => 0.0,
             };
@@ -4947,7 +4977,7 @@ impl MacDockEngine {
                     ) && !(!is_vertical && rw > base_sz * 1.35)
                         && !(spec.layout == DockLayoutKind::InlineMorphRail && !is_vertical);
                     if is_square_ico {
-                        let vis_floor = if sm_s > 1.0 { 0.46 } else { 1.0 };
+                        let vis_floor = if sm_s > 1.0 { 0.88 } else { 1.0 };
                         let eff_ico_s = 1.0 + (sm_s - 1.0) * (vis_floor + (1.0 - vis_floor) * expand_budget);
                         icon_sizes[idx] = base_sz * eff_ico_s;
                     }
@@ -5133,7 +5163,7 @@ impl MacDockEngine {
             let is_sp = rest_is_sp[idx];
             let ico_cap = if !is_div && !is_sp && !slot_steady_wides[idx] {
                 let mag_extra = (icon_sizes[idx] / base_sz.max(1.0) - 1.0).clamp(0.0, 1.50);
-                let cap_mul = 1.24 + 0.62 * (mag_extra / 1.50) * (1.0 - expand_budget * 0.45);
+                let cap_mul = 1.30 + 1.15 * (mag_extra / 1.50);
                 w * cap_mul
             } else {
                 w
@@ -10430,8 +10460,42 @@ impl MacDockEngine {
                 (0.0, 0.0)
             };
 
-            // Render slots (dividers, custom containers, icons, inline labels, clock, indicator dots)
-            for item in &pane.layout {
+            // Render slots (dividers, custom containers, icons, inline labels, clock, indicator dots),
+            // drawing magnified / hovered icons last so zoomed apps cleanly overlap unhovered neighbors.
+            let mut draw_order: Vec<usize> = (0..pane.layout.len()).collect();
+            let base_ref_sz = dock_cross_metrics(cfg, u).2;
+            draw_order.sort_by_key(|&ord| {
+                let it = &pane.layout[ord];
+                let slot_ref_w = (it.slot_rect.right - it.slot_rect.left)
+                    .min(it.slot_rect.bottom - it.slot_rect.top)
+                    .max(1.0);
+                let is_hov = pane.hovered_idx == Some(it.slot_idx);
+                let is_sys = it.is_divider
+                    || it.is_spacer
+                    || self.slots.get(it.slot_idx).is_some_and(|sl| {
+                        matches!(
+                            sl,
+                            DockSlotKind::ClockModule { .. }
+                                | DockSlotKind::TrayStatusCluster
+                                | DockSlotKind::HiddenTrayChevron
+                                | DockSlotKind::EmojiButton
+                                | DockSlotKind::InputIndicator { .. }
+                                | DockSlotKind::UserSpacer { .. }
+                        )
+                    });
+                let tier = if is_sys {
+                    0u8
+                } else if is_hov {
+                    2u8
+                } else if it.icon_size > slot_ref_w.min(base_ref_sz) * 1.04 {
+                    1u8
+                } else {
+                    0u8
+                };
+                (tier, (it.icon_size * 100.0) as i32, ord)
+            });
+            for &ord in &draw_order {
+                let item = &pane.layout[ord];
                 if item.is_spacer {
                     continue;
                 }
@@ -12638,9 +12702,8 @@ fn dock_safe_max_scale(
         DockLayoutKind::IndependentOrbs => (1.0 + delta * 0.90).clamp(1.0, 2.35),
         DockLayoutKind::MultiIslandBar => (1.0 + delta * 0.85).clamp(1.0, 2.28),
         DockLayoutKind::HudConsoleDeck => (1.0 + delta * 0.60).clamp(1.0, 1.90),
-        DockLayoutKind::FullEdgeTaskbar | DockLayoutKind::InlineMorphRail => {
-            (1.0 + delta * 0.42).clamp(1.0, 1.62)
-        }
+        DockLayoutKind::FullEdgeTaskbar => (1.0 + delta * 0.85).clamp(1.0, 2.28),
+        DockLayoutKind::InlineMorphRail => (1.0 + delta * 0.55).clamp(1.0, 1.82),
     };
     let max_visual_ico = (mon_cross * 0.34).min(240.0 * u).max(base_sz);
     let cross_cap = (max_visual_ico / base_sz.max(1.0)).clamp(1.0, 2.50);
@@ -14042,6 +14105,7 @@ struct TrayOverflowBackdrop {
     opened_at: Instant,
     ready_ms: Option<u64>,
     stable_frames: u32,
+    uia_empty_polls: u8,
     had_wells: bool,
     had_fg: bool,
     lost_fg_ticks: u32,
@@ -14101,6 +14165,7 @@ impl TrayOverflowBackdrop {
             opened_at: now,
             ready_ms: None,
             stable_frames: 0,
+            uia_empty_polls: 0,
             had_wells: false,
             had_fg: false,
             lost_fg_ticks: 0,
@@ -14121,7 +14186,7 @@ impl TrayOverflowBackdrop {
 
     unsafe fn sync_frame(&mut self, ov: HWND, theme: crate::glass_menu::GlassMenuTheme) {
         use windows::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, HWND_TOP, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+            DispatchMessageW, HWND_TOP, MSG, PM_REMOVE, PeekMessageW, SW_SHOWNA, TranslateMessage,
         };
         if self.dismissed || self.hwnd.0.is_null() || ov.0.is_null() || !IsWindow(Some(ov)).as_bool() {
             self.hide_immediately();
@@ -14187,11 +14252,28 @@ impl TrayOverflowBackdrop {
             if self.uia.is_none() {
                 self.uia = TrayOverflowUia::new();
             }
-            if let Some(ref uia_ctx) = self.uia {
+            let wells = if let Some(ref uia_ctx) = self.uia {
                 let raw_btns = uia_ctx.query_icon_rects(ov);
                 compute_tray_overflow_cutout_wells(rc, &raw_btns, u)
             } else {
                 Vec::new()
+            };
+            if wells.is_empty() && !self.had_wells {
+                self.uia_empty_polls = self.uia_empty_polls.saturating_add(1);
+                if self.uia_empty_polls == 4 || self.uia_empty_polls == 8 {
+                    self.uia = TrayOverflowUia::new();
+                    if let Some(ref uia_ctx) = self.uia {
+                        let raw_btns = uia_ctx.query_icon_rects(ov);
+                        compute_tray_overflow_cutout_wells(rc, &raw_btns, u)
+                    } else {
+                        wells
+                    }
+                } else {
+                    wells
+                }
+            } else {
+                self.uia_empty_polls = 0;
+                wells
             }
         } else {
             self.last_wells.clone()
@@ -14274,7 +14356,7 @@ impl TrayOverflowBackdrop {
                 SourceConstantAlpha: fade_alpha,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            let _ = UpdateLayeredWindow(
+            let ulw_ok = UpdateLayeredWindow(
                 self.hwnd,
                 None,
                 Some(&dst),
@@ -14284,34 +14366,57 @@ impl TrayOverflowBackdrop {
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
-            );
-            self.last_fade_alpha = fade_alpha;
+            )
+            .is_ok();
+            self.last_fade_alpha = if ulw_ok { fade_alpha } else { 0 };
         }
 
         // Live-cutout front overlay sits immediately ABOVE `ov` (`GW_HWNDPREV` boundary) so it
         // stays strictly below any Windows tooltip or context menu spawned above `ov`.
-        let prev_above_ov = GetWindow(ov, GW_HWNDPREV).unwrap_or_default();
-        if prev_above_ov != self.hwnd || !self.visible {
+        // Walk past `self.hwnd` so even if `self.hwnd` spawned just above `ov` in Z-order,
+        // `SetWindowPos(..., SWP_SHOWWINDOW)` always executes cleanly.
+        let mut cand = GetWindow(ov, GW_HWNDPREV).unwrap_or_default();
+        let directly_above_ov = cand == self.hwnd;
+        for _ in 0..8 {
+            if cand.0.is_null() || cand != self.hwnd {
+                break;
+            }
+            cand = GetWindow(cand, GW_HWNDPREV).unwrap_or_default();
+        }
+        let is_vis_now = IsWindowVisible(self.hwnd).as_bool();
+        if !directly_above_ov || !self.visible || !is_vis_now {
             let ov_topmost = (GetWindowLongW(ov, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
-            let insert_after = if !prev_above_ov.0.is_null() {
-                prev_above_ov
+            let insert_after = if !cand.0.is_null() && cand != ov {
+                cand
             } else if ov_topmost {
                 HWND_TOPMOST
             } else {
                 HWND_TOP
             };
-            if insert_after != self.hwnd && insert_after != ov {
+            let swp_ok = SetWindowPos(
+                self.hwnd,
+                Some(insert_after),
+                rc.left,
+                rc.top,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+            )
+            .is_ok();
+            if !swp_ok || !IsWindowVisible(self.hwnd).as_bool() {
+                let fallback_after = if ov_topmost { HWND_TOPMOST } else { HWND_TOP };
                 let _ = SetWindowPos(
                     self.hwnd,
-                    Some(insert_after),
+                    Some(fallback_after),
                     rc.left,
                     rc.top,
                     w,
                     h,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
                 );
-                self.visible = true;
+                let _ = ShowWindow(self.hwnd, SW_SHOWNA);
             }
+            self.visible = IsWindowVisible(self.hwnd).as_bool();
         } else if size_changed {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -20862,6 +20967,64 @@ mod tests {
         // Quick Settings ControlCenter dims & layout provide ample space for full text
         let (cc_w, cc_h, _pad) = crate::dock_themes::top_bar_popover_dims(TopBarPopoverKind::ControlCenter);
         assert!(cc_w >= 360.0 && cc_h >= 320.0);
+
+        // 3. Super Taskbar (Hearth Inferno FullEdgeTaskbar) at 96px + 250% max mag must zoom cleanly
+        //    even when crowded on 1920x1200@150%, AND reserve work-area matching shrunk shelf height!
+        let mut st_cfg = cfg.clone();
+        st_cfg.apply_taskbar_theme_preset(TaskbarTheme::HoverInferno);
+        st_cfg.mac_dock_enabled = true;
+        st_cfg.mac_dock_hide = MacDockHideMode::AlwaysVisible;
+        st_cfg.pill_mode = crate::config::PillMode::FullBar;
+        st_cfg.mac_dock_icon_size = 96;
+        st_cfg.mac_dock_mag_pct = 250;
+        st_cfg.tb_hover_react = true;
+        st_cfg.w_apps.label_mode = crate::config::DockRunningLabelMode::IconOnly;
+        eng.rebuild_slots(&st_cfg);
+        let mut st_pane = DockMonitorPane::new(RECT { left: 0, top: 0, right: 1920, bottom: 1200 }, true);
+        st_pane.hwnd = HWND(1 as *mut c_void);
+        st_pane.dpi_u = 1.5;
+        st_pane.window_shown = true;
+        st_pane.dock_inited = true;
+        st_pane.slide_t = 1.0;
+        eng.tick_pane(&mut st_pane, &st_cfg, POINT { x: 960, y: 100 }, true, 0.016, t0);
+        let app_i = eng
+            .slots
+            .iter()
+            .position(|s| matches!(s, DockSlotKind::PinnedApp { .. }))
+            .expect("pinned app");
+        let st_rest_w = st_pane.layout[app_i].slot_rect.right - st_pane.layout[app_i].slot_rect.left;
+        let st_rest_ico = st_pane.layout[app_i].icon_size;
+        let st_hov_pt = POINT {
+            x: st_pane.canvas_rect.left + st_pane.layout[app_i].center_x.round() as i32,
+            y: (st_pane.shelf_rect.top + st_pane.shelf_rect.bottom) / 2,
+        };
+        for f in 1..=35 {
+            eng.tick_pane(
+                &mut st_pane,
+                &st_cfg,
+                st_hov_pt,
+                true,
+                0.016,
+                t0 + Duration::from_millis(f * 16),
+            );
+        }
+        assert!(
+            st_pane.layout[app_i].icon_size >= st_rest_ico * 1.75
+                && st_pane.layout[app_i].icon_size > st_rest_w * 1.70,
+            "Hearth Inferno Super Taskbar at 96px + 250% must zoom cleanly (got {} vs rest_ico={} rest_w={})",
+            st_pane.layout[app_i].icon_size,
+            st_rest_ico,
+            st_rest_w
+        );
+        eng.panes.push(st_pane);
+        let res_st = eng.peek_work_area_reserves(&st_cfg);
+        assert_eq!(res_st.len(), 1);
+        assert!(
+            res_st[0].2 < 130,
+            "Crowded Super Taskbar reserve ({}) must match shrunk eff_shelf_cross, leaving no dead wallpaper gap",
+            res_st[0].2
+        );
+        eng.panes.clear();
     }
 
     #[test]

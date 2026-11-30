@@ -189,7 +189,7 @@ fn infer_work_from_bar(mon: RECT, bar: RECT) -> RECT {
 }
 
 unsafe fn find_existing_tap_msg_wnd(exp_pid: u32) -> Option<HWND> {
-    for cls in [w!("AutumnTapMsgWndV3"), w!("AutumnTapMsgWnd")] {
+    for cls in [w!("AutumnTapMsgWndV4"), w!("AutumnTapMsgWndV3"), w!("AutumnTapMsgWnd")] {
         let mut cur = HWND::default();
         loop {
             cur = FindWindowExW(

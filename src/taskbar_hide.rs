@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow,
     RedrawWindow, SetWindowRgn, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
-    MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE,
+    MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_INVALIDATE,
 };
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
@@ -19,11 +19,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindow,
     GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId,
     IsHungAppWindow, IsIconic, IsWindowVisible, IsZoomed, SendMessageTimeoutW, SendNotifyMessageW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, GUITHREADINFO,
-    GUI_INMENUMODE, GUI_POPUPMENUMODE, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_BROADCAST,
-    HWND_TOPMOST, SMTO_ABORTIFHUNG, SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOWNA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_NULL, WM_SETTINGCHANGE, WS_CAPTION,
+    SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, SystemParametersInfoW,
+    GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+    HWND_BROADCAST, HWND_TOPMOST, SMTO_ABORTIFHUNG, SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS,
+    SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_NULL,
+    WM_SETTINGCHANGE, WS_CAPTION,
     WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
@@ -406,10 +407,10 @@ impl TaskbarHider {
                 }
             }
 
-            // Hide taskbar windows FIRST so Explorer does not bounce WorkArea back
+            // Hide taskbar windows asynchronously FIRST so Explorer cannot hang our UI thread
             for hw in Self::collect_taskbar_hwnds() {
                 if IsWindowVisible(hw).as_bool() {
-                    let _ = ShowWindow(hw, SW_HIDE);
+                    let _ = ShowWindowAsync(hw, SW_HIDE);
                 }
             }
 
@@ -444,7 +445,7 @@ impl TaskbarHider {
         unsafe {
             for hw in Self::collect_taskbar_hwnds() {
                 if IsWindowVisible(hw).as_bool() {
-                    let _ = ShowWindow(hw, SW_HIDE);
+                    let _ = ShowWindowAsync(hw, SW_HIDE);
                 }
             }
             if expand_workarea {
@@ -777,8 +778,11 @@ impl TaskbarHider {
     unsafe fn reveal_taskbar_windows() {
         Self::uncloak_taskbar_windows();
         for hw in Self::collect_taskbar_hwnds() {
-            let _ = SetWindowRgn(hw, None, true);
-            let _ = ShowWindow(hw, SW_SHOWNA);
+            if IsHungAppWindow(hw).as_bool() {
+                continue;
+            }
+            let _ = SetWindowRgn(hw, None, false);
+            let _ = ShowWindowAsync(hw, SW_SHOWNA);
             let _ = SetWindowPos(
                 hw,
                 Some(HWND_TOPMOST),
@@ -786,14 +790,18 @@ impl TaskbarHider {
                 0,
                 0,
                 0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE
+                    | SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_SHOWWINDOW
+                    | SWP_ASYNCWINDOWPOS,
             );
-            let _ = InvalidateRect(Some(hw), None, true);
+            let _ = InvalidateRect(Some(hw), None, false);
             let _ = RedrawWindow(
                 Some(hw),
                 None,
                 None,
-                RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+                RDW_INVALIDATE | RDW_ALLCHILDREN,
             );
         }
         let cls = to_wide("Shell_TrayWnd");

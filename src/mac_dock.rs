@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_ELLIPSE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_ROUNDED_RECT,
     D2D1_SWEEP_DIRECTION_CLOCKWISE,
@@ -109,11 +109,12 @@ use windows_core::BOOL;
 use windows_numerics::Vector2;
 
 use crate::config::{
-    pick_dock_icon_file, read_windows_taskbar_pins, save_config, to_wide, AppConfig, AppShortcut,
-    CleanTopBarEdge, CleanTopBarStyle, DockClockEngine, DockClockWheelAction, DockDividerStyle,
-    DockIndicatorStyle, DockRunningLabelMode, DockSlotCardStyle, HudTelemetryContent, HudWingMode,
-    HudWingShape, MacDockEdge, MacDockHideMode, StartBadgeStyle, TaskbarTheme, TrayAudioMeterStyle,
-    TrayBatteryMeterStyle, TrayNetMeterStyle, MAX_PINNED_APPS,
+    is_dock_spacer_pin, make_dock_spacer_pin, pick_dock_icon_file, read_windows_taskbar_pins,
+    save_config, to_wide, AppConfig, AppShortcut, CleanTopBarEdge, CleanTopBarStyle,
+    DockClockEngine, DockClockWheelAction, DockDividerStyle, DockIndicatorStyle,
+    DockRunningLabelMode, DockSlotCardStyle, HudTelemetryContent, HudWingMode, HudWingShape,
+    MacDockEdge, MacDockHideMode, StartBadgeStyle, TaskbarTheme, TrayAudioMeterStyle,
+    TrayBatteryMeterStyle, TrayNetMeterStyle, DOCK_SPACER_PATH, MAX_PINNED_APPS,
 };
 use crate::desktop_widgets::{
     launch_app_path, load_app_bitmap_for_path, load_custom_icon_file_pbgra,
@@ -191,6 +192,11 @@ const DOCK_ICON_SIZE_PRESETS: [u8; 8] = [24, 32, 36, 44, 48, 64, 80, 96];
 const IDM_DOCK_SYNC_WIN_PINS: usize = 4133;
 const IDM_DOCK_CHANGE_ICON: usize = 4135;
 const IDM_DOCK_RESET_ICON: usize = 4136;
+const IDM_DOCK_ADD_SPACER: usize = 4137;
+const IDM_DOCK_ADD_SPACER_BEFORE: usize = 4138;
+const IDM_DOCK_ADD_SPACER_AFTER: usize = 4139;
+const IDM_DOCK_REMOVE_SPACER: usize = 4158;
+const IDM_DOCK_CLEAR_SPACERS: usize = 4159;
 
 const IDM_WINX_APPS: usize = 4140;
 const IDM_WINX_POWER: usize = 4141;
@@ -303,6 +309,9 @@ enum DockSlotKind {
         path: String,
         windows: Vec<WinEntry>,
     },
+    UserSpacer {
+        pin_idx: usize,
+    },
     Divider,
     IslandGap,
     FlexSpacer,
@@ -358,6 +367,7 @@ struct DibSurface {
     mem_dc: HDC,
     hbmp: HBITMAP,
     old_obj: HGDIOBJ,
+    bits: *mut u8,
 }
 
 impl DibSurface {
@@ -368,7 +378,16 @@ impl DibSurface {
             mem_dc: HDC::default(),
             hbmp: HBITMAP::default(),
             old_obj: HGDIOBJ::default(),
+            bits: std::ptr::null_mut(),
         }
+    }
+
+    fn bits_mut(&mut self) -> &mut [u8] {
+        if self.bits.is_null() || self.w <= 0 || self.h <= 0 {
+            return &mut [];
+        }
+        let len = (self.w as usize).saturating_mul(self.h as usize).saturating_mul(4);
+        unsafe { std::slice::from_raw_parts_mut(self.bits, len) }
     }
 
     fn ensure_size(&mut self, w: i32, h: i32) -> bool {
@@ -411,6 +430,7 @@ impl DibSurface {
             self.mem_dc = dc;
             self.hbmp = hbmp;
             self.old_obj = old;
+            self.bits = bits as *mut u8;
         }
         true
     }
@@ -432,6 +452,7 @@ impl DibSurface {
         }
         self.w = 0;
         self.h = 0;
+        self.bits = std::ptr::null_mut();
     }
 }
 
@@ -1288,6 +1309,7 @@ struct DockMonitorPane {
     motion_active: bool,
     window_shown: bool,
     last_hover_mouse_pt: POINT,
+    smooth_cursor_rest: Option<f32>,
 }
 
 impl DockMonitorPane {
@@ -1346,6 +1368,7 @@ impl DockMonitorPane {
             motion_active: false,
             window_shown: false,
             last_hover_mouse_pt: POINT { x: i32::MIN, y: i32::MIN },
+            smooth_cursor_rest: None,
         }
     }
 
@@ -1533,24 +1556,76 @@ impl DockMonitorPane {
         {
             return false;
         }
+        // When already hovered inside the dock, any point over a lifted/magnified icon's live
+        // hit_rect MUST stay inside the hover band (even at 200-250% magnification) so
+        // WM_MOUSEMOVE (HTCLIENT) and is_point_in_dock_band NEVER fight and cause hover jitter!
+        if self.cursor_in_dock {
+            let lx = (pt.x - self.canvas_rect.left) as f32;
+            let ly = (pt.y - self.canvas_rect.top) as f32;
+            let hit_pad = 4.0 * u;
+            for item in &self.layout {
+                if !item.is_divider
+                    && !item.is_spacer
+                    && lx >= item.hit_rect.left - hit_pad
+                    && lx <= item.hit_rect.right + hit_pad
+                    && ly >= item.hit_rect.top - hit_pad
+                    && ly <= item.hit_rect.bottom + hit_pad
+                {
+                    return true;
+                }
+            }
+        }
         let slack = (8.0 * u).round() as i32;
-        // Keep hover entry strictly tight to the visible dock shelf so clicking app status bars
-        // directly above the dock never triggers premature hover magnification!
+        // Dynamically cover actual active magnified icon protrusion while hovered, while keeping
+        // hover entry strictly tight (2px) so clicking app status bars never triggers premature hover!
+        let active_protrusion = if self.cursor_in_dock {
+            let mut max_p = 0.0f32;
+            for item in &self.layout {
+                if item.is_divider || item.is_spacer {
+                    continue;
+                }
+                let p = match edge {
+                    MacDockEdge::Bottom => {
+                        self.shelf_rect.top as f32 - (self.canvas_rect.top as f32 + item.hit_rect.top)
+                    }
+                    MacDockEdge::Top => {
+                        (self.canvas_rect.top as f32 + item.hit_rect.bottom) - self.shelf_rect.bottom as f32
+                    }
+                    MacDockEdge::Left => {
+                        (self.canvas_rect.left as f32 + item.hit_rect.right) - self.shelf_rect.right as f32
+                    }
+                    MacDockEdge::Right => {
+                        self.shelf_rect.left as f32 - (self.canvas_rect.left as f32 + item.hit_rect.left)
+                    }
+                };
+                if p > max_p {
+                    max_p = p;
+                }
+            }
+            max_p.clamp(0.0, 220.0 * u)
+        } else {
+            0.0
+        };
         let top_pad = (hud_wing_h
             + if self.cursor_in_dock {
-                match layout {
+                let base_pad = match layout {
                     DockLayoutKind::FishEyeShelf => 18.0 * u,
                     DockLayoutKind::MultiIslandBar | DockLayoutKind::IndependentOrbs => 16.0 * u,
                     _ => 8.0 * u,
-                }
+                };
+                base_pad.max(active_protrusion + 8.0 * u)
             } else {
                 2.0 * u
             })
             .round() as i32;
         // Vertical docks sit directly beside app scrollbars and window edges, so keep their
-        // hover band strictly tight (<=2px outside shelf border) to avoid accidental triggers.
+        // entry hover band strictly tight (<=2px) while covering magnified icons once hovered.
         let v_slack = (2.0 * u).round().max(2.0) as i32;
-        let v_pad = (2.0 * u).round().max(2.0) as i32;
+        let v_pad = if self.cursor_in_dock {
+            (2.0 * u).max(active_protrusion + 6.0 * u).round() as i32
+        } else {
+            (2.0 * u).round().max(2.0) as i32
+        };
         if layout == DockLayoutKind::MultiIslandBar && self.island_rects_screen.len() >= 2 {
             return self.island_rects_screen.iter().any(|r| match edge {
                 MacDockEdge::Bottom => {
@@ -2423,13 +2498,14 @@ impl MacDockEngine {
     /// Executes the Tier-2 hidden tray fallback popup strictly on the UI thread owning `dhw`.
     /// Win32 `TrackPopupMenu` silently fails when called from a background thread for an HWND
     /// owned by the main UI thread.
-    pub fn show_pending_tray_overflow_fallback(&mut self) {
+    pub fn show_pending_tray_overflow_fallback(&mut self, cfg: &AppConfig) {
         let Some(req) = take_pending_tray_overflow_fallback() else {
             return;
         };
         if self.menu_open {
             return;
         }
+        let menu_theme = self.glass_menu_theme(cfg);
         let dhw = unsafe {
             let candidate = HWND(req.dock_hwnd as *mut c_void);
             if !candidate.0.is_null() && IsWindow(Some(candidate)).as_bool() {
@@ -2486,13 +2562,18 @@ impl MacDockEngine {
                     POINT { x: cx, y: cy },
                     req.edge,
                     mon_rc,
-                    crate::glass_menu::GlassMenuTheme::default(),
+                    menu_theme,
                 );
                 let _ = DestroyMenu(menu);
                 match chosen {
                     1 => {
                         keep_focus = true;
-                        retry_hidden_tray_overflow_win_b(req.anchor_rect, req.edge);
+                        retry_hidden_tray_overflow_win_b(
+                            self.hinst,
+                            req.anchor_rect,
+                            req.edge,
+                            menu_theme,
+                        );
                     }
                     2 => {
                         keep_focus = true;
@@ -3356,7 +3437,11 @@ impl MacDockEngine {
         let mut pinned_slots: Vec<DockSlotKind> = Vec::with_capacity(cfg.mac_dock_pinned.len());
         let mut matched_win_hwnds: HashSet<isize> = HashSet::new();
 
-        for app in &cfg.mac_dock_pinned {
+        for (pin_idx, app) in cfg.mac_dock_pinned.iter().enumerate() {
+            if is_dock_spacer_pin(app) {
+                pinned_slots.push(DockSlotKind::UserSpacer { pin_idx });
+                continue;
+            }
             let target_exe = self.resolve_shortcut_target(&app.path);
             let mut attached: Vec<WinEntry> = Vec::new();
             for w in &running_wins {
@@ -4108,7 +4193,7 @@ impl MacDockEngine {
         }
 
         let mon_span = if is_vertical { mon_h } else { mon_w };
-        let headroom = base_sz * (max_scale - 1.0) + hud_wing_h + 46.0 * u;
+        let headroom = base_sz * (max_scale - 1.0) * 1.24 + hud_wing_h + 52.0 * u;
         let tip_extra = (cfg.w_apps.label_font_size_px.clamp(10, 20) as f32 - 12.0).max(0.0);
         let tip_cross = if is_vertical {
             (164.0 + tip_extra * 14.0) * u
@@ -4126,6 +4211,9 @@ impl MacDockEngine {
                 DockSlotKind::Divider | DockSlotKind::EndDivider => (divider_w, true, false),
                 DockSlotKind::IslandGap => (island_gap_w, false, true),
                 DockSlotKind::FlexSpacer => (8.0 * u, false, true),
+                DockSlotKind::UserSpacer { .. } => {
+                    ((base_sz * 0.56).clamp(16.0 * u, 48.0 * u), false, false)
+                }
                 DockSlotKind::SearchButton | DockSlotKind::TaskViewButton => {
                     (base_sz * 0.86, false, false)
                 }
@@ -4441,7 +4529,40 @@ impl MacDockEngine {
             (pt.x - pane.canvas_rect.left) as f32
         };
         let mouse_rel = cursor_axis_raw - dock_center_axis;
-        let cursor_rest = mouse_rel / rest_fit_k.max(0.1);
+        let raw_cursor_rest = mouse_rel / rest_fit_k.max(0.1);
+        // Smooth cursor axis with a tiny 1.5px deadzone while hovering so high-DPI mouse sensor
+        // micro-noise never causes FishEye magnification waves to tremble/jitter while stationary.
+        let cursor_rest = if pane.cursor_in_dock {
+            match pane.smooth_cursor_rest {
+                Some(prev) => {
+                    let diff = raw_cursor_rest - prev;
+                    if diff.abs() <= 1.5 * u {
+                        prev
+                    } else {
+                        let k_c = 1.0 - (-dt * 34.0).exp();
+                        let next = prev + diff * k_c;
+                        let settled = if (raw_cursor_rest - next).abs() < 0.35 * u {
+                            raw_cursor_rest
+                        } else {
+                            pane.dirty_paint = true;
+                            lerping = true;
+                            next
+                        };
+                        pane.smooth_cursor_rest = Some(settled);
+                        settled
+                    }
+                }
+                None => {
+                    pane.smooth_cursor_rest = Some(raw_cursor_rest);
+                    raw_cursor_rest
+                }
+            }
+        } else {
+            if pane.hover_mix <= 0.01 {
+                pane.smooth_cursor_rest = None;
+            }
+            pane.smooth_cursor_rest.unwrap_or(raw_cursor_rest)
+        };
 
         // Precompute hovered index cleanly for non-fisheye layouts using live slot spans
         // with small boundary hysteresis for the active hovered slot to prevent seam flicker.
@@ -4579,6 +4700,7 @@ impl MacDockEngine {
                         | DockSlotKind::HiddenTrayChevron
                         | DockSlotKind::EmojiButton
                         | DockSlotKind::InputIndicator { .. }
+                        | DockSlotKind::UserSpacer { .. }
                 );
             let tgt_s = if steady_wide {
                 1.0
@@ -4617,9 +4739,9 @@ impl MacDockEngine {
             };
 
             let prev_s = pane.cur_scales.get(id_key).copied().unwrap_or(1.0);
-            let k_s = 1.0 - (-dt * 18.0).exp();
+            let k_s = 1.0 - (-dt * 20.0).exp();
             let mut sm_s = prev_s + (tgt_s - prev_s) * k_s;
-            if (sm_s - tgt_s).abs() < 0.002 {
+            if (sm_s - tgt_s).abs() < 0.004 {
                 sm_s = tgt_s;
             } else {
                 pane.dirty_paint = true;
@@ -5718,16 +5840,32 @@ impl MacDockEngine {
                 }
             }
         }
-        let was_in = self.panes[pi].cursor_in_dock;
-        self.panes[pi].cursor_in_dock = true;
-        let now = Instant::now();
-        if !was_in || self.panes[pi].hover_entered_at.is_none() {
-            self.panes[pi].hover_entered_at = Some(now);
-            self.panes[pi].tooltip_shown_after_dwell = false;
-        }
-        self.panes[pi].last_inside_time = Some(now);
         let mut hover_pt = POINT::default();
         let got_hover_pt = unsafe { GetCursorPos(&mut hover_pt).is_ok() };
+        let (spec_mm, _, _, _, _, hud_wing_mm) = dock_cross_metrics(cfg, self.panes[pi].dpi_u);
+        let in_live_band = got_hover_pt
+            && self.panes[pi].is_point_in_dock_band(
+                hover_pt,
+                cfg.mac_dock_edge,
+                spec_mm.layout,
+                hud_wing_mm,
+                self.panes[pi].dpi_u,
+            );
+        let was_in = self.panes[pi].cursor_in_dock;
+        if in_live_band || !was_in {
+            self.panes[pi].cursor_in_dock = in_live_band || self.panes[pi].hit_slot_at_client(
+                (hover_pt.x - self.panes[pi].canvas_rect.left) as f32,
+                (hover_pt.y - self.panes[pi].canvas_rect.top) as f32,
+            ).is_some();
+        }
+        let now = Instant::now();
+        if self.panes[pi].cursor_in_dock {
+            if !was_in || self.panes[pi].hover_entered_at.is_none() {
+                self.panes[pi].hover_entered_at = Some(now);
+                self.panes[pi].tooltip_shown_after_dwell = false;
+            }
+            self.panes[pi].last_inside_time = Some(now);
+        }
         let moved_enough = !was_in
             || !got_hover_pt
             || (hover_pt.x - self.panes[pi].last_hover_mouse_pt.x).abs() >= 2
@@ -5735,7 +5873,7 @@ impl MacDockEngine {
         if got_hover_pt && moved_enough {
             self.panes[pi].last_hover_mouse_pt = hover_pt;
         }
-        if !was_in || (cfg.tb_hover_react && moved_enough) {
+        if (!was_in && self.panes[pi].cursor_in_dock) || (cfg.tb_hover_react && moved_enough) {
             self.panes[pi].dirty_paint = true;
         }
         if !was_in && !self.panes[pi].window_shown {
@@ -5996,23 +6134,27 @@ impl MacDockEngine {
         let hit = self.panes[pi].hit_slot_at_client(lx, ly);
         self.panes[pi].pressed_idx = hit;
         self.pinned_drag = hit.and_then(|sidx| {
-            let DockSlotKind::PinnedApp { path, .. } = self.slots.get(sidx)? else {
-                return None;
-            };
-            let low = path.to_ascii_lowercase();
-            let pin_idx = cfg
-                .mac_dock_pinned
-                .iter()
-                .position(|a| a.path.to_ascii_lowercase() == low)
-                .or_else(|| {
-                    self.slots
+            let pin_idx = match self.slots.get(sidx)? {
+                DockSlotKind::UserSpacer { pin_idx } if *pin_idx < cfg.mac_dock_pinned.len() => {
+                    *pin_idx
+                }
+                DockSlotKind::PinnedApp { path, .. } => {
+                    let low = path.to_ascii_lowercase();
+                    cfg.mac_dock_pinned
                         .iter()
-                        .take(sidx)
-                        .filter(|s| matches!(s, DockSlotKind::PinnedApp { .. }))
-                        .count()
-                        .checked_sub(0)
-                        .filter(|&i| i < cfg.mac_dock_pinned.len())
-                })?;
+                        .position(|a| !is_dock_spacer_pin(a) && a.path.to_ascii_lowercase() == low)
+                        .or_else(|| {
+                            self.slots
+                                .iter()
+                                .take(sidx)
+                                .filter(|s| is_pinned_slot_kind(s))
+                                .count()
+                                .checked_sub(0)
+                                .filter(|&i| i < cfg.mac_dock_pinned.len())
+                        })?
+                }
+                _ => return None,
+            };
             Some(PinnedDragState {
                 pane_hwnd: hwnd,
                 from_pin_idx: pin_idx,
@@ -6190,10 +6332,12 @@ impl MacDockEngine {
                         MacDockEdge::Top
                     };
                     toggle_hidden_tray_overflow(
+                        self.hinst,
                         hwnd,
                         self.icon_notify_hwnd,
                         anchor_rc,
                         edge_for_popup,
+                        self.glass_menu_theme(cfg),
                     );
                     return MacDockAction::None;
                 }
@@ -6327,10 +6471,12 @@ impl MacDockEngine {
                     .insert(id_key, Instant::now() + Duration::from_millis(180));
                 let anchor_rc = self.slot_screen_rect(pi, idx);
                 toggle_hidden_tray_overflow(
+                    self.hinst,
                     self.panes[pi].hwnd,
                     self.icon_notify_hwnd,
                     anchor_rc,
                     cfg.mac_dock_edge,
+                    self.glass_menu_theme(cfg),
                 );
                 MacDockAction::None
             }
@@ -6547,7 +6693,8 @@ impl MacDockEngine {
                 }
                 MacDockAction::None
             }
-            DockSlotKind::Divider
+            DockSlotKind::UserSpacer { .. }
+            | DockSlotKind::Divider
             | DockSlotKind::EndDivider
             | DockSlotKind::IslandGap
             | DockSlotKind::FlexSpacer => MacDockAction::None,
@@ -6882,18 +7029,25 @@ impl MacDockEngine {
             | DockSlotKind::ActiveAppChip { .. }
             | DockSlotKind::ShowDesktopSliver => self.show_empty_dock_menu(popup_pt, cfg),
             DockSlotKind::TrashBin { items } => self.show_trash_menu(popup_pt, items > 0, cfg),
+            DockSlotKind::UserSpacer { pin_idx } => self.show_spacer_menu(popup_pt, pin_idx, cfg),
             DockSlotKind::PinnedApp {
                 name,
                 path,
                 windows,
                 ..
-            } => self.show_app_menu(popup_pt, &name, &path, &windows, true, cfg),
+            } => {
+                let pin_idx = cfg
+                    .mac_dock_pinned
+                    .iter()
+                    .position(|a| !is_dock_spacer_pin(a) && a.path.eq_ignore_ascii_case(&path));
+                self.show_app_menu(popup_pt, &name, &path, &windows, true, pin_idx, cfg)
+            }
             DockSlotKind::RunningApp {
                 name,
                 exe_path,
                 windows,
                 ..
-            } => self.show_app_menu(popup_pt, &name, &exe_path, &windows, false, cfg),
+            } => self.show_app_menu(popup_pt, &name, &exe_path, &windows, false, None, cfg),
             DockSlotKind::Divider
             | DockSlotKind::EndDivider
             | DockSlotKind::IslandGap
@@ -7189,6 +7343,14 @@ impl MacDockEngine {
                             SW_SHOWNORMAL,
                         );
                     }
+                    IDM_DOCK_ADD_SPACER => {
+                        if cfg.mac_dock_pinned.len() < MAX_PINNED_APPS {
+                            cfg.mac_dock_pinned.push(make_dock_spacer_pin());
+                            cfg.dock_sync_win_pins = false;
+                            save_config(cfg);
+                            action = MacDockAction::ConfigUpdated;
+                        }
+                    }
                     IDM_DOCK_SYNC_WIN_PINS => {
                         let win_pins = read_windows_taskbar_pins();
                         if !win_pins.is_empty() {
@@ -7316,6 +7478,9 @@ impl MacDockEngine {
                 append_widget_customize_submenu(hmenu, TaskbarWidgetId::Utilities, cfg);
                 add_menu_item(hmenu, IDM_W_RESET_ALL, "Reset All Widgets to Theme Default");
                 let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                if cfg.mac_dock_pinned.len() < MAX_PINNED_APPS {
+                    add_menu_item(hmenu, IDM_DOCK_ADD_SPACER, "Add Dock Spacer");
+                }
                 add_menu_item(hmenu, IDM_DOCK_SYNC_WIN_PINS, "Sync Pins from Windows Taskbar");
                 add_menu_item(hmenu, IDM_DOCK_SETTINGS, "Customize Dock Theme...");
                 add_menu_item(hmenu, IDM_DOCK_WIN_TB_SETTINGS, "Windows Taskbar Settings...");
@@ -7415,6 +7580,14 @@ impl MacDockEngine {
                         cfg.sync_hide_mode_from_dock();
                         save_config(cfg);
                         action = MacDockAction::ConfigUpdated;
+                    }
+                    IDM_DOCK_ADD_SPACER => {
+                        if cfg.mac_dock_pinned.len() < MAX_PINNED_APPS {
+                            cfg.mac_dock_pinned.push(make_dock_spacer_pin());
+                            cfg.dock_sync_win_pins = false;
+                            save_config(cfg);
+                            action = MacDockAction::ConfigUpdated;
+                        }
                     }
                     IDM_DOCK_SYNC_WIN_PINS => {
                         let win_pins = read_windows_taskbar_pins();
@@ -7576,6 +7749,14 @@ impl MacDockEngine {
                         keep_focus = true;
                         launch_app_path("taskmgr.exe");
                     }
+                    IDM_DOCK_ADD_SPACER => {
+                        if cfg.mac_dock_pinned.len() < MAX_PINNED_APPS {
+                            cfg.mac_dock_pinned.push(make_dock_spacer_pin());
+                            cfg.dock_sync_win_pins = false;
+                            save_config(cfg);
+                            action = MacDockAction::ConfigUpdated;
+                        }
+                    }
                     IDM_DOCK_SYNC_WIN_PINS => {
                         let win_pins = read_windows_taskbar_pins();
                         if !win_pins.is_empty() {
@@ -7647,6 +7828,14 @@ impl MacDockEngine {
                         self.last_trash_poll = Instant::now() - Duration::from_secs(60);
                     }
                     IDM_DOCK_TASKMGR => { keep_focus = true; launch_app_path("taskmgr.exe"); }
+                    IDM_DOCK_ADD_SPACER => {
+                        if cfg.mac_dock_pinned.len() < MAX_PINNED_APPS {
+                            cfg.mac_dock_pinned.push(make_dock_spacer_pin());
+                            cfg.dock_sync_win_pins = false;
+                            save_config(cfg);
+                            action = MacDockAction::ConfigUpdated;
+                        }
+                    }
                     IDM_DOCK_SYNC_WIN_PINS => {
                         let win_pins = read_windows_taskbar_pins();
                         if !win_pins.is_empty() {
@@ -7677,6 +7866,85 @@ impl MacDockEngine {
         action
     }
 
+    fn show_spacer_menu(
+        &mut self,
+        pt: POINT,
+        pin_idx: usize,
+        cfg: &mut AppConfig,
+    ) -> MacDockAction {
+        self.menu_open = true;
+        let (menu_hw, menu_mon) = (self.menu_hwnd(), self.menu_mon_rect());
+        let mut action = MacDockAction::None;
+        let mut keep_focus = false;
+        unsafe {
+            let prev_fg = force_foreground_for_menu(menu_hw);
+            if let Ok(hmenu) = CreatePopupMenu() {
+                let hdr_w = to_wide("Dock Spacer");
+                let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, PCWSTR(hdr_w.as_ptr()));
+                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                add_menu_item(hmenu, IDM_DOCK_REMOVE_SPACER, "Remove Spacer");
+                if cfg.mac_dock_pinned.len() < MAX_PINNED_APPS {
+                    add_menu_item(hmenu, IDM_DOCK_ADD_SPACER_AFTER, "Add Another Spacer");
+                }
+                let spacer_count = cfg
+                    .mac_dock_pinned
+                    .iter()
+                    .filter(|a| is_dock_spacer_pin(a))
+                    .count();
+                if spacer_count > 1 {
+                    add_menu_item(hmenu, IDM_DOCK_CLEAR_SPACERS, "Remove All Spacers");
+                }
+                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                add_menu_item(hmenu, IDM_DOCK_SETTINGS, "Customize Dock Theme...");
+
+                let cmd = self.track_glass_hmenu(menu_hw, hmenu, pt, cfg, menu_mon);
+                let _ = DestroyMenu(hmenu);
+                match cmd {
+                    IDM_DOCK_REMOVE_SPACER => {
+                        if pin_idx < cfg.mac_dock_pinned.len()
+                            && is_dock_spacer_pin(&cfg.mac_dock_pinned[pin_idx])
+                        {
+                            cfg.mac_dock_pinned.remove(pin_idx);
+                            cfg.dock_sync_win_pins = false;
+                            save_config(cfg);
+                            action = MacDockAction::ConfigUpdated;
+                        }
+                    }
+                    IDM_DOCK_ADD_SPACER_AFTER => {
+                        if cfg.mac_dock_pinned.len() < MAX_PINNED_APPS {
+                            let ins = (pin_idx + 1).min(cfg.mac_dock_pinned.len());
+                            cfg.mac_dock_pinned.insert(ins, make_dock_spacer_pin());
+                            cfg.dock_sync_win_pins = false;
+                            save_config(cfg);
+                            action = MacDockAction::ConfigUpdated;
+                        }
+                    }
+                    IDM_DOCK_CLEAR_SPACERS => {
+                        let prev = cfg.mac_dock_pinned.len();
+                        cfg.mac_dock_pinned.retain(|a| !is_dock_spacer_pin(a));
+                        if cfg.mac_dock_pinned.len() != prev {
+                            cfg.dock_sync_win_pins = false;
+                            save_config(cfg);
+                            action = MacDockAction::ConfigUpdated;
+                        }
+                    }
+                    IDM_DOCK_SETTINGS => {
+                        keep_focus = true;
+                        action = MacDockAction::OpenSettingsDock;
+                    }
+                    _ => {}
+                }
+            }
+            if !keep_focus {
+                restore_prev_fg(menu_hw, prev_fg);
+            }
+        }
+        self.menu_open = false;
+        self.dirty_windows = true;
+        self.mark_dirty_paint();
+        action
+    }
+
     fn show_app_menu(
         &mut self,
         pt: POINT,
@@ -7684,6 +7952,7 @@ impl MacDockEngine {
         launch_target: &str,
         windows: &[WinEntry],
         is_pinned: bool,
+        pinned_idx: Option<usize>,
         cfg: &mut AppConfig,
     ) -> MacDockAction {
         self.menu_open = true;
@@ -7805,6 +8074,10 @@ impl MacDockEngine {
                         "Pin to Taskbar"
                     },
                 );
+                if pinned_idx.is_some() && cfg.mac_dock_pinned.len() < MAX_PINNED_APPS {
+                    add_menu_item(hmenu, IDM_DOCK_ADD_SPACER_BEFORE, "Add Spacer Before");
+                    add_menu_item(hmenu, IDM_DOCK_ADD_SPACER_AFTER, "Add Spacer After");
+                }
                 add_menu_item(hmenu, IDM_DOCK_CHANGE_ICON, "Change Icon...");
                 if has_custom_icon {
                     add_menu_item(hmenu, IDM_DOCK_RESET_ICON, "Reset Custom Icon");
@@ -7960,6 +8233,28 @@ impl MacDockEngine {
                             self.evict_icon_cache_for_app(&custom_icon_candidates);
                             save_config(cfg);
                             action = MacDockAction::ConfigUpdated;
+                        }
+                        IDM_DOCK_ADD_SPACER_BEFORE => {
+                            if let Some(idx) = pinned_idx {
+                                if cfg.mac_dock_pinned.len() < MAX_PINNED_APPS {
+                                    let ins = idx.min(cfg.mac_dock_pinned.len());
+                                    cfg.mac_dock_pinned.insert(ins, make_dock_spacer_pin());
+                                    cfg.dock_sync_win_pins = false;
+                                    save_config(cfg);
+                                    action = MacDockAction::ConfigUpdated;
+                                }
+                            }
+                        }
+                        IDM_DOCK_ADD_SPACER_AFTER => {
+                            if let Some(idx) = pinned_idx {
+                                if cfg.mac_dock_pinned.len() < MAX_PINNED_APPS {
+                                    let ins = (idx + 1).min(cfg.mac_dock_pinned.len());
+                                    cfg.mac_dock_pinned.insert(ins, make_dock_spacer_pin());
+                                    cfg.dock_sync_win_pins = false;
+                                    save_config(cfg);
+                                    action = MacDockAction::ConfigUpdated;
+                                }
+                            }
                         }
                         IDM_DOCK_PIN_TOGGLE => {
                             if is_pinned {
@@ -9769,7 +10064,7 @@ impl MacDockEngine {
                         island_r.top,
                         island_r.right,
                         island_r.bottom,
-                        (island_r.left, island_r.top, island_r.right, island_r.bottom),
+                        (island_r.left, island_r.top, iw, ih),
                         fx_rad,
                         u,
                         is_vertical,
@@ -9987,11 +10282,23 @@ impl MacDockEngine {
                 }
 
                 let sz = item.icon_size;
-                let dest = D2D_RECT_F {
-                    left: item.center_x - sz * 0.5,
-                    top: item.center_y - sz * 0.5,
-                    right: item.center_x + sz * 0.5,
-                    bottom: item.center_y + sz * 0.5,
+                let dest = if !pane.motion_active {
+                    let s_r = sz.round().max(1.0);
+                    let dl = (item.center_x - s_r * 0.5).round();
+                    let dt = (item.center_y - s_r * 0.5).round();
+                    D2D_RECT_F {
+                        left: dl,
+                        top: dt,
+                        right: dl + s_r,
+                        bottom: dt + s_r,
+                    }
+                } else {
+                    D2D_RECT_F {
+                        left: item.center_x - sz * 0.5,
+                        top: item.center_y - sz * 0.5,
+                        right: item.center_x + sz * 0.5,
+                        bottom: item.center_y + sz * 0.5,
+                    }
                 };
                 let is_hov = pane.hovered_idx == Some(item.slot_idx);
                 let in_unified_tray = pane.unified_tray_rect_local.is_some()
@@ -10018,7 +10325,10 @@ impl MacDockEngine {
                 };
                 let brand_rgb = resolve_slot_brand_rgb(slot, cfg);
 
-                if in_unified_tray {
+                if matches!(slot, DockSlotKind::UserSpacer { .. }) {
+                    // User dock spacers stay completely invisible at rest across all 90 dock themes
+                    // (never drawing orb rings or app cards); subtle hover/drag handle is drawn below.
+                } else if in_unified_tray {
                     if is_hov {
                         let hr = D2D_RECT_F {
                             left: item.slot_rect.left + 1.0 * u,
@@ -10336,6 +10646,70 @@ impl MacDockEngine {
                             draw_inline_text(&item.inline_text, item.inline_alpha);
                         }
                     }
+                    DockSlotKind::UserSpacer { pin_idx } => {
+                        let is_dragging_me = self
+                            .pinned_drag
+                            .as_ref()
+                            .is_some_and(|d| d.dragging && d.from_pin_idx == *pin_idx);
+                        if is_hov || is_dragging_me {
+                            let sr = item.slot_rect;
+                            let pad_x = if is_vertical { 6.0 * u } else { 3.0 * u };
+                            let pad_y = if is_vertical { 3.0 * u } else { 6.0 * u };
+                            let pill = D2D_RECT_F {
+                                left: (sr.left + pad_x).min(sr.right - 2.0 * u),
+                                top: (sr.top + pad_y).min(sr.bottom - 2.0 * u),
+                                right: (sr.right - pad_x).max(sr.left + 2.0 * u),
+                                bottom: (sr.bottom - pad_y).max(sr.top + 2.0 * u),
+                            };
+                            let rad = ((pill.right - pill.left).min(pill.bottom - pill.top) * 0.45)
+                                .clamp(3.0 * u, 10.0 * u);
+                            let rr = D2D1_ROUNDED_RECT {
+                                rect: pill,
+                                radiusX: rad,
+                                radiusY: rad,
+                            };
+                            let (fill_c, stroke_c, dot_c) = if spec.light_mode_paper {
+                                (
+                                    rgba(0, 0, 0, if is_dragging_me { 0.14 } else { 0.07 }),
+                                    rgba(0, 0, 0, if is_dragging_me { 0.34 } else { 0.22 }),
+                                    rgba(0, 0, 0, 0.45),
+                                )
+                            } else {
+                                (
+                                    rgba(255, 255, 255, if is_dragging_me { 0.16 } else { 0.08 }),
+                                    rgba(255, 255, 255, if is_dragging_me { 0.40 } else { 0.24 }),
+                                    rgba(255, 255, 255, 0.55),
+                                )
+                            };
+                            br.SetColor(&fill_c);
+                            rt.FillRoundedRectangle(&rr, &br);
+                            br.SetColor(&stroke_c);
+                            rt.DrawRoundedRectangle(&rr, &br, 1.0 * u, None);
+                            br.SetColor(&dot_c);
+                            let dot_r = (1.5 * u).max(1.2);
+                            let step = 4.6 * u;
+                            for k in [-1.0f32, 0.0, 1.0] {
+                                let cx = if is_vertical {
+                                    item.center_x + k * step
+                                } else {
+                                    item.center_x
+                                };
+                                let cy = if is_vertical {
+                                    item.center_y
+                                } else {
+                                    item.center_y + k * step
+                                };
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: Vector2 { X: cx, Y: cy },
+                                        radiusX: dot_r,
+                                        radiusY: dot_r,
+                                    },
+                                    &br,
+                                );
+                            }
+                        }
+                    }
                     DockSlotKind::Divider
                     | DockSlotKind::EndDivider
                     | DockSlotKind::IslandGap
@@ -10371,7 +10745,7 @@ impl MacDockEngine {
                     let pinned_items: Vec<&DockLayoutSlot> = pane
                         .layout
                         .iter()
-                        .filter(|it| matches!(self.slots.get(it.slot_idx), Some(DockSlotKind::PinnedApp { .. })))
+                        .filter(|it| self.slots.get(it.slot_idx).is_some_and(is_pinned_slot_kind))
                         .collect();
                     if !pinned_items.is_empty() {
                         let is_vert_drag = matches!(cfg.mac_dock_edge, MacDockEdge::Left | MacDockEdge::Right);
@@ -10790,6 +11164,7 @@ fn slot_id_key(s: &DockSlotKind) -> String {
         DockSlotKind::IslandGap => "sys:island_gap".to_string(),
         DockSlotKind::FlexSpacer => "sys:flex_spacer".to_string(),
         DockSlotKind::PinnedApp { path, .. } => format!("pin:{}", path.to_ascii_lowercase()),
+        DockSlotKind::UserSpacer { pin_idx } => format!("spacer:{}", pin_idx),
         DockSlotKind::RunningApp { key, .. } => format!("run:{}", key),
     }
 }
@@ -10824,6 +11199,7 @@ fn slot_meta(s: &DockSlotKind, fg_hwnd: HWND) -> (String, usize, bool) {
             let active = windows.iter().any(|w| w.hwnd == fg_hwnd);
             (name.clone(), windows.len(), active)
         }
+        DockSlotKind::UserSpacer { .. } => ("Dock Spacer (Drag or Right-Click)".to_string(), 0, false),
         DockSlotKind::RunningApp { name, windows, .. } => {
             let active = windows.iter().any(|w| w.hwnd == fg_hwnd);
             (name.clone(), windows.len(), active)
@@ -11894,6 +12270,13 @@ fn derive_dropped_pin_name(path: &str) -> String {
     }
 }
 
+fn is_pinned_slot_kind(s: &DockSlotKind) -> bool {
+    matches!(
+        s,
+        DockSlotKind::PinnedApp { .. } | DockSlotKind::UserSpacer { .. }
+    )
+}
+
 fn compute_drop_pin_insert_index(
     layout: &[DockLayoutSlot],
     slots: &[DockSlotKind],
@@ -11903,7 +12286,7 @@ fn compute_drop_pin_insert_index(
 ) -> usize {
     let mut pin_idx = 0usize;
     for it in layout {
-        if matches!(slots.get(it.slot_idx), Some(DockSlotKind::PinnedApp { .. })) {
+        if slots.get(it.slot_idx).is_some_and(is_pinned_slot_kind) {
             let center = if is_vertical { it.center_y } else { it.center_x };
             if drop_axis < center {
                 return pin_idx.min(pinned_len);
@@ -11926,7 +12309,7 @@ fn compute_drag_reorder_target(
     }
     let mut centers: Vec<f32> = Vec::with_capacity(pinned_len);
     for it in layout {
-        if matches!(slots.get(it.slot_idx), Some(DockSlotKind::PinnedApp { .. })) {
+        if slots.get(it.slot_idx).is_some_and(is_pinned_slot_kind) {
             centers.push(if is_vertical { it.center_y } else { it.center_x });
         }
     }
@@ -11970,10 +12353,11 @@ fn pin_dropped_items_at(
             continue;
         }
         let low = target.to_ascii_lowercase();
-        if cfg
-            .mac_dock_pinned
-            .iter()
-            .any(|a| a.path.to_ascii_lowercase() == low)
+        if !low.eq_ignore_ascii_case(DOCK_SPACER_PATH)
+            && cfg
+                .mac_dock_pinned
+                .iter()
+                .any(|a| a.path.to_ascii_lowercase() == low)
         {
             continue;
         }
@@ -12050,19 +12434,19 @@ fn dock_safe_max_scale(
     if !cfg.tb_hover_react || cfg.mac_dock_mag_pct <= 102 {
         return 1.0;
     }
-    let user_mag = (cfg.mac_dock_mag_pct as f32 / 100.0).clamp(1.0, 1.85);
+    let user_mag = (cfg.mac_dock_mag_pct as f32 / 100.0).clamp(1.0, 2.50);
     let delta = user_mag - 1.0;
     let raw_scale = match spec.layout {
         DockLayoutKind::FishEyeShelf => user_mag,
-        DockLayoutKind::IndependentOrbs => (1.0 + delta * 0.85).clamp(1.0, 1.72),
-        DockLayoutKind::MultiIslandBar => (1.0 + delta * 0.80).clamp(1.0, 1.68),
-        DockLayoutKind::HudConsoleDeck => (1.0 + delta * 0.55).clamp(1.0, 1.48),
+        DockLayoutKind::IndependentOrbs => (1.0 + delta * 0.90).clamp(1.0, 2.35),
+        DockLayoutKind::MultiIslandBar => (1.0 + delta * 0.85).clamp(1.0, 2.28),
+        DockLayoutKind::HudConsoleDeck => (1.0 + delta * 0.60).clamp(1.0, 1.90),
         DockLayoutKind::FullEdgeTaskbar | DockLayoutKind::InlineMorphRail => {
-            (1.0 + delta * 0.35).clamp(1.0, 1.30)
+            (1.0 + delta * 0.42).clamp(1.0, 1.62)
         }
     };
-    let max_visual_ico = (mon_cross * 0.24).min(144.0 * u).max(base_sz);
-    let cross_cap = (max_visual_ico / base_sz.max(1.0)).clamp(1.0, 1.85);
+    let max_visual_ico = (mon_cross * 0.34).min(240.0 * u).max(base_sz);
+    let cross_cap = (max_visual_ico / base_sz.max(1.0)).clamp(1.0, 2.50);
     raw_scale.min(cross_cap)
 }
 
@@ -13096,13 +13480,289 @@ unsafe fn wake_hidden_tray_for_overflow(tray: HWND) {
     );
 }
 
+pub(crate) fn resolve_tray_overflow_surface_colors(
+    theme: crate::glass_menu::GlassMenuTheme,
+) -> ((u8, u8, u8), (u8, u8, u8), (u8, u8, u8), bool) {
+    let bg = theme.bg_rgb.unwrap_or(if theme.is_light {
+        (248, 250, 254)
+    } else {
+        (24, 28, 36)
+    });
+    let rim = theme.rim_rgb.unwrap_or(if theme.is_light {
+        (194, 206, 224)
+    } else {
+        (96, 108, 128)
+    });
+    let fg = if theme.is_light {
+        (20, 24, 34)
+    } else {
+        (244, 247, 252)
+    };
+    (bg, rim, fg, theme.is_light)
+}
+
+unsafe fn apply_dock_theme_to_tray_overflow(ov: HWND, theme: crate::glass_menu::GlassMenuTheme) {
+    use windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    use windows::core::s;
+
+    if ov.0.is_null() || !IsWindow(Some(ov)).as_bool() {
+        return;
+    }
+    let (bg, rim, fg, is_light) = resolve_tray_overflow_surface_colors(theme);
+    let dark_mode: u32 = if is_light { 0 } else { 1 };
+    let _ = DwmSetWindowAttribute(
+        ov,
+        DWMWINDOWATTRIBUTE(20), // DWMWA_USE_IMMERSIVE_DARK_MODE
+        (&dark_mode as *const u32) as *const c_void,
+        size_of::<u32>() as u32,
+    );
+    let corner_round = DWMWCP_ROUND.0 as u32;
+    let _ = DwmSetWindowAttribute(
+        ov,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        (&corner_round as *const u32) as *const c_void,
+        size_of::<u32>() as u32,
+    );
+    let rim_colorref: u32 = ((rim.2 as u32) << 16) | ((rim.1 as u32) << 8) | (rim.0 as u32);
+    let _ = DwmSetWindowAttribute(
+        ov,
+        DWMWINDOWATTRIBUTE(34), // DWMWA_BORDER_COLOR
+        (&rim_colorref as *const u32) as *const c_void,
+        size_of::<u32>() as u32,
+    );
+    let bg_colorref: u32 = ((bg.2 as u32) << 16) | ((bg.1 as u32) << 8) | (bg.0 as u32);
+    let _ = DwmSetWindowAttribute(
+        ov,
+        DWMWINDOWATTRIBUTE(35), // DWMWA_CAPTION_COLOR
+        (&bg_colorref as *const u32) as *const c_void,
+        size_of::<u32>() as u32,
+    );
+    let fg_colorref: u32 = ((fg.2 as u32) << 16) | ((fg.1 as u32) << 8) | (fg.0 as u32);
+    let _ = DwmSetWindowAttribute(
+        ov,
+        DWMWINDOWATTRIBUTE(36), // DWMWA_TEXT_COLOR
+        (&fg_colorref as *const u32) as *const c_void,
+        size_of::<u32>() as u32,
+    );
+    let transient_backdrop: u32 = 3; // DWMSBT_TRANSIENTWINDOW (Acrylic)
+    let _ = DwmSetWindowAttribute(
+        ov,
+        DWMWINDOWATTRIBUTE(38), // DWMWA_SYSTEMBACKDROP_TYPE
+        (&transient_backdrop as *const u32) as *const c_void,
+        size_of::<u32>() as u32,
+    );
+
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+    #[repr(C)]
+    struct WcaData {
+        attrib: u32,
+        pv_data: *mut c_void,
+        cb_data: usize,
+    }
+    type SwcaFn = unsafe extern "system" fn(HWND, *mut WcaData) -> BOOL;
+    if let Ok(u32_mod) = GetModuleHandleW(w!("user32.dll")).or_else(|_| LoadLibraryW(w!("user32.dll"))) {
+        if let Some(proc_addr) = GetProcAddress(u32_mod, s!("SetWindowCompositionAttribute")) {
+            let swca: SwcaFn = std::mem::transmute(proc_addr);
+            let abgr: u32 = (0xE6u32 << 24) | ((bg.2 as u32) << 16) | ((bg.1 as u32) << 8) | (bg.0 as u32);
+            let mut pol = AccentPolicy {
+                accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
+                accent_flags: 2,
+                gradient_color: abgr,
+                animation_id: 0,
+            };
+            let mut data = WcaData {
+                attrib: 19, // WCA_ACCENT_POLICY
+                pv_data: (&mut pol as *mut AccentPolicy) as *mut c_void,
+                cb_data: size_of::<AccentPolicy>(),
+            };
+            let _ = swca(ov, &mut data);
+        }
+    }
+    let _ = InvalidateRect(Some(ov), None, false);
+}
+
+struct TrayOverflowBackdrop {
+    hwnd: HWND,
+    last_rc: RECT,
+}
+
+impl TrayOverflowBackdrop {
+    unsafe fn create_and_sync(
+        hinst: HINSTANCE,
+        ov: HWND,
+        theme: crate::glass_menu::GlassMenuTheme,
+    ) -> Self {
+        use std::sync::Once;
+        use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WS_EX_TRANSPARENT};
+        static REG: Once = Once::new();
+        const CLS: PCWSTR = w!("AutumnTrayOverflowBackdropWnd");
+        unsafe extern "system" fn backdrop_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        REG.call_once(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(backdrop_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: CLS,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+        });
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            CLS,
+            w!("AutumnTrayBackdrop"),
+            WS_POPUP,
+            0,
+            0,
+            16,
+            16,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+        let mut this = Self {
+            hwnd,
+            last_rc: RECT::default(),
+        };
+        this.sync_behind(ov, theme);
+        this
+    }
+
+    unsafe fn sync_behind(&mut self, ov: HWND, theme: crate::glass_menu::GlassMenuTheme) {
+        if self.hwnd.0.is_null() || ov.0.is_null() || !IsWindow(Some(ov)).as_bool() {
+            return;
+        }
+        let mut rc = RECT::default();
+        if DwmGetWindowAttribute(
+            ov,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut rc as *mut RECT) as *mut c_void,
+            size_of::<RECT>() as u32,
+        )
+        .is_err()
+            || rc.right <= rc.left
+            || rc.bottom <= rc.top
+        {
+            if GetWindowRect(ov, &mut rc).is_err() {
+                return;
+            }
+        }
+        let w = (rc.right - rc.left).max(16);
+        let h = (rc.bottom - rc.top).max(16);
+        if rc != self.last_rc {
+            self.last_rc = rc;
+            let (bg, rim, _, _) = resolve_tray_overflow_surface_colors(theme);
+            let mut dib = DibSurface::new();
+            if dib.ensure_size(w, h) {
+                let bits = dib.bits_mut();
+                let rad = 9.0f32.min(w as f32 * 0.25).min(h as f32 * 0.25);
+                let fill_a: u8 = 236;
+                let rim_a: u8 = 210;
+                let premul = |c: u8, a: u8| -> u8 { ((c as u16 * a as u16 + 127) / 255) as u8 };
+                let (fb, fg, fr) = (premul(bg.2, fill_a), premul(bg.1, fill_a), premul(bg.0, fill_a));
+                let (rb, rg, rr) = (premul(rim.2, rim_a), premul(rim.1, rim_a), premul(rim.0, rim_a));
+                let wf = w as f32;
+                let hf = h as f32;
+                for y in 0..h {
+                    let py = y as f32 + 0.5;
+                    let dy = (rad - py).max(py - (hf - rad)).max(0.0);
+                    for x in 0..w {
+                        let px = x as f32 + 0.5;
+                        let dx = (rad - px).max(px - (wf - rad)).max(0.0);
+                        let dist = (dx * dx + dy * dy).sqrt() - rad;
+                        let off = ((y * w + x) * 4) as usize;
+                        if off + 3 >= bits.len() {
+                            continue;
+                        }
+                        if dist > 0.5 {
+                            bits[off] = 0;
+                            bits[off + 1] = 0;
+                            bits[off + 2] = 0;
+                            bits[off + 3] = 0;
+                        } else if dist > -1.1 {
+                            bits[off] = rb;
+                            bits[off + 1] = rg;
+                            bits[off + 2] = rr;
+                            bits[off + 3] = rim_a;
+                        } else {
+                            bits[off] = fb;
+                            bits[off + 1] = fg;
+                            bits[off + 2] = fr;
+                            bits[off + 3] = fill_a;
+                        }
+                    }
+                }
+                let dst = POINT { x: rc.left, y: rc.top };
+                let sz = SIZE { cx: w, cy: h };
+                let src = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                let _ = UpdateLayeredWindow(
+                    self.hwnd,
+                    None,
+                    Some(&dst),
+                    Some(&sz),
+                    Some(dib.mem_dc),
+                    Some(&src),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                );
+            }
+        }
+        // Keep backdrop directly behind `ov` in Z-order so `ov` stays interactive on top.
+        let _ = SetWindowPos(
+            self.hwnd,
+            Some(ov),
+            rc.left,
+            rc.top,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+        );
+    }
+}
+
+impl Drop for TrayOverflowBackdrop {
+    fn drop(&mut self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+            self.hwnd = HWND::default();
+        }
+    }
+}
+
 unsafe fn anchor_and_monitor_tray_overflow(
+    hinst: HINSTANCE,
     ov: HWND,
     tray: HWND,
     was_tray_hidden: bool,
     saved_wa: &[(RECT, RECT)],
     anchor_rect: RECT,
     edge: MacDockEdge,
+    menu_theme: crate::glass_menu::GlassMenuTheme,
 ) {
     let position_ov = |target_ov: HWND| {
         let mut ov_rc = RECT::default();
@@ -13137,43 +13797,55 @@ unsafe fn anchor_and_monitor_tray_overflow(
             );
         }
     };
+    apply_dock_theme_to_tray_overflow(ov, menu_theme);
     position_ov(ov);
+    let mut backdrop = TrayOverflowBackdrop::create_and_sync(hinst, ov, menu_theme);
     if was_tray_hidden {
         let _ = crate::taskbar_hide::TaskbarHider::restore_work_areas_and_refit(saved_wa);
     }
     let _ = AllowSetForegroundWindow(ASFW_ANY);
     let _ = SetForegroundWindow(ov);
-    // Re-anchor once after XAML finishes layout settle
+    // Re-anchor and re-apply dock tint once after XAML finishes layout settle
     std::thread::sleep(Duration::from_millis(35));
     if is_overflow_actually_open(ov) {
+        apply_dock_theme_to_tray_overflow(ov, menu_theme);
         position_ov(ov);
+        backdrop.sync_behind(ov, menu_theme);
     }
     if was_tray_hidden {
         let _ = crate::taskbar_hide::TaskbarHider::restore_work_areas_and_refit(saved_wa);
     }
 
     // Keep Shell_TrayWnd clipped to 0x0 while overflow is open so Explorer does not
-    // auto-dismiss its owned XAML island; synchronize SW_HIDE + DwmFlush before unclipping.
+    // auto-dismiss its owned XAML island; keep dock-matched backdrop synced until close.
     TRAY_OVERFLOW_SUMMONING.store(false, std::sync::atomic::Ordering::SeqCst);
+    let wait_start = Instant::now();
+    while is_overflow_actually_open(ov)
+        && wait_start.elapsed() < Duration::from_secs(30)
+        && !TRAY_OVERFLOW_ABORT.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        backdrop.sync_behind(ov, menu_theme);
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    drop(backdrop);
     if was_tray_hidden {
-        let wait_start = Instant::now();
-        while is_overflow_actually_open(ov)
-            && wait_start.elapsed() < Duration::from_secs(30)
-            && !TRAY_OVERFLOW_ABORT.load(std::sync::atomic::Ordering::SeqCst)
-        {
-            std::thread::sleep(Duration::from_millis(80));
-        }
         sync_rehide_tray_window(tray, true);
         let _ = crate::taskbar_hide::TaskbarHider::restore_work_areas_and_refit(saved_wa);
     }
     TRAY_OVERFLOW_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
-fn retry_hidden_tray_overflow_win_b(anchor_rect: RECT, edge: MacDockEdge) {
+fn retry_hidden_tray_overflow_win_b(
+    hinst: HINSTANCE,
+    anchor_rect: RECT,
+    edge: MacDockEdge,
+    menu_theme: crate::glass_menu::GlassMenuTheme,
+) {
     if TRAY_OVERFLOW_SUMMONING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
     TRAY_OVERFLOW_ABORT.store(false, std::sync::atomic::Ordering::SeqCst);
+    let hinst_raw = hinst.0 as isize;
     std::thread::spawn(move || unsafe {
         struct BusyGuard;
         impl Drop for BusyGuard {
@@ -13200,7 +13872,16 @@ fn retry_hidden_tray_overflow_win_b(anchor_rect: RECT, edge: MacDockEdge) {
         }
         let ov = trigger_tray_chevron_win_b(tray);
         if !ov.0.is_null() {
-            anchor_and_monitor_tray_overflow(ov, tray, was_tray_hidden, &saved_wa, anchor_rect, edge);
+            anchor_and_monitor_tray_overflow(
+                HINSTANCE(hinst_raw as *mut c_void),
+                ov,
+                tray,
+                was_tray_hidden,
+                &saved_wa,
+                anchor_rect,
+                edge,
+                menu_theme,
+            );
         } else {
             sync_rehide_tray_window(tray, was_tray_hidden);
             if was_tray_hidden {
@@ -13212,10 +13893,12 @@ fn retry_hidden_tray_overflow_win_b(anchor_rect: RECT, edge: MacDockEdge) {
 }
 
 fn toggle_hidden_tray_overflow(
+    hinst: HINSTANCE,
     dock_hwnd: HWND,
     notify_hwnd: HWND,
     anchor_rect: RECT,
     edge: MacDockEdge,
+    menu_theme: crate::glass_menu::GlassMenuTheme,
 ) {
     // Debounce accidental double-clicks on `^` so click #2 never fights click #1's XAML wake/dismiss.
     let now_ms = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
@@ -13237,6 +13920,7 @@ fn toggle_hidden_tray_overflow(
         return;
     }
     TRAY_OVERFLOW_ABORT.store(false, std::sync::atomic::Ordering::SeqCst);
+    let hinst_raw = hinst.0 as isize;
     let dock_raw = dock_hwnd.0 as isize;
     let notify_raw = notify_hwnd.0 as isize;
     std::thread::spawn(move || unsafe {
@@ -13324,7 +14008,16 @@ fn toggle_hidden_tray_overflow(
         }
 
         if !ov.0.is_null() {
-            anchor_and_monitor_tray_overflow(ov, tray, was_tray_hidden, &saved_wa, anchor_rect, edge);
+            anchor_and_monitor_tray_overflow(
+                HINSTANCE(hinst_raw as *mut c_void),
+                ov,
+                tray,
+                was_tray_hidden,
+                &saved_wa,
+                anchor_rect,
+                edge,
+                menu_theme,
+            );
         } else {
             sync_rehide_tray_window(tray, was_tray_hidden);
             if was_tray_hidden {
@@ -17095,6 +17788,7 @@ mod tests {
                 let (rw, is_app) = match s {
                     DockSlotKind::EndDivider => (12.0, false),
                     DockSlotKind::IslandGap => (38.0, false),
+                    DockSlotKind::UserSpacer { .. } => (base_sz * 0.56, false),
                     DockSlotKind::HiddenTrayChevron => (20.0, false),
                     DockSlotKind::EmojiButton => (28.0, false),
                     DockSlotKind::InputIndicator { .. } => (36.0, false),
@@ -19306,5 +20000,116 @@ mod tests {
             gdi_delta,
             user_delta
         );
+    }
+
+    #[test]
+    fn user_spacers_allow_multiple_inserts_and_reorder() {
+        let mut cfg = AppConfig::default();
+        cfg.mac_dock_pinned.clear();
+        let inserted = pin_dropped_items_at(
+            &mut cfg,
+            &[
+                ("AppA".to_string(), r"C:\Apps\AppA.exe".to_string()),
+                ("Spacer".to_string(), DOCK_SPACER_PATH.to_string()),
+                ("Spacer".to_string(), DOCK_SPACER_PATH.to_string()),
+                ("AppB".to_string(), r"C:\Apps\AppB.exe".to_string()),
+            ],
+            0,
+        );
+        assert!(inserted);
+        assert_eq!(cfg.mac_dock_pinned.len(), 4);
+        assert!(!is_dock_spacer_pin(&cfg.mac_dock_pinned[0]));
+        assert!(is_dock_spacer_pin(&cfg.mac_dock_pinned[1]));
+        assert!(is_dock_spacer_pin(&cfg.mac_dock_pinned[2]));
+        assert!(!is_dock_spacer_pin(&cfg.mac_dock_pinned[3]));
+
+        // Duplicate regular app path must still be ignored, while another spacer is allowed
+        assert!(!pin_dropped_items_at(
+            &mut cfg,
+            &[("AppA".to_string(), r"C:\Apps\AppA.exe".to_string())],
+            1,
+        ));
+        assert!(pin_dropped_items_at(
+            &mut cfg,
+            &[(String::new(), DOCK_SPACER_PATH.to_string())],
+            4,
+        ));
+        assert_eq!(cfg.mac_dock_pinned.len(), 5);
+        assert!(is_dock_spacer_pin(&cfg.mac_dock_pinned[4]));
+
+        // Reorder first spacer after AppB
+        assert!(reorder_pinned_app(&mut cfg.mac_dock_pinned, 1, 3));
+        assert_eq!(cfg.mac_dock_pinned[0].name, "AppA");
+        assert!(is_dock_spacer_pin(&cfg.mac_dock_pinned[1]));
+        assert_eq!(cfg.mac_dock_pinned[2].name, "AppB");
+        assert!(is_dock_spacer_pin(&cfg.mac_dock_pinned[3]));
+    }
+
+    #[test]
+    fn hover_magnification_supports_250_pct_and_band_includes_elevated_hit_rect() {
+        let mut cfg = AppConfig::default();
+        cfg.tb_hover_react = true;
+        cfg.mac_dock_mag_pct = 250;
+        let mut spec = resolve_shelf_spec(&cfg);
+        spec.layout = DockLayoutKind::FishEyeShelf;
+        let max_scale = dock_safe_max_scale(&cfg, &spec, 44.0, 1440.0, 1.0);
+        assert!(
+            (max_scale - 2.50).abs() < 0.01,
+            "FishEyeShelf at 250% must reach 2.50x headroom, got {}",
+            max_scale
+        );
+
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let mut pane = DockMonitorPane::new(mon, true);
+        pane.canvas_rect = RECT { left: 0, top: 880, right: 1920, bottom: 1080 };
+        pane.shelf_rect = RECT { left: 660, top: 1012, right: 1260, bottom: 1072 };
+        pane.layout.push(DockLayoutSlot {
+            slot_idx: 0,
+            is_divider: false,
+            is_spacer: false,
+            center_x: 985.0,
+            center_y: 76.0,
+            icon_size: 110.0,
+            slot_rect: D2D_RECT_F { left: 930.0, top: 21.0, right: 1040.0, bottom: 131.0 },
+            hit_rect: D2D_RECT_F { left: 930.0, top: 20.0, right: 1040.0, bottom: 132.0 },
+            label: "Explorer".to_string(),
+            inline_text: String::new(),
+            inline_alpha: 0.0,
+            dot_count: 1,
+            has_windows: true,
+            is_active: true,
+            is_flashing: false,
+        });
+
+        let elevated_pt = POINT { x: 985, y: 920 };
+        pane.cursor_in_dock = false;
+        assert!(
+            !pane.is_point_in_dock_band(elevated_pt, MacDockEdge::Bottom, DockLayoutKind::FishEyeShelf, 0.0, 1.0),
+            "Entry above idle dock shelf must stay outside hover band"
+        );
+        pane.cursor_in_dock = true;
+        assert!(
+            pane.is_point_in_dock_band(elevated_pt, MacDockEdge::Bottom, DockLayoutKind::FishEyeShelf, 0.0, 1.0),
+            "Hovered magnified icon hit_rect must remain in band to prevent hover jitter"
+        );
+        assert!(
+            !pane.is_point_in_dock_band(POINT { x: 100, y: 200 }, MacDockEdge::Bottom, DockLayoutKind::FishEyeShelf, 0.0, 1.0),
+            "Far-away screen point must stay outside band"
+        );
+    }
+
+    #[test]
+    fn overflow_popup_theme_tracks_dock_surface_color() {
+        let mut dark_cfg = AppConfig::default();
+        dark_cfg.w_shelf.custom_bg_rgb = Some(0x142A1C);
+        let dark_theme = compute_dock_glass_menu_theme(&dark_cfg);
+        assert_eq!(dark_theme.bg_rgb, Some((0x14, 0x2A, 0x1C)));
+        assert!(!dark_theme.is_light);
+
+        let mut light_cfg = AppConfig::default();
+        light_cfg.w_shelf.custom_bg_rgb = Some(0xF2F5FA);
+        let light_theme = compute_dock_glass_menu_theme(&light_cfg);
+        assert_eq!(light_theme.bg_rgb, Some((0xF2, 0xF5, 0xFA)));
+        assert!(light_theme.is_light);
     }
 }

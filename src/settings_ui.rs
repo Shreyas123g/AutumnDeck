@@ -1917,6 +1917,7 @@ enum HitZone {
     // Desktop Widgets Gallery & Theme Browser
     ToggleWidgetsMaster,
     ToggleWidgetsLock,
+    CycleWidgetsMonitor,
     ToggleWidgetsHoverReact,
     ToggleWidgetsLiveMaterial,
     ToggleDateTimeQuick,
@@ -6222,7 +6223,7 @@ impl SettingsController {
             return None;
         }
         if kind == SliderKind::MacDockMagPct {
-            let new_mag = (100.0 + t * 85.0).round() as u8;
+            let new_mag = (100.0 + t * 150.0).round() as u8;
             if new_mag != cfg.mac_dock_mag_pct {
                 cfg.mac_dock_mag_pct = new_mag;
                 self.draft_cfg.mac_dock_mag_pct = new_mag;
@@ -7839,6 +7840,17 @@ impl SettingsController {
             HitZone::ToggleWidgetsLock => {
                 self.draft_cfg.widgets_locked = !self.draft_cfg.widgets_locked;
                 cfg.widgets_locked = self.draft_cfg.widgets_locked;
+                self.applied_flash = true;
+                SettingsCommand::WidgetsConfigUpdated
+            }
+            HitZone::CycleWidgetsMonitor => {
+                let mon_cnt = crate::desktop_widgets::enumerate_widget_monitors().len();
+                let next = crate::desktop_widgets::next_widget_monitor_idx(
+                    self.draft_cfg.widgets_monitor_idx,
+                    mon_cnt,
+                );
+                self.draft_cfg.widgets_monitor_idx = next;
+                cfg.widgets_monitor_idx = next;
                 self.applied_flash = true;
                 SettingsCommand::WidgetsConfigUpdated
             }
@@ -9590,6 +9602,7 @@ impl SettingsController {
                     || self.draft_cfg.ext_widgets.iter().any(|w| w.enabled);
                 merged.widgets_enabled = self.draft_cfg.widgets_enabled || any_widget_on;
                 merged.widgets_locked = self.draft_cfg.widgets_locked;
+                merged.widgets_monitor_idx = self.draft_cfg.widgets_monitor_idx;
                 merged.set_clock_24h(self.draft_cfg.widgets_24h);
                 merged.widgets_hover_react = self.draft_cfg.widgets_hover_react;
                 merged.widgets_live_material = self.draft_cfg.widgets_live_material;
@@ -10392,6 +10405,9 @@ impl SettingsController {
             return HitZone::TabSettings;
         }
         if self.active_tab == StudioTab::DesktopWidgets {
+            if in_rect(x, y, 250.0, 14.0, 330.0, 46.0) {
+                return HitZone::CycleWidgetsMonitor;
+            }
             if in_rect(x, y, 336.0, 15.0, 442.0, 45.0) {
                 return HitZone::ToggleWidgetsLock;
             }
@@ -13296,15 +13312,29 @@ impl SettingsController {
                 (280.0, 542.0)
             };
 
-            let status_rr = rrect(st_x0, 14.0, st_x1, 46.0, 16.0, u);
-            rt.FillRoundedRectangle(&status_rr, &r.card_bg);
-            rt.DrawRoundedRectangle(&status_rr, &r.card_border, 1.0 * u, None);
+            let status_rr = rrect(st_x0, 14.0, st_x1, 46.0, if is_widgets_gallery { 8.0 } else { 16.0 }, u);
+            let mon_pill_hov = is_widgets_gallery && self.hovered == HitZone::CycleWidgetsMonitor;
+            let mon_pill_sec = is_widgets_gallery && self.draft_cfg.widgets_monitor_idx > 1;
+            rt.FillRoundedRectangle(
+                &status_rr,
+                if mon_pill_hov { &r.card_hover } else { &r.card_bg },
+            );
+            rt.DrawRoundedRectangle(
+                &status_rr,
+                if mon_pill_hov || mon_pill_sec {
+                    &r.sun_gold
+                } else {
+                    &r.card_border
+                },
+                1.0 * u,
+                None,
+            );
             let status_dot_br = if self.onboarding_active {
                 &r.sun_gold
             } else {
                 match self.active_tab {
                     StudioTab::Taskbar => if self.taskbar_hidden || (self.tap_fallback_active && !cfg.mac_dock_enabled) { &r.sun_gold } else { &r.sage },
-                    StudioTab::DesktopWidgets => if self.draft_cfg.widgets_enabled { &r.sage } else { &r.muted_txt },
+                    StudioTab::DesktopWidgets => if mon_pill_sec { &r.sun_gold } else if self.draft_cfg.widgets_enabled { &r.sage } else { &r.muted_txt },
                     StudioTab::Wallpaper => match classify_wallpaper_status(&self.wallpaper_status) {
                         WallpaperStatusKind::Active => &r.sage,
                         WallpaperStatusKind::Loading => &r.sun_gold,
@@ -13341,33 +13371,11 @@ impl SettingsController {
                     }
                 }
                 StudioTab::DesktopWidgets => {
-                    if self.draft_cfg.widgets_enabled {
-                        let core_cnt = [
-                            self.draft_cfg.show_datetime,
-                            self.draft_cfg.show_apps,
-                            self.draft_cfg.show_vitals,
-                            self.draft_cfg.show_music,
-                            self.draft_cfg.show_cc,
-                        ]
-                        .iter()
-                        .filter(|&&b| b)
-                        .count();
-                        let ext_cnt = self
-                            .draft_cfg
-                            .ext_widgets
-                            .iter()
-                            .filter(|w| w.enabled)
-                            .count();
-                        if is_widgets_gallery {
-                            format!("{}/19 On", core_cnt + ext_cnt)
-                        } else {
-                            format!("Widgets: {} of 19 Active", core_cnt + ext_cnt)
-                        }
-                    } else if is_widgets_gallery {
-                        "Paused".to_string()
-                    } else {
-                        "Widgets Suspended".to_string()
-                    }
+                    let mon_cnt = crate::desktop_widgets::enumerate_widget_monitors().len();
+                    crate::desktop_widgets::widget_monitor_short_label(
+                        self.draft_cfg.widgets_monitor_idx,
+                        mon_cnt,
+                    )
                 }
                 StudioTab::Wallpaper => {
                     let is_img = is_static_image_wallpaper_path(&self.draft_cfg.wallpaper_path);
@@ -15607,7 +15615,7 @@ impl SettingsController {
                                     || self.hovered == HitZone::Slider(SliderKind::MacDockIconSize),
                             );
 
-                            let t_mag = ((cfg.mac_dock_mag_pct as f32 - 100.0) / 85.0).clamp(0.0, 1.0);
+                            let t_mag = ((cfg.mac_dock_mag_pct as f32 - 100.0) / 150.0).clamp(0.0, 1.0);
                             draw_slider_row(
                                 rt,
                                 r,
@@ -16387,9 +16395,14 @@ impl SettingsController {
                                 rt.FillRoundedRectangle(&cnt_rr, cbg);
                             }
                             rt.DrawRoundedRectangle(&cnt_rr, &r.sun_gold, 0.9 * u, None);
+                            let real_pin_cnt = cfg
+                                .mac_dock_pinned
+                                .iter()
+                                .filter(|a| !crate::config::is_dock_spacer_pin(a))
+                                .count();
                             draw_txt(
                                 rt,
-                                &format!("{}", cfg.mac_dock_pinned.len()),
+                                &format!("{}", real_pin_cnt),
                                 &r.tf_badge,
                                 cnt_rr.rect,
                                 &r.sun_gold,
@@ -32520,7 +32533,7 @@ mod tests {
             let preview_bands = [0.28, 0.56, 0.84, 0.94, 0.72, 0.62, 0.86, 0.96, 0.74, 0.52, 0.40, 0.24];
             sc.preview_ext_state.user_name = "Creator".to_string();
             if let Some(first) = sc.preview_ext_state.clip_items.first_mut() {
-                first.0 = "AutumnDeck Studio v2.1.3".to_string();
+                first.0 = "AutumnDeck Studio v2.1.4".to_string();
             }
             sc.preview_media.title = "Midnight Jazz Suite".to_string();
             sc.preview_media.artist = "Autumn Quartet".to_string();
@@ -33130,7 +33143,7 @@ mod tests {
             );
             let fp = crate::config::parse_config_ini(&fuzzed).expect("Fuzzed INI must never panic");
             assert!((24..=96).contains(&fp.mac_dock_icon_size));
-            assert!((100..=185).contains(&fp.mac_dock_mag_pct));
+            assert!((100..=250).contains(&fp.mac_dock_mag_pct));
             assert!(fp.w_shelf.icon_gap_px <= 24);
         }
 

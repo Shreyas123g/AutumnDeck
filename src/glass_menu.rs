@@ -1771,38 +1771,45 @@ struct ActiveGlassMenu {
     dc_rt: ID2D1DCRenderTarget,
     tf_item: IDWriteTextFormat,
     tf_hdr: IDWriteTextFormat,
-    root: MenuPanel,
-    sub: Option<MenuPanel>,
-    pending_sub_row: Option<(usize, Instant)>,
+    /// Panel stack: `panels[0]` is the root menu; `panels[1..]` are nested submenus (arbitrary depth).
+    panels: Vec<MenuPanel>,
+    /// Deferred submenu open: `(parent_panel_depth, row_idx, hover_started_at)`.
+    pending_sub: Option<(usize, usize, Instant)>,
     done: bool,
     chosen_id: usize,
     opened_at: Instant,
 }
 
 impl ActiveGlassMenu {
-    fn open_submenu(&mut self, row_idx: usize) {
-        if self.root.active_sub_row == Some(row_idx) && self.sub.is_some() {
+    fn open_submenu_at(&mut self, parent_depth: usize, row_idx: usize) {
+        if parent_depth >= self.panels.len() {
             return;
         }
-        self.close_submenu();
-        let Some(GlassMenuItem::Submenu { children, .. }) = self.root.items.get(row_idx) else {
+        if self.panels[parent_depth].active_sub_row == Some(row_idx)
+            && self.panels.len() > parent_depth + 1
+        {
             return;
+        }
+        self.close_submenus_after(parent_depth);
+        let sub_items = match self.panels[parent_depth].items.get(row_idx) {
+            Some(GlassMenuItem::Submenu { children, .. }) if !children.is_empty() => {
+                children.clone()
+            }
+            _ => return,
         };
-        if children.is_empty() {
-            return;
-        }
-        let sub_items = children.clone();
         let sub_layout = measure_panel(&sub_items, self.u);
         let Some(sub_dib) = MenuDib::create(sub_layout.win_w, sub_layout.win_h) else {
             return;
         };
+        let parent_rect = self.panels[parent_depth].win_rect;
         let (sx, sy) = compute_submenu_origin(
-            self.root.win_rect,
-            &self.root.layout,
+            parent_rect,
+            &self.panels[parent_depth].layout,
             row_idx,
             &sub_layout,
             self.mon_rect,
         );
+        let owner_hw = self.panels[parent_depth].hwnd;
         let hw = unsafe {
             CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -1813,7 +1820,7 @@ impl ActiveGlassMenu {
                 sy,
                 sub_layout.win_w,
                 sub_layout.win_h,
-                Some(self.root.hwnd),
+                Some(owner_hw),
                 None,
                 Some(self.hinst),
                 None,
@@ -1849,30 +1856,46 @@ impl ActiveGlassMenu {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
-        self.root.active_sub_row = Some(row_idx);
-        self.sub = Some(panel);
-        self.root
-            .paint(&self.dc_rt, &self.tf_item, &self.tf_hdr, self.theme, self.u);
+        self.panels[parent_depth].active_sub_row = Some(row_idx);
+        self.panels[parent_depth].paint(
+            &self.dc_rt,
+            &self.tf_item,
+            &self.tf_hdr,
+            self.theme,
+            self.u,
+        );
+        self.panels.push(panel);
     }
 
-    fn close_submenu(&mut self) {
-        if let Some(sub) = self.sub.take() {
-            unsafe {
-                let _ = DestroyWindow(sub.hwnd);
+    fn close_submenus_after(&mut self, keep_depth: usize) {
+        while self.panels.len() > keep_depth + 1 {
+            if let Some(sub) = self.panels.pop() {
+                unsafe {
+                    let _ = DestroyWindow(sub.hwnd);
+                }
             }
         }
-        self.pending_sub_row = None;
-        if self.root.active_sub_row.take().is_some() {
-            self.root
-                .paint(&self.dc_rt, &self.tf_item, &self.tf_hdr, self.theme, self.u);
+        if let Some((pd, _, _)) = self.pending_sub {
+            if pd >= keep_depth {
+                self.pending_sub = None;
+            }
         }
+        if let Some(p) = self.panels.get_mut(keep_depth) {
+            if p.active_sub_row.take().is_some() {
+                p.paint(&self.dc_rt, &self.tf_item, &self.tf_hdr, self.theme, self.u);
+            }
+        }
+    }
+
+    fn panel_depth_for_hwnd(&self, hw: HWND) -> Option<usize> {
+        if hw.0.is_null() {
+            return None;
+        }
+        self.panels.iter().position(|p| p.hwnd == hw)
     }
 
     fn owns_hwnd(&self, hw: HWND) -> bool {
-        if hw.0.is_null() {
-            return false;
-        }
-        hw == self.root.hwnd || self.sub.as_ref().is_some_and(|s| s.hwnd == hw)
+        self.panel_depth_for_hwnd(hw).is_some()
     }
 
     fn point_in_any_panel(&self, pt: POINT) -> bool {
@@ -1883,82 +1906,76 @@ impl ActiveGlassMenu {
                 && pt.y >= p.win_rect.top + pad
                 && pt.y <= p.win_rect.bottom - pad
         };
-        in_card(&self.root) || self.sub.as_ref().is_some_and(in_card)
+        self.panels.iter().any(in_card)
     }
 
     fn handle_mouse_move(&mut self, hwnd: HWND, lx: f32, ly: f32) {
-        if let Some(ref mut sub) = self.sub {
-            if hwnd == sub.hwnd {
-                self.pending_sub_row = None;
-                let hit = sub.hit_test_client(lx, ly);
-                if hit != sub.hovered {
-                    sub.hovered = hit;
-                    sub.paint(&self.dc_rt, &self.tf_item, &self.tf_hdr, self.theme, self.u);
-                }
-                return;
+        let Some(depth) = self.panel_depth_for_hwnd(hwnd) else {
+            return;
+        };
+        let hit = self.panels[depth].hit_test_client(lx, ly);
+        let mut need_repaint = false;
+        if hit != self.panels[depth].hovered {
+            self.panels[depth].hovered = hit;
+            need_repaint = true;
+        }
+        // Clear hover highlight on deeper open submenus while cursor moves back onto an ancestor
+        for d in (depth + 1)..self.panels.len() {
+            if self.panels[d].hovered.take().is_some() {
+                self.panels[d].paint(
+                    &self.dc_rt,
+                    &self.tf_item,
+                    &self.tf_hdr,
+                    self.theme,
+                    self.u,
+                );
             }
         }
-        if hwnd == self.root.hwnd {
-            let hit = self.root.hit_test_client(lx, ly);
-            let mut need_repaint = false;
-            if hit != self.root.hovered {
-                self.root.hovered = hit;
-                need_repaint = true;
-            }
-            if let Some(ref mut sub) = self.sub {
-                if sub.hovered.take().is_some() {
-                    sub.paint(&self.dc_rt, &self.tf_item, &self.tf_hdr, self.theme, self.u);
+        let hit_is_sub = hit
+            .and_then(|i| self.panels[depth].items.get(i))
+            .is_some_and(|it| matches!(it, GlassMenuItem::Submenu { .. }));
+        if hit_is_sub {
+            let row = hit.unwrap();
+            if self.panels[depth].active_sub_row != Some(row) {
+                if self.pending_sub.map(|(pd, r, _)| (pd, r)) != Some((depth, row)) {
+                    self.pending_sub = Some((depth, row, Instant::now()));
                 }
             }
-            match hit.and_then(|i| self.root.items.get(i)) {
-                Some(GlassMenuItem::Submenu { .. }) => {
-                    let row = hit.unwrap();
-                    if self.root.active_sub_row != Some(row) {
-                        if self.pending_sub_row.map(|(r, _)| r) != Some(row) {
-                            self.pending_sub_row = Some((row, Instant::now()));
-                        }
-                    }
-                }
-                _ => {
-                    self.pending_sub_row = None;
-                    if self.sub.is_some() && hit.is_some() {
-                        self.close_submenu();
-                        need_repaint = false;
-                    }
-                }
+        } else {
+            if self.pending_sub.map(|(pd, _, _)| pd) == Some(depth) {
+                self.pending_sub = None;
             }
-            if need_repaint {
-                self.root
-                    .paint(&self.dc_rt, &self.tf_item, &self.tf_hdr, self.theme, self.u);
+            if self.panels.len() > depth + 1 && hit.is_some() {
+                self.close_submenus_after(depth);
+                need_repaint = false;
             }
+        }
+        if need_repaint {
+            self.panels[depth].paint(
+                &self.dc_rt,
+                &self.tf_item,
+                &self.tf_hdr,
+                self.theme,
+                self.u,
+            );
         }
     }
 
     fn handle_click(&mut self, hwnd: HWND, lx: f32, ly: f32) {
-        if let Some(ref sub) = self.sub {
-            if hwnd == sub.hwnd {
-                if let Some(hit) = sub.hit_test_client(lx, ly) {
-                    if let Some(GlassMenuItem::Action { id, enabled: true, .. }) = sub.items.get(hit) {
-                        self.chosen_id = *id;
-                        self.done = true;
-                    }
+        let Some(depth) = self.panel_depth_for_hwnd(hwnd) else {
+            return;
+        };
+        if let Some(hit) = self.panels[depth].hit_test_client(lx, ly) {
+            match self.panels[depth].items.get(hit) {
+                Some(GlassMenuItem::Action { id, enabled: true, .. }) => {
+                    self.chosen_id = *id;
+                    self.done = true;
                 }
-                return;
-            }
-        }
-        if hwnd == self.root.hwnd {
-            if let Some(hit) = self.root.hit_test_client(lx, ly) {
-                match self.root.items.get(hit) {
-                    Some(GlassMenuItem::Action { id, enabled: true, .. }) => {
-                        self.chosen_id = *id;
-                        self.done = true;
-                    }
-                    Some(GlassMenuItem::Submenu { .. }) => {
-                        self.pending_sub_row = None;
-                        self.open_submenu(hit);
-                    }
-                    _ => {}
+                Some(GlassMenuItem::Submenu { .. }) => {
+                    self.pending_sub = None;
+                    self.open_submenu_at(depth, hit);
                 }
+                _ => {}
             }
         }
     }
@@ -1982,26 +1999,20 @@ impl ActiveGlassMenu {
             cur
         };
 
-        if let Some(ref mut sub) = self.sub {
-            let next = step(&sub.items, sub.hovered, delta);
-            if next != sub.hovered {
-                sub.hovered = next;
-                sub.paint(&self.dc_rt, &self.tf_item, &self.tf_hdr, self.theme, self.u);
-            }
-        } else {
-            let next = step(&self.root.items, self.root.hovered, delta);
-            if next != self.root.hovered {
-                self.root.hovered = next;
-                self.root
-                    .paint(&self.dc_rt, &self.tf_item, &self.tf_hdr, self.theme, self.u);
+        if let Some(top) = self.panels.last_mut() {
+            let next = step(&top.items, top.hovered, delta);
+            if next != top.hovered {
+                top.hovered = next;
+                top.paint(&self.dc_rt, &self.tf_item, &self.tf_hdr, self.theme, self.u);
             }
         }
     }
 
     fn handle_key(&mut self, vk: u16) {
         if vk == VK_ESCAPE.0 {
-            if self.sub.is_some() {
-                self.close_submenu();
+            if self.panels.len() > 1 {
+                let keep = self.panels.len() - 2;
+                self.close_submenus_after(keep);
             } else {
                 self.done = true;
             }
@@ -2010,37 +2021,35 @@ impl ActiveGlassMenu {
         } else if vk == VK_DOWN.0 {
             self.move_selection(1);
         } else if vk == VK_RIGHT.0 {
-            if self.sub.is_none() {
-                if let Some(row) = self.root.hovered {
-                    if matches!(self.root.items.get(row), Some(GlassMenuItem::Submenu { .. })) {
-                        self.open_submenu(row);
-                        if let Some(ref mut sub) = self.sub {
-                            sub.hovered = sub.items.iter().position(is_selectable);
-                            sub.paint(&self.dc_rt, &self.tf_item, &self.tf_hdr, self.theme, self.u);
-                        }
+            let top_depth = self.panels.len().saturating_sub(1);
+            if let Some(row) = self.panels.get(top_depth).and_then(|p| p.hovered) {
+                if matches!(
+                    self.panels[top_depth].items.get(row),
+                    Some(GlassMenuItem::Submenu { .. })
+                ) {
+                    self.open_submenu_at(top_depth, row);
+                    if self.panels.len() > top_depth + 1 {
+                        let sub = &mut self.panels[top_depth + 1];
+                        sub.hovered = sub.items.iter().position(is_selectable);
+                        sub.paint(&self.dc_rt, &self.tf_item, &self.tf_hdr, self.theme, self.u);
                     }
                 }
             }
         } else if vk == VK_LEFT.0 {
-            if self.sub.is_some() {
-                self.close_submenu();
+            if self.panels.len() > 1 {
+                let keep = self.panels.len() - 2;
+                self.close_submenus_after(keep);
             }
         } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
-            if let Some(ref sub) = self.sub {
-                if let Some(hit) = sub.hovered {
-                    if let Some(GlassMenuItem::Action { id, enabled: true, .. }) = sub.items.get(hit) {
-                        self.chosen_id = *id;
-                        self.done = true;
-                    }
-                }
-            } else if let Some(hit) = self.root.hovered {
-                match self.root.items.get(hit) {
+            let top_depth = self.panels.len().saturating_sub(1);
+            if let Some(hit) = self.panels.get(top_depth).and_then(|p| p.hovered) {
+                match self.panels[top_depth].items.get(hit) {
                     Some(GlassMenuItem::Action { id, enabled: true, .. }) => {
                         self.chosen_id = *id;
                         self.done = true;
                     }
                     Some(GlassMenuItem::Submenu { .. }) => {
-                        self.open_submenu(hit);
+                        self.open_submenu_at(top_depth, hit);
                     }
                     _ => {}
                 }
@@ -2049,10 +2058,10 @@ impl ActiveGlassMenu {
     }
 
     fn poll_tick(&mut self) {
-        if let Some((row, since)) = self.pending_sub_row {
+        if let Some((parent_depth, row, since)) = self.pending_sub {
             if since.elapsed() >= Duration::from_millis(95) {
-                self.pending_sub_row = None;
-                self.open_submenu(row);
+                self.pending_sub = None;
+                self.open_submenu_at(parent_depth, row);
             }
         }
         // Dismiss immediately if user clicked outside our menu cards or another app took focus.
@@ -2079,14 +2088,11 @@ impl ActiveGlassMenu {
 
 impl Drop for ActiveGlassMenu {
     fn drop(&mut self) {
-        if let Some(sub) = self.sub.take() {
-            unsafe {
-                let _ = DestroyWindow(sub.hwnd);
-            }
-        }
-        if !self.root.hwnd.0.is_null() {
-            unsafe {
-                let _ = DestroyWindow(self.root.hwnd);
+        while let Some(panel) = self.panels.pop() {
+            if !panel.hwnd.0.is_null() {
+                unsafe {
+                    let _ = DestroyWindow(panel.hwnd);
+                }
             }
         }
     }
@@ -2126,8 +2132,8 @@ unsafe extern "system" fn glass_menu_wnd_proc(
         WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
             let lx = (lparam.0 & 0xFFFF) as i16 as f32;
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            if hwnd == st.root.hwnd {
-                if st.root.hit_test_client(lx, ly).is_none() {
+            if let Some(depth) = st.panel_depth_for_hwnd(hwnd) {
+                if st.panels[depth].hit_test_client(lx, ly).is_none() {
                     let mut pt = POINT::default();
                     if GetCursorPos(&mut pt).is_ok() && !st.point_in_any_panel(pt) {
                         st.done = true;
@@ -2310,16 +2316,14 @@ pub unsafe fn track_glass_popup_menu(
         dc_rt,
         tf_item,
         tf_hdr,
-        root,
-        sub: None,
-        pending_sub_row: None,
+        panels: vec![root],
+        pending_sub: None,
         done: false,
         chosen_id: 0,
         opened_at: Instant::now(),
     });
 
-    state
-        .root
+    state.panels[0]
         .paint(&state.dc_rt, &state.tf_item, &state.tf_hdr, state.theme, state.u);
 
     let prev_ptr = ACTIVE_MENU.with(|c| c.replace(&mut *state as *mut ActiveGlassMenu));
@@ -2334,15 +2338,15 @@ pub unsafe fn track_glass_popup_menu(
     let _active_guard = ActiveGuard(prev_ptr);
 
     let _ = SetWindowPos(
-        state.root.hwnd,
+        state.panels[0].hwnd,
         Some(HWND_TOPMOST),
         wx,
         wy,
-        state.root.layout.win_w,
-        state.root.layout.win_h,
+        state.panels[0].layout.win_w,
+        state.panels[0].layout.win_h,
         SWP_SHOWWINDOW,
     );
-    let _ = SetForegroundWindow(state.root.hwnd);
+    let _ = SetForegroundWindow(state.panels[0].hwnd);
 
     let mut msg = MSG::default();
     while !state.done {
@@ -2436,6 +2440,57 @@ mod tests {
                 assert!(cx >= mon.left + 6 && cx + 260 <= mon.right - 6);
                 assert!(cy >= mon.top + 6 && cy + 420 <= mon.bottom - 6);
             }
+        }
+    }
+
+    #[test]
+    fn nested_hmenu_preserves_three_levels_of_submenus() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            AppendMenuW, CreatePopupMenu, DestroyMenu, MF_POPUP, MF_STRING,
+        };
+        unsafe {
+            let root = CreatePopupMenu().expect("root popup menu");
+            let tray_sub = CreatePopupMenu().expect("tray submenu");
+            let gauge_sub = CreatePopupMenu().expect("gauge nested submenu");
+            let _ = AppendMenuW(gauge_sub, MF_STRING, 777, w!("Compact Ring"));
+            let _ = AppendMenuW(
+                tray_sub,
+                MF_POPUP,
+                gauge_sub.0 as usize,
+                w!("Battery Gauge Style"),
+            );
+            let _ = AppendMenuW(
+                root,
+                MF_POPUP,
+                tray_sub.0 as usize,
+                w!("Customize System Tray"),
+            );
+
+            let items = items_from_hmenu(root);
+            assert_eq!(items.len(), 1);
+            match &items[0] {
+                GlassMenuItem::Submenu { label, children, .. } => {
+                    assert_eq!(label, "Customize System Tray");
+                    assert_eq!(children.len(), 1);
+                    match &children[0] {
+                        GlassMenuItem::Submenu { label, children, .. } => {
+                            assert_eq!(label, "Battery Gauge Style");
+                            assert_eq!(children.len(), 1);
+                            match &children[0] {
+                                GlassMenuItem::Action { id, label, .. } => {
+                                    assert_eq!(*id, 777);
+                                    assert_eq!(label, "Compact Ring");
+                                }
+                                other => panic!("Expected Action leaf item, got {other:?}"),
+                            }
+                        }
+                        other => panic!("Expected level-2 Submenu, got {other:?}"),
+                    }
+                }
+                other => panic!("Expected level-1 Submenu, got {other:?}"),
+            }
+
+            let _ = DestroyMenu(root);
         }
     }
 }

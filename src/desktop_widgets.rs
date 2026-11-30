@@ -44,9 +44,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{
     AddFontMemResourceEx, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
-    GetMonitorInfoW, MonitorFromPoint, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HPALETTE,
-    MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, SelectObject, AC_SRC_ALPHA,
+    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
+    HDC, HGDIOBJ, HMONITOR, HPALETTE, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
@@ -12341,6 +12341,7 @@ pub enum CtxAction {
     RemoveApp(usize),
     ToggleIndividualMove,
     ToggleLock,
+    CycleMonitor,
     OpenStudioApps,
     OpenStudioMusic,
     OpenStudioCc,
@@ -12383,6 +12384,152 @@ unsafe extern "system" fn enum_worker_defview(hwnd: HWND, lparam: LPARAM) -> BOO
         return BOOL(0);
     }
     BOOL(1)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WidgetMonitorInfo {
+    pub index: u8,
+    pub rc_monitor: RECT,
+    pub rc_work: RECT,
+    pub is_primary: bool,
+}
+
+impl WidgetMonitorInfo {
+    pub fn label(&self) -> String {
+        let w = (self.rc_monitor.right - self.rc_monitor.left).max(1);
+        let h = (self.rc_monitor.bottom - self.rc_monitor.top).max(1);
+        if self.is_primary {
+            format!("Display {} ({}×{} • Primary)", self.index, w, h)
+        } else {
+            format!("Display {} ({}×{})", self.index, w, h)
+        }
+    }
+}
+
+/// Enumerates all active displays in deterministic order: Primary first (`index = 1`),
+/// followed by secondary displays sorted left-to-right, top-to-bottom.
+pub fn enumerate_widget_monitors() -> Vec<WidgetMonitorInfo> {
+    let mut raw: Vec<(RECT, RECT, bool)> = Vec::new();
+    unsafe {
+        unsafe extern "system" fn cb(
+            hmon: HMONITOR,
+            _hdc: HDC,
+            _rc: *mut RECT,
+            lp: LPARAM,
+        ) -> BOOL {
+            let vec = &mut *(lp.0 as *mut Vec<(RECT, RECT, bool)>);
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                vec.push((mi.rcMonitor, mi.rcWork, (mi.dwFlags & 1) != 0));
+            }
+            BOOL(1)
+        }
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(cb),
+            LPARAM((&mut raw as *mut Vec<(RECT, RECT, bool)>) as isize),
+        );
+    }
+    raw.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.0.left.cmp(&b.0.left))
+            .then_with(|| a.0.top.cmp(&b.0.top))
+    });
+    raw.into_iter()
+        .take(8)
+        .enumerate()
+        .map(|(i, (rc_monitor, rc_work, is_primary))| WidgetMonitorInfo {
+            index: (i + 1) as u8,
+            rc_monitor,
+            rc_work,
+            is_primary,
+        })
+        .collect()
+}
+
+/// Pure monitor selector: `0` selects Primary; `1..=8` selects that 1-based display,
+/// gracefully falling back to Primary if a secondary display is disconnected.
+pub fn select_widget_monitor_from_list(
+    monitors: &[WidgetMonitorInfo],
+    monitor_idx: u8,
+) -> (RECT, RECT) {
+    if monitor_idx > 0 {
+        if let Some(m) = monitors.get((monitor_idx as usize).saturating_sub(1)) {
+            return (m.rc_monitor, m.rc_work);
+        }
+    }
+    if let Some(pri) = monitors.iter().find(|m| m.is_primary).or_else(|| monitors.first()) {
+        return (pri.rc_monitor, pri.rc_work);
+    }
+    let fallback = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1200,
+    };
+    (fallback, fallback)
+}
+
+/// Resolves `(rcMonitor, rcWork)` for `widgets_monitor_idx` (`0` = Primary, `1..=8` = Display N).
+pub fn resolve_widget_monitor_rects(monitor_idx: u8) -> (RECT, RECT) {
+    let list = enumerate_widget_monitors();
+    if !list.is_empty() {
+        return select_widget_monitor_from_list(&list, monitor_idx);
+    }
+    let mut mon = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1200,
+    };
+    let mut work = mon;
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mon = mi.rcMonitor;
+            work = mi.rcWork;
+        }
+    }
+    (mon, work)
+}
+
+/// Cycles `widgets_monitor_idx` cleanly across connected displays without wasting a click
+/// between `0` (Primary Auto) and `1` (Display 1 Primary).
+pub fn next_widget_monitor_idx(current: u8, monitor_count: usize) -> u8 {
+    let count = monitor_count.min(8);
+    if count <= 1 {
+        return 0;
+    }
+    let cur = if current == 0 || (current as usize) > count {
+        1
+    } else {
+        current as usize
+    };
+    let next = (cur % count) + 1;
+    if next == 1 { 0 } else { next as u8 }
+}
+
+/// Compact badge label for Studio header / widget context bar (e.g. `"Screen 1"`, `"Screen 2"`).
+pub fn widget_monitor_short_label(monitor_idx: u8, monitor_count: usize) -> String {
+    let count = monitor_count.min(8);
+    let eff = if monitor_idx == 0 || (monitor_idx as usize) > count.max(1) {
+        1
+    } else {
+        monitor_idx as usize
+    };
+    if count > 1 {
+        format!("Screen {} ▾", eff)
+    } else {
+        "Screen 1".to_string()
+    }
 }
 
 /// Finds the Windows Desktop host window (`Progman` or `WorkerW` containing `SHELLDLL_DefView`).
@@ -12900,24 +13047,7 @@ impl DesktopWidgets {
         let pdh_pending = Arc::new(Mutex::new(None));
         let pdh_cancelled = Arc::new(AtomicBool::new(false));
 
-        let mut init_mon = RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1200,
-        };
-        let mut init_work = init_mon;
-        unsafe {
-            let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            let mut mi = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                init_mon = mi.rcMonitor;
-                init_work = mi.rcWork;
-            }
-        }
+        let (init_mon, init_work) = resolve_widget_monitor_rects(initial_cfg.widgets_monitor_idx);
         let init_sw = (init_mon.right - init_mon.left).max(320);
         let init_sh = (init_mon.bottom - init_mon.top).max(240);
         let init_vp = ViewportLayout::compute(init_mon, init_work, initial_cfg);
@@ -13183,6 +13313,15 @@ impl DesktopWidgets {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    pub fn target_mon_rect(&self) -> RECT {
+        RECT {
+            left: self.mon_left,
+            top: self.mon_top,
+            right: self.mon_left + self.screen_w,
+            bottom: self.mon_top + self.screen_h,
+        }
     }
 
     pub fn telemetry(&self) -> (f32, f32, f32) {
@@ -13793,7 +13932,7 @@ impl DesktopWidgets {
             "Move Solo"
         };
 
-        let specs: Vec<(String, CtxAction, f32, bool, bool)> = match zone {
+        let mut specs: Vec<(String, CtxAction, f32, bool, bool)> = match zone {
             WidgetHitZone::AppSlot(i) if i < self.cfg.apps.len() => vec![
                 ("+ Add App".to_string(), CtxAction::AddApp, 92.0, true, false),
                 (move_lbl.to_string(), CtxAction::ToggleIndividualMove, 92.0, false, false),
@@ -13850,6 +13989,22 @@ impl DesktopWidgets {
                 ("×".to_string(), CtxAction::Dismiss, 28.0, false, false),
             ],
         };
+        let mon_cnt = enumerate_widget_monitors().len();
+        if mon_cnt > 1 {
+            let next_m = next_widget_monitor_idx(self.cfg.widgets_monitor_idx, mon_cnt);
+            let next_disp = if next_m == 0 { 1 } else { next_m };
+            let insert_at = specs.len().saturating_sub(1);
+            specs.insert(
+                insert_at,
+                (
+                    format!("Screen {} →", next_disp),
+                    CtxAction::CycleMonitor,
+                    88.0,
+                    false,
+                    false,
+                ),
+            );
+        }
 
         let pad_x = 7.0;
         let pad_y = 5.0;
@@ -13933,6 +14088,16 @@ impl DesktopWidgets {
             CtxAction::ToggleLock => {
                 self.cfg.widgets_locked = !self.cfg.widgets_locked;
                 self.render();
+                self.notify_sync(0);
+            }
+            CtxAction::CycleMonitor => {
+                let cnt = enumerate_widget_monitors().len();
+                self.cfg.widgets_monitor_idx =
+                    next_widget_monitor_idx(self.cfg.widgets_monitor_idx, cnt);
+                self.dcomp_win_rect = None;
+                self.fg_bmp_cache.clear();
+                self.render();
+                self.ensure_above_desktop();
                 self.notify_sync(0);
             }
             CtxAction::OpenStudioApps => {
@@ -14230,8 +14395,13 @@ impl DesktopWidgets {
     }
 
     pub fn apply_config(&mut self, cfg: &AppConfig) {
+        let mon_changed = self.cfg.widgets_monitor_idx != cfg.widgets_monitor_idx;
         self.cfg = cfg.clone();
         self.visible = cfg.widgets_enabled;
+        if mon_changed {
+            self.dcomp_win_rect = None;
+            self.fg_bmp_cache.clear();
+        }
         self.media_engine
             .set_cc_active(!self.covered_by_maximized && cfg.widgets_enabled && cfg.show_cc);
         self.media_engine.set_audio_outputs_active(
@@ -14600,24 +14770,7 @@ impl DesktopWidgets {
         if self.hwnd.0.is_null() || !self.visible {
             return;
         }
-        let mut mon = RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1200,
-        };
-        let mut work = mon;
-        unsafe {
-            let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            let mut mi = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                mon = mi.rcMonitor;
-                work = mi.rcWork;
-            }
-        }
+        let (mon, work) = resolve_widget_monitor_rects(self.cfg.widgets_monitor_idx);
         self.refresh_viewport(mon, work);
 
         let Some((bx, by, bw, bh)) = self.compute_tight_bounds() else {
@@ -17168,5 +17321,32 @@ mod fg_cache_tests {
         );
         let center_i = (((oh / 2) * ow + (ow / 2)) * 4) as usize;
         assert_eq!(out[center_i + 3], 255, "Core icon must remain opaque");
+    }
+
+    #[test]
+    fn widget_monitor_selection_and_cycling_fallback() {
+        let m1_mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let m1_work = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        let m2_mon = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        let m2_work = RECT { left: 1920, top: 0, right: 3840, bottom: 1040 };
+        let monitors = vec![
+            WidgetMonitorInfo { index: 1, rc_monitor: m1_mon, rc_work: m1_work, is_primary: true },
+            WidgetMonitorInfo { index: 2, rc_monitor: m2_mon, rc_work: m2_work, is_primary: false },
+        ];
+
+        assert_eq!(select_widget_monitor_from_list(&monitors, 0), (m1_mon, m1_work));
+        assert_eq!(select_widget_monitor_from_list(&monitors, 1), (m1_mon, m1_work));
+        assert_eq!(select_widget_monitor_from_list(&monitors, 2), (m2_mon, m2_work));
+        // Disconnected monitor index falls back cleanly to primary display
+        assert_eq!(select_widget_monitor_from_list(&monitors, 5), (m1_mon, m1_work));
+
+        assert_eq!(next_widget_monitor_idx(0, 2), 2);
+        assert_eq!(next_widget_monitor_idx(1, 2), 2);
+        assert_eq!(next_widget_monitor_idx(2, 2), 0);
+        assert_eq!(next_widget_monitor_idx(2, 1), 0);
+
+        assert_eq!(widget_monitor_short_label(0, 1), "Screen 1");
+        assert_eq!(widget_monitor_short_label(2, 2), "Screen 2 \u{25BE}");
+        assert_eq!(widget_monitor_short_label(3, 2), "Screen 1 \u{25BE}");
     }
 }

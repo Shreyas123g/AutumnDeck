@@ -9,15 +9,18 @@
 #include <string>
 #include <cstdio>
 
-// {9B4B6B71-3F5D-4B48-9B72-5C8312A0F003} (v3: ScreenEdgeStroke + full stroke brush/height neutralization + clean upgrade over older in-memory TAP)
+// {9B4B6B71-3F5D-4B48-9B72-5C8312A0F004}
+// v4: Strict TaskbarFrame/TaskbarBackground ancestor scoping (never hides hover preview
+// BackgroundBorder/BackgroundFill outside taskbar), filtered OnElementStateChanged, and
+// idempotent apply tracking to prevent Explorer XAML UI-thread feedback storms & hangs.
 DEFINE_GUID(CLSID_AutumnXamlTap,
-    0x9b4b6b71, 0x3f5d, 0x4b48, 0x9b, 0x72, 0x5c, 0x83, 0x12, 0xa0, 0xf0, 0x03);
+    0x9b4b6b71, 0x3f5d, 0x4b48, 0x9b, 0x72, 0x5c, 0x83, 0x12, 0xa0, 0xf0, 0x04);
 
 #define WM_APP_TAP_APPLY    (WM_USER + 77)
 #define WM_APP_TAP_DETACH   (WM_USER + 78)
 #define WM_APP_TAP_SCHEDULE (WM_USER + 79)
 #define WM_APP_TAP_VERSION  (WM_USER + 80)
-#define AUTUMN_TAP_PROTO_VER 3
+#define AUTUMN_TAP_PROTO_VER 4
 #define TIMER_TAP_COALESCE  1
 
 struct TapSharedConfig {
@@ -51,6 +54,11 @@ static void WriteDiagLog(const wchar_t* line) {
     wcscat_s(tmp, L"autumn_tap_diag.log");
     HANDLE h = CreateFileW(tmp, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER sz = {};
+        if (GetFileSizeEx(h, &sz) && sz.QuadPart > 65536) {
+            SetFilePointer(h, 0, nullptr, FILE_BEGIN);
+            SetEndOfFile(h);
+        }
         char buf[1024];
         int n = WideCharToMultiByte(CP_UTF8, 0, line, -1, buf, sizeof(buf) - 3, nullptr, nullptr);
         if (n > 1) {
@@ -72,11 +80,14 @@ class AutumnTap final : public IObjectWithSite, public IVisualTreeServiceCallbac
     IUnknown* m_site = nullptr;
     IVisualTreeService* m_vts = nullptr;
     HWND m_msgWnd = nullptr;
+    // Strictly scoped to Taskbar.TaskbarFrame -> RootGrid / Taskbar.TaskbarBackground
+    std::vector<InstanceHandle> m_taskbarFrameRoots;
+    std::vector<InstanceHandle> m_taskbarBgContainers;
     std::vector<InstanceHandle> m_bgFills;
     std::vector<InstanceHandle> m_bgStrokes;
     std::vector<InstanceHandle> m_bgStrokeRects;
     std::vector<InstanceHandle> m_taskbarFrames;
-    std::vector<InstanceHandle> m_taskbarBgContainers;
+    // Modification tracking for non-destructive restore and idempotent apply
     std::vector<InstanceHandle> m_opacityModified;
     std::vector<InstanceHandle> m_visibilityModified;
     std::vector<InstanceHandle> m_brushModified;
@@ -84,16 +95,15 @@ class AutumnTap final : public IObjectWithSite, public IVisualTreeServiceCallbac
     std::vector<InstanceHandle> m_heightModified;
     std::vector<InstanceHandle> m_frameBorderModified;
     std::vector<InstanceHandle> m_frameThicknessModified;
+    std::vector<InstanceHandle> m_appliedActiveHandles;
+    DWORD m_appliedTint = 0xFFFFFFFF;
     bool m_advised = false;
     bool m_inTreeInit = false;
-    bool m_loggedProps = false;
-    bool m_loggedStrokeProps = false;
     bool m_loggedApply = false;
     bool m_everTouchedBrush = false;
     bool m_applying = false;
-    int m_loggedStrokeCount = 0;
-    int m_loggedTreeCount = 0;
-    TapSharedConfig m_lastCfg = { 1, 1, 0x00000000, 0 };
+    int m_loggedDiagCount = 0;
+    TapSharedConfig m_lastCfg = { 1, 0, 0x00000000, 0 };
 
 public:
     AutumnTap() { InterlockedIncrement(&g_dllRefs); }
@@ -147,22 +157,23 @@ public:
 
         HRESULT hr = pUnkSite->QueryInterface(__uuidof(IVisualTreeService), (void**)&m_vts);
         if (SUCCEEDED(hr) && m_vts) {
-            WriteDiagLog(L"SetSite: Acquired IVisualTreeService");
+            WriteDiagLog(L"v4 SetSite: Acquired IVisualTreeService");
             m_inTreeInit = true;
             hr = m_vts->AdviseVisualTreeChange(this);
             m_inTreeInit = false;
             if (SUCCEEDED(hr)) {
                 m_advised = true;
-                WriteDiagLog(L"SetSite: AdviseVisualTreeChange OK");
-                ApplyAll();
+                WriteDiagLog(L"v4 SetSite: AdviseVisualTreeChange OK");
+                EnsureMsgWindow();
+                ApplyAllIfActive();
             } else {
                 wchar_t msg[128];
-                swprintf_s(msg, L"SetSite: AdviseVisualTreeChange FAILED 0x%08X", (unsigned)hr);
+                swprintf_s(msg, L"v4 SetSite: AdviseVisualTreeChange FAILED 0x%08X", (unsigned)hr);
                 WriteDiagLog(msg);
             }
         } else {
             wchar_t msg[128];
-            swprintf_s(msg, L"SetSite: QI IVisualTreeService FAILED 0x%08X", (unsigned)hr);
+            swprintf_s(msg, L"v4 SetSite: QI IVisualTreeService FAILED 0x%08X", (unsigned)hr);
             WriteDiagLog(msg);
         }
         return S_OK;
@@ -174,11 +185,32 @@ public:
         return m_site ? m_site->QueryInterface(riid, ppvSite) : E_FAIL;
     }
 
-    static bool IsStrokeBorderName(const wchar_t* name) {
+    static bool IsTaskbarFrameType(const wchar_t* name, const wchar_t* typeName) {
+        if (typeName && wcsstr(typeName, L"TaskbarFrame") != nullptr) return true;
+        if (name && wcscmp(name, L"TaskbarFrame") == 0) return true;
+        return false;
+    }
+
+    static bool IsTaskbarBgContainer(const wchar_t* name, const wchar_t* typeName) {
+        if (typeName && wcsstr(typeName, L"TaskbarBackground") != nullptr) return true;
+        if (name && (wcscmp(name, L"TaskbarBackground") == 0
+            || wcscmp(name, L"BackgroundControl") == 0)) {
+            // Require TaskbarBackground type for BackgroundControl if typeName is present
+            if (name && wcscmp(name, L"BackgroundControl") == 0 && typeName
+                && wcsstr(typeName, L"TaskbarBackground") == nullptr) {
+                return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    // Strictly match taskbar edge/stroke shapes ONLY (never generic BackgroundBorder from
+    // taskbar hover thumbnail popups, tooltips, Start, or overflow islands).
+    static bool IsTaskbarStrokeName(const wchar_t* name) {
         if (!name) return false;
         return wcscmp(name, L"BackgroundStroke") == 0
             || wcscmp(name, L"ScreenEdgeStroke") == 0
-            || wcscmp(name, L"BackgroundBorder") == 0
             || wcscmp(name, L"TopBorder") == 0
             || wcscmp(name, L"BackgroundTopBorder") == 0
             || wcscmp(name, L"TaskbarBackgroundBorder") == 0
@@ -186,40 +218,17 @@ public:
             || wcsstr(name, L"BackgroundStroke") != nullptr
             || wcsstr(name, L"ScreenEdge") != nullptr
             || wcsstr(name, L"EdgeStroke") != nullptr
-            || wcsstr(name, L"EdgeBorder") != nullptr
-            || wcsstr(name, L"EdgeLine") != nullptr
-            || wcsstr(name, L"TopStroke") != nullptr
-            || wcsstr(name, L"TopBorder") != nullptr
-            || wcsstr(name, L"TopLine") != nullptr;
+            || wcsstr(name, L"TopStroke") != nullptr;
     }
 
-    static bool IsShapeStrokeType(const wchar_t* typeName, bool inBgContainer) {
+    static bool IsShapeStrokeType(const wchar_t* typeName, bool allowBorder) {
         if (!typeName) return false;
         if (wcsstr(typeName, L"Rectangle") != nullptr
             || wcsstr(typeName, L"Shapes.Line") != nullptr
             || wcscmp(typeName, L"Line") == 0) {
             return true;
         }
-        return inBgContainer && wcsstr(typeName, L"Border") != nullptr;
-    }
-
-    static bool IsTaskbarBgContainer(const wchar_t* name, const wchar_t* typeName) {
-        if (name && wcscmp(name, L"TaskbarBackground") == 0) return true;
-        if (typeName && wcsstr(typeName, L"TaskbarBackground") != nullptr) return true;
-        return false;
-    }
-
-    static bool IsFrameBorderHost(const wchar_t* name, const wchar_t* typeName) {
-        if (name && (wcscmp(name, L"TaskbarFrame") == 0
-            || wcscmp(name, L"TaskbarBackground") == 0
-            || wcscmp(name, L"RootGrid") == 0)) {
-            return true;
-        }
-        if (typeName && (wcsstr(typeName, L"TaskbarFrame") != nullptr
-            || wcsstr(typeName, L"TaskbarBackground") != nullptr)) {
-            return true;
-        }
-        return false;
+        return allowBorder && wcsstr(typeName, L"Border") != nullptr;
     }
 
     // IVisualTreeServiceCallback
@@ -229,85 +238,100 @@ public:
         VisualMutationType mutationType) override
     {
         if (mutationType == Add) {
-            bool inBgContainer = ContainsHandle(m_taskbarBgContainers, relation.Parent);
-            bool inFrame = inBgContainer || ContainsHandle(m_taskbarFrames, relation.Parent);
-            if (IsTaskbarBgContainer(element.Name, element.Type)
+            const bool isFrame = IsTaskbarFrameType(element.Name, element.Type);
+            const bool parentIsFrameRoot = ContainsHandle(m_taskbarFrameRoots, relation.Parent);
+            const bool inBgContainer = ContainsHandle(m_taskbarBgContainers, relation.Parent);
+            const bool isBgContainer = IsTaskbarBgContainer(element.Name, element.Type);
+
+            if (isFrame) {
+                EnsureMsgWindow();
+                AddUnique(m_taskbarFrameRoots, element.Handle);
+                AddUnique(m_taskbarFrames, element.Handle);
+                if (m_loggedDiagCount < 16) {
+                    m_loggedDiagCount++;
+                    wchar_t line[256];
+                    swprintf_s(line, L"v4 TaskbarFrame handle=%llu type=%s",
+                        (unsigned long long)element.Handle,
+                        element.Type ? element.Type : L"");
+                    WriteDiagLog(line);
+                }
+            } else if (parentIsFrameRoot && element.Name && wcscmp(element.Name, L"RootGrid") == 0) {
+                // Only track RootGrid when it is a direct child of Taskbar.TaskbarFrame
+                AddUnique(m_taskbarFrameRoots, element.Handle);
+            }
+
+            if (isBgContainer
                 || (inBgContainer && element.Type
                     && (wcsstr(element.Type, L"Grid") != nullptr
                         || wcsstr(element.Type, L"Panel") != nullptr
                         || wcsstr(element.Type, L"Border") != nullptr)))
             {
                 AddUnique(m_taskbarBgContainers, element.Handle);
+                if (isBgContainer) {
+                    EnsureMsgWindow();
+                    AddUnique(m_taskbarFrames, element.Handle);
+                }
             }
 
-            if (inFrame && m_loggedTreeCount < 24) {
-                m_loggedTreeCount++;
-                wchar_t line[256];
-                swprintf_s(line, L"TreeChild parent=%llu handle=%llu name=%s type=%s inBg=%d",
-                    (unsigned long long)relation.Parent,
-                    (unsigned long long)element.Handle,
-                    element.Name ? element.Name : L"(unnamed)",
-                    element.Type ? element.Type : L"",
-                    inBgContainer ? 1 : 0);
-                WriteDiagLog(line);
-            }
+            const bool inTaskbarBg = inBgContainer || isBgContainer;
+            const bool inTaskbarScope = inTaskbarBg || parentIsFrameRoot;
 
-            bool isBgFill = element.Name && wcscmp(element.Name, L"BackgroundFill") == 0;
-            bool isNamedStroke = IsStrokeBorderName(element.Name);
-            bool isUnnamedBgShape = !isBgFill && inBgContainer && IsShapeStrokeType(element.Type, true);
+            // STRICT SCOPING: Only touch BackgroundFill and Stroke elements that actually belong
+            // to Taskbar.TaskbarFrame / Taskbar.TaskbarBackground. Never touch popups/thumbnails!
+            const bool isBgFill = inTaskbarBg
+                && element.Name
+                && wcscmp(element.Name, L"BackgroundFill") == 0;
+            const bool isNamedStroke = inTaskbarScope && IsTaskbarStrokeName(element.Name);
+            const bool isUnnamedBgShape = !isBgFill
+                && inBgContainer
+                && IsShapeStrokeType(element.Type, true);
+
             bool scheduleAsync = false;
-
             if (isBgFill) {
                 EnsureMsgWindow();
                 AddUnique(m_bgFills, element.Handle);
-                if (!m_loggedProps) {
-                    LogProps(L"BackgroundFill", element.Handle);
-                    m_loggedProps = true;
+                RemoveHandle(m_appliedActiveHandles, element.Handle);
+                if (m_loggedDiagCount < 24) {
+                    m_loggedDiagCount++;
+                    wchar_t line[256];
+                    swprintf_s(line, L"v4 BackgroundFill handle=%llu parent=%llu",
+                        (unsigned long long)element.Handle,
+                        (unsigned long long)relation.Parent);
+                    WriteDiagLog(line);
                 }
                 scheduleAsync = true;
             } else if (isNamedStroke || isUnnamedBgShape) {
                 EnsureMsgWindow();
                 AddUnique(m_bgStrokes, element.Handle);
+                RemoveHandle(m_appliedActiveHandles, element.Handle);
                 if (IsShapeStrokeType(element.Type, false) || isNamedStroke) {
                     AddUnique(m_bgStrokeRects, element.Handle);
                 }
-                if (m_loggedStrokeCount < 8) {
-                    m_loggedStrokeCount++;
+                if (m_loggedDiagCount < 24) {
+                    m_loggedDiagCount++;
                     wchar_t line[256];
-                    swprintf_s(line, L"Found Stroke/Edge handle=%llu name=%s type=%s inBg=%d",
+                    swprintf_s(line, L"v4 TaskbarStroke handle=%llu name=%s inBg=%d",
                         (unsigned long long)element.Handle,
                         element.Name ? element.Name : L"(unnamed)",
-                        element.Type ? element.Type : L"",
                         inBgContainer ? 1 : 0);
                     WriteDiagLog(line);
                 }
-                if (!m_loggedStrokeProps) {
-                    LogProps(element.Name ? element.Name : L"UnnamedBgShape", element.Handle);
-                    m_loggedStrokeProps = true;
-                }
                 scheduleAsync = true;
-            } else if (IsFrameBorderHost(element.Name, element.Type)) {
-                EnsureMsgWindow();
-                AddUnique(m_taskbarFrames, element.Handle);
-                if (element.Name && wcscmp(element.Name, L"TaskbarFrame") == 0) {
-                    wchar_t line[256];
-                    swprintf_s(line, L"Found TaskbarFrame handle=%llu type=%s",
-                        (unsigned long long)element.Handle,
-                        element.Type ? element.Type : L"");
-                    WriteDiagLog(line);
-                }
+            } else if (isFrame || isBgContainer) {
+                RemoveHandle(m_appliedActiveHandles, element.Handle);
                 scheduleAsync = true;
             }
 
-            if (scheduleAsync && !m_inTreeInit && m_msgWnd) {
+            if (scheduleAsync && !m_inTreeInit && m_msgWnd && m_lastCfg.active) {
                 PostMessageW(m_msgWnd, WM_APP_TAP_SCHEDULE, 0, 0);
             }
         } else if (mutationType == Remove) {
+            RemoveHandle(m_taskbarFrameRoots, element.Handle);
+            RemoveHandle(m_taskbarBgContainers, element.Handle);
             RemoveHandle(m_bgFills, element.Handle);
             RemoveHandle(m_bgStrokes, element.Handle);
             RemoveHandle(m_bgStrokeRects, element.Handle);
             RemoveHandle(m_taskbarFrames, element.Handle);
-            RemoveHandle(m_taskbarBgContainers, element.Handle);
             RemoveHandle(m_opacityModified, element.Handle);
             RemoveHandle(m_visibilityModified, element.Handle);
             RemoveHandle(m_brushModified, element.Handle);
@@ -315,6 +339,7 @@ public:
             RemoveHandle(m_heightModified, element.Handle);
             RemoveHandle(m_frameBorderModified, element.Handle);
             RemoveHandle(m_frameThicknessModified, element.Handle);
+            RemoveHandle(m_appliedActiveHandles, element.Handle);
         }
         return S_OK;
     }
@@ -325,10 +350,25 @@ public:
         VisualElementState elementState,
         LPCWSTR context) override
     {
-        (void)element;
         (void)elementState;
         (void)context;
-        if (!m_applying && m_msgWnd) {
+        // CRITICAL: Filter strictly to tracked taskbar elements and only when TAP is active.
+        // Ignoring unrelated Explorer hover/thumbnail/flyout state transitions eliminates the
+        // 80ms XAML UI-thread feedback storm that caused Explorer AppHangB1 freezes.
+        if (m_applying || !m_msgWnd || !m_lastCfg.active) {
+            return S_OK;
+        }
+        const bool isTracked = ContainsHandle(m_bgFills, element)
+            || ContainsHandle(m_bgStrokes, element)
+            || ContainsHandle(m_taskbarFrames, element)
+            || ContainsHandle(m_taskbarBgContainers, element);
+        if (isTracked) {
+            // Mark only the affected tracked handle(s) for re-assertion (e.g. theme/VisualState change)
+            if (ContainsHandle(m_taskbarBgContainers, element) || ContainsHandle(m_taskbarFrames, element)) {
+                m_appliedActiveHandles.clear();
+            } else {
+                RemoveHandle(m_appliedActiveHandles, element);
+            }
             PostMessageW(m_msgWnd, WM_APP_TAP_SCHEDULE, 0, 0);
         }
         return S_OK;
@@ -366,10 +406,10 @@ private:
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = MsgWndProc;
         wc.hInstance = g_hModule;
-        wc.lpszClassName = L"AutumnTapMsgWndV3";
+        wc.lpszClassName = L"AutumnTapMsgWndV4";
         RegisterClassExW(&wc);
         m_msgWnd = CreateWindowExW(
-            0, L"AutumnTapMsgWndV3", L"AutumnTapCtrlV3",
+            0, L"AutumnTapMsgWndV4", L"AutumnTapCtrlV4",
             0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_hModule, this
         );
     }
@@ -380,11 +420,12 @@ private:
             DestroyWindow(m_msgWnd);
             m_msgWnd = nullptr;
         }
+        m_taskbarFrameRoots.clear();
+        m_taskbarBgContainers.clear();
         m_bgFills.clear();
         m_bgStrokes.clear();
         m_bgStrokeRects.clear();
         m_taskbarFrames.clear();
-        m_taskbarBgContainers.clear();
         m_opacityModified.clear();
         m_visibilityModified.clear();
         m_brushModified.clear();
@@ -392,6 +433,7 @@ private:
         m_heightModified.clear();
         m_frameBorderModified.clear();
         m_frameThicknessModified.clear();
+        m_appliedActiveHandles.clear();
         if (m_vts) {
             if (m_advised) {
                 m_vts->UnadviseVisualTreeChange(this);
@@ -423,7 +465,7 @@ private:
                 return 0;
             }
             if (msg == WM_APP_TAP_SCHEDULE) {
-                SetTimer(hwnd, TIMER_TAP_COALESCE, 80, nullptr);
+                SetTimer(hwnd, TIMER_TAP_COALESCE, 120, nullptr);
                 return 0;
             }
             if (msg == WM_TIMER && wp == TIMER_TAP_COALESCE) {
@@ -435,6 +477,8 @@ private:
                 KillTimer(hwnd, TIMER_TAP_COALESCE);
                 TapSharedConfig restore = { 1, 0, 0, 0 };
                 self->m_lastCfg = restore;
+                self->m_appliedActiveHandles.clear();
+                self->m_appliedTint = 0xFFFFFFFF;
                 self->ApplyAllWith(restore);
                 return self->m_everTouchedBrush ? 2 : 0;
             }
@@ -473,50 +517,6 @@ private:
         return found;
     }
 
-    void LogProps(const wchar_t* tag, InstanceHandle handle) {
-        if (!m_vts) return;
-        unsigned int srcCount = 0, propCount = 0;
-        PropertyChainSource* sources = nullptr;
-        PropertyChainValue* props = nullptr;
-        if (FAILED(m_vts->GetPropertyValuesChain(handle, &srcCount, &sources, &propCount, &props))) {
-            return;
-        }
-        for (unsigned int i = 0; i < propCount; ++i) {
-            if (props[i].PropertyName &&
-                (wcscmp(props[i].PropertyName, L"Fill") == 0 ||
-                 wcscmp(props[i].PropertyName, L"Stroke") == 0 ||
-                 wcscmp(props[i].PropertyName, L"BorderBrush") == 0 ||
-                 wcscmp(props[i].PropertyName, L"BorderThickness") == 0 ||
-                 wcscmp(props[i].PropertyName, L"Opacity") == 0 ||
-                 wcscmp(props[i].PropertyName, L"Background") == 0 ||
-                 wcscmp(props[i].PropertyName, L"Visibility") == 0))
-            {
-                wchar_t line[512];
-                swprintf_s(line, L"  %s prop=%s idx=%u vtype=%s val=%s",
-                    tag,
-                    props[i].PropertyName,
-                    props[i].Index,
-                    props[i].ValueType ? props[i].ValueType : L"",
-                    props[i].Value ? props[i].Value : L"");
-                WriteDiagLog(line);
-            }
-            SysFreeString(props[i].Type);
-            SysFreeString(props[i].DeclaringType);
-            SysFreeString(props[i].ValueType);
-            SysFreeString(props[i].ItemType);
-            SysFreeString(props[i].Value);
-            SysFreeString(props[i].PropertyName);
-        }
-        for (unsigned int i = 0; i < srcCount; ++i) {
-            SysFreeString(sources[i].TargetType);
-            SysFreeString(sources[i].Name);
-            SysFreeString(sources[i].SrcInfo.FileName);
-            SysFreeString(sources[i].SrcInfo.Hash);
-        }
-        if (sources) CoTaskMemFree(sources);
-        if (props) CoTaskMemFree(props);
-    }
-
     void ApplyAll(WPARAM wp = 0, LPARAM lp = 0) {
         if (wp == 1) {
             m_lastCfg = { 1, 1, (DWORD)lp, 0 };
@@ -528,6 +528,9 @@ private:
                 m_lastCfg = cfg;
             }
         }
+        if (!m_lastCfg.active || m_appliedTint != m_lastCfg.tint_argb) {
+            m_appliedActiveHandles.clear();
+        }
         ApplyAllWith(m_lastCfg);
     }
 
@@ -537,6 +540,9 @@ private:
             m_lastCfg = cfg;
         }
         if (m_lastCfg.active) {
+            if (m_appliedTint != m_lastCfg.tint_argb) {
+                m_appliedActiveHandles.clear();
+            }
             ApplyAllWith(m_lastCfg);
         } else if (!m_opacityModified.empty()
             || !m_visibilityModified.empty()
@@ -547,40 +553,26 @@ private:
             || !m_frameThicknessModified.empty())
         {
             TapSharedConfig restore = { 1, 0, 0, 0 };
+            m_appliedActiveHandles.clear();
+            m_appliedTint = 0xFFFFFFFF;
             ApplyAllWith(restore);
         }
     }
 
     void ApplyAllWith(const TapSharedConfig& cfg) {
+        if (m_applying) return;
         m_applying = true;
-        for (auto h : m_bgFills) ApplyToFillWith(h, cfg);
-        for (auto h : m_bgStrokes) ApplyToStrokeWith(h, cfg);
-        for (auto h : m_taskbarFrames) ApplyToFrameBorderWith(h, cfg);
+        // Snapshot vectors in case XAML mutates tree synchronously during SetProperty/ClearProperty
+        auto fills = m_bgFills;
+        auto strokes = m_bgStrokes;
+        auto frames = m_taskbarFrames;
+        for (auto h : fills) ApplyToFillWith(h, cfg);
+        for (auto h : strokes) ApplyToStrokeWith(h, cfg);
+        for (auto h : frames) ApplyToFrameBorderWith(h, cfg);
+        if (cfg.active) {
+            m_appliedTint = cfg.tint_argb;
+        }
         m_applying = false;
-    }
-
-    void ApplyToFill(InstanceHandle h) {
-        TapSharedConfig cfg = m_lastCfg;
-        if (ReadSharedConfig(cfg)) {
-            m_lastCfg = cfg;
-        }
-        ApplyToFillWith(h, m_lastCfg);
-    }
-
-    void ApplyToStroke(InstanceHandle h) {
-        TapSharedConfig cfg = m_lastCfg;
-        if (ReadSharedConfig(cfg)) {
-            m_lastCfg = cfg;
-        }
-        ApplyToStrokeWith(h, m_lastCfg);
-    }
-
-    void ApplyToFrameBorder(InstanceHandle h) {
-        TapSharedConfig cfg = m_lastCfg;
-        if (ReadSharedConfig(cfg)) {
-            m_lastCfg = cfg;
-        }
-        ApplyToFrameBorderWith(h, m_lastCfg);
     }
 
     bool SetPropByName(InstanceHandle h, const wchar_t* propName, const wchar_t* typeName, const wchar_t* valStr, HRESULT* outHrCreate = nullptr, HRESULT* outHrSet = nullptr) {
@@ -610,7 +602,7 @@ private:
             AddUnique(m_opacityModified, h);
             if (!m_loggedApply) {
                 m_loggedApply = true;
-                WriteDiagLog(L"HideElementNonDestructive: Opacity=0 OK");
+                WriteDiagLog(L"v4 HideElementNonDestructive: Opacity=0 OK");
             }
             return true;
         }
@@ -620,16 +612,9 @@ private:
             AddUnique(m_visibilityModified, h);
             if (!m_loggedApply) {
                 m_loggedApply = true;
-                WriteDiagLog(L"HideElementNonDestructive: Visibility=Collapsed OK");
+                WriteDiagLog(L"v4 HideElementNonDestructive: Visibility=Collapsed OK");
             }
             return true;
-        }
-        if (!m_loggedApply) {
-            m_loggedApply = true;
-            wchar_t msg[256];
-            swprintf_s(msg, L"HideElementNonDestructive FAILED opC=0x%08X opS=0x%08X visC=0x%08X visS=0x%08X",
-                (unsigned)hrOpC, (unsigned)hrOpS, (unsigned)hrVisC, (unsigned)hrVisS);
-            WriteDiagLog(msg);
         }
         return false;
     }
@@ -670,13 +655,18 @@ private:
     void ApplyToFillWith(InstanceHandle h, const TapSharedConfig& cfg) {
         if (!m_vts) return;
         if (!cfg.active) {
+            RemoveHandle(m_appliedActiveHandles, h);
             if (IsElementModified(h)) {
                 RestoreElementProps(h, L"Fill", L"Background");
             }
             return;
         }
+        if (ContainsHandle(m_appliedActiveHandles, h) && m_appliedTint == cfg.tint_argb) {
+            return;
+        }
         // Pure transparent clear: hide non-destructively so Explorer's native AcrylicBrush is never overwritten.
         if ((cfg.tint_argb >> 24) == 0 && HideElementNonDestructive(h)) {
+            AddUnique(m_appliedActiveHandles, h);
             return;
         }
         if (RemoveHandleBool(m_opacityModified, h)) {
@@ -693,6 +683,7 @@ private:
         FormatColorHex(cfg.tint_argb, hex, 16);
         if (SetPropByName(h, propName, L"Windows.UI.Xaml.Media.SolidColorBrush", hex)) {
             AddUnique(m_brushModified, h);
+            AddUnique(m_appliedActiveHandles, h);
             m_everTouchedBrush = true;
         }
     }
@@ -700,6 +691,7 @@ private:
     void ApplyToStrokeWith(InstanceHandle h, const TapSharedConfig& cfg) {
         if (!m_vts) return;
         if (!cfg.active) {
+            RemoveHandle(m_appliedActiveHandles, h);
             if (IsElementModified(h)
                 || ContainsHandle(m_strokeBrushModified, h)
                 || ContainsHandle(m_heightModified, h)
@@ -730,10 +722,9 @@ private:
             }
             return;
         }
-        // Neutralize the Windows 11 top taskbar hairline (`BackgroundStroke`, `ScreenEdgeStroke`,
-        // or unnamed Rectangle/Line/Border strokes in `TaskbarBackground`) across ALL layers so
-        // VisualStateManager transitions, Composition ExpressionAnimations, and Light/High-Contrast
-        // modes cannot resurrect a 1-2px black line above the taskbar pills.
+        if (ContainsHandle(m_appliedActiveHandles, h)) {
+            return;
+        }
         if (SetPropByName(h, L"Opacity", L"Windows.Foundation.Double", L"0")) {
             AddUnique(m_opacityModified, h);
         }
@@ -742,8 +733,6 @@ private:
         {
             AddUnique(m_visibilityModified, h);
         }
-        // Always also clear stroke brush (`Fill`, `Stroke`, `BorderBrush`, `Background`) to `#00000000`
-        // (restored cleanly via ClearProperty on detach without overwriting BackgroundFill Acrylic).
         const wchar_t* brushProps[] = { L"Fill", L"Stroke", L"BorderBrush", L"Background" };
         for (const wchar_t* propName : brushProps) {
             int idx = FindPropertyIndex(h, propName);
@@ -763,11 +752,13 @@ private:
                 AddUnique(m_heightModified, h);
             }
         }
+        AddUnique(m_appliedActiveHandles, h);
     }
 
     void ApplyToFrameBorderWith(InstanceHandle h, const TapSharedConfig& cfg) {
         if (!m_vts) return;
         if (!cfg.active) {
+            RemoveHandle(m_appliedActiveHandles, h);
             if (RemoveHandleBool(m_frameBorderModified, h)) {
                 int bIdx = FindPropertyIndex(h, L"BorderBrush");
                 if (bIdx >= 0) {
@@ -782,6 +773,9 @@ private:
             }
             return;
         }
+        if (ContainsHandle(m_appliedActiveHandles, h)) {
+            return;
+        }
         int bIdx = FindPropertyIndex(h, L"BorderBrush");
         if (bIdx >= 0) {
             if (SetPropByName(h, L"BorderBrush", L"Windows.UI.Xaml.Media.SolidColorBrush", L"#00000000")) {
@@ -794,6 +788,7 @@ private:
                 AddUnique(m_frameThicknessModified, h);
             }
         }
+        AddUnique(m_appliedActiveHandles, h);
     }
 };
 

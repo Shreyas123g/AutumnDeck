@@ -3702,12 +3702,27 @@ impl WidgetCanvasTarget {
     }
 }
 
+pub const DOCK_SPACER_PATH: &str = "__autumn_spacer__";
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct AppShortcut {
     pub name: String,
     pub path: String,
     pub offset_x: i32,
     pub offset_y: i32,
+}
+
+pub fn is_dock_spacer_pin(pin: &AppShortcut) -> bool {
+    pin.path.eq_ignore_ascii_case(DOCK_SPACER_PATH)
+}
+
+pub fn make_dock_spacer_pin() -> AppShortcut {
+    AppShortcut {
+        name: "Spacer".to_string(),
+        path: DOCK_SPACER_PATH.to_string(),
+        offset_x: 0,
+        offset_y: 0,
+    }
 }
 
 pub fn default_apps() -> Vec<AppShortcut> {
@@ -4121,6 +4136,7 @@ pub struct AppConfig {
     pub cc_hover_fx: TaskbarVizStyle,
     pub widgets_enabled: bool,
     pub widgets_locked: bool,
+    pub widgets_monitor_idx: u8,
     pub widgets_24h: bool,
     pub widgets_hover_react: bool,
     pub widgets_live_material: bool,
@@ -5791,6 +5807,7 @@ impl Default for AppConfig {
             cc_hover_fx: TaskbarVizStyle::Off,
             widgets_enabled: true,
             widgets_locked: false,
+            widgets_monitor_idx: 0,
             widgets_24h: false,
             widgets_hover_react: true,
             widgets_live_material: true,
@@ -8064,6 +8081,11 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                 "cc_hover_fx" => cfg.cc_hover_fx = TaskbarVizStyle::from_str(val),
                 "widgets_enabled" => cfg.widgets_enabled = parse_bool(val),
                 "widgets_locked" => cfg.widgets_locked = parse_bool(val),
+                "widgets_monitor_idx" | "dt_monitor_idx" => {
+                    if let Ok(v) = val.parse::<u8>() {
+                        cfg.widgets_monitor_idx = v.min(8);
+                    }
+                }
                 "widgets_24h" => cfg.widgets_24h = parse_bool(val),
                 "widgets_hover_react" => cfg.widgets_hover_react = parse_bool(val),
                 "widgets_live_material" => cfg.widgets_live_material = parse_bool(val),
@@ -8297,7 +8319,7 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                 "mac_dock_edge" => cfg.mac_dock_edge = MacDockEdge::from_str(val),
                 "mac_dock_hide" => cfg.mac_dock_hide = MacDockHideMode::from_str(val),
                 "mac_dock_icon_size" => if let Ok(v) = val.parse::<u8>() { cfg.mac_dock_icon_size = v.clamp(24, 96); },
-                "mac_dock_mag_pct" => if let Ok(v) = val.parse::<u8>() { cfg.mac_dock_mag_pct = v.clamp(100, 185); },
+                "mac_dock_mag_pct" => if let Ok(v) = val.parse::<u16>() { cfg.mac_dock_mag_pct = v.clamp(100, 250) as u8; },
                 "mac_dock_bounce" => cfg.mac_dock_bounce = parse_bool(val),
                 "mac_dock_dots" => cfg.mac_dock_dots = parse_bool(val),
                 "mac_dock_align_left" => cfg.mac_dock_align_left = parse_bool(val),
@@ -8822,6 +8844,7 @@ pub fn serialize_config_ini(cfg: &AppConfig) -> String {
     out.push_str(&format!("cc_hover_fx={}\n", cfg.cc_hover_fx.as_str()));
     out.push_str(&format!("widgets_enabled={}\n", b(cfg.widgets_enabled)));
     out.push_str(&format!("widgets_locked={}\n", b(cfg.widgets_locked)));
+    out.push_str(&format!("widgets_monitor_idx={}\n", cfg.widgets_monitor_idx));
     out.push_str(&format!("widgets_24h={}\n", b(cfg.widgets_24h)));
     out.push_str(&format!("widgets_hover_react={}\n", b(cfg.widgets_hover_react)));
     out.push_str(&format!("widgets_live_material={}\n", b(cfg.widgets_live_material)));
@@ -10466,7 +10489,7 @@ ext_elem_0_4=0,0,100,0,0x778899,100,1
         // MSIX / WindowsApps startup registration MUST use explorer.exe shell:AppsFolder\<PFN>!AutumnDeck
         // instead of raw C:\Program Files\WindowsApps\... paths (which throw permission popups!).
         let winapps_exe = Path::new(
-            r"C:\Program Files\WindowsApps\AutumnDeck.AutumnDeck_2.1.3.0_x64__gd1qqzaw1wjw0\AutumnDeck.exe",
+            r"C:\Program Files\WindowsApps\AutumnDeck.AutumnDeck_2.1.4.0_x64__gd1qqzaw1wjw0\AutumnDeck.exe",
         );
         let (run_v, cmd_v, args_v, wd_v) =
             build_startup_launch_spec(winapps_exe, Some("AutumnDeck.AutumnDeck_gd1qqzaw1wjw0"));
@@ -10487,6 +10510,29 @@ ext_elem_0_4=0,0,100,0,0x778899,100,1
         assert_eq!(n_cmd, r"C:\Program Files\AutumnDeck\AutumnDeck.exe");
         assert!(n_args.is_none());
         assert_eq!(n_wd.as_deref(), Some(r"C:\Program Files\AutumnDeck"));
+    }
+
+    #[test]
+    fn widgets_monitor_idx_mag_250_and_spacer_pin_ini_roundtrip() {
+        let mut cfg = AppConfig::default();
+        cfg.widgets_monitor_idx = 2;
+        cfg.mac_dock_mag_pct = 250;
+        cfg.mac_dock_pinned.push(make_dock_spacer_pin());
+
+        let ini = serialize_config_ini(&cfg);
+        assert!(ini.contains("widgets_monitor_idx=2"));
+        let parsed = parse_config_ini(&ini).expect("parsed ini");
+        assert_eq!(parsed.widgets_monitor_idx, 2);
+        assert_eq!(parsed.mac_dock_mag_pct, 250);
+        assert!(parsed.mac_dock_pinned.iter().any(is_dock_spacer_pin));
+
+        // Alias + clamp check
+        let alias_ini = ini
+            .replace("widgets_monitor_idx=2", "dt_monitor_idx=12")
+            .replace("mac_dock_mag_pct=250", "mac_dock_mag_pct=999");
+        let parsed_clamped = parse_config_ini(&alias_ini).expect("parsed alias ini");
+        assert_eq!(parsed_clamped.widgets_monitor_idx, 8);
+        assert_eq!(parsed_clamped.mac_dock_mag_pct, 250);
     }
 }
 

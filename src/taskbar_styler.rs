@@ -1842,7 +1842,7 @@ const MAX_BLUR_PILLS: usize = 6;
 const WM_APP_TAP_APPLY: u32 = 0x0400 + 77;
 const WM_APP_TAP_DETACH: u32 = 0x0400 + 78;
 
-const CLSID_AUTUMN_XAML_TAP: GUID = GUID::from_u128(0x9b4b6b71_3f5d_4b48_9b72_5c8312a0f003);
+const CLSID_AUTUMN_XAML_TAP: GUID = GUID::from_u128(0x9b4b6b71_3f5d_4b48_9b72_5c8312a0f004);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2038,11 +2038,14 @@ impl TapBridge {
     }
 
     fn find_existing_msg_wnd(exp_pid: u32) -> Option<HWND> {
-        Self::find_msg_wnd_by_class(exp_pid, w!("AutumnTapMsgWndV3"))
+        Self::find_msg_wnd_by_class(exp_pid, w!("AutumnTapMsgWndV4"))
     }
 
-    fn find_legacy_msg_wnd(exp_pid: u32) -> Option<HWND> {
-        Self::find_msg_wnd_by_class(exp_pid, w!("AutumnTapMsgWnd"))
+    fn find_legacy_msg_wnds(exp_pid: u32) -> [Option<HWND>; 2] {
+        [
+            Self::find_msg_wnd_by_class(exp_pid, w!("AutumnTapMsgWndV3")),
+            Self::find_msg_wnd_by_class(exp_pid, w!("AutumnTapMsgWnd")),
+        ]
     }
 
     fn ensure_connected(&mut self, taskbar_hwnd: HWND) -> bool {
@@ -2084,9 +2087,9 @@ impl TapBridge {
                 }
                 return true;
             }
-            // If an older v1/v2 TAP DLL is still loaded inside explorer.exe from a prior
-            // AutumnDeck release, tell it to detach cleanly before we inject v3.
-            if let Some(legacy) = Self::find_legacy_msg_wnd(exp_pid) {
+            // If an older v1/v2/v3 TAP DLL is still loaded inside explorer.exe from a prior
+            // AutumnDeck release, tell it to detach cleanly before we inject v4.
+            for legacy in Self::find_legacy_msg_wnds(exp_pid).into_iter().flatten() {
                 let mut res = 0usize;
                 let _ = SendMessageTimeoutW(
                     legacy,
@@ -2094,7 +2097,7 @@ impl TapBridge {
                     WPARAM(0),
                     LPARAM(0),
                     SMTO_ABORTIFHUNG,
-                    150,
+                    120,
                     Some(&mut res),
                 );
             }
@@ -2828,8 +2831,9 @@ pub struct TaskbarStyler {
     tap: TapBridge,
     uia_worker: UiaWorker,
     swca_fn: Option<SetWindowCompositionAttributeFn>,
-    d2d_factory: Option<ID2D1Factory>,
+    // Drop dc_rt BEFORE d2d_factory so D3D10Warp resources flush while the factory is still alive.
     dc_rt: Option<ID2D1DCRenderTarget>,
+    d2d_factory: Option<ID2D1Factory>,
 
     pub last_pill_count: usize,
     pub last_bar_rect_str: String,
@@ -2968,6 +2972,30 @@ impl TaskbarStyler {
     pub fn clear_shared_tap_only(&mut self) {
         self.tap.write_cfg(false, 0x00000000);
         self.tap.last_active = None;
+    }
+
+    /// Deactivates Explorer XAML TAP cleanly when Dock / Super Taskbar mode takes over so
+    /// the injected TAP stops touching Explorer XAML elements while the native taskbar is hidden.
+    pub fn deactivate_tap_for_dock(&mut self) {
+        self.tap.write_cfg(false, 0x00000000);
+        if self.tap.last_active == Some(false) {
+            return;
+        }
+        self.tap.last_active = Some(false);
+        unsafe {
+            if !self.tap.msg_wnd.0.is_null() && IsWindow(Some(self.tap.msg_wnd)).as_bool() {
+                let mut res = 0usize;
+                let _ = SendMessageTimeoutW(
+                    self.tap.msg_wnd,
+                    WM_APP_TAP_DETACH,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    80,
+                    Some(&mut res),
+                );
+            }
+        }
     }
 
     pub fn hide_overlays(&mut self) {
@@ -3213,6 +3241,9 @@ impl TaskbarStyler {
         for mut sec in self.secondaries.drain(..) {
             sec.destroy();
         }
+        // Release render targets before their owning D2D factory to prevent WARP teardown races.
+        self.dc_rt = None;
+        self.d2d_factory = None;
     }
 
     pub fn has_stale_locked_old_tap_dll() -> bool {
@@ -3303,9 +3334,11 @@ impl TaskbarStyler {
                 let mut exp_pid = 0u32;
                 GetWindowThreadProcessId(hw, Some(&mut exp_pid));
                 if exp_pid != 0 {
+                    let [leg_v3, leg_v1] = TapBridge::find_legacy_msg_wnds(exp_pid);
                     for msg_wnd in [
                         TapBridge::find_existing_msg_wnd(exp_pid),
-                        TapBridge::find_legacy_msg_wnd(exp_pid),
+                        leg_v3,
+                        leg_v1,
                     ]
                     .into_iter()
                     .flatten()

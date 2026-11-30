@@ -42,8 +42,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, OpenEventW, OpenProcess, ReleaseMutex, SetEvent,
-    WaitForSingleObject, EVENT_ALL_ACCESS, INFINITE, PROCESS_SYNCHRONIZE,
+    CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, OpenProcess, ReleaseMutex, SetEvent,
+    TerminateProcess, WaitForSingleObject, EVENT_ALL_ACCESS, INFINITE, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{
@@ -63,7 +63,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SendMessageTimeoutW, SetForegroundWindow, SetTimer,
     SetWindowPos, TrackPopupMenu, TranslateMessage, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, HICON, HMENU,
-    HWND_TOP, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SMTO_ABORTIFHUNG,
+    HWND_TOP, ICONINFO, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SMTO_ABORTIFHUNG,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY,
     WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE,
@@ -78,8 +79,8 @@ use mac_dock::{MacDockAction, MacDockEngine};
 use settings_ui::{SettingsCommand, SettingsController, StudioTab, WidgetPage};
 use system_media::CcAction;
 use taskbar_hide::{
-    has_maximized_or_fullscreen_window, is_fullscreen_game_or_app_active, is_shell_flyout_active,
-    TaskbarEdge, TaskbarHider,
+    has_maximized_or_fullscreen_on_monitor, has_maximized_or_fullscreen_window,
+    is_fullscreen_game_or_app_active, is_shell_flyout_active, TaskbarEdge, TaskbarHider,
 };
 use taskbar_styler::TaskbarStyler;
 
@@ -154,6 +155,7 @@ const IDM_TRAY_GAME_MODE: usize = 3020;
 const IDM_TRAY_EXPORT_LOGS: usize = 3021;
 const IDM_TRAY_ONBOARDING: usize = 3022;
 const IDM_TRAY_APP_SETTINGS: usize = 3023;
+const IDM_TRAY_WIDGETS_MON_BASE: usize = 3060;
 const IDM_TRAY_SETTINGS: usize = 3008;
 const IDM_TRAY_QUIT: usize = 3009;
 
@@ -835,8 +837,11 @@ fn main() {
             let _ = CloseHandle(mutex_handle);
         }
         CoUninitialize();
+        EXIT_CLEANUP_FINISHED.store(true, Ordering::SeqCst);
     }
 }
+
+static EXIT_CLEANUP_FINISHED: AtomicBool = AtomicBool::new(false);
 
 fn handle_cli_ipc() -> Option<bool> {
     let args: Vec<String> = std::env::args().collect();
@@ -1303,7 +1308,7 @@ unsafe extern "system" fn global_wnd_proc(
                 0x007B => return LRESULT(0),
                 m if m == WM_APP_TRAY_OVERFLOW_FALLBACK => {
                     if !state.shutting_down {
-                        state.mac_dock.show_pending_tray_overflow_fallback();
+                        state.mac_dock.show_pending_tray_overflow_fallback(&state.config);
                     }
                     return LRESULT(0);
                 }
@@ -1775,7 +1780,7 @@ unsafe extern "system" fn global_wnd_proc(
         }
         WM_APP_TRAY_OVERFLOW_FALLBACK => {
             if !state.shutting_down {
-                state.mac_dock.show_pending_tray_overflow_fallback();
+                state.mac_dock.show_pending_tray_overflow_fallback(&state.config);
             }
             LRESULT(0)
         }
@@ -1854,10 +1859,13 @@ unsafe extern "system" fn global_wnd_proc(
                             || state.config.game_mode_pause
                         {
                             let has_max = has_maximized_or_fullscreen_window();
+                            let widgets_max = has_maximized_or_fullscreen_on_monitor(
+                                state.widgets.target_mon_rect(),
+                            );
                             let game_fs = state.config.game_mode_pause
                                 && is_fullscreen_game_or_app_active();
                             state.game_mode_active = game_fs;
-                            state.widgets.set_covered_by_maximized(has_max || game_fs);
+                            state.widgets.set_covered_by_maximized(widgets_max || game_fs);
                             let prev_wp = state.wallpaper.is_active();
                             state.wallpaper.update_pause_for_cover(
                                 (has_max && state.config.wallpaper_pause_maximized) || game_fs,
@@ -1898,10 +1906,13 @@ unsafe extern "system" fn global_wnd_proc(
                             || state.config.game_mode_pause
                         {
                             let has_max = has_maximized_or_fullscreen_window();
+                            let widgets_max = has_maximized_or_fullscreen_on_monitor(
+                                state.widgets.target_mon_rect(),
+                            );
                             let game_fs = state.config.game_mode_pause
                                 && is_fullscreen_game_or_app_active();
                             state.game_mode_active = game_fs;
-                            state.widgets.set_covered_by_maximized(has_max || game_fs);
+                            state.widgets.set_covered_by_maximized(widgets_max || game_fs);
                             let prev_wp = state.wallpaper.is_active();
                             state.wallpaper.update_pause_for_cover(
                                 (has_max && state.config.wallpaper_pause_maximized) || game_fs,
@@ -2035,9 +2046,12 @@ unsafe extern "system" fn global_wnd_proc(
                                 update_dock_timer(state);
                             }
                         }
+                        let widgets_max = has_maximized_or_fullscreen_on_monitor(
+                            state.widgets.target_mon_rect(),
+                        );
                         state
                             .widgets
-                            .set_covered_by_maximized(has_max || state.game_mode_active);
+                            .set_covered_by_maximized(widgets_max || state.game_mode_active);
                         if state.config.wallpaper_enabled {
                             let prev_act = state.wallpaper.is_active();
                             state.wallpaper.update_pause_for_cover(
@@ -3222,10 +3236,11 @@ fn sync_studio_live(state: &mut AppState) {
 
 fn evaluate_mode_and_apply(state: &mut AppState, force_style: bool) {
     let has_max = has_maximized_or_fullscreen_window();
+    let widgets_max = has_maximized_or_fullscreen_on_monitor(state.widgets.target_mon_rect());
     state.game_mode_active = state.config.game_mode_pause && is_fullscreen_game_or_app_active();
     state
         .widgets
-        .set_covered_by_maximized(has_max || state.game_mode_active);
+        .set_covered_by_maximized(widgets_max || state.game_mode_active);
     let prev_wp = state.wallpaper.is_active();
     state.wallpaper.update_pause_for_cover(
         (has_max && state.config.wallpaper_pause_maximized) || state.game_mode_active,
@@ -3245,6 +3260,7 @@ fn evaluate_mode_and_apply(state: &mut AppState, force_style: bool) {
         let was_visible_tb = !state.hider.is_hidden;
         let mut wa_mutated = false;
         state.styler.hide_overlays();
+        state.styler.deactivate_tap_for_dock();
         if was_visible_tb {
             state.self_workarea_broadcast_until =
                 Some(Instant::now() + Duration::from_millis(1200));
@@ -3454,6 +3470,30 @@ fn show_tray_menu(state: &mut AppState) {
             "Lock Desktop Widget Positions",
             state.config.widgets_locked,
         );
+        if let Ok(mon_sub) = CreatePopupMenu() {
+            add_check_item(
+                mon_sub,
+                IDM_TRAY_WIDGETS_MON_BASE,
+                "Primary Display (Auto)",
+                state.config.widgets_monitor_idx == 0,
+            );
+            let mons = desktop_widgets::enumerate_widget_monitors();
+            for m in &mons {
+                add_check_item(
+                    mon_sub,
+                    IDM_TRAY_WIDGETS_MON_BASE + (m.index as usize),
+                    &m.label(),
+                    state.config.widgets_monitor_idx == m.index,
+                );
+            }
+            let mon_lbl = to_wide("Desktop Widgets Display");
+            let _ = AppendMenuW(
+                hmenu,
+                MF_POPUP,
+                mon_sub.0 as usize,
+                PCWSTR(mon_lbl.as_ptr()),
+            );
+        }
         add_check_item(
             hmenu,
             IDM_TRAY_VIDEO_WALLPAPER,
@@ -3582,6 +3622,14 @@ fn show_tray_menu(state: &mut AppState) {
                 state.widgets.apply_config(&state.config);
                 state.settings.sync_from_config(&state.config);
             }
+            id if (IDM_TRAY_WIDGETS_MON_BASE..=IDM_TRAY_WIDGETS_MON_BASE + 8).contains(&id) => {
+                let target_idx = (id - IDM_TRAY_WIDGETS_MON_BASE) as u8;
+                state.config.widgets_monitor_idx = target_idx;
+                schedule_config_save(state);
+                state.widgets.apply_config(&state.config);
+                state.settings.sync_from_config(&state.config);
+                evaluate_mode_and_apply(state, false);
+            }
             IDM_TRAY_VIDEO_WALLPAPER => {
                 state.config.wallpaper_enabled = !state.config.wallpaper_enabled;
                 if state.config.wallpaper_enabled && state.config.wallpaper_path.is_empty() {
@@ -3704,14 +3752,21 @@ fn restore_on_exit(state: &mut AppState) {
     }
     remove_tray_icon(state.hidden_hwnd);
     write_status_snapshot("EXIT", state);
-    // Taskbar, work area, config, and tray icon are now 100% restored: arm a 3-second
+    // Taskbar, work area, config, and tray icon are now 100% restored: arm a 4-second
     // fail-safe watchdog before COM/MediaFoundation/D3D11 teardown so a wedged GPU driver
-    // (e.g. stuck MFShutdown / DXVA IRP) can never leave a headless multi-GB zombie process.
+    // (e.g. stuck MFShutdown / DXVA IRP) can never leave a headless zombie process.
+    // Uses TerminateProcess only if main-thread cleanup did NOT finish, avoiding concurrent
+    // CRT/LdrShutdownProcess races against D2D/D3D10Warp ThreadPool destruction (0xc000000d).
+    EXIT_CLEANUP_FINISHED.store(false, Ordering::SeqCst);
     let _ = std::thread::Builder::new()
         .name("autumn-exit-watchdog".to_string())
         .spawn(|| {
-            std::thread::sleep(Duration::from_secs(3));
-            std::process::exit(0);
+            std::thread::sleep(Duration::from_secs(4));
+            if !EXIT_CLEANUP_FINISHED.load(Ordering::SeqCst) {
+                unsafe {
+                    let _ = TerminateProcess(GetCurrentProcess(), 0);
+                }
+            }
         });
     state.settings.cleanup();
     state.mac_dock.cleanup();
@@ -3737,7 +3792,11 @@ fn shutdown_app(state: &mut AppState) {
     if reentrant_mf {
         // Invoked re-entrantly inside combase's STA modal PeekMessage loop under an active
         // IMFMediaEngine call; returning up into torn-down MF/COM frames would deadlock or UAF.
-        std::process::exit(0);
+        // Terminate cleanly after full cleanup rather than running CRT LdrShutdownProcess destructors.
+        EXIT_CLEANUP_FINISHED.store(true, Ordering::SeqCst);
+        unsafe {
+            let _ = TerminateProcess(GetCurrentProcess(), 0);
+        }
     }
 }
 
@@ -4126,7 +4185,7 @@ mod tests {
     fn watchdog_skips_explorer_com_in_msix_and_windowsapps() {
         use std::path::Path;
         let store_wd = Path::new(
-            r"C:\Program Files\WindowsApps\AutumnDeck.AutumnDeck_2.1.3.0_x64__gd1qqzaw1wjw0\AutumnWatchdog.exe",
+            r"C:\Program Files\WindowsApps\AutumnDeck.AutumnDeck_2.1.4.0_x64__gd1qqzaw1wjw0\AutumnWatchdog.exe",
         );
         assert!(
             !should_use_explorer_com_for_watchdog(store_wd, false),

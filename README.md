@@ -128,7 +128,7 @@ Search across all **19 Desktop Widgets** and filter every widget's **Clock (40)*
 1. Download from **[GitHub Releases](https://github.com/Shreyas123g/AutumnDeck/releases)**:
    - **Portable Edition:** `AutumnDeck-2.1.3-Portable.zip` (extract anywhere and run `AutumnDeck.exe` — includes `portable.txt` to store settings inside `.\Data\`).
    - **Installer:** `AutumnDeck-Setup-2.1.3.exe`
-   - **MSIX Package:** `AutumnDeck_2.1.3.0_x64.msix`
+   - **MSIX Package:** `AutumnDeck_2.1.3.1_x64.msix`
 2. Right-click the **AutumnDeck** tray icon (or press `Ctrl + Alt + T`) to open **AutumnDeck Studio**.
 3. Open **`⚙` App Settings** in the top-right header to toggle **Launch at Windows Login** or **Export / Import Setup**.
 

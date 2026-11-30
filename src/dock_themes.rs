@@ -6656,48 +6656,6 @@ pub unsafe fn draw_dock_slot_fx(
     idx: usize,
     u: f32,
 ) {
-    draw_dock_slot_fx_inner(
-        rt,
-        d2d,
-        br,
-        slot_rect,
-        icon_cx,
-        icon_cy,
-        sz,
-        shelf_r,
-        theme,
-        is_hovered,
-        is_active,
-        has_windows,
-        is_flashing,
-        is_vertical,
-        anim_phase,
-        idx,
-        u,
-        false,
-    );
-}
-
-unsafe fn draw_dock_slot_fx_inner(
-    rt: &ID2D1DCRenderTarget,
-    d2d: Option<&ID2D1Factory>,
-    br: &ID2D1SolidColorBrush,
-    slot_rect: D2D_RECT_F,
-    icon_cx: f32,
-    icon_cy: f32,
-    sz: f32,
-    shelf_r: D2D_RECT_F,
-    theme: TaskbarTheme,
-    is_hovered: bool,
-    is_active: bool,
-    has_windows: bool,
-    is_flashing: bool,
-    is_vertical: bool,
-    anim_phase: f32,
-    idx: usize,
-    u: f32,
-    skip_hover_tint_box: bool,
-) {
     let _ = is_flashing;
     let is_flashing = false;
     let card_k = active_dock_card_alpha();
@@ -7315,19 +7273,6 @@ unsafe fn draw_dock_slot_fx_inner(
         rt.FillRoundedRectangle(&f_rr, br);
         br.SetColor(&rgba(255, 196, 68, 0.90 * flash_pulse));
         rt.DrawRoundedRectangle(&f_rr, br, 1.4 * u, None);
-    } else if is_hovered && !skip_hover_tint_box {
-        let h_rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: slot_rect.left - 2.0 * u,
-                top: slot_rect.top - 2.0 * u,
-                right: slot_rect.right + 2.0 * u,
-                bottom: slot_rect.bottom + 2.0 * u,
-            },
-            radiusX: sz * 0.26,
-            radiusY: sz * 0.26,
-        };
-        br.SetColor(&rgba(spec.dot_glow.0, spec.dot_glow.1, spec.dot_glow.2, 0.16));
-        rt.FillRoundedRectangle(&h_rr, br);
     }
 }
 
@@ -8071,7 +8016,7 @@ pub unsafe fn draw_dock_slot_fx_styled(
         }
     }
 
-    draw_dock_slot_fx_inner(
+    draw_dock_slot_fx(
         rt,
         d2d,
         br,
@@ -8089,7 +8034,6 @@ pub unsafe fn draw_dock_slot_fx_styled(
         anim_phase,
         idx,
         u,
-        spec.layout == DockLayoutKind::FullEdgeTaskbar,
     );
 }
 

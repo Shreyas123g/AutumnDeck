@@ -188,8 +188,14 @@ fn infer_work_from_bar(mon: RECT, bar: RECT) -> RECT {
     out
 }
 
-unsafe fn find_existing_tap_msg_wnd(exp_pid: u32) -> Option<HWND> {
-    for cls in [w!("AutumnTapMsgWndV4"), w!("AutumnTapMsgWndV3"), w!("AutumnTapMsgWnd")] {
+unsafe fn find_all_tap_msg_wnds(exp_pid: u32) -> Vec<HWND> {
+    let mut out = Vec::new();
+    for cls in [
+        w!("AutumnTapMsgWndV5"),
+        w!("AutumnTapMsgWndV4"),
+        w!("AutumnTapMsgWndV3"),
+        w!("AutumnTapMsgWnd"),
+    ] {
         let mut cur = HWND::default();
         loop {
             cur = FindWindowExW(
@@ -204,12 +210,12 @@ unsafe fn find_existing_tap_msg_wnd(exp_pid: u32) -> Option<HWND> {
             }
             let mut wpid = 0u32;
             GetWindowThreadProcessId(cur, Some(&mut wpid));
-            if wpid == exp_pid {
-                return Some(cur);
+            if wpid == exp_pid && !out.contains(&cur) {
+                out.push(cur);
             }
         }
     }
-    None
+    out
 }
 
 unsafe fn reset_tray_hwnd_surface(hw: HWND, swca_fn: Option<SetWindowCompositionAttributeFn>) {
@@ -263,11 +269,14 @@ unsafe fn reset_tray_hwnd_surface(hw: HWND, swca_fn: Option<SetWindowComposition
 unsafe fn emergency_restore_surface() -> bool {
     let old_dll = exe_dir().join("AutumnXamlTap.old.dll");
     let mut need_explorer = old_dll.exists();
+    let mut was_tap_active = false;
 
     if let Ok(h_map) = OpenFileMappingW(FILE_MAP_WRITE.0, false, w!("Local\\AutumnTaskbarTapCfg")) {
         if !h_map.0.is_null() {
             let view = MapViewOfFile(h_map, FILE_MAP_WRITE, 0, 0, size_of::<TapSharedConfig>());
             if !view.Value.is_null() {
+                let prev = *(view.Value as *const TapSharedConfig);
+                was_tap_active = prev.active != 0;
                 *(view.Value as *mut TapSharedConfig) = TapSharedConfig {
                     version: 1,
                     active: 0,
@@ -286,11 +295,22 @@ unsafe fn emergency_restore_surface() -> bool {
         .and_then(|m| GetProcAddress(m, s!("SetWindowCompositionAttribute")))
         .map(|p| std::mem::transmute(p));
 
-    for hw in collect_taskbar_hwnds() {
+    let mut hws = collect_taskbar_hwnds();
+    if hws.is_empty() {
+        if let Ok(main_hw) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+            if !main_hw.0.is_null() {
+                hws.push(main_hw);
+            }
+        }
+    }
+    let mut seen_pids: Vec<u32> = Vec::new();
+    let mut detached_ok = 0usize;
+    for hw in hws {
         let mut exp_pid = 0u32;
         GetWindowThreadProcessId(hw, Some(&mut exp_pid));
-        if exp_pid != 0 {
-            if let Some(msg_wnd) = find_existing_tap_msg_wnd(exp_pid) {
+        if exp_pid != 0 && !seen_pids.contains(&exp_pid) {
+            seen_pids.push(exp_pid);
+            for msg_wnd in find_all_tap_msg_wnds(exp_pid) {
                 let mut res = 0usize;
                 let ok = SendMessageTimeoutW(
                     msg_wnd,
@@ -298,15 +318,20 @@ unsafe fn emergency_restore_surface() -> bool {
                     WPARAM(0),
                     LPARAM(0),
                     SMTO_ABORTIFHUNG,
-                    200,
+                    250,
                     Some(&mut res),
                 );
                 if ok.0 == 0 || res == 2 {
                     need_explorer = true;
+                } else {
+                    detached_ok += 1;
                 }
             }
         }
         reset_tray_hwnd_surface(hw, swca_fn);
+    }
+    if was_tap_active && detached_ok == 0 {
+        need_explorer = true;
     }
     need_explorer
 }

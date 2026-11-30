@@ -13777,11 +13777,11 @@ unsafe fn apply_dock_theme_to_tray_overflow(ov: HWND, _theme: crate::glass_menu:
         (&dark_mode as *const u32) as *const c_void,
         size_of::<u32>() as u32,
     );
-    let corner_round = DWMWCP_ROUND.0 as u32;
+    let corner_default = 0u32; // DWMWCP_DEFAULT: keep XAML overflow host borderless without adding an outer frame ring
     let _ = DwmSetWindowAttribute(
         ov,
         DWMWA_WINDOW_CORNER_PREFERENCE,
-        (&corner_round as *const u32) as *const c_void,
+        (&corner_default as *const u32) as *const c_void,
         size_of::<u32>() as u32,
     );
 }
@@ -14062,9 +14062,8 @@ pub(crate) fn tray_overflow_fade_alpha(
 }
 
 /// Keeps the front live-cutout bar visible as long as Explorer's overflow island itself remains
-/// genuinely open with live icon buttons (including while right-click app or `#32768` context
-/// menus take foreground cleanly above it), hiding only when Explorer closes, cloaks, or
-/// unloads its buttons.
+/// genuinely open (including during right-click `#32768` context menus and transient UIA empty
+/// polls), hiding immediately when Explorer closes or cloaks its overflow window.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn should_hide_tray_overflow_overlay(
     ov_open: bool,
@@ -14072,17 +14071,11 @@ pub(crate) fn should_hide_tray_overflow_overlay(
     _fg_is_ov: bool,
     _lost_fg_ticks: u32,
     _popup_menu_open: bool,
-    wells_count: usize,
-    had_wells: bool,
+    _wells_count: usize,
+    _had_wells: bool,
     _elapsed_ms: u64,
 ) -> bool {
-    if !ov_open {
-        return true;
-    }
-    if had_wells && wells_count == 0 {
-        return true;
-    }
-    false
+    !ov_open
 }
 
 unsafe fn has_visible_win32_popup_menu() -> bool {
@@ -14209,23 +14202,34 @@ impl TrayOverflowBackdrop {
         }
         let elapsed_ms = self.opened_at.elapsed().as_millis() as u64;
 
-        let mut rc = RECT::default();
+        let mut win_rc = RECT::default();
         if !ov_open
-            || DwmGetWindowAttribute(
-                ov,
-                DWMWA_EXTENDED_FRAME_BOUNDS,
-                (&mut rc as *mut RECT) as *mut c_void,
-                size_of::<RECT>() as u32,
-            )
-            .is_err()
-            || rc.right <= rc.left
-            || rc.bottom <= rc.top
+            || GetWindowRect(ov, &mut win_rc).is_err()
+            || win_rc.right <= win_rc.left
+            || win_rc.bottom <= win_rc.top
         {
-            if !ov_open || GetWindowRect(ov, &mut rc).is_err() {
-                self.hide_immediately();
-                return;
-            }
+            self.hide_immediately();
+            return;
         }
+        let mut ext_rc = RECT::default();
+        let rc = if DwmGetWindowAttribute(
+            ov,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut ext_rc as *mut RECT) as *mut c_void,
+            size_of::<RECT>() as u32,
+        )
+        .is_ok()
+            && ext_rc.right > ext_rc.left + 16
+            && ext_rc.bottom > ext_rc.top + 16
+            && ext_rc.left >= win_rc.left - 4
+            && ext_rc.top >= win_rc.top - 4
+            && ext_rc.right <= win_rc.right + 4
+            && ext_rc.bottom <= win_rc.bottom + 4
+        {
+            ext_rc
+        } else {
+            win_rc
+        };
         let w = (rc.right - rc.left).max(16);
         let h = (rc.bottom - rc.top).max(16);
         let dpi_raw = GetDpiForWindow(ov);
@@ -14258,9 +14262,12 @@ impl TrayOverflowBackdrop {
             } else {
                 Vec::new()
             };
-            if wells.is_empty() && !self.had_wells {
+            if wells.is_empty() {
                 self.uia_empty_polls = self.uia_empty_polls.saturating_add(1);
-                if self.uia_empty_polls == 4 || self.uia_empty_polls == 8 {
+                let retried = if self.uia_empty_polls == 4
+                    || self.uia_empty_polls == 8
+                    || self.uia_empty_polls == 16
+                {
                     self.uia = TrayOverflowUia::new();
                     if let Some(ref uia_ctx) = self.uia {
                         let raw_btns = uia_ctx.query_icon_rects(ov);
@@ -14270,6 +14277,14 @@ impl TrayOverflowBackdrop {
                     }
                 } else {
                     wells
+                };
+                if retried.is_empty() && self.had_wells && !self.last_wells.is_empty() && !size_changed {
+                    self.last_wells.clone()
+                } else {
+                    if !retried.is_empty() {
+                        self.uia_empty_polls = 0;
+                    }
+                    retried
                 }
             } else {
                 self.uia_empty_polls = 0;
@@ -14325,7 +14340,11 @@ impl TrayOverflowBackdrop {
         let (bg, rim, _, is_light) = resolve_tray_overflow_surface_colors(theme);
         let tkey = (bg, rim, is_light);
         let theme_changed = self.last_theme_key != Some(tkey);
-        let need_redraw = size_changed || wells_changed || theme_changed || !self.visible;
+        let need_redraw = size_changed
+            || wells_changed
+            || theme_changed
+            || !self.visible
+            || self.last_fade_alpha == 0;
         let need_ulw = need_redraw || fade_alpha != self.last_fade_alpha;
 
         if need_redraw {
@@ -14403,7 +14422,9 @@ impl TrayOverflowBackdrop {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
             )
             .is_ok();
-            if !swp_ok || !IsWindowVisible(self.hwnd).as_bool() {
+            let prev_now = GetWindow(ov, GW_HWNDPREV).unwrap_or_default();
+            let stuck_below_ov = !popup_open && prev_now != self.hwnd;
+            if !swp_ok || !IsWindowVisible(self.hwnd).as_bool() || stuck_below_ov {
                 let fallback_after = if ov_topmost { HWND_TOPMOST } else { HWND_TOP };
                 let _ = SetWindowPos(
                     self.hwnd,
@@ -21122,14 +21143,15 @@ mod tests {
         assert_eq!(tray_overflow_fade_alpha(120, 2, false, None), 0);
         assert_eq!(tray_overflow_fade_alpha(8, 2, true, Some(8)), 255);
 
-        // 2. Keep overlay visible while Explorer overflow window remains open with icons,
-        //    EVEN when right-clicking an icon transfers foreground to a custom or #32768 menu.
+        // 2. Keep overlay visible while Explorer overflow window remains open, including across
+        //    right-click #32768 context menus or transient UIA empty polls during XAML relayout.
         assert!(!should_hide_tray_overflow_overlay(true, true, true, 0, false, 11, true, 500));
         assert!(!should_hide_tray_overflow_overlay(true, true, false, 5, false, 11, true, 500));
         assert!(!should_hide_tray_overflow_overlay(true, true, false, 5, true, 11, true, 500));
+        assert!(!should_hide_tray_overflow_overlay(true, true, true, 0, false, 0, true, 500));
 
-        // 3. Dismiss instantly when Explorer closes/cloaks overflow window or unloads its icons.
-        assert!(should_hide_tray_overflow_overlay(true, true, true, 0, false, 0, true, 500));
+        // 3. Dismiss instantly when Explorer closes or cloaks its overflow window.
         assert!(should_hide_tray_overflow_overlay(false, true, false, 1, false, 11, true, 500));
+        assert!(should_hide_tray_overflow_overlay(false, true, false, 1, false, 0, true, 500));
     }
 }

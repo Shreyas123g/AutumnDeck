@@ -13704,9 +13704,9 @@ unsafe fn apply_dock_theme_to_tray_overflow(ov: HWND, _theme: crate::glass_menu:
     if ov.0.is_null() || !IsWindow(Some(ov)).as_bool() {
         return;
     }
-    // Keep Explorer's native overflow window matching Windows' system theme so white/light-ink
-    // tray icons remain razor-sharp inside each recessed cutout well, while suppressing Windows'
-    // own outer frame border (`DWMWA_COLOR_NONE = 0xFFFFFFFE`) so our front glass bar owns the rim.
+    // Keep Explorer's native overflow window matching Windows' system theme and rounded corners
+    // without touching DWMWA_BORDER_COLOR or calling InvalidateRect on a WS_EX_NOREDIRECTIONBITMAP
+    // XAML Island (which causes DWM/DComp to drop into an unclipped #000000 fallback rect).
     let dark_mode: u32 = if crate::config::windows_system_uses_light_theme() { 0 } else { 1 };
     let _ = DwmSetWindowAttribute(
         ov,
@@ -13721,14 +13721,6 @@ unsafe fn apply_dock_theme_to_tray_overflow(ov: HWND, _theme: crate::glass_menu:
         (&corner_round as *const u32) as *const c_void,
         size_of::<u32>() as u32,
     );
-    let no_border: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
-    let _ = DwmSetWindowAttribute(
-        ov,
-        DWMWINDOWATTRIBUTE(34), // DWMWA_BORDER_COLOR
-        (&no_border as *const u32) as *const c_void,
-        size_of::<u32>() as u32,
-    );
-    let _ = InvalidateRect(Some(ov), None, false);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -13823,7 +13815,7 @@ pub(crate) fn render_tray_overflow_front_bits(
     let scale = u.clamp(1.0, 4.0);
     let wf = w as f32;
     let hf = h as f32;
-    let outer_rad = (10.0 * scale).min(wf * 0.25).min(hf * 0.25);
+    let outer_rad = (7.5 * scale).min(wf * 0.25).min(hf * 0.25);
     let fill_a: f32 = if wells.is_empty() { 232.0 } else { 246.0 };
     let rim_a: f32 = 224.0;
     let well_rad_base = 7.5 * scale;
@@ -13987,9 +13979,9 @@ impl TrayOverflowUia {
     }
 }
 
-/// Computes 60fps smooth open opacity (`0..=255`) for the front live-cutout overflow bar.
-/// Stays hidden (`0`) until Windows 11 finishes populating its XAML entrance rows so partial
-/// half-cutout frames never flash on initial reveal, then smoothly sweeps `0 -> 255` over 84ms.
+/// Computes reveal opacity (`0` or `255`) for the front live-cutout overflow bar.
+/// Shows immediately at full opacity as soon as UIA discovers stable icon wells (`<= 24ms` max)
+/// so the bare dark Windows flyout never flashes on initial open.
 pub(crate) fn tray_overflow_fade_alpha(
     elapsed_ms: u64,
     stable_frames: u32,
@@ -13999,43 +13991,32 @@ pub(crate) fn tray_overflow_fade_alpha(
     if !has_wells {
         return 0;
     }
-    let Some(r_ms) = ready_ms else {
-        if elapsed_ms >= 96 && stable_frames >= 2 {
-            return 32;
-        }
-        return 0;
-    };
-    let since = elapsed_ms.saturating_sub(r_ms);
-    if since >= 84 {
+    if ready_ms.is_some() || stable_frames >= 2 || elapsed_ms >= 24 {
         255
     } else {
-        (((since as f32 / 84.0).clamp(0.0, 1.0)) * 255.0)
-            .round()
-            .clamp(32.0, 255.0) as u8
+        0
     }
 }
 
-/// Returns true the instant the front live-cutout bar must vanish (`<= 16ms`) so it never
-/// lingers with black/empty holes or overlaps context menus when `NotifyIconOverflowWindow`
-/// closes, fades out, unloads its XAML buttons, or yields foreground to an app menu.
+/// Keeps the front live-cutout bar visible as long as Explorer's overflow island itself remains
+/// genuinely open with live icon buttons (including while right-click app or `#32768` context
+/// menus take foreground cleanly above it), hiding only when Explorer closes, cloaks, or
+/// unloads its buttons.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn should_hide_tray_overflow_overlay(
     ov_open: bool,
-    had_fg: bool,
-    fg_is_ov: bool,
-    lost_fg_ticks: u32,
-    popup_menu_open: bool,
+    _had_fg: bool,
+    _fg_is_ov: bool,
+    _lost_fg_ticks: u32,
+    _popup_menu_open: bool,
     wells_count: usize,
     had_wells: bool,
-    elapsed_ms: u64,
+    _elapsed_ms: u64,
 ) -> bool {
-    if !ov_open || popup_menu_open {
+    if !ov_open {
         return true;
     }
     if had_wells && wells_count == 0 {
-        return true;
-    }
-    if (had_fg || elapsed_ms >= 220) && !fg_is_ov && lost_fg_ticks >= 2 {
         return true;
     }
     false
@@ -14139,9 +14120,17 @@ impl TrayOverflowBackdrop {
     }
 
     unsafe fn sync_frame(&mut self, ov: HWND, theme: crate::glass_menu::GlassMenuTheme) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, HWND_TOP, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
         if self.dismissed || self.hwnd.0.is_null() || ov.0.is_null() || !IsWindow(Some(ov)).as_bool() {
             self.hide_immediately();
             return;
+        }
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, Some(self.hwnd), 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
         let ov_open = is_overflow_actually_open(ov);
         let popup_open = has_visible_win32_popup_menu();
@@ -14182,12 +14171,14 @@ impl TrayOverflowBackdrop {
         };
 
         let size_changed = rc != self.last_rc;
-        // Poll UIA every 16ms while settling/fading (`< 360ms`) and every 32ms steady so
-        // icon slide-in and dismiss transitions are caught frame-by-frame with zero lag.
-        let poll_interval_ms = if elapsed_ms < 360 || self.last_wells.is_empty() {
-            12
+        // Poll UIA aggressively (6-16ms) until icons settle on open so the bar snaps on
+        // immediately alongside Explorer, then back off to 90ms steady-state polling.
+        let poll_interval_ms = if self.ready_ms.is_none() || self.last_wells.is_empty() {
+            6
+        } else if elapsed_ms < 360 {
+            16
         } else {
-            30
+            90
         };
         let should_poll_uia = size_changed
             || self.last_uia_poll.elapsed() >= Duration::from_millis(poll_interval_ms);
@@ -14231,7 +14222,10 @@ impl TrayOverflowBackdrop {
         } else {
             self.stable_frames = 1;
         }
-        if self.ready_ms.is_none() && !next_wells.is_empty() && elapsed_ms >= 96 && self.stable_frames >= 2 {
+        if self.ready_ms.is_none()
+            && !next_wells.is_empty()
+            && (self.stable_frames >= 2 || elapsed_ms >= 24)
+        {
             self.ready_ms = Some(elapsed_ms);
         }
         let fade_alpha = tray_overflow_fade_alpha(
@@ -14300,21 +14294,13 @@ impl TrayOverflowBackdrop {
         if prev_above_ov != self.hwnd || !self.visible {
             let ov_topmost = (GetWindowLongW(ov, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
             let insert_after = if !prev_above_ov.0.is_null() {
-                let prev_topmost =
-                    (GetWindowLongW(prev_above_ov, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
-                if prev_topmost == ov_topmost {
-                    prev_above_ov
-                } else if ov_topmost {
-                    HWND_TOPMOST
-                } else {
-                    ov
-                }
+                prev_above_ov
             } else if ov_topmost {
                 HWND_TOPMOST
             } else {
-                prev_above_ov
+                HWND_TOP
             };
-            if insert_after != ov {
+            if insert_after != self.hwnd && insert_after != ov {
                 let _ = SetWindowPos(
                     self.hwnd,
                     Some(insert_after),
@@ -14361,7 +14347,8 @@ unsafe fn anchor_and_monitor_tray_overflow(
     edge: MacDockEdge,
     menu_theme: crate::glass_menu::GlassMenuTheme,
 ) {
-    let position_ov = |target_ov: HWND| {
+    let mut backdrop = TrayOverflowBackdrop::create_hidden(hinst);
+    let position_ov = |target_ov: HWND, activate_show: bool| {
         let mut ov_rc = RECT::default();
         if GetWindowRect(target_ov, &mut ov_rc).is_ok() {
             let ov_w = (ov_rc.right - ov_rc.left).max(100);
@@ -14383,20 +14370,19 @@ unsafe fn anchor_and_monitor_tray_overflow(
                 mon_rc = mi.rcMonitor;
             }
             let (tx, ty) = compute_tray_overflow_pos(anchor_rect, edge, mon_rc, ov_w, ov_h);
-            let _ = SetWindowPos(
-                target_ov,
-                Some(HWND_TOPMOST),
-                tx,
-                ty,
-                0,
-                0,
-                SWP_NOSIZE | SWP_SHOWWINDOW,
-            );
+            if activate_show || ov_rc.left != tx || ov_rc.top != ty {
+                let flags = if activate_show {
+                    SWP_NOSIZE | SWP_SHOWWINDOW
+                } else {
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER
+                };
+                let insert_after = if activate_show { Some(HWND_TOPMOST) } else { None };
+                let _ = SetWindowPos(target_ov, insert_after, tx, ty, 0, 0, flags);
+            }
         }
     };
     apply_dock_theme_to_tray_overflow(ov, menu_theme);
-    position_ov(ov);
-    let mut backdrop = TrayOverflowBackdrop::create_hidden(hinst);
+    position_ov(ov, true);
     if was_tray_hidden {
         let _ = crate::taskbar_hide::TaskbarHider::restore_work_areas_and_refit(saved_wa);
     }
@@ -14404,8 +14390,8 @@ unsafe fn anchor_and_monitor_tray_overflow(
     let _ = SetForegroundWindow(ov);
 
     // Keep Shell_TrayWnd clipped to 0x0 while overflow is open so Explorer does not
-    // auto-dismiss its owned XAML island; sync frame-by-frame at 60fps during open settle
-    // and dismiss instantly if the popup unloads or a context menu opens.
+    // auto-dismiss its owned XAML island; capture layout immediately (6ms) and stay visible
+    // until Explorer closes/unloads the overflow island.
     TRAY_OVERFLOW_SUMMONING.store(false, std::sync::atomic::Ordering::SeqCst);
     let wait_start = Instant::now();
     let mut settled_reanchor = false;
@@ -14416,8 +14402,7 @@ unsafe fn anchor_and_monitor_tray_overflow(
     {
         if !settled_reanchor && wait_start.elapsed() >= Duration::from_millis(32) {
             settled_reanchor = true;
-            apply_dock_theme_to_tray_overflow(ov, menu_theme);
-            position_ov(ov);
+            position_ov(ov, false);
             if was_tray_hidden {
                 let _ = crate::taskbar_hide::TaskbarHider::restore_work_areas_and_refit(saved_wa);
             }
@@ -14426,7 +14411,9 @@ unsafe fn anchor_and_monitor_tray_overflow(
         if backdrop.dismissed {
             break;
         }
-        let step_ms = if wait_start.elapsed() < Duration::from_millis(360) {
+        let step_ms = if backdrop.ready_ms.is_none() {
+            6
+        } else if wait_start.elapsed() < Duration::from_millis(360) {
             16
         } else {
             24
@@ -14606,7 +14593,7 @@ fn toggle_hidden_tray_overflow(
                 }
                 if trigger_tray_chevron_uia(tray) {
                     uia_attempts += 1;
-                    for _ in 0..14 {
+                    for _ in 0..46 {
                         if TRAY_OVERFLOW_ABORT.load(std::sync::atomic::Ordering::SeqCst) {
                             break;
                         }
@@ -14614,7 +14601,7 @@ fn toggle_hidden_tray_overflow(
                         if !ov.0.is_null() {
                             break;
                         }
-                        std::thread::sleep(Duration::from_millis(20));
+                        std::thread::sleep(Duration::from_millis(6));
                     }
                     if !ov.0.is_null() || uia_attempts >= 2 {
                         break;
@@ -20964,25 +20951,22 @@ mod tests {
 
     #[test]
     fn tray_overflow_fade_sync_and_instant_dismiss_on_menu_or_unload() {
-        // 1. Opening settle: hold alpha=0 during XAML entrance until >=96ms and 2 stable frames
-        assert_eq!(tray_overflow_fade_alpha(16, 1, true, None), 0);
-        assert_eq!(tray_overflow_fade_alpha(48, 2, true, None), 0);
+        // 1. Immediate reveal once icon wells are discovered and confirm-stable (<= 24ms max);
+        //    stay hidden when UIA has not yet populated buttons.
+        assert_eq!(tray_overflow_fade_alpha(0, 1, true, None), 0);
+        assert_eq!(tray_overflow_fade_alpha(6, 2, true, None), 255);
+        assert_eq!(tray_overflow_fade_alpha(24, 1, true, None), 255);
         assert_eq!(tray_overflow_fade_alpha(120, 2, false, None), 0);
-        let a0 = tray_overflow_fade_alpha(100, 2, true, Some(100));
-        let a_mid = tray_overflow_fade_alpha(142, 3, true, Some(100));
-        let a_full = tray_overflow_fade_alpha(190, 5, true, Some(100));
-        assert!(a0 > 0 && a_mid > a0 && a_full == 255);
+        assert_eq!(tray_overflow_fade_alpha(8, 2, true, Some(8)), 255);
 
-        // 2. Active hover/open state keeps overlay alive
+        // 2. Keep overlay visible while Explorer overflow window remains open with icons,
+        //    EVEN when right-clicking an icon transfers foreground to a custom or #32768 menu.
         assert!(!should_hide_tray_overflow_overlay(true, true, true, 0, false, 11, true, 500));
+        assert!(!should_hide_tray_overflow_overlay(true, true, false, 5, false, 11, true, 500));
+        assert!(!should_hide_tray_overflow_overlay(true, true, false, 5, true, 11, true, 500));
 
-        // 3. Dismiss instantly when Win32 popup menu (#32768) opens, XAML unloads buttons,
-        //    overflow window closes, or foreground leaves after settle
-        assert!(should_hide_tray_overflow_overlay(true, true, true, 0, true, 11, true, 500));
+        // 3. Dismiss instantly when Explorer closes/cloaks overflow window or unloads its icons.
         assert!(should_hide_tray_overflow_overlay(true, true, true, 0, false, 0, true, 500));
         assert!(should_hide_tray_overflow_overlay(false, true, false, 1, false, 11, true, 500));
-        assert!(should_hide_tray_overflow_overlay(true, true, false, 2, false, 11, true, 500));
-        // Brief 1-tick focus handoff during initial settle must not false-dismiss before 2 ticks
-        assert!(!should_hide_tray_overflow_overlay(true, true, false, 1, false, 11, true, 150));
     }
 }

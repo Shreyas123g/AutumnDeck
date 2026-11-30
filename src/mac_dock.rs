@@ -3717,7 +3717,7 @@ impl MacDockEngine {
                     new_slots.push(DockSlotKind::FlexSpacer);
                 }
                 new_slots.extend(apps_group);
-                if has_apps && (has_right_cluster || !cfg.mac_dock_align_left) {
+                if has_apps {
                     new_slots.push(DockSlotKind::FlexSpacer);
                     if has_right_cluster && show_div {
                         new_slots.push(DockSlotKind::EndDivider);
@@ -4345,6 +4345,13 @@ impl MacDockEngine {
             && !cfg.is_dock_bar_on()
             && split_gap_idx.is_some();
         let split_corner_margin = (cfg.w_shelf.edge_margin_px.max(6) as f32) * u;
+        let floating_left_align = !is_vertical
+            && spec.layout != DockLayoutKind::FullEdgeTaskbar
+            && !split_tray_right_active
+            && cfg.mac_dock_align_left;
+        let floating_centered = spec.layout != DockLayoutKind::FullEdgeTaskbar
+            && !split_tray_right_active
+            && !floating_left_align;
 
         let mut rest_widths = Vec::with_capacity(self.slots.len());
         let mut rest_is_div = Vec::with_capacity(self.slots.len());
@@ -4399,7 +4406,7 @@ impl MacDockEngine {
         }
         let max_mon_span = if spec.layout == DockLayoutKind::FullEdgeTaskbar {
             mon_span
-        } else if split_tray_right_active {
+        } else if split_tray_right_active || floating_left_align {
             (mon_span - split_corner_margin * 2.0).max(64.0)
         } else {
             mon_span - 16.0 * u
@@ -4456,8 +4463,6 @@ impl MacDockEngine {
             .sum();
         let hover_spare_span = base_spare_span + flex_slack;
 
-        let floating_centered =
-            spec.layout != DockLayoutKind::FullEdgeTaskbar && !split_tray_right_active;
         let mon_w_i = (pane.mon_rect.right - pane.mon_rect.left).max(64);
         let mon_h_i = (pane.mon_rect.bottom - pane.mon_rect.top).max(64);
         let mon_span_i = if is_vertical { mon_h_i } else { mon_w_i };
@@ -4553,7 +4558,11 @@ impl MacDockEngine {
                 }
             }
         } else {
-            let mut cursor_r = -rest_fit_total * 0.5 + pad_span;
+            let mut cursor_r = if floating_left_align {
+                (split_corner_margin - mon_span * 0.5) / rest_fit_k.max(0.1) + pad_span
+            } else {
+                -rest_fit_total * 0.5 + pad_span
+            };
             for (idx, &w) in rest_fit_widths.iter().enumerate() {
                 rest_centers.push(cursor_r + w * 0.5);
                 cursor_r += w;
@@ -5055,24 +5064,36 @@ impl MacDockEngine {
         // Compute outer shelf local rect inside canvas
         let mut shelf_rect_f = match cfg.mac_dock_edge {
             MacDockEdge::Bottom => {
-                let cx = canvas_w as f32 * 0.5;
                 let sb = canvas_h as f32 - edge_gap + slide_out;
                 let st = sb - eff_shelf_cross;
+                let (left, right) = if floating_left_align {
+                    let l = split_corner_margin;
+                    (l, (l + dock_span).min(mon_span - split_corner_margin))
+                } else {
+                    let cx = canvas_w as f32 * 0.5;
+                    (cx - dock_span * 0.5, cx + dock_span * 0.5)
+                };
                 D2D_RECT_F {
-                    left: cx - dock_span * 0.5,
+                    left,
                     top: st,
-                    right: cx + dock_span * 0.5,
+                    right,
                     bottom: sb,
                 }
             }
             MacDockEdge::Top => {
-                let cx = canvas_w as f32 * 0.5;
                 let st = edge_gap - slide_out;
                 let sb = st + eff_shelf_cross;
+                let (left, right) = if floating_left_align {
+                    let l = split_corner_margin;
+                    (l, (l + dock_span).min(mon_span - split_corner_margin))
+                } else {
+                    let cx = canvas_w as f32 * 0.5;
+                    (cx - dock_span * 0.5, cx + dock_span * 0.5)
+                };
                 D2D_RECT_F {
-                    left: cx - dock_span * 0.5,
+                    left,
                     top: st,
-                    right: cx + dock_span * 0.5,
+                    right,
                     bottom: sb,
                 }
             }
@@ -20426,7 +20447,28 @@ mod tests {
         assert!(pane.island_rects_screen[0].left <= 20, "Left Split Pills must pin Apps flush left");
         assert!(pane.island_rects_screen[1].right >= 1900, "Left Split Pills must keep Tray flush right");
 
-        // Part C: INI roundtrip persistence for new alignment & split-tray flags
+        // Part C: Unified Pill (FishEyeShelf) also honors Center Icons ON vs Left OFF!
+        cfg.pill_mode = crate::config::PillMode::UnifiedPill;
+        cfg.mac_dock_split_tray_right = false;
+        cfg.mac_dock_align_left = false;
+        eng.rebuild_slots(&cfg);
+        eng.tick_pane(&mut pane, &cfg, POINT { x: 960, y: 200 }, true, 0.016, t0);
+        let uni_cx = (pane.shelf_rect.left + pane.shelf_rect.right) as f32 * 0.5;
+        assert!(
+            (uni_cx - 960.0).abs() < 4.0,
+            "Unified Pill with Center Icons ON must center near 960px, got {}",
+            uni_cx
+        );
+        cfg.mac_dock_align_left = true;
+        eng.tick_pane(&mut pane, &cfg, POINT { x: 960, y: 200 }, true, 0.016, t0);
+        assert!(
+            pane.shelf_rect.left <= 24,
+            "Unified Pill with Center Icons OFF must align flush left, got {}",
+            pane.shelf_rect.left
+        );
+
+        // Part D: INI roundtrip persistence for new alignment & split-tray flags
+        cfg.mac_dock_split_tray_right = true;
         let ini = crate::config::serialize_config_ini(&cfg);
         let parsed = crate::config::parse_config_ini(&ini).expect("parse INI");
         assert!(parsed.mac_dock_align_left);

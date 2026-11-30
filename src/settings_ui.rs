@@ -7055,6 +7055,9 @@ impl SettingsController {
                     if pill == PillMode::SplitPills && !cfg.tb_theme.is_clean_minimal() {
                         cfg.mac_dock_split_tray_right = true;
                         self.draft_cfg.mac_dock_split_tray_right = true;
+                    } else if pill != PillMode::SplitPills {
+                        cfg.mac_dock_split_tray_right = false;
+                        self.draft_cfg.mac_dock_split_tray_right = false;
                     }
                     return SettingsCommand::MacDockUpdated;
                 }
@@ -7339,6 +7342,30 @@ impl SettingsController {
             HitZone::ToggleMacDockSplitTrayRight => {
                 cfg.mac_dock_split_tray_right = !cfg.mac_dock_split_tray_right;
                 self.draft_cfg.mac_dock_split_tray_right = cfg.mac_dock_split_tray_right;
+                if cfg.mac_dock_split_tray_right {
+                    // Splitting tray to the right corner requires bottom-dock tray visibility
+                    // (`dock_bar_enabled = false`) and Split Pills (`MultiIslandBar`) layout.
+                    if cfg.dock_bar_enabled {
+                        cfg.dock_bar_enabled = false;
+                        self.draft_cfg.dock_bar_enabled = false;
+                    }
+                    if cfg.tb_theme.supports_super_dock() {
+                        cfg.pill_mode = PillMode::SplitPills;
+                        cfg.w_shelf.layout_override = None;
+                        self.draft_cfg.pill_mode = PillMode::SplitPills;
+                        self.draft_cfg.w_shelf.layout_override = None;
+                    } else {
+                        cfg.w_shelf.layout_override = Some(DockLayoutKind::MultiIslandBar);
+                        self.draft_cfg.w_shelf.layout_override =
+                            Some(DockLayoutKind::MultiIslandBar);
+                        if crate::dock_themes::dock_spec(cfg.tb_theme).shape
+                            == DockShelfShape::FloatingZero
+                        {
+                            cfg.w_shelf.shape_override = Some(DockShelfShape::Pill);
+                            self.draft_cfg.w_shelf.shape_override = Some(DockShelfShape::Pill);
+                        }
+                    }
+                }
                 SettingsCommand::MacDockUpdated
             }
             HitZone::BtnRescanDockPinned => {
@@ -33010,6 +33037,16 @@ mod tests {
         assert!(matches!(c_split, SettingsCommand::MacDockUpdated));
         assert_eq!(cfg.pill_mode, PillMode::SplitPills);
         assert!(cfg.mac_dock_split_tray_right, "Split Pills on taskbar theme auto-pins tray right");
+
+        // Turning Split Tray: Right ON from Full Bar (even with Bar: ON) activates Split Pills & shows tray right
+        let _ = sc.activate_zone(HitZone::PillBtn(PillMode::FullBar), &mut cfg);
+        assert!(!cfg.mac_dock_split_tray_right);
+        cfg.dock_bar_enabled = true;
+        let c_split_toggle = sc.activate_zone(HitZone::ToggleMacDockSplitTrayRight, &mut cfg);
+        assert!(matches!(c_split_toggle, SettingsCommand::MacDockUpdated));
+        assert!(cfg.mac_dock_split_tray_right);
+        assert!(!cfg.dock_bar_enabled);
+        assert_eq!(cfg.pill_mode, PillMode::SplitPills);
 
         // Dragging Corner Radius slider updates cfg.corner_radius cleanly (0..=32)
         let _ = sc.update_slider_from_x(SliderKind::MacDockCornerRadius, 154.0, &mut cfg);

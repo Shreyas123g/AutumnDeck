@@ -12360,6 +12360,9 @@ pub enum CtxAction {
     OpenStudioCc,
     OpenStudioWallpaper,
     OpenStudioExt(ExtWidgetId),
+    OpenStudioCustom(crate::config::RainmeterSkinId),
+    CenterCustomSkin(crate::config::RainmeterSkinId),
+    HideCustomSkin(crate::config::RainmeterSkinId),
     Dismiss,
 }
 
@@ -12970,7 +12973,7 @@ pub fn widgets_want_viz_tick(
     viz_dirty: bool,
 ) -> bool {
     if !cfg.widgets_enabled {
-        return false;
+        return cfg.any_custom_skin_enabled() && viz_dirty;
     }
     if viz_dirty {
         return true;
@@ -13542,13 +13545,22 @@ impl DesktopWidgets {
     /// convergence, or Dynamic Island equalizer when Eco 24 FPS mode is turned off).
     /// Automatically settles back to false when static so timer returns to idle 0% CPU.
     pub fn wants_fast_60fps(&self) -> bool {
-        if !self.visible || self.covered_by_maximized || !self.cfg.widgets_enabled {
+        if !self.visible || self.covered_by_maximized {
             return false;
         }
-        if self.is_ring_pill_interpolating() {
+        if self.cfg.widgets_enabled && self.is_ring_pill_interpolating() {
             return true;
         }
         if self.cfg.anim_fps <= 24 {
+            return false;
+        }
+        let custom_audio_fast = self.any_audio_custom_skin_enabled()
+            && (self.media_engine.is_audio_active()
+                || self.media_engine.media_snapshot().is_playing);
+        if custom_audio_fast {
+            return true;
+        }
+        if !self.cfg.widgets_enabled {
             return false;
         }
         self.is_island_bands_decaying()
@@ -14160,6 +14172,19 @@ impl DesktopWidgets {
                 ("Wallpaper".to_string(), CtxAction::OpenStudioWallpaper, 84.0, false, false),
                 ("×".to_string(), CtxAction::Dismiss, 28.0, false, false),
             ],
+            WidgetHitZone::CustomSkin(id) | WidgetHitZone::CustomSkinMediaBtn(id, _) => vec![
+                (
+                    format!("Customize {}", id.title()),
+                    CtxAction::OpenStudioCustom(id),
+                    152.0,
+                    true,
+                    false,
+                ),
+                ("Center".to_string(), CtxAction::CenterCustomSkin(id), 64.0, false, false),
+                (lock_lbl.to_string(), CtxAction::ToggleLock, 84.0, false, false),
+                ("Hide".to_string(), CtxAction::HideCustomSkin(id), 54.0, false, true),
+                ("×".to_string(), CtxAction::Dismiss, 28.0, false, false),
+            ],
             _ => vec![
                 (lock_lbl.to_string(), CtxAction::ToggleLock, 88.0, true, false),
                 ("+ Add App".to_string(), CtxAction::AddApp, 92.0, false, false),
@@ -14276,6 +14301,24 @@ impl DesktopWidgets {
             }
             CtxAction::OpenStudioExt(id) => {
                 self.notify_sync(10 + id.idx());
+            }
+            CtxAction::OpenStudioCustom(id) => {
+                self.notify_sync(30 + id.idx());
+            }
+            CtxAction::CenterCustomSkin(id) => {
+                let sc = &mut self.cfg.custom_skins[id.idx()];
+                let (lw, _) = id.logical_size();
+                let sf = (sc.scale_pct.clamp(60, 180) as f32) / 100.0;
+                let cx = ((ViewportLayout::DESIGN_W - lw * sf) * 0.5).round() as i32;
+                sc.pos.0 = cx.clamp(0, 1180);
+                self.render();
+                self.notify_sync(0);
+            }
+            CtxAction::HideCustomSkin(id) => {
+                self.cfg.custom_skins[id.idx()].enabled = false;
+                self.visible = self.cfg.widgets_enabled || self.cfg.any_custom_skin_enabled();
+                self.render();
+                self.notify_sync(0);
             }
             CtxAction::Dismiss => {}
         }
@@ -14589,7 +14632,67 @@ impl DesktopWidgets {
     pub fn apply_config(&mut self, cfg: &AppConfig) {
         let mon_changed = self.cfg.widgets_monitor_idx != cfg.widgets_monitor_idx
             || self.cfg.secondary_display_enabled != cfg.secondary_display_enabled;
+        let saved_drag_pos = self.drag_widget.map(|dk| match dk {
+            DragWidgetKind::DateTime => (dk, self.cfg.dt_x, self.cfg.dt_y),
+            DragWidgetKind::Apps => (dk, self.cfg.apps_x, self.cfg.apps_y),
+            DragWidgetKind::AppTile(i) => self
+                .cfg
+                .apps
+                .get(i)
+                .map(|a| (dk, a.offset_x, a.offset_y))
+                .unwrap_or((dk, 0, 0)),
+            DragWidgetKind::Vitals => (dk, self.cfg.vitals_x, self.cfg.vitals_y),
+            DragWidgetKind::Music => (dk, self.cfg.music_x, self.cfg.music_y),
+            DragWidgetKind::ControlCenter => (dk, self.cfg.cc_x, self.cfg.cc_y),
+            DragWidgetKind::Ext(id) => (
+                dk,
+                self.cfg.ext_widgets[id.idx()].x,
+                self.cfg.ext_widgets[id.idx()].y,
+            ),
+            DragWidgetKind::CustomSkin(id) => (
+                dk,
+                self.cfg.custom_skins[id.idx()].pos.0,
+                self.cfg.custom_skins[id.idx()].pos.1,
+            ),
+        });
         self.cfg = cfg.clone();
+        if let Some((dk, sx, sy)) = saved_drag_pos {
+            match dk {
+                DragWidgetKind::DateTime => {
+                    self.cfg.dt_x = sx;
+                    self.cfg.dt_y = sy;
+                }
+                DragWidgetKind::Apps => {
+                    self.cfg.apps_x = sx;
+                    self.cfg.apps_y = sy;
+                }
+                DragWidgetKind::AppTile(i) => {
+                    if let Some(a) = self.cfg.apps.get_mut(i) {
+                        a.offset_x = sx;
+                        a.offset_y = sy;
+                    }
+                }
+                DragWidgetKind::Vitals => {
+                    self.cfg.vitals_x = sx;
+                    self.cfg.vitals_y = sy;
+                }
+                DragWidgetKind::Music => {
+                    self.cfg.music_x = sx;
+                    self.cfg.music_y = sy;
+                }
+                DragWidgetKind::ControlCenter => {
+                    self.cfg.cc_x = sx;
+                    self.cfg.cc_y = sy;
+                }
+                DragWidgetKind::Ext(id) => {
+                    self.cfg.ext_widgets[id.idx()].x = sx;
+                    self.cfg.ext_widgets[id.idx()].y = sy;
+                }
+                DragWidgetKind::CustomSkin(id) => {
+                    self.cfg.custom_skins[id.idx()].pos = (sx, sy);
+                }
+            }
+        }
         self.visible = cfg.widgets_enabled || cfg.any_custom_skin_enabled();
         if mon_changed {
             self.dcomp_win_rect = None;
@@ -15448,6 +15551,13 @@ impl DesktopWidgets {
                             WidgetHitZone::CustomSkinMediaBtn(hid, b) if hid == id => Some(b),
                             _ => None,
                         };
+                        let is_hovered = matches!(
+                            self.hover_zone,
+                            WidgetHitZone::CustomSkin(hid) | WidgetHitZone::CustomSkinMediaBtn(hid, _)
+                                if hid == id
+                        );
+                        let is_dragging_this = self.drag_moved
+                            && self.drag_widget == Some(DragWidgetKind::CustomSkin(id));
                         let live = crate::rainmeter_skins::RainmeterLiveData {
                             use_24h,
                             media: &media_snap,
@@ -15461,6 +15571,7 @@ impl DesktopWidgets {
                             weather_cond,
                             anim_phase: self.custom_skin_phase,
                             hover_btn,
+                            is_hovered,
                             is_preview: false,
                         };
                         crate::rainmeter_skins::draw_rainmeter_skin(
@@ -15474,6 +15585,31 @@ impl DesktopWidgets {
                             s,
                             &live,
                         );
+                        // Crisp translucent guide frame ONLY while actively dragging a frameless skin
+                        if is_dragging_this {
+                            let (lw, lh) = id.logical_size();
+                            let gr = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: sx - 4.0 * s,
+                                    top: sy - 4.0 * s,
+                                    right: sx + lw * s + 4.0 * s,
+                                    bottom: sy + lh * s + 4.0 * s,
+                                },
+                                radiusX: 10.0 * s,
+                                radiusY: 10.0 * s,
+                            };
+                            let (ar, ag, ab) = (
+                                ((sc.accent_rgb >> 16) & 0xFF) as u8,
+                                ((sc.accent_rgb >> 8) & 0xFF) as u8,
+                                (sc.accent_rgb & 0xFF) as u8,
+                            );
+                            if let Ok(fill_br) = dc_rt.CreateSolidColorBrush(&rgba_u8(ar, ag, ab, 0.08), None) {
+                                dc_rt.FillRoundedRectangle(&gr, &fill_br);
+                            }
+                            if let Ok(rim_br) = dc_rt.CreateSolidColorBrush(&rgba_u8(ar, ag, ab, 0.72), None) {
+                                dc_rt.DrawRoundedRectangle(&gr, &rim_br, 1.35 * u, None);
+                            }
+                        }
                     }
                 }
 
@@ -16025,6 +16161,7 @@ impl DesktopWidgets {
                             weather_cond: sec_w_cond,
                             anim_phase: self.custom_skin_phase,
                             hover_btn: None,
+                            is_hovered: false,
                             is_preview: false,
                         };
                         crate::rainmeter_skins::draw_rainmeter_skin(
@@ -17075,24 +17212,47 @@ unsafe extern "system" fn widgets_wnd_proc(
                 }
             }
             if let Some(dk) = dw.drag_widget {
+                // Guard against missed WM_LBUTTONUP (e.g., focus stolen or release over UAC):
+                // never allow a widget or Custom skin to stay glued to the cursor!
+                if (GetAsyncKeyState(VK_LBUTTON_CODE) as u16 & 0x8000) == 0 {
+                    dw.drag_widget = None;
+                    dw.drag_live_px = None;
+                    let was_moved = dw.drag_moved;
+                    dw.drag_moved = false;
+                    dw.last_drag_render_at = None;
+                    dw.lbtn_down_zone = WidgetHitZone::None;
+                    let _ = ReleaseCapture();
+                    if was_moved {
+                        dw.render();
+                        dw.notify_sync(0);
+                    }
+                    return LRESULT(0);
+                }
                 let dx = pt.x - dw.drag_start_cursor.x;
                 let dy = pt.y - dw.drag_start_cursor.y;
-                let thresh = (5.0 * dw.u).round() as i32;
+                let thresh = (4.0 * dw.u).round() as i32;
                 if !dw.drag_moved && (dx.abs() > thresh || dy.abs() > thresh) {
                     dw.drag_moved = true;
                 }
                 if dw.drag_moved {
                     let (_, lw, lh, scale_pct) = dw.widget_drag_info(dk);
-                    let target_px = (dw.drag_start_px.0 + dx as f32)
-                        .clamp(-40.0 * dw.u, (dw.screen_w as f32 - 30.0 * dw.u).max(0.0));
-                    let target_py = (dw.drag_start_px.1 + dy as f32)
-                        .clamp(-10.0 * dw.u, (dw.screen_h as f32 - 30.0 * dw.u).max(0.0));
+                    let sf = (scale_pct as f32 / 100.0).max(0.25);
+                    let pw = lw * sf * dw.viewport.u;
+                    let ph = lh * sf * dw.viewport.u;
+                    // Clamp live drag coordinates to the EXACT same safe bounds as
+                    // ViewportLayout::project_pos_clamped so mouse release NEVER jumps/teleports!
+                    let min_px = dw.viewport.safe_l;
+                    let max_px = (dw.viewport.safe_r - pw).max(min_px);
+                    let min_py = dw.viewport.safe_t;
+                    let max_py = (dw.viewport.safe_b - ph).max(min_py);
+                    let target_px = (dw.drag_start_px.0 + dx as f32).clamp(min_px, max_px);
+                    let target_py = (dw.drag_start_px.1 + dy as f32).clamp(min_py, max_py);
                     if !matches!(dk, DragWidgetKind::AppTile(_)) {
                         dw.drag_live_px = Some((dk, target_px, target_py));
                     }
                     let (ux, uy) = dw.viewport.unproject_pos(target_px, target_py, lw, lh, scale_pct);
-                    let nx = ux.clamp(-40, 1250);
-                    let ny = uy.clamp(-10, 770);
+                    let nx = ux.clamp(-300, 1500);
+                    let ny = uy.clamp(-200, 950);
                     match dk {
                         DragWidgetKind::DateTime => {
                             dw.cfg.dt_x = nx;
@@ -17200,6 +17360,7 @@ unsafe extern "system" fn widgets_wnd_proc(
             dw.lbtn_down_zone = WidgetHitZone::None;
             if was_moved {
                 dw.render();
+                dw.notify_sync(0);
             }
             LRESULT(0)
         }

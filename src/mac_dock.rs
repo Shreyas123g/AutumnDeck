@@ -4880,21 +4880,32 @@ impl MacDockEngine {
                 match cfg.dock_hover_anim {
                     crate::config::DockHoverAnim::ClassicWave => raw_s,
                     crate::config::DockHoverAnim::SpringLift => {
-                        1.0 + (raw_s - 1.0) * 1.12
+                        // Pop Up: pure vertical elevator jump on hovered icon only (minimal zoom)
+                        if is_hov && pane.hover_mix > 0.01 {
+                            1.0 + 0.06 * pane.hover_mix
+                        } else {
+                            1.0
+                        }
                     }
                     crate::config::DockHoverAnim::TiltPop => {
-                        let d = (rest_centers[idx] - cursor_rest).abs();
-                        if pane.hover_mix > 0.01 && d < base_sz * 0.72 {
-                            1.0 + (eff_max_scale - 1.0).max(0.24) * pane.hover_mix
+                        // Tilt: gentle focus zoom on hovered icon + real 2D rotation wobble
+                        if is_hov && pane.hover_mix > 0.01 {
+                            1.0 + 0.12 * pane.hover_mix
                         } else {
-                            1.0 + (raw_s - 1.0) * 0.25
+                            1.0
                         }
                     }
                     crate::config::DockHoverAnim::RippleGlow => {
-                        1.0 + (raw_s - 1.0) * 0.65
+                        // Glow Ring: icons stay flat & anchored while luminous concentric rings pulse
+                        1.0
                     }
                     crate::config::DockHoverAnim::SubtleScale => {
-                        1.0 + (raw_s - 1.0) * 0.42
+                        // Spotlight: crisp focus on hovered icon while neighbors dim
+                        if is_hov && pane.hover_mix > 0.01 {
+                            1.0 + 0.08 * pane.hover_mix
+                        } else {
+                            1.0
+                        }
                     }
                     crate::config::DockHoverAnim::Off => 1.0,
                 }
@@ -4991,26 +5002,44 @@ impl MacDockEngine {
             };
             if !steady_wide {
                 match cfg.dock_hover_anim {
+                    crate::config::DockHoverAnim::ClassicWave => {}
                     crate::config::DockHoverAnim::SpringLift => {
-                        lift_px = (lift_px * 1.55) + (sm_s - 1.0).max(0.0) * 6.0 * u;
+                        // Pure high vertical elevator jump for hovered icon only
+                        lift_px = if is_hov {
+                            17.0 * u * pane.hover_mix
+                        } else {
+                            0.0
+                        };
                     }
                     crate::config::DockHoverAnim::TiltPop => {
-                        lift_px *= 1.30;
+                        lift_px = if is_hov {
+                            5.0 * u * pane.hover_mix
+                        } else {
+                            0.0
+                        };
+                        if is_hov && pane.hover_mix > 0.05 {
+                            pane.dirty_paint = true;
+                        }
+                    }
+                    crate::config::DockHoverAnim::RippleGlow => {
+                        lift_px = 0.0;
+                        if is_hov && pane.hover_mix > 0.05 {
+                            pane.dirty_paint = true;
+                        }
                     }
                     crate::config::DockHoverAnim::SubtleScale | crate::config::DockHoverAnim::Off => {
                         lift_px = 0.0;
                     }
-                    _ => {}
                 }
                 if cfg.tb_ambient_anim {
                     match cfg.dock_idle_anim {
                         crate::config::DockIdleAnim::FloatingWave => {
-                            lift_px += ((self.dock_anim_phase * 1.4 + idx as f32 * 0.72).sin() * 0.5 + 0.5)
-                                * 3.8
+                            lift_px += ((self.dock_anim_phase * 1.85 + idx as f32 * 0.78).sin() * 0.5 + 0.5)
+                                * 4.6
                                 * u;
                         }
                         crate::config::DockIdleAnim::BreathingGlow => {
-                            lift_px += ((self.dock_anim_phase * 1.1).sin() * 0.5 + 0.5) * 1.8 * u;
+                            lift_px += ((self.dock_anim_phase * 1.2).sin() * 0.5 + 0.5) * 1.2 * u;
                         }
                         _ => {}
                     }
@@ -5024,12 +5053,15 @@ impl MacDockEngine {
                         let t_el = (2.4 - rem).max(0.0);
                         let env = (rem / 2.4).clamp(0.0, 1.0);
                         let amp = match cfg.dock_click_anim {
-                            crate::config::DockClickAnim::SpringBounce => (t_el * 8.2).sin().abs() * 18.0 * u * env,
-                            crate::config::DockClickAnim::PulseRipple => (t_el * 5.0).sin().abs() * 10.0 * u * env,
-                            crate::config::DockClickAnim::SquashPop => (t_el * 10.5).sin().abs() * 14.0 * u * env * env,
+                            crate::config::DockClickAnim::SpringBounce => (t_el * 8.2).sin().abs() * 19.0 * u * env,
+                            crate::config::DockClickAnim::PulseRipple => (t_el * 4.5).sin().abs() * 3.5 * u * env,
+                            crate::config::DockClickAnim::SquashPop => (t_el * 11.0).sin().abs() * 10.0 * u * env,
                             crate::config::DockClickAnim::DoubleHop => {
-                                if t_el < 0.7 {
-                                    (t_el * 9.0).sin().abs() * 20.0 * u
+                                let cyc = t_el % 1.05;
+                                if cyc < 0.24 {
+                                    (cyc / 0.24 * std::f32::consts::PI).sin() * 18.0 * u * env
+                                } else if (0.30..0.54).contains(&cyc) {
+                                    ((cyc - 0.30) / 0.24 * std::f32::consts::PI).sin() * 15.0 * u * env
                                 } else {
                                     0.0
                                 }
@@ -5045,10 +5077,10 @@ impl MacDockEngine {
                         let rem = (until - now).as_secs_f32();
                         let prog = (1.0 - rem / 0.18).clamp(0.0, 1.0);
                         let pop_h = match cfg.dock_click_anim {
-                            crate::config::DockClickAnim::SquashPop => 11.0 * u,
-                            crate::config::DockClickAnim::DoubleHop => 12.5 * u,
-                            crate::config::DockClickAnim::PulseRipple => 4.5 * u,
-                            _ => 7.0 * u,
+                            crate::config::DockClickAnim::SquashPop => 8.0 * u,
+                            crate::config::DockClickAnim::DoubleHop => 14.0 * u,
+                            crate::config::DockClickAnim::PulseRipple => 2.0 * u,
+                            _ => 8.0 * u,
                         };
                         lift_px += (prog * std::f32::consts::PI).sin() * pop_h;
                         pane.dirty_paint = true;
@@ -10801,6 +10833,65 @@ impl MacDockEngine {
                 };
                 (tier, (it.icon_size * 100.0) as i32, ord)
             });
+            // Idle shelf overlays: Breath (pulsing rim halo) and Light Sweep (moving glass glint)
+            if cfg.tb_ambient_anim && shelf_r.right > shelf_r.left && shelf_r.bottom > shelf_r.top {
+                match cfg.dock_idle_anim {
+                    crate::config::DockIdleAnim::BreathingGlow => {
+                        let pulse = (self.dock_anim_phase * 1.45).sin() * 0.5 + 0.5;
+                        let rad = ((shelf_r.bottom - shelf_r.top).min(shelf_r.right - shelf_r.left) * 0.45)
+                            .clamp(6.0 * u, 22.0 * u);
+                        br.SetColor(&rgba(
+                            pal.accent_light.0,
+                            pal.accent_light.1,
+                            pal.accent_light.2,
+                            0.10 + pulse * 0.24,
+                        ));
+                        rt.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: shelf_r,
+                                radiusX: rad,
+                                radiusY: rad,
+                            },
+                            &br,
+                            (1.4 + pulse * 1.1) * u,
+                            None,
+                        );
+                    }
+                    crate::config::DockIdleAnim::AuroraSweep => {
+                        let sw_w = (shelf_r.right - shelf_r.left).max(1.0);
+                        let sw_h = (shelf_r.bottom - shelf_r.top).max(1.0);
+                        let t = (self.dock_anim_phase * 0.34).rem_euclid(1.0);
+                        let band_w = (sw_w * 0.18).clamp(32.0 * u, 110.0 * u);
+                        let cx_sw = shelf_r.left - band_w + t * (sw_w + band_w * 2.0);
+                        rt.PushAxisAlignedClip(&shelf_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        let sheen_r = D2D_RECT_F {
+                            left: cx_sw - band_w * 0.5,
+                            top: shelf_r.top,
+                            right: cx_sw + band_w * 0.5,
+                            bottom: shelf_r.bottom,
+                        };
+                        let alpha_sw = if spec.light_mode_paper { 0.16 } else { 0.13 };
+                        br.SetColor(&rgba(
+                            pal.accent_light.0,
+                            pal.accent_light.1,
+                            pal.accent_light.2,
+                            alpha_sw,
+                        ));
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: sheen_r,
+                                radiusX: sw_h * 0.35,
+                                radiusY: sw_h * 0.35,
+                            },
+                            &br,
+                        );
+                        rt.PopAxisAlignedClip();
+                    }
+                    _ => {}
+                }
+            }
+
+            let draw_now = Instant::now();
             for &ord in &draw_order {
                 let item = &pane.layout[ord];
                 if item.is_spacer {
@@ -10937,6 +11028,205 @@ impl MacDockEngine {
                             }
                         }
                     }
+                };
+
+                let is_app_anim_slot = matches!(
+                    slot,
+                    DockSlotKind::PinnedApp { .. }
+                        | DockSlotKind::RunningApp { .. }
+                        | DockSlotKind::StartLauncher
+                        | DockSlotKind::TrashBin { .. }
+                        | DockSlotKind::StudioLauncher
+                );
+                let anim_id_key = self
+                    .slot_keys
+                    .get(item.slot_idx)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let mut click_ring_t: Option<f32> = None;
+                let mut click_squash: Option<(f32, f32)> = None;
+                if is_app_anim_slot
+                    && cfg.mac_dock_bounce
+                    && cfg.dock_click_anim != crate::config::DockClickAnim::Off
+                {
+                    let active_el = self
+                        .bounce_until
+                        .get(anim_id_key)
+                        .and_then(|&u_end| {
+                            if u_end > draw_now {
+                                let rem = (u_end - draw_now).as_secs_f32();
+                                Some(((2.4 - rem).max(0.0), (rem / 2.4).clamp(0.0, 1.0)))
+                            } else {
+                                None
+                            }
+                        })
+                        .or_else(|| {
+                            self.pop_until.get(anim_id_key).and_then(|&u_end| {
+                                if u_end > draw_now {
+                                    let rem = (u_end - draw_now).as_secs_f32();
+                                    Some(((0.18 - rem).max(0.0), (rem / 0.18).clamp(0.0, 1.0)))
+                                } else {
+                                    None
+                                }
+                            })
+                        });
+                    if let Some((t_el, env)) = active_el {
+                        match cfg.dock_click_anim {
+                            crate::config::DockClickAnim::PulseRipple => {
+                                click_ring_t = Some((t_el * 2.1).fract());
+                            }
+                            crate::config::DockClickAnim::SquashPop => {
+                                let wv = (t_el * 14.0).sin() * env;
+                                click_squash = Some((1.0 + wv * 0.24, 1.0 - wv * 0.20));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                // Distinct hover background effects per DockHoverAnim mode
+                if is_app_anim_slot && !in_unified_tray {
+                    match cfg.dock_hover_anim {
+                        crate::config::DockHoverAnim::SpringLift if is_hov && pane.hover_mix > 0.05 => {
+                            // Crisp ground shadow left on the shelf beneath the popped-up icon
+                            let sh_y = if is_vertical {
+                                item.center_y
+                            } else if cfg.mac_dock_edge == MacDockEdge::Top {
+                                shelf_r.top + (shelf_r.bottom - shelf_r.top) * 0.36
+                            } else {
+                                shelf_r.bottom - 7.0 * u
+                            };
+                            br.SetColor(&rgba(0, 0, 0, 0.34 * pane.hover_mix));
+                            rt.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: Vector2 { X: item.center_x, Y: sh_y },
+                                    radiusX: sz * 0.36,
+                                    radiusY: (3.2 * u).max(2.0),
+                                },
+                                &br,
+                            );
+                        }
+                        crate::config::DockHoverAnim::RippleGlow if is_hov && pane.hover_mix > 0.05 => {
+                            // Anchored flat icon surrounded by dual expanding luminous rings
+                            let (ar, ag, ab) = brand_rgb.unwrap_or(pal.accent_light);
+                            let r1 = (self.dock_anim_phase * 1.15).fract();
+                            let r2 = (self.dock_anim_phase * 1.15 + 0.5).fract();
+                            br.SetColor(&rgba(ar, ag, ab, 0.22 * pane.hover_mix));
+                            rt.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: Vector2 { X: item.center_x, Y: item.center_y },
+                                    radiusX: sz * 0.62,
+                                    radiusY: sz * 0.62,
+                                },
+                                &br,
+                            );
+                            for rp in [r1, r2] {
+                                let rad = sz * (0.42 + rp * 0.36);
+                                let a = (1.0 - rp) * 0.82 * pane.hover_mix;
+                                br.SetColor(&rgba(ar, ag, ab, a));
+                                rt.DrawEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: Vector2 { X: item.center_x, Y: item.center_y },
+                                        radiusX: rad,
+                                        radiusY: rad,
+                                    },
+                                    &br,
+                                    (1.8 * u).max(1.2),
+                                    None,
+                                );
+                            }
+                        }
+                        crate::config::DockHoverAnim::SubtleScale if is_hov && pane.hover_mix > 0.05 => {
+                            // Cinema spotlight focus frame around the active icon
+                            let (ar, ag, ab) = pal.accent_light;
+                            let spot_r = D2D_RECT_F {
+                                left: dest.left - 3.0 * u,
+                                top: dest.top - 3.0 * u,
+                                right: dest.right + 3.0 * u,
+                                bottom: dest.bottom + 3.0 * u,
+                            };
+                            let rad = (sz * 0.28).clamp(6.0 * u, 14.0 * u);
+                            br.SetColor(&rgba(ar, ag, ab, 0.20 * pane.hover_mix));
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT { rect: spot_r, radiusX: rad, radiusY: rad },
+                                &br,
+                            );
+                            br.SetColor(&rgba(255, 255, 255, 0.62 * pane.hover_mix));
+                            rt.DrawRoundedRectangle(
+                                &D2D1_ROUNDED_RECT { rect: spot_r, radiusX: rad, radiusY: rad },
+                                &br,
+                                1.25 * u,
+                                None,
+                            );
+                        }
+                        _ => {}
+                    }
+                    if let Some(rp) = click_ring_t {
+                        let (ar, ag, ab) = brand_rgb.unwrap_or(pal.accent_light);
+                        let rad = sz * (0.46 + rp * 0.56);
+                        br.SetColor(&rgba(ar, ag, ab, (1.0 - rp) * 0.88));
+                        rt.DrawEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2 { X: item.center_x, Y: item.center_y },
+                                radiusX: rad,
+                                radiusY: rad,
+                            },
+                            &br,
+                            (2.1 * u).max(1.4),
+                            None,
+                        );
+                    }
+                }
+
+                // Apply real 2D icon transform (Tilt rotation or Click Squash-and-Stretch)
+                let mut icon_xf_pushed = false;
+                if is_app_anim_slot && !in_unified_tray {
+                    let mut xf = windows_numerics::Matrix3x2::identity();
+                    if cfg.dock_hover_anim == crate::config::DockHoverAnim::TiltPop
+                        && is_hov
+                        && pane.hover_mix > 0.05
+                    {
+                        let deg = (self.dock_anim_phase * 7.2).sin() * 13.5 * pane.hover_mix;
+                        xf = xf
+                            * windows_numerics::Matrix3x2::rotation_around(
+                                deg,
+                                Vector2 { X: item.center_x, Y: item.center_y },
+                            );
+                        icon_xf_pushed = true;
+                    }
+                    if let Some((sx_c, sy_c)) = click_squash {
+                        let t0 = windows_numerics::Matrix3x2::translation(
+                            -item.center_x,
+                            -item.center_y,
+                        );
+                        let sc_m = windows_numerics::Matrix3x2 {
+                            M11: sx_c,
+                            M12: 0.0,
+                            M21: 0.0,
+                            M22: sy_c,
+                            M31: 0.0,
+                            M32: 0.0,
+                        };
+                        let t1 = windows_numerics::Matrix3x2::translation(
+                            item.center_x,
+                            item.center_y,
+                        );
+                        xf = xf * t0 * sc_m * t1;
+                        icon_xf_pushed = true;
+                    }
+                    if icon_xf_pushed {
+                        rt.SetTransform(&xf);
+                    }
+                }
+                let spotlight_ico_alpha = if is_app_anim_slot
+                    && cfg.dock_hover_anim == crate::config::DockHoverAnim::SubtleScale
+                    && pane.hover_mix > 0.05
+                    && pane.hovered_idx.is_some()
+                    && !is_hov
+                {
+                    (1.0 - 0.52 * pane.hover_mix).clamp(0.42, 1.0)
+                } else {
+                    1.0
                 };
 
                 match slot {
@@ -11204,7 +11494,7 @@ impl MacDockEngine {
                                 rt.DrawBitmap(
                                     bmp,
                                     Some(&ico_r),
-                                    1.0,
+                                    spotlight_ico_alpha,
                                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                                     None,
                                 );
@@ -11282,6 +11572,9 @@ impl MacDockEngine {
                     | DockSlotKind::EndDivider
                     | DockSlotKind::IslandGap
                     | DockSlotKind::FlexSpacer => {}
+                }
+                if icon_xf_pushed {
+                    rt.SetTransform(&windows_numerics::Matrix3x2::identity());
                 }
 
                 if cfg.mac_dock_dots

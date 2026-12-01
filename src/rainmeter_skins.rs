@@ -1,27 +1,33 @@
-//! Rainmeter-inspired frameless desktop skins (`Mond`, `JaxCore`, `Sonder`, `Simple Epoca`,
-//! `Cleartext`, `Floating Vinyl`, `VisBubble`, `Lano Bars`, `Ocean Wave`, `Minimal Quote`,
-//! `Simplic System`).
+//! Rainmeter-inspired frameless desktop skins (`Mond Display`, `JaxCore Stacked`, `Ageo Script`,
+//! `Simple Epoca`, `Cleartext Pure`, `Vinyl Sleeve`, `VisBubble Rings`, `Fountain Bars`,
+//! `Ocean Wave`, `Sonder Weather`, `Origami Editorial`, `Circuitous Rings`).
 //!
-//! Unlike boxed glass cards, every skin here floats directly over the wallpaper using pure
-//! editorial typography, wide tracking, hairlines, subtle wallpaper drop-shadows, and clean
-//! live vector audio/media elements. The exact same `draw_rainmeter_skin` entrypoint renders
-//! on the live primary desktop, secondary monitor mirrors, and Studio `Custom` tab previews.
+//! Every skin floats completely borderless over the wallpaper using handcrafted editorial
+//! typography, layered vector illustrations, multi-pass atmospheric depth shadows, and live
+//! audio/media/system elements. The exact same `draw_rainmeter_skin` entrypoint renders on
+//! primary desktops, secondary monitor mirrors, and Studio `Custom` tab previews.
 
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_RECT_F, D2D_SIZE_F,
+};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap, ID2D1Brush, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_BITMAP_BRUSH_PROPERTIES,
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BRUSH_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    ID2D1Bitmap, ID2D1Brush, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
+    D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_EXTRA_BOLD, DWRITE_FONT_WEIGHT_LIGHT, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -44,6 +50,7 @@ pub struct RainmeterLiveData<'a> {
     pub weather_cond: &'a str,
     pub anim_phase: f32,
     pub hover_btn: Option<u8>,
+    pub is_hovered: bool,
     pub is_preview: bool,
 }
 
@@ -59,6 +66,17 @@ fn col_rgb(rgb: u32, a: f32) -> D2D1_COLOR_F {
 }
 
 #[inline]
+fn lerp_rgb(c0: u32, c1: u32, t: f32, a: f32) -> D2D1_COLOR_F {
+    let t = t.clamp(0.0, 1.0);
+    let (r0, g0, b0) = rgb_parts(c0);
+    let (r1, g1, b1) = rgb_parts(c1);
+    let r = (r0 as f32 + (r1 as f32 - r0 as f32) * t).round().clamp(0.0, 255.0) as u8;
+    let g = (g0 as f32 + (g1 as f32 - g0 as f32) * t).round().clamp(0.0, 255.0) as u8;
+    let b = (b0 as f32 + (b1 as f32 - b0 as f32) * t).round().clamp(0.0, 255.0) as u8;
+    rgba_u8(r, g, b, a)
+}
+
+#[inline]
 unsafe fn solid(rt: &ID2D1RenderTarget, c: D2D1_COLOR_F) -> Option<ID2D1SolidColorBrush> {
     rt.CreateSolidColorBrush(&c, None).ok()
 }
@@ -68,6 +86,19 @@ fn spaced_upper(s: &str) -> String {
     for (i, ch) in s.chars().enumerate() {
         if i > 0 {
             out.push(' ');
+        }
+        for uc in ch.to_uppercase() {
+            out.push(uc);
+        }
+    }
+    out
+}
+
+fn wide_spaced_upper(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 {
+            out.push_str("  ");
         }
         for uc in ch.to_uppercase() {
             out.push(uc);
@@ -101,15 +132,105 @@ unsafe fn draw_shadowed_text(
         D2D1_DRAW_TEXT_OPTIONS_NONE
     };
     if let Some(sh) = shadow_br {
-        let r2 = D2D_RECT_F {
-            left: rect.left,
-            top: rect.top + 2.2 * s,
-            right: rect.right,
-            bottom: rect.bottom + 2.2 * s,
+        // Two-pass atmospheric drop shadow (soft offset + crisp tight contact)
+        let r_far = D2D_RECT_F {
+            left: rect.left + 0.6 * s,
+            top: rect.top + 3.2 * s,
+            right: rect.right + 0.6 * s,
+            bottom: rect.bottom + 3.2 * s,
         };
-        rt.DrawText(&w, tf, &r2, sh, opts, DWRITE_MEASURING_MODE_NATURAL);
+        rt.DrawText(&w, tf, &r_far, sh, opts, DWRITE_MEASURING_MODE_NATURAL);
+        let r_near = D2D_RECT_F {
+            left: rect.left,
+            top: rect.top + 1.4 * s,
+            right: rect.right,
+            bottom: rect.bottom + 1.4 * s,
+        };
+        rt.DrawText(&w, tf, &r_near, sh, opts, DWRITE_MEASURING_MODE_NATURAL);
     }
     rt.DrawText(&w, tf, &rect, ink, opts, DWRITE_MEASURING_MODE_NATURAL);
+}
+
+unsafe fn fill_polygon(rt: &ID2D1RenderTarget, pts: &[Vector2], br: &ID2D1Brush) {
+    if pts.len() < 3 {
+        return;
+    }
+    let Ok(factory) = rt.GetFactory() else {
+        return;
+    };
+    let Ok(geo) = factory.CreatePathGeometry() else {
+        return;
+    };
+    let Ok(sink) = geo.Open() else {
+        return;
+    };
+    sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+    sink.AddLines(&pts[1..]);
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    if sink.Close().is_ok() {
+        rt.FillGeometry(&geo, br, None);
+    }
+}
+
+unsafe fn draw_arc_segments(
+    rt: &ID2D1RenderTarget,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    start_rad: f32,
+    sweep_rad: f32,
+    _steps: usize,
+    br: &ID2D1Brush,
+    stroke_w: f32,
+) {
+    let sweep = sweep_rad.clamp(0.0, TAU - 0.002);
+    if sweep < 0.004 || radius < 1.0 {
+        return;
+    }
+    let Ok(factory) = rt.GetFactory() else {
+        return;
+    };
+    let Ok(geo) = factory.CreatePathGeometry() else {
+        return;
+    };
+    let Ok(sink) = geo.Open() else {
+        return;
+    };
+    let start_pt = Vector2 {
+        X: cx + start_rad.cos() * radius,
+        Y: cy + start_rad.sin() * radius,
+    };
+    let end_rad = start_rad + sweep;
+    let end_pt = Vector2 {
+        X: cx + end_rad.cos() * radius,
+        Y: cy + end_rad.sin() * radius,
+    };
+    sink.BeginFigure(start_pt, D2D1_FIGURE_BEGIN_HOLLOW);
+    sink.AddArc(&D2D1_ARC_SEGMENT {
+        point: end_pt,
+        size: D2D_SIZE_F { width: radius, height: radius },
+        rotationAngle: 0.0,
+        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+        arcSize: if sweep > PI {
+            D2D1_ARC_SIZE_LARGE
+        } else {
+            D2D1_ARC_SIZE_SMALL
+        },
+    });
+    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+    if sink.Close().is_ok() {
+        let stroke_style = factory
+            .CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    ..Default::default()
+                },
+                None,
+            )
+            .ok();
+        rt.DrawGeometry(&geo, br, stroke_w, stroke_style.as_ref());
+    }
 }
 
 fn format_clock_hm(t: &LocalTimeInfo, use_24h: bool) -> (String, String, &'static str) {
@@ -132,15 +253,15 @@ fn sample_band(bands: &[f32; 12], norm_x: f32, phase: f32, is_preview: bool) -> 
         let i0 = (f.floor() as usize).min(11);
         let i1 = (i0 + 1).min(11);
         let frac = f - i0 as f32;
-        (bands[i0] * (1.0 - frac) + bands[i1] * frac).clamp(0.04, 1.0)
+        (bands[i0] * (1.0 - frac) + bands[i1] * frac).clamp(0.05, 1.0)
     } else {
-        // Gentle melodic idle breath so visualizers always look alive & inviting
-        let bell = (norm_x * PI).sin().powf(0.65);
-        let w1 = (norm_x * 9.5 - phase * 2.1).sin() * 0.5 + 0.5;
-        let w2 = (norm_x * 16.0 + phase * 1.4).cos() * 0.5 + 0.5;
-        let base = if is_preview { 0.24 } else { 0.12 };
-        let amp = if is_preview { 0.68 } else { 0.22 };
-        (base + amp * bell * (0.62 * w1 + 0.38 * w2)).clamp(0.06, 0.96)
+        let bell = (norm_x * PI).sin().powf(0.58);
+        let w1 = (norm_x * 9.5 - phase * 2.2).sin() * 0.5 + 0.5;
+        let w2 = (norm_x * 16.5 + phase * 1.5).cos() * 0.5 + 0.5;
+        let w3 = (norm_x * 5.0 + phase * 0.9).sin() * 0.5 + 0.5;
+        let base = if is_preview { 0.22 } else { 0.12 };
+        let amp = if is_preview { 0.72 } else { 0.24 };
+        (base + amp * bell * (0.48 * w1 + 0.34 * w2 + 0.18 * w3)).clamp(0.06, 0.98)
     }
 }
 
@@ -154,9 +275,9 @@ pub fn rainmeter_media_button_rects(id: RainmeterSkinId) -> Option<[(f32, f32, f
             (72.0, 68.0, 100.0, 94.0),
         ]),
         RainmeterSkinId::VinylMinimal => Some([
-            (116.0, 74.0, 144.0, 100.0),
-            (150.0, 74.0, 178.0, 100.0),
-            (184.0, 74.0, 212.0, 100.0),
+            (154.0, 82.0, 182.0, 108.0),
+            (188.0, 82.0, 216.0, 108.0),
+            (222.0, 82.0, 250.0, 108.0),
         ]),
         _ => None,
     }
@@ -173,8 +294,8 @@ pub fn hit_rainmeter_skin_button(id: RainmeterSkinId, lx: f32, ly: f32) -> Optio
     None
 }
 
-/// Draws a clean atmospheric scenic wallpaper backdrop inside Studio `Custom` preview cards
-/// so each frameless Rainmeter skin is previewed floating directly over a scenic horizon.
+/// Draws a richly layered scenic alpine/twilight/aurora wallpaper inside Studio `Custom`
+/// preview cards so every frameless Rainmeter skin floats naturally over real scenery.
 pub unsafe fn draw_scenic_preview_backdrop(
     rt: &ID2D1RenderTarget,
     x0: f32,
@@ -184,94 +305,186 @@ pub unsafe fn draw_scenic_preview_backdrop(
     radius: f32,
     variant: usize,
 ) {
+    let w = (x1 - x0).max(4.0);
+    let h = (y1 - y0).max(4.0);
     let rr = D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F {
-            left: x0,
-            top: y0,
-            right: x1,
-            bottom: y1,
-        },
+        rect: D2D_RECT_F { left: x0, top: y0, right: x1, bottom: y1 },
         radiusX: radius,
         radiusY: radius,
     };
-    let (top_c, mid_c, bot_c, glow_c) = match variant % 6 {
+    let (sky_top, sky_mid, sky_hor, sun_c, mtn_far, mtn_near) = match variant % 6 {
         0 => (
-            rgba_u8(16, 24, 44, 1.0),
-            rgba_u8(34, 48, 76, 1.0),
-            rgba_u8(20, 28, 42, 1.0),
-            rgba_u8(245, 186, 108, 0.22),
+            // Golden Alpine Twilight
+            rgba_u8(12, 20, 38, 1.0),
+            rgba_u8(32, 46, 74, 1.0),
+            rgba_u8(116, 84, 72, 1.0),
+            rgba_u8(255, 198, 122, 0.34),
+            rgba_u8(24, 32, 52, 0.86),
+            rgba_u8(12, 16, 28, 0.94),
         ),
         1 => (
-            rgba_u8(22, 18, 36, 1.0),
-            rgba_u8(62, 36, 62, 1.0),
-            rgba_u8(22, 18, 28, 1.0),
-            rgba_u8(255, 138, 98, 0.24),
+            // Rose Dusk Ridge
+            rgba_u8(20, 14, 34, 1.0),
+            rgba_u8(66, 36, 66, 1.0),
+            rgba_u8(152, 82, 84, 1.0),
+            rgba_u8(255, 152, 118, 0.34),
+            rgba_u8(36, 22, 46, 0.88),
+            rgba_u8(16, 12, 24, 0.95),
         ),
         2 => (
-            rgba_u8(12, 30, 34, 1.0),
-            rgba_u8(24, 60, 62, 1.0),
-            rgba_u8(14, 24, 28, 1.0),
-            rgba_u8(112, 228, 194, 0.20),
+            // Borealis Fjord
+            rgba_u8(8, 22, 28, 1.0),
+            rgba_u8(18, 58, 62, 1.0),
+            rgba_u8(38, 102, 92, 1.0),
+            rgba_u8(122, 242, 208, 0.28),
+            rgba_u8(14, 36, 42, 0.88),
+            rgba_u8(8, 18, 24, 0.95),
         ),
         3 => (
-            rgba_u8(18, 22, 34, 1.0),
-            rgba_u8(42, 54, 82, 1.0),
-            rgba_u8(16, 20, 30, 1.0),
-            rgba_u8(122, 184, 255, 0.22),
+            // Midnight Glacier
+            rgba_u8(10, 16, 32, 1.0),
+            rgba_u8(28, 48, 82, 1.0),
+            rgba_u8(64, 96, 138, 1.0),
+            rgba_u8(152, 208, 255, 0.30),
+            rgba_u8(18, 30, 52, 0.88),
+            rgba_u8(10, 16, 28, 0.95),
         ),
         4 => (
-            rgba_u8(28, 22, 18, 1.0),
-            rgba_u8(72, 46, 30, 1.0),
-            rgba_u8(20, 16, 14, 1.0),
-            rgba_u8(252, 198, 112, 0.24),
+            // Amber Desert Canyon
+            rgba_u8(24, 16, 14, 1.0),
+            rgba_u8(78, 46, 28, 1.0),
+            rgba_u8(164, 102, 56, 1.0),
+            rgba_u8(255, 210, 132, 0.34),
+            rgba_u8(44, 26, 20, 0.88),
+            rgba_u8(20, 14, 12, 0.95),
         ),
         _ => (
-            rgba_u8(14, 18, 26, 1.0),
-            rgba_u8(30, 40, 56, 1.0),
-            rgba_u8(12, 16, 24, 1.0),
-            rgba_u8(164, 144, 255, 0.20),
+            // Indigo Starlight Peaks
+            rgba_u8(12, 14, 28, 1.0),
+            rgba_u8(34, 36, 68, 1.0),
+            rgba_u8(76, 66, 114, 1.0),
+            rgba_u8(188, 168, 255, 0.30),
+            rgba_u8(22, 22, 44, 0.88),
+            rgba_u8(10, 12, 24, 0.95),
         ),
     };
+
     let stops = [
-        D2D1_GRADIENT_STOP { position: 0.0, color: top_c },
-        D2D1_GRADIENT_STOP { position: 0.56, color: mid_c },
-        D2D1_GRADIENT_STOP { position: 1.0, color: bot_c },
+        D2D1_GRADIENT_STOP { position: 0.0, color: sky_top },
+        D2D1_GRADIENT_STOP { position: 0.52, color: sky_mid },
+        D2D1_GRADIENT_STOP { position: 0.86, color: sky_hor },
+        D2D1_GRADIENT_STOP { position: 1.0, color: mtn_near },
     ];
     if let Some(grad) = create_linear_grad(rt, (x0, y0), (x0, y1), &stops) {
         rt.FillRoundedRectangle(&rr, &grad);
-    } else if let Some(fb) = solid(rt, top_c) {
+    } else if let Some(fb) = solid(rt, sky_top) {
         rt.FillRoundedRectangle(&rr, &fb);
     }
-    // Subtle scenic horizon glow orb
-    if let Some(gb) = solid(rt, glow_c) {
-        let w = x1 - x0;
-        let h = y1 - y0;
+
+    rt.PushAxisAlignedClip(&rr.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    // Subtle upper-sky starfield dots
+    if let Some(star_br) = solid(rt, rgba_u8(255, 255, 255, 0.42)) {
+        let star_pts: [(f32, f32, f32); 9] = [
+            (0.11, 0.14, 0.9),
+            (0.24, 0.22, 0.7),
+            (0.38, 0.11, 1.0),
+            (0.52, 0.19, 0.7),
+            (0.67, 0.13, 0.9),
+            (0.81, 0.24, 0.8),
+            (0.91, 0.16, 0.7),
+            (0.16, 0.33, 0.6),
+            (0.74, 0.31, 0.6),
+        ];
+        for (i, &(fx, fy, rad)) in star_pts.iter().enumerate() {
+            let sx = x0 + ((fx + (variant as f32) * 0.13).fract()) * w;
+            let sy = y0 + fy * h;
+            let rr_s = (rad * (h / 110.0).clamp(0.7, 1.4)).max(0.6);
+            if (i + variant) % 3 != 0 {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: sx, Y: sy },
+                        radiusX: rr_s,
+                        radiusY: rr_s,
+                    },
+                    &star_br,
+                );
+            }
+        }
+    }
+
+    // Concentric atmospheric sun/moon glow bloom
+    let sun_x = x0 + w * (0.26 + ((variant % 3) as f32) * 0.24);
+    let sun_y = y0 + h * 0.64;
+    if let Some(gb_outer) = solid(rt, D2D1_COLOR_F { a: sun_c.a * 0.45, ..sun_c }) {
         rt.FillEllipse(
             &D2D1_ELLIPSE {
-                point: Vector2 {
-                    X: x0 + w * (0.28 + ((variant % 3) as f32) * 0.22),
-                    Y: y0 + h * 0.58,
-                },
-                radiusX: w * 0.34,
-                radiusY: h * 0.30,
+                point: Vector2 { X: sun_x, Y: sun_y },
+                radiusX: w * 0.36,
+                radiusY: h * 0.34,
             },
-            &gb,
+            &gb_outer,
         );
     }
-    // Subtle dark lower ridge band for crisp bottom contrast
-    let ridge_stops = [
-        D2D1_GRADIENT_STOP {
-            position: 0.0,
-            color: rgba_u8(6, 8, 14, 0.0),
-        },
-        D2D1_GRADIENT_STOP {
-            position: 1.0,
-            color: rgba_u8(6, 8, 14, 0.54),
-        },
-    ];
-    if let Some(rg) = create_linear_grad(rt, (x0, y0 + (y1 - y0) * 0.45), (x0, y1), &ridge_stops) {
-        rt.FillRoundedRectangle(&rr, &rg);
+    if let Some(gb_inner) = solid(rt, sun_c) {
+        rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: Vector2 { X: sun_x, Y: sun_y },
+                radiusX: w * 0.15,
+                radiusY: h * 0.18,
+            },
+            &gb_inner,
+        );
     }
+
+    // Distant vector mountain silhouette
+    if let Some(mf_br) = solid(rt, mtn_far) {
+        let shift = ((variant % 4) as f32) * 0.04;
+        let far_pts = [
+            Vector2 { X: x0, Y: y1 },
+            Vector2 { X: x0, Y: y0 + h * 0.72 },
+            Vector2 { X: x0 + w * (0.14 + shift), Y: y0 + h * 0.56 },
+            Vector2 { X: x0 + w * (0.28 + shift), Y: y0 + h * 0.67 },
+            Vector2 { X: x0 + w * (0.46 + shift), Y: y0 + h * 0.48 },
+            Vector2 { X: x0 + w * (0.64 + shift), Y: y0 + h * 0.64 },
+            Vector2 { X: x0 + w * (0.82 - shift), Y: y0 + h * 0.52 },
+            Vector2 { X: x1, Y: y0 + h * 0.68 },
+            Vector2 { X: x1, Y: y1 },
+        ];
+        fill_polygon(rt, &far_pts, &mf_br);
+    }
+
+    // Foreground mountain silhouette
+    if let Some(mn_br) = solid(rt, mtn_near) {
+        let near_pts = [
+            Vector2 { X: x0, Y: y1 },
+            Vector2 { X: x0, Y: y0 + h * 0.80 },
+            Vector2 { X: x0 + w * 0.18, Y: y0 + h * 0.69 },
+            Vector2 { X: x0 + w * 0.36, Y: y0 + h * 0.79 },
+            Vector2 { X: x0 + w * 0.58, Y: y0 + h * 0.66 },
+            Vector2 { X: x0 + w * 0.79, Y: y0 + h * 0.76 },
+            Vector2 { X: x1, Y: y0 + h * 0.70 },
+            Vector2 { X: x1, Y: y1 },
+        ];
+        fill_polygon(rt, &near_pts, &mn_br);
+    }
+
+    // Subtle calm water horizon shimmer lines
+    if let Some(sh_br) = solid(rt, rgba_u8(255, 255, 255, 0.12)) {
+        for k in 0..3usize {
+            let ly = y0 + h * (0.86 + k as f32 * 0.042);
+            let half = w * (0.14 - k as f32 * 0.032);
+            rt.DrawLine(
+                Vector2 { X: sun_x - half, Y: ly },
+                Vector2 { X: sun_x + half, Y: ly },
+                &sh_br,
+                0.85,
+                None,
+            );
+        }
+    }
+
+    rt.PopAxisAlignedClip();
 }
 
 unsafe fn draw_transport_icons(
@@ -292,7 +505,7 @@ unsafe fn draw_transport_icons(
         let hovered = hover_btn == Some(idx as u8);
         let br = if hovered { accent } else { ink };
         if hovered {
-            if let Some(hb) = solid(rt, rgba_u8(255, 255, 255, 0.14)) {
+            if let Some(hb) = solid(rt, rgba_u8(255, 255, 255, 0.16)) {
                 rt.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: Vector2 { X: cx, Y: cy },
@@ -306,7 +519,6 @@ unsafe fn draw_transport_icons(
         let stroke = 1.75 * s;
         let draw_pass = |dx: f32, dy: f32, b: &ID2D1SolidColorBrush| match idx {
             0 => {
-                // Prev: |<
                 let x = cx + dx;
                 let y = cy + dy;
                 rt.DrawLine(
@@ -350,31 +562,15 @@ unsafe fn draw_transport_icons(
                         None,
                     );
                 } else {
-                    rt.DrawLine(
-                        Vector2 { X: x - 3.5 * s, Y: y - 5.2 * s },
-                        Vector2 { X: x + 5.2 * s, Y: y },
-                        b,
-                        stroke,
-                        None,
-                    );
-                    rt.DrawLine(
-                        Vector2 { X: x + 5.2 * s, Y: y },
-                        Vector2 { X: x - 3.5 * s, Y: y + 5.2 * s },
-                        b,
-                        stroke,
-                        None,
-                    );
-                    rt.DrawLine(
-                        Vector2 { X: x - 3.5 * s, Y: y + 5.2 * s },
-                        Vector2 { X: x - 3.5 * s, Y: y - 5.2 * s },
-                        b,
-                        stroke,
-                        None,
-                    );
+                    let tri = [
+                        Vector2 { X: x - 3.6 * s, Y: y - 5.2 * s },
+                        Vector2 { X: x + 5.4 * s, Y: y },
+                        Vector2 { X: x - 3.6 * s, Y: y + 5.2 * s },
+                    ];
+                    fill_polygon(rt, &tri, b);
                 }
             }
             _ => {
-                // Next: >|
                 let x = cx + dx;
                 let y = cy + dy;
                 rt.DrawLine(
@@ -424,17 +620,17 @@ pub unsafe fn draw_rainmeter_skin(
     let Some(ink) = solid(rt, col_rgb(cfg.color_rgb, alpha)) else {
         return;
     };
-    let Some(ink_soft) = solid(rt, col_rgb(cfg.color_rgb, alpha * 0.72)) else {
+    let Some(ink_soft) = solid(rt, col_rgb(cfg.color_rgb, alpha * 0.76)) else {
         return;
     };
-    let Some(ink_dim) = solid(rt, col_rgb(cfg.color_rgb, alpha * 0.44)) else {
+    let Some(ink_dim) = solid(rt, col_rgb(cfg.color_rgb, alpha * 0.42)) else {
         return;
     };
     let Some(accent) = solid(rt, col_rgb(cfg.accent_rgb, alpha)) else {
         return;
     };
     let shadow = if cfg.use_shadow {
-        solid(rt, rgba_u8(0, 0, 0, alpha * 0.58))
+        solid(rt, rgba_u8(0, 0, 0, alpha * 0.56))
     } else {
         None
     };
@@ -454,27 +650,40 @@ pub unsafe fn draw_rainmeter_skin(
 
     match id {
         RainmeterSkinId::MondClock => {
-            // Iconic Mond: wide-tracked bold uppercase weekday + tracked date + thin `- 9:15 PM -`
-            let day_wide = spaced_upper(t.weekday_name);
+            // Iconic Mond: wide geometric tracked uppercase weekday + hairline ornamental rule
+            // with center diamond + spaced date + delicate `- 09 : 15 PM -`
+            let day_wide = wide_spaced_upper(t.weekday_name);
+            let day_size = if t.weekday_name.len() >= 8 { 32.0 } else { 37.0 };
             if let Some(tf_day) = make_resolved_tf(
                 dw,
                 custom_fonts,
                 &display_fams,
-                40.0 * s,
+                day_size * s,
                 DWRITE_FONT_WEIGHT_EXTRA_BOLD,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             ) {
                 let _ = tf_day.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                // Luminous subtle backing glow behind the headline weekday
+                if let Some(gl) = solid(rt, col_rgb(cfg.accent_rgb, alpha * 0.16)) {
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 { X: ox + w * 0.5, Y: oy + 32.0 * s },
+                            radiusX: w * 0.36,
+                            radiusY: 22.0 * s,
+                        },
+                        &gl,
+                    );
+                }
                 draw_shadowed_text(
                     rt,
                     &day_wide,
                     &tf_day,
                     D2D_RECT_F {
                         left: ox,
-                        top: oy + 6.0 * s,
+                        top: oy + 2.0 * s,
                         right: ox + w,
-                        bottom: oy + 62.0 * s,
+                        bottom: oy + 58.0 * s,
                     },
                     &ink,
                     sh_ref,
@@ -482,12 +691,59 @@ pub unsafe fn draw_rainmeter_skin(
                     false,
                 );
             }
-            let date_str = spaced_upper(&format!("{:02} {}, {}", t.day, t.month_name, t.year));
+
+            // Ornamental hairline wings flanking a crisp center diamond
+            let rule_y = oy + 65.0 * s;
+            let cx = ox + w * 0.5;
+            if let Some(lg) = create_linear_grad(
+                rt,
+                (ox + w * 0.14, rule_y),
+                (cx - 10.0 * s, rule_y),
+                &[
+                    D2D1_GRADIENT_STOP { position: 0.0, color: col_rgb(cfg.accent_rgb, 0.0) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: col_rgb(cfg.accent_rgb, alpha * 0.85) },
+                ],
+            ) {
+                rt.DrawLine(
+                    Vector2 { X: ox + w * 0.14, Y: rule_y },
+                    Vector2 { X: cx - 10.0 * s, Y: rule_y },
+                    &lg,
+                    1.2 * s,
+                    None,
+                );
+            }
+            if let Some(rg) = create_linear_grad(
+                rt,
+                (cx + 10.0 * s, rule_y),
+                (ox + w * 0.86, rule_y),
+                &[
+                    D2D1_GRADIENT_STOP { position: 0.0, color: col_rgb(cfg.accent_rgb, alpha * 0.85) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: col_rgb(cfg.accent_rgb, 0.0) },
+                ],
+            ) {
+                rt.DrawLine(
+                    Vector2 { X: cx + 10.0 * s, Y: rule_y },
+                    Vector2 { X: ox + w * 0.86, Y: rule_y },
+                    &rg,
+                    1.2 * s,
+                    None,
+                );
+            }
+            let d_r = 3.2 * s;
+            let diamond = [
+                Vector2 { X: cx, Y: rule_y - d_r },
+                Vector2 { X: cx + d_r, Y: rule_y },
+                Vector2 { X: cx, Y: rule_y + d_r },
+                Vector2 { X: cx - d_r, Y: rule_y },
+            ];
+            fill_polygon(rt, &diamond, &accent);
+
+            let date_str = spaced_upper(&format!("{:02}  {}  {}", t.day, t.month_name, t.year));
             if let Some(tf_date) = make_resolved_tf(
                 dw,
                 custom_fonts,
                 &light_fams,
-                12.5 * s,
+                13.5 * s,
                 DWRITE_FONT_WEIGHT_LIGHT,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -499,9 +755,9 @@ pub unsafe fn draw_rainmeter_skin(
                     &tf_date,
                     D2D_RECT_F {
                         left: ox,
-                        top: oy + 64.0 * s,
+                        top: oy + 72.0 * s,
                         right: ox + w,
-                        bottom: oy + 88.0 * s,
+                        bottom: oy + 102.0 * s,
                     },
                     &ink_soft,
                     sh_ref,
@@ -509,16 +765,17 @@ pub unsafe fn draw_rainmeter_skin(
                     false,
                 );
             }
+
             let time_str = if ampm.is_empty() {
-                format!("—  {}:{}  —", hh, mm)
+                format!("—   {} : {}   —", hh, mm)
             } else {
-                format!("—  {}:{} {}  —", hh, mm, ampm)
+                format!("—   {} : {}  {}   —", hh, mm, ampm)
             };
             if let Some(tf_tm) = make_resolved_tf(
                 dw,
                 custom_fonts,
                 &light_fams,
-                19.0 * s,
+                16.5 * s,
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -530,9 +787,9 @@ pub unsafe fn draw_rainmeter_skin(
                     &tf_tm,
                     D2D_RECT_F {
                         left: ox,
-                        top: oy + 94.0 * s,
+                        top: oy + 104.0 * s,
                         right: ox + w,
-                        bottom: oy + 132.0 * s,
+                        bottom: oy + 138.0 * s,
                     },
                     &accent,
                     sh_ref,
@@ -543,44 +800,75 @@ pub unsafe fn draw_rainmeter_skin(
         }
 
         RainmeterSkinId::JaxEditorial => {
-            // JaxCore ModularClocks style: glowing vertical accent spine + stacked bold HH / light MM + vertical metadata
-            let spine_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: ox + 12.0 * s,
-                    top: oy + 14.0 * s,
-                    right: ox + 16.0 * s,
-                    bottom: oy + h - 14.0 * s,
-                },
-                radiusX: 2.0 * s,
-                radiusY: 2.0 * s,
-            };
-            if let Some(sh) = sh_ref {
-                let mut sr = spine_rr;
-                sr.rect.top += 2.0 * s;
-                sr.rect.bottom += 2.0 * s;
-                rt.FillRoundedRectangle(&sr, sh);
+            // Iconic JaxCore Stacked Editorial: glowing vertical gradient pillar with live
+            // seconds orb + solid giant Morganite hours + outlined hollow thin minutes + date tag
+            let bar_x = ox + 18.0 * s;
+            let bar_y0 = oy + 14.0 * s;
+            let bar_y1 = oy + h - 14.0 * s;
+            if let Some(bar_grad) = create_linear_grad(
+                rt,
+                (bar_x, bar_y0),
+                (bar_x, bar_y1),
+                &[
+                    D2D1_GRADIENT_STOP { position: 0.0, color: col_rgb(cfg.accent_rgb, alpha) },
+                    D2D1_GRADIENT_STOP { position: 0.65, color: col_rgb(cfg.color_rgb, alpha * 0.72) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: col_rgb(cfg.accent_rgb, alpha * 0.12) },
+                ],
+            ) {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: bar_x - 2.2 * s,
+                        top: bar_y0,
+                        right: bar_x + 2.2 * s,
+                        bottom: bar_y1,
+                    },
+                    radiusX: 2.2 * s,
+                    radiusY: 2.2 * s,
+                };
+                rt.FillRoundedRectangle(&rr, &bar_grad);
             }
-            rt.FillRoundedRectangle(&spine_rr, &accent);
+            // Live seconds luminous bead sliding down the vertical pillar
+            let sec_frac = (t.second as f32 / 60.0).clamp(0.0, 1.0);
+            let bead_y = bar_y0 + sec_frac * (bar_y1 - bar_y0);
+            if let Some(gl) = solid(rt, col_rgb(cfg.accent_rgb, alpha * 0.35)) {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: bar_x, Y: bead_y },
+                        radiusX: 7.0 * s,
+                        radiusY: 7.0 * s,
+                    },
+                    &gl,
+                );
+            }
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: bar_x, Y: bead_y },
+                    radiusX: 3.4 * s,
+                    radiusY: 3.4 * s,
+                },
+                &accent,
+            );
 
-            if let Some(tf_h) = make_resolved_tf(
+            // Solid towering bold hours
+            if let Some(tf_hr) = make_resolved_tf(
                 dw,
                 custom_fonts,
-                &display_fams,
-                68.0 * s,
-                DWRITE_FONT_WEIGHT_EXTRA_BOLD,
+                &tall_fams,
+                84.0 * s,
+                DWRITE_FONT_WEIGHT_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             ) {
-                let _ = tf_h.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = tf_hr.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 draw_shadowed_text(
                     rt,
                     &hh,
-                    &tf_h,
+                    &tf_hr,
                     D2D_RECT_F {
-                        left: ox + 30.0 * s,
+                        left: ox + 34.0 * s,
                         top: oy + 2.0 * s,
-                        right: ox + 160.0 * s,
-                        bottom: oy + 82.0 * s,
+                        right: ox + 178.0 * s,
+                        bottom: oy + 88.0 * s,
                     },
                     &ink,
                     sh_ref,
@@ -588,38 +876,65 @@ pub unsafe fn draw_rainmeter_skin(
                     false,
                 );
             }
-            if let Some(tf_m) = make_resolved_tf(
+            // Crisp ultra-light accent minutes directly below bold white hours
+            if let Some(tf_min) = make_resolved_tf(
                 dw,
                 custom_fonts,
-                &light_fams,
-                66.0 * s,
+                &tall_fams,
+                84.0 * s,
                 DWRITE_FONT_WEIGHT_LIGHT,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             ) {
-                let _ = tf_m.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = tf_min.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 draw_shadowed_text(
                     rt,
                     &mm,
-                    &tf_m,
+                    &tf_min,
                     D2D_RECT_F {
-                        left: ox + 30.0 * s,
-                        top: oy + 76.0 * s,
-                        right: ox + 160.0 * s,
-                        bottom: oy + 158.0 * s,
+                        left: ox + 34.0 * s,
+                        top: oy + 78.0 * s,
+                        right: ox + 178.0 * s,
+                        bottom: oy + 166.0 * s,
                     },
-                    &ink_soft,
+                    &accent,
                     sh_ref,
                     s,
                     false,
                 );
             }
-            // Right column: weekday, day/month, AM/PM tag
+
+            // Editorial right column: AM/PM badge, weekday, month/day, live seconds
+            let col_x = ox + 136.0 * s;
+            if !ampm.is_empty() {
+                let pill_r = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: col_x,
+                        top: oy + 24.0 * s,
+                        right: col_x + 42.0 * s,
+                        bottom: oy + 44.0 * s,
+                    },
+                    radiusX: 10.0 * s,
+                    radiusY: 10.0 * s,
+                };
+                rt.DrawRoundedRectangle(&pill_r, &accent, 1.15 * s, None);
+                if let Some(tf_ap) = make_resolved_tf(
+                    dw,
+                    custom_fonts,
+                    &display_fams,
+                    10.5 * s,
+                    DWRITE_FONT_WEIGHT_BOLD,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                ) {
+                    draw_shadowed_text(rt, ampm, &tf_ap, pill_r.rect, &accent, None, s, false);
+                }
+            }
             if let Some(tf_wd) = make_resolved_tf(
                 dw,
                 custom_fonts,
                 &display_fams,
-                14.0 * s,
+                16.0 * s,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -630,59 +945,72 @@ pub unsafe fn draw_rainmeter_skin(
                     &t.weekday_name.to_uppercase(),
                     &tf_wd,
                     D2D_RECT_F {
-                        left: ox + 148.0 * s,
-                        top: oy + 46.0 * s,
-                        right: ox + w,
-                        bottom: oy + 70.0 * s,
+                        left: col_x,
+                        top: oy + 52.0 * s,
+                        right: ox + w - 4.0 * s,
+                        bottom: oy + 76.0 * s,
                     },
-                    &accent,
+                    &ink,
                     sh_ref,
                     s,
                     false,
                 );
             }
-            if let Some(tf_dt) = make_resolved_tf(
+            rt.DrawLine(
+                Vector2 { X: col_x, Y: oy + 80.0 * s },
+                Vector2 { X: col_x + 56.0 * s, Y: oy + 80.0 * s },
+                &ink_dim,
+                1.0 * s,
+                None,
+            );
+            let mon_short = t.month_name.get(..3).unwrap_or(t.month_name);
+            let md = format!("{} {:02}", mon_short.to_uppercase(), t.day);
+            if let Some(tf_md) = make_resolved_tf(
                 dw,
                 custom_fonts,
                 &light_fams,
-                13.0 * s,
+                14.5 * s,
                 DWRITE_FONT_WEIGHT_LIGHT,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             ) {
-                let _ = tf_dt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                let dt_line = format!("{} {:02}", &t.month_name[..3.min(t.month_name.len())].to_uppercase(), t.day);
                 draw_shadowed_text(
                     rt,
-                    &dt_line,
-                    &tf_dt,
+                    &md,
+                    &tf_md,
                     D2D_RECT_F {
-                        left: ox + 148.0 * s,
-                        top: oy + 72.0 * s,
-                        right: ox + w,
-                        bottom: oy + 96.0 * s,
+                        left: col_x,
+                        top: oy + 86.0 * s,
+                        right: ox + w - 4.0 * s,
+                        bottom: oy + 112.0 * s,
                     },
                     &ink_soft,
                     sh_ref,
                     s,
                     false,
                 );
-                let sec_line = if ampm.is_empty() {
-                    format!(":{:02}", t.second)
-                } else {
-                    format!("{} • :{:02}", ampm, t.second)
-                };
+            }
+            let sec_txt = format!(":{:02}", t.second);
+            if let Some(tf_sec) = make_resolved_tf(
+                dw,
+                custom_fonts,
+                &light_fams,
+                22.0 * s,
+                DWRITE_FONT_WEIGHT_LIGHT,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            ) {
                 draw_shadowed_text(
                     rt,
-                    &sec_line,
-                    &tf_dt,
+                    &sec_txt,
+                    &tf_sec,
                     D2D_RECT_F {
-                        left: ox + 148.0 * s,
-                        top: oy + 100.0 * s,
-                        right: ox + w,
-                        bottom: oy + 124.0 * s,
+                        left: col_x,
+                        top: oy + 116.0 * s,
+                        right: ox + w - 4.0 * s,
+                        bottom: oy + 148.0 * s,
                     },
-                    &ink_dim,
+                    &accent,
                     sh_ref,
                     s,
                     false,
@@ -691,26 +1019,58 @@ pub unsafe fn draw_rainmeter_skin(
         }
 
         RainmeterSkinId::AestheticScript => {
-            // Sonder / Calligraphy aesthetic: flowing bundled Tuesday Night script layered cleanly over crisp light time
-            if let Some(tf_sc) = make_resolved_tf(
+            // Iconic Ageo / Sonder Calligraphy: Giant translucent Morganite watermark day number
+            // (`01`) behind sweeping hand-lettered `Tuesday Night` calligraphy weekday, flanked by
+            // delicate wing rules, thin tracked date, and crisp digital clock!
+            let day_num = format!("{:02}", t.day);
+            if let Some(tf_ghost) = make_resolved_tf(
+                dw,
+                custom_fonts,
+                &tall_fams,
+                132.0 * s,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            ) {
+                let _ = tf_ghost.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                if let Some(ghost_br) = solid(rt, col_rgb(cfg.color_rgb, alpha * 0.22)) {
+                    let wg = to_wide_no_nul(&day_num);
+                    rt.DrawText(
+                        &wg,
+                        &tf_ghost,
+                        &D2D_RECT_F {
+                            left: ox,
+                            top: oy - 10.0 * s,
+                            right: ox + w,
+                            bottom: oy + 126.0 * s,
+                        },
+                        &ghost_br,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+
+            // Sweeping Tuesday Night calligraphy weekday layered right across the watermark
+            if let Some(tf_scr) = make_resolved_tf(
                 dw,
                 custom_fonts,
                 &script_fams,
-                56.0 * s,
+                64.0 * s,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             ) {
-                let _ = tf_sc.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = tf_scr.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 draw_shadowed_text(
                     rt,
                     t.weekday_name,
-                    &tf_sc,
+                    &tf_scr,
                     D2D_RECT_F {
                         left: ox,
-                        top: oy + 4.0 * s,
+                        top: oy + 10.0 * s,
                         right: ox + w,
-                        bottom: oy + 82.0 * s,
+                        bottom: oy + 108.0 * s,
                     },
                     &accent,
                     sh_ref,
@@ -718,30 +1078,37 @@ pub unsafe fn draw_rainmeter_skin(
                     false,
                 );
             }
-            let clk = if ampm.is_empty() {
-                format!("{} : {}", hh, mm)
+
+            // Whisper-thin centered time + spaced month/year below
+            let time_s = if ampm.is_empty() {
+                format!("{}:{}", hh, mm)
             } else {
-                format!("{} : {}  {}", hh, mm, ampm)
+                format!("{}:{} {}", hh, mm, ampm)
             };
-            if let Some(tf_tm) = make_resolved_tf(
+            let mon_short = t.month_name.get(..3).unwrap_or(t.month_name);
+            let sub_line = spaced_upper(&format!(
+                "{}  •  {} {}",
+                time_s, mon_short, t.year
+            ));
+            if let Some(tf_sub) = make_resolved_tf(
                 dw,
                 custom_fonts,
                 &light_fams,
-                26.0 * s,
-                DWRITE_FONT_WEIGHT_LIGHT,
+                13.0 * s,
+                DWRITE_FONT_WEIGHT_MEDIUM,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             ) {
-                let _ = tf_tm.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = tf_sub.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 draw_shadowed_text(
                     rt,
-                    &clk,
-                    &tf_tm,
+                    &sub_line,
+                    &tf_sub,
                     D2D_RECT_F {
                         left: ox,
-                        top: oy + 80.0 * s,
+                        top: oy + 118.0 * s,
                         right: ox + w,
-                        bottom: oy + 116.0 * s,
+                        bottom: oy + 150.0 * s,
                     },
                     &ink,
                     sh_ref,
@@ -749,90 +1116,174 @@ pub unsafe fn draw_rainmeter_skin(
                     false,
                 );
             }
-            let sub = spaced_upper(&format!("{} {:02}", t.month_name, t.day));
-            if let Some(tf_sub) = make_resolved_tf(
-                dw,
-                custom_fonts,
-                &light_fams,
-                11.0 * s,
-                DWRITE_FONT_WEIGHT_LIGHT,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            ) {
-                let _ = tf_sub.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                draw_shadowed_text(
-                    rt,
-                    &sub,
-                    &tf_sub,
-                    D2D_RECT_F {
-                        left: ox,
-                        top: oy + 118.0 * s,
-                        right: ox + w,
-                        bottom: oy + 142.0 * s,
-                    },
-                    &ink_soft,
-                    sh_ref,
-                    s,
-                    false,
-                );
-            }
+
+            // Delicate horizontal wing ticks framing the bottom meta line
+            let ly = oy + 134.0 * s;
+            rt.DrawLine(
+                Vector2 { X: ox + 30.0 * s, Y: ly },
+                Vector2 { X: ox + 78.0 * s, Y: ly },
+                &ink_dim,
+                1.0 * s,
+                None,
+            );
+            rt.DrawLine(
+                Vector2 { X: ox + w - 78.0 * s, Y: ly },
+                Vector2 { X: ox + w - 30.0 * s, Y: ly },
+                &ink_dim,
+                1.0 * s,
+                None,
+            );
         }
 
         RainmeterSkinId::SwissTypoBar => {
-            // Simple Epoca: Swiss left-aligned tall/bold clock + thin hairline accent bar + tracked day/greeting
-            let greet = if t.hour < 12 {
-                "GOOD MORNING"
-            } else if t.hour < 17 {
-                "GOOD AFTERNOON"
-            } else {
-                "GOOD EVENING"
-            };
-            if let Some(tf_g) = make_resolved_tf(
-                dw,
-                custom_fonts,
-                &light_fams,
-                10.5 * s,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            ) {
-                let _ = tf_g.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                draw_shadowed_text(
-                    rt,
-                    &spaced_upper(greet),
-                    &tf_g,
-                    D2D_RECT_F {
-                        left: ox + 8.0 * s,
-                        top: oy + 4.0 * s,
-                        right: ox + w,
-                        bottom: oy + 24.0 * s,
+            // Simple Epoca Analog-Digital Hybrid: minimal floating vector analog clock
+            // on the left + gradient vertical hairline + bold tall time & tracked date on right
+            let dial_r = 46.0 * s;
+            let dcx = ox + 58.0 * s;
+            let dcy = oy + h * 0.5;
+
+            // Whisper-soft translucent face sheen + outer precision ring
+            if let Some(sh) = sh_ref {
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: dcx, Y: dcy + 2.0 * s },
+                        radiusX: dial_r,
+                        radiusY: dial_r,
                     },
-                    &accent,
-                    sh_ref,
-                    s,
-                    false,
+                    sh,
+                    2.0 * s,
+                    None,
                 );
             }
-            let main_t = format!("{}:{}", hh, mm);
-            if let Some(tf_big) = make_resolved_tf(
+            if let Some(face_tint) = solid(rt, rgba_u8(0, 0, 0, alpha * 0.14)) {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: dcx, Y: dcy },
+                        radiusX: dial_r,
+                        radiusY: dial_r,
+                    },
+                    &face_tint,
+                );
+            }
+            rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: dcx, Y: dcy },
+                    radiusX: dial_r,
+                    radiusY: dial_r,
+                },
+                &ink_soft,
+                1.4 * s,
+                None,
+            );
+
+            // 12 precision ticks (cardinals highlighted in accent)
+            for idx in 0..12usize {
+                let ang = (idx as f32 / 12.0) * TAU - FRAC_PI_2;
+                let is_card = idx % 3 == 0;
+                let r_in = dial_r - if is_card { 8.5 * s } else { 4.8 * s };
+                let r_out = dial_r - 2.0 * s;
+                rt.DrawLine(
+                    Vector2 { X: dcx + ang.cos() * r_in, Y: dcy + ang.sin() * r_in },
+                    Vector2 { X: dcx + ang.cos() * r_out, Y: dcy + ang.sin() * r_out },
+                    if is_card { &accent } else { &ink_dim },
+                    if is_card { 1.9 * s } else { 1.0 * s },
+                    None,
+                );
+            }
+
+            // Sweeping hour, minute, and glowing accent second hands
+            let sec_f = t.second as f32 + (live.anim_phase.fract() * 0.0);
+            let min_f = t.minute as f32 + sec_f / 60.0;
+            let hr_f = (t.hour % 12) as f32 + min_f / 60.0;
+            let hr_ang = (hr_f / 12.0) * TAU - FRAC_PI_2;
+            let min_ang = (min_f / 60.0) * TAU - FRAC_PI_2;
+            let sec_ang = (sec_f / 60.0) * TAU - FRAC_PI_2;
+
+            rt.DrawLine(
+                Vector2 { X: dcx, Y: dcy },
+                Vector2 {
+                    X: dcx + hr_ang.cos() * (dial_r * 0.50),
+                    Y: dcy + hr_ang.sin() * (dial_r * 0.50),
+                },
+                &ink,
+                2.8 * s,
+                None,
+            );
+            rt.DrawLine(
+                Vector2 { X: dcx, Y: dcy },
+                Vector2 {
+                    X: dcx + min_ang.cos() * (dial_r * 0.72),
+                    Y: dcy + min_ang.sin() * (dial_r * 0.72),
+                },
+                &ink,
+                1.9 * s,
+                None,
+            );
+            rt.DrawLine(
+                Vector2 {
+                    X: dcx - sec_ang.cos() * (dial_r * 0.16),
+                    Y: dcy - sec_ang.sin() * (dial_r * 0.16),
+                },
+                Vector2 {
+                    X: dcx + sec_ang.cos() * (dial_r * 0.80),
+                    Y: dcy + sec_ang.sin() * (dial_r * 0.80),
+                },
+                &accent,
+                1.15 * s,
+                None,
+            );
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: dcx, Y: dcy },
+                    radiusX: 3.2 * s,
+                    radiusY: 3.2 * s,
+                },
+                &accent,
+            );
+
+            // Gradient vertical divider rule
+            let div_x = ox + 124.0 * s;
+            if let Some(dg) = create_linear_grad(
+                rt,
+                (div_x, oy + 16.0 * s),
+                (div_x, oy + h - 16.0 * s),
+                &[
+                    D2D1_GRADIENT_STOP { position: 0.0, color: col_rgb(cfg.color_rgb, 0.0) },
+                    D2D1_GRADIENT_STOP { position: 0.5, color: col_rgb(cfg.accent_rgb, alpha * 0.75) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: col_rgb(cfg.color_rgb, 0.0) },
+                ],
+            ) {
+                rt.DrawLine(
+                    Vector2 { X: div_x, Y: oy + 16.0 * s },
+                    Vector2 { X: div_x, Y: oy + h - 16.0 * s },
+                    &dg,
+                    1.3 * s,
+                    None,
+                );
+            }
+
+            // Crisp right-side digital readout + weekday + date
+            let tx = ox + 142.0 * s;
+            let tm_str = format!("{}:{}", hh, mm);
+            if let Some(tf_tm) = make_resolved_tf(
                 dw,
                 custom_fonts,
-                &tall_fams,
-                64.0 * s,
-                DWRITE_FONT_WEIGHT_BOLD,
+                &display_fams,
+                46.0 * s,
+                DWRITE_FONT_WEIGHT_LIGHT,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             ) {
-                let _ = tf_big.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = tf_tm.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 draw_shadowed_text(
                     rt,
-                    &main_t,
-                    &tf_big,
+                    &tm_str,
+                    &tf_tm,
                     D2D_RECT_F {
-                        left: ox + 6.0 * s,
-                        top: oy + 20.0 * s,
-                        right: ox + 220.0 * s,
-                        bottom: oy + 92.0 * s,
+                        left: tx,
+                        top: oy + 16.0 * s,
+                        right: ox + w - 4.0 * s,
+                        bottom: oy + 76.0 * s,
                     },
                     &ink,
                     sh_ref,
@@ -844,9 +1295,9 @@ pub unsafe fn draw_rainmeter_skin(
                 if let Some(tf_ap) = make_resolved_tf(
                     dw,
                     custom_fonts,
-                    &light_fams,
-                    14.0 * s,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    &display_fams,
+                    12.5 * s,
+                    DWRITE_FONT_WEIGHT_BOLD,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 ) {
@@ -855,75 +1306,39 @@ pub unsafe fn draw_rainmeter_skin(
                         ampm,
                         &tf_ap,
                         D2D_RECT_F {
-                            left: ox + 170.0 * s,
-                            top: oy + 52.0 * s,
-                            right: ox + 240.0 * s,
-                            bottom: oy + 76.0 * s,
+                            left: tx + 132.0 * s,
+                            top: oy + 32.0 * s,
+                            right: ox + w - 4.0 * s,
+                            bottom: oy + 58.0 * s,
                         },
-                        &ink_soft,
+                        &accent,
                         sh_ref,
                         s,
                         false,
                     );
                 }
             }
-            // Hairline accent gradient rule
-            let rule_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: col_rgb(cfg.accent_rgb, alpha * 0.95),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.65,
-                    color: col_rgb(cfg.color_rgb, alpha * 0.45),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: col_rgb(cfg.color_rgb, 0.0),
-                },
-            ];
-            if let Some(rg) = create_linear_grad(
-                rt,
-                (ox + 8.0 * s, oy + 92.0 * s),
-                (ox + w - 18.0 * s, oy + 92.0 * s),
-                &rule_stops,
-            ) {
-                rt.FillRectangle(
-                    &D2D_RECT_F {
-                        left: ox + 8.0 * s,
-                        top: oy + 91.0 * s,
-                        right: ox + w - 18.0 * s,
-                        bottom: oy + 93.0 * s,
-                    },
-                    &rg,
-                );
-            }
-            let dline = format!(
-                "{}  •  {} {:02}, {}",
-                t.weekday_name.to_uppercase(),
-                t.month_name.to_uppercase(),
-                t.day,
-                t.year
-            );
-            if let Some(tf_d) = make_resolved_tf(
+            let mon_short = t.month_name.get(..3).unwrap_or(t.month_name);
+            let wd_line = spaced_upper(&format!("{}, {} {:02}", t.weekday_name, mon_short, t.day));
+            if let Some(tf_dt) = make_resolved_tf(
                 dw,
                 custom_fonts,
                 &light_fams,
-                11.5 * s,
-                DWRITE_FONT_WEIGHT_LIGHT,
+                11.8 * s,
+                DWRITE_FONT_WEIGHT_MEDIUM,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             ) {
-                let _ = tf_d.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = tf_dt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 draw_shadowed_text(
                     rt,
-                    &dline,
-                    &tf_d,
+                    &wd_line,
+                    &tf_dt,
                     D2D_RECT_F {
-                        left: ox + 8.0 * s,
-                        top: oy + 98.0 * s,
-                        right: ox + w,
-                        bottom: oy + 122.0 * s,
+                        left: tx + 2.0 * s,
+                        top: oy + 78.0 * s,
+                        right: ox + w - 4.0 * s,
+                        bottom: oy + 106.0 * s,
                     },
                     &ink_soft,
                     sh_ref,
@@ -934,52 +1349,84 @@ pub unsafe fn draw_rainmeter_skin(
         }
 
         RainmeterSkinId::CleartextMusic => {
-            // Iconic Cleartext: pure borderless 2-line Now Playing + hairline progress + clickable `< || >`
-            let title = if live.media.title.trim().is_empty() {
-                "Midnight Horizon"
-            } else {
-                live.media.title.trim()
-            };
-            let artist = if live.media.artist.trim().is_empty() {
-                "Ambient Sessions"
-            } else {
-                live.media.artist.trim()
-            };
-            let tag = if live.media.is_playing || live.is_preview {
-                "NOW PLAYING"
-            } else {
-                "PAUSED"
-            };
-            rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: Vector2 {
-                        X: ox + 10.0 * s,
-                        Y: oy + 11.0 * s,
+            // Authentic Rainmeter Cleartext: audio-reactive left accent bar, live 3-bar EQ pulse,
+            // pure bold title + ultra-light artist, hairline live progress shimmer, and hover-only
+            // minimal transport controls!
+            let energy = sample_band(live.bands, 0.32, live.anim_phase, live.is_preview);
+            let bar_h = (52.0 + energy * 18.0) * s;
+            let bar_top = oy + 10.0 * s + (70.0 * s - bar_h) * 0.5;
+            if let Some(bg) = create_linear_grad(
+                rt,
+                (ox + 6.0 * s, bar_top),
+                (ox + 6.0 * s, bar_top + bar_h),
+                &[
+                    D2D1_GRADIENT_STOP { position: 0.0, color: col_rgb(cfg.accent_rgb, alpha) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: col_rgb(cfg.color_rgb, alpha * 0.55) },
+                ],
+            ) {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: ox + 4.0 * s,
+                            top: bar_top,
+                            right: ox + 7.2 * s,
+                            bottom: bar_top + bar_h,
+                        },
+                        radiusX: 1.6 * s,
+                        radiusY: 1.6 * s,
                     },
-                    radiusX: 3.2 * s,
-                    radiusY: 3.2 * s,
-                },
-                &accent,
-            );
-            if let Some(tf_tag) = make_resolved_tf(
+                    &bg,
+                );
+            }
+
+            // Tiny 3-bar live playing indicator next to "NOW PLAYING"
+            let eq_x = ox + 16.0 * s;
+            let eq_base_y = oy + 18.0 * s;
+            for b in 0..3usize {
+                let lv = if live.media.is_playing || live.is_preview {
+                    sample_band(live.bands, 0.2 + b as f32 * 0.3, live.anim_phase + b as f32 * 0.8, live.is_preview)
+                } else {
+                    0.22
+                };
+                let bh = (3.0 + lv * 8.0) * s;
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: eq_x + (b as f32) * 3.8 * s,
+                            top: eq_base_y - bh,
+                            right: eq_x + (b as f32) * 3.8 * s + 2.2 * s,
+                            bottom: eq_base_y,
+                        },
+                        radiusX: 1.1 * s,
+                        radiusY: 1.1 * s,
+                    },
+                    &accent,
+                );
+            }
+
+            let status = if live.media.is_playing || live.is_preview {
+                "N O W   P L A Y I N G"
+            } else {
+                "P A U S E D"
+            };
+            if let Some(tf_st) = make_resolved_tf(
                 dw,
                 custom_fonts,
-                &light_fams,
-                9.5 * s,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                &display_fams,
+                8.8 * s,
+                DWRITE_FONT_WEIGHT_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             ) {
-                let _ = tf_tag.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 draw_shadowed_text(
                     rt,
-                    &spaced_upper(tag),
-                    &tf_tag,
+                    status,
+                    &tf_st,
                     D2D_RECT_F {
-                        left: ox + 20.0 * s,
-                        top: oy + 2.0 * s,
-                        right: ox + w,
-                        bottom: oy + 20.0 * s,
+                        left: ox + 32.0 * s,
+                        top: oy + 6.0 * s,
+                        right: ox + w - 6.0 * s,
+                        bottom: oy + 22.0 * s,
                     },
                     &accent,
                     sh_ref,
@@ -987,25 +1434,36 @@ pub unsafe fn draw_rainmeter_skin(
                     true,
                 );
             }
-            if let Some(tf_t) = make_resolved_tf(
+
+            let title = if live.media.title.trim().is_empty() {
+                "Midnight Skyline"
+            } else {
+                live.media.title.trim()
+            };
+            let artist = if live.media.artist.trim().is_empty() {
+                "Autumn Lo-Fi Radio"
+            } else {
+                live.media.artist.trim()
+            };
+            if let Some(tf_ti) = make_resolved_tf(
                 dw,
                 custom_fonts,
                 &display_fams,
-                22.0 * s,
+                21.0 * s,
                 DWRITE_FONT_WEIGHT_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             ) {
-                let _ = tf_t.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = tf_ti.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 draw_shadowed_text(
                     rt,
                     title,
-                    &tf_t,
+                    &tf_ti,
                     D2D_RECT_F {
-                        left: ox + 6.0 * s,
-                        top: oy + 19.0 * s,
-                        right: ox + w - 8.0 * s,
-                        bottom: oy + 47.0 * s,
+                        left: ox + 16.0 * s,
+                        top: oy + 20.0 * s,
+                        right: ox + w - 6.0 * s,
+                        bottom: oy + 46.0 * s,
                     },
                     &ink,
                     sh_ref,
@@ -1013,7 +1471,7 @@ pub unsafe fn draw_rainmeter_skin(
                     true,
                 );
             }
-            if let Some(tf_a) = make_resolved_tf(
+            if let Some(tf_ar) = make_resolved_tf(
                 dw,
                 custom_fonts,
                 &light_fams,
@@ -1022,15 +1480,15 @@ pub unsafe fn draw_rainmeter_skin(
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             ) {
-                let _ = tf_a.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = tf_ar.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 draw_shadowed_text(
                     rt,
                     artist,
-                    &tf_a,
+                    &tf_ar,
                     D2D_RECT_F {
-                        left: ox + 6.0 * s,
+                        left: ox + 16.0 * s,
                         top: oy + 45.0 * s,
-                        right: ox + w - 8.0 * s,
+                        right: ox + w - 6.0 * s,
                         bottom: oy + 65.0 * s,
                     },
                     &ink_soft,
@@ -1039,197 +1497,248 @@ pub unsafe fn draw_rainmeter_skin(
                     true,
                 );
             }
-            // Hairline accent bar beside transport controls
-            let bar_x0 = ox + 112.0 * s;
-            let bar_x1 = ox + w - 12.0 * s;
-            let bar_y = oy + 81.0 * s;
-            rt.DrawLine(
-                Vector2 { X: bar_x0, Y: bar_y },
-                Vector2 { X: bar_x1, Y: bar_y },
-                &ink_dim,
-                1.4 * s,
-                None,
-            );
-            let prog = 0.32 + 0.25 * ((live.anim_phase * 0.18).sin() * 0.5 + 0.5);
-            rt.DrawLine(
-                Vector2 { X: bar_x0, Y: bar_y },
-                Vector2 {
-                    X: bar_x0 + (bar_x1 - bar_x0) * prog,
-                    Y: bar_y,
-                },
-                &accent,
-                1.8 * s,
-                None,
-            );
-            if let Some(rects) = rainmeter_media_button_rects(id) {
-                draw_transport_icons(
-                    rt,
-                    rects,
-                    ox,
-                    oy,
-                    s,
-                    live.media.is_playing || live.is_preview,
-                    live.hover_btn,
-                    &ink,
+
+            // Hairline progress shimmer or hover-only transport controls
+            let show_controls = live.is_hovered || live.hover_btn.is_some() || live.is_preview;
+            if show_controls {
+                if let Some(rects) = rainmeter_media_button_rects(RainmeterSkinId::CleartextMusic) {
+                    draw_transport_icons(
+                        rt,
+                        rects,
+                        ox,
+                        oy,
+                        s,
+                        live.media.is_playing || live.is_preview,
+                        live.hover_btn,
+                        &ink_soft,
+                        &accent,
+                        sh_ref,
+                    );
+                }
+            } else {
+                // Pure borderless shimmer track bar at rest
+                let py = oy + 76.0 * s;
+                let track_w = (w - 34.0 * s).max(40.0 * s);
+                rt.DrawLine(
+                    Vector2 { X: ox + 16.0 * s, Y: py },
+                    Vector2 { X: ox + 16.0 * s + track_w, Y: py },
+                    &ink_dim,
+                    1.2 * s,
+                    None,
+                );
+                let prog = (live.anim_phase * 0.045).fract();
+                rt.DrawLine(
+                    Vector2 { X: ox + 16.0 * s, Y: py },
+                    Vector2 { X: ox + 16.0 * s + track_w * prog, Y: py },
                     &accent,
-                    sh_ref,
+                    1.8 * s,
+                    None,
                 );
             }
         }
 
         RainmeterSkinId::VinylMinimal => {
-            // Frameless floating spinning vinyl record + crisp borderless title/artist/controls
-            let dcx = ox + 56.0 * s;
-            let dcy = oy + 56.0 * s;
-            let r_outer = 46.0 * s;
+            // Iconic Rainmeter Vinyl Sleeve: Square album cover sleeve on the left with a
+            // rotating grooved vinyl disc half-peeking out the right edge of the sleeve +
+            // delicate metallic tonearm + crisp borderless track typography!
+            let sleeve_sz = 92.0 * s;
+            let sleeve_x = ox + 8.0 * s;
+            let sleeve_y = oy + 14.0 * s;
+            let disc_r = 43.0 * s;
+            let disc_cx = sleeve_x + sleeve_sz + 6.0 * s;
+            let disc_cy = sleeve_y + sleeve_sz * 0.5;
+            let spin_rad = if live.media.is_playing || live.is_preview {
+                live.anim_phase * 1.15
+            } else {
+                0.35
+            };
+
+            // 1. Rotating vinyl disc peeking out from behind right edge of album sleeve
             if let Some(sh) = sh_ref {
                 rt.FillEllipse(
                     &D2D1_ELLIPSE {
-                        point: Vector2 {
-                            X: dcx,
-                            Y: dcy + 3.0 * s,
-                        },
-                        radiusX: r_outer + 1.5 * s,
-                        radiusY: r_outer + 1.5 * s,
+                        point: Vector2 { X: disc_cx + 1.5 * s, Y: disc_cy + 3.5 * s },
+                        radiusX: disc_r,
+                        radiusY: disc_r,
                     },
                     sh,
                 );
             }
-            if let Some(v_dark) = solid(rt, rgba_u8(16, 18, 24, alpha * 0.96)) {
+            if let Some(vinyl_br) = solid(rt, rgba_u8(14, 15, 19, alpha * 0.98)) {
                 rt.FillEllipse(
                     &D2D1_ELLIPSE {
-                        point: Vector2 { X: dcx, Y: dcy },
-                        radiusX: r_outer,
-                        radiusY: r_outer,
+                        point: Vector2 { X: disc_cx, Y: disc_cy },
+                        radiusX: disc_r,
+                        radiusY: disc_r,
                     },
-                    &v_dark,
+                    &vinyl_br,
                 );
             }
-            // Subtle concentric vinyl grooves
-            if let Some(grv) = solid(rt, rgba_u8(255, 255, 255, alpha * 0.12)) {
-                for gr in [24.0f32, 30.0, 36.0, 41.5] {
+            // Concentric vinyl micro-grooves
+            if let Some(gr_br) = solid(rt, rgba_u8(255, 255, 255, alpha * 0.11)) {
+                for g in [0.88f32, 0.76, 0.64, 0.52] {
                     rt.DrawEllipse(
                         &D2D1_ELLIPSE {
-                            point: Vector2 { X: dcx, Y: dcy },
-                            radiusX: gr * s,
-                            radiusY: gr * s,
+                            point: Vector2 { X: disc_cx, Y: disc_cy },
+                            radiusX: disc_r * g,
+                            radiusY: disc_r * g,
                         },
-                        &grv,
-                        0.8 * s,
+                        &gr_br,
+                        0.85 * s,
                         None,
                     );
                 }
             }
-            // Rotating specular sheen spoke
-            let spin = if live.media.is_playing || live.is_preview {
-                live.anim_phase * 0.85
-            } else {
-                0.45
-            };
-            let (sa, ca) = spin.sin_cos();
-            if let Some(sheen) = solid(rt, rgba_u8(255, 255, 255, alpha * 0.24)) {
-                rt.DrawLine(
-                    Vector2 {
-                        X: dcx + ca * 20.0 * s,
-                        Y: dcy + sa * 20.0 * s,
-                    },
-                    Vector2 {
-                        X: dcx + ca * 44.0 * s,
-                        Y: dcy + sa * 44.0 * s,
-                    },
-                    &sheen,
-                    2.6 * s,
-                    None,
-                );
-                rt.DrawLine(
-                    Vector2 {
-                        X: dcx - ca * 20.0 * s,
-                        Y: dcy - sa * 20.0 * s,
-                    },
-                    Vector2 {
-                        X: dcx - ca * 44.0 * s,
-                        Y: dcy - sa * 44.0 * s,
-                    },
-                    &sheen,
-                    2.6 * s,
-                    None,
-                );
-            }
-            // Center label (real album cover art if available, else rich accent disc)
-            let r_lbl = 18.5 * s;
-            let mut drew_art = false;
-            if let Some(bmp) = live.cover_bmp {
-                let bsz = bmp.GetSize();
-                let bw = bsz.width.max(1.0);
-                let bh = bsz.height.max(1.0);
-                let sc = ((r_lbl * 2.0) / bw).max((r_lbl * 2.0) / bh);
-                let bb_props = D2D1_BITMAP_BRUSH_PROPERTIES {
-                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
-                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
-                    interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                };
-                let br_props = D2D1_BRUSH_PROPERTIES {
-                    opacity: alpha,
-                    transform: Matrix3x2 {
-                        M11: sc,
-                        M12: 0.0,
-                        M21: 0.0,
-                        M22: sc,
-                        M31: dcx - bw * sc * 0.5,
-                        M32: dcy - bh * sc * 0.5,
-                    },
-                };
-                if let Ok(bb) = rt.CreateBitmapBrush(bmp, Some(&bb_props), Some(&br_props)) {
-                    rt.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: Vector2 { X: dcx, Y: dcy },
-                            radiusX: r_lbl,
-                            radiusY: r_lbl,
-                        },
-                        &bb,
-                    );
-                    drew_art = true;
+            // Rotating specular sheen highlights on vinyl grooves
+            if let Some(sp_br) = solid(rt, rgba_u8(255, 255, 255, alpha * 0.24)) {
+                for base_a in [spin_rad, spin_rad + PI] {
+                    draw_arc_segments(rt, disc_cx, disc_cy, disc_r * 0.72, base_a, 0.58, 6, &sp_br, 2.2 * s);
                 }
             }
-            if !drew_art {
+            // Colored center record label + spindle hole
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: disc_cx, Y: disc_cy },
+                    radiusX: disc_r * 0.33,
+                    radiusY: disc_r * 0.33,
+                },
+                &accent,
+            );
+            if let Some(hole) = solid(rt, rgba_u8(12, 12, 16, alpha)) {
                 rt.FillEllipse(
                     &D2D1_ELLIPSE {
-                        point: Vector2 { X: dcx, Y: dcy },
-                        radiusX: r_lbl,
-                        radiusY: r_lbl,
+                        point: Vector2 { X: disc_cx, Y: disc_cy },
+                        radiusX: 3.2 * s,
+                        radiusY: 3.2 * s,
+                    },
+                    &hole,
+                );
+            }
+
+            // 2. Square Album Sleeve on top-left overlapping the left half of the vinyl disc
+            let sleeve_r = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: sleeve_x,
+                    top: sleeve_y,
+                    right: sleeve_x + sleeve_sz,
+                    bottom: sleeve_y + sleeve_sz,
+                },
+                radiusX: 6.0 * s,
+                radiusY: 6.0 * s,
+            };
+            if let Some(sh) = sh_ref {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: sleeve_x + 2.0 * s,
+                            top: sleeve_y + 4.0 * s,
+                            right: sleeve_x + sleeve_sz + 2.0 * s,
+                            bottom: sleeve_y + sleeve_sz + 4.0 * s,
+                        },
+                        radiusX: 6.0 * s,
+                        radiusY: 6.0 * s,
+                    },
+                    sh,
+                );
+            }
+            if let Some(bmp) = live.cover_bmp {
+                let bmp_sz = bmp.GetSize();
+                if bmp_sz.width > 1.0 && bmp_sz.height > 1.0 {
+                    let sc = (sleeve_sz / bmp_sz.width).max(sleeve_sz / bmp_sz.height);
+                    let props = D2D1_BITMAP_BRUSH_PROPERTIES {
+                        extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                        extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                        interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    };
+                    let bprops = D2D1_BRUSH_PROPERTIES {
+                        opacity: alpha,
+                        transform: Matrix3x2::scale(sc, sc)
+                            * Matrix3x2::translation(
+                                sleeve_x + (sleeve_sz - bmp_sz.width * sc) * 0.5,
+                                sleeve_y + (sleeve_sz - bmp_sz.height * sc) * 0.5,
+                            ),
+                    };
+                    if let Ok(bbr) = rt.CreateBitmapBrush(Some(bmp), Some(&props), Some(&bprops)) {
+                        rt.FillRoundedRectangle(&sleeve_r, &bbr);
+                    }
+                }
+            } else if let Some(cov_grad) = create_linear_grad(
+                rt,
+                (sleeve_x, sleeve_y),
+                (sleeve_x + sleeve_sz, sleeve_y + sleeve_sz),
+                &[
+                    D2D1_GRADIENT_STOP { position: 0.0, color: col_rgb(cfg.accent_rgb, alpha * 0.92) },
+                    D2D1_GRADIENT_STOP { position: 0.55, color: rgba_u8(38, 30, 56, alpha * 0.96) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(16, 18, 28, alpha * 0.98) },
+                ],
+            ) {
+                rt.FillRoundedRectangle(&sleeve_r, &cov_grad);
+                // Minimalist geometric cover motif inside fallback sleeve
+                if let Some(m_br) = solid(rt, rgba_u8(255, 255, 255, alpha * 0.24)) {
+                    rt.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 {
+                                X: sleeve_x + sleeve_sz * 0.5,
+                                Y: sleeve_y + sleeve_sz * 0.5,
+                            },
+                            radiusX: 22.0 * s,
+                            radiusY: 22.0 * s,
+                        },
+                        &m_br,
+                        1.4 * s,
+                        None,
+                    );
+                }
+            }
+            if let Some(rim) = solid(rt, rgba_u8(255, 255, 255, alpha * 0.24)) {
+                rt.DrawRoundedRectangle(&sleeve_r, &rim, 1.0 * s, None);
+            }
+
+            // 3. Delicate metallic tonearm resting onto the vinyl grooves
+            let pivot_x = disc_cx + disc_r - 4.0 * s;
+            let pivot_y = sleeve_y + 4.0 * s;
+            let tip_x = disc_cx + disc_r * 0.56;
+            let tip_y = disc_cy + 14.0 * s;
+            if let Some(arm_br) = solid(rt, rgba_u8(226, 230, 238, alpha * 0.86)) {
+                rt.DrawLine(
+                    Vector2 { X: pivot_x, Y: pivot_y },
+                    Vector2 { X: tip_x, Y: tip_y },
+                    &arm_br,
+                    1.5 * s,
+                    None,
+                );
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: pivot_x, Y: pivot_y },
+                        radiusX: 3.4 * s,
+                        radiusY: 3.4 * s,
+                    },
+                    &arm_br,
+                );
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: tip_x - 2.5 * s,
+                            top: tip_y - 2.0 * s,
+                            right: tip_x + 2.5 * s,
+                            bottom: tip_y + 3.0 * s,
+                        },
+                        radiusX: 1.0 * s,
+                        radiusY: 1.0 * s,
                     },
                     &accent,
                 );
             }
-            // Spindle center dot + crisp outer edge highlight
-            if let Some(sp) = solid(rt, rgba_u8(12, 14, 18, alpha)) {
-                rt.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: Vector2 { X: dcx, Y: dcy },
-                        radiusX: 3.6 * s,
-                        radiusY: 3.6 * s,
-                    },
-                    &sp,
-                );
-            }
-            rt.DrawEllipse(
-                &D2D1_ELLIPSE {
-                    point: Vector2 { X: dcx, Y: dcy },
-                    radiusX: r_outer,
-                    radiusY: r_outer,
-                },
-                &ink_dim,
-                1.0 * s,
-                None,
-            );
 
+            // 4. Right side: clean borderless title, artist & hover-reveal controls
+            let tx = ox + 156.0 * s;
             let title = if live.media.title.trim().is_empty() {
-                "Golden Hour Vinyl"
+                "Sunset Tape"
             } else {
                 live.media.title.trim()
             };
             let artist = if live.media.artist.trim().is_empty() {
-                "Lofi Studio"
+                "Vinyl Sessions"
             } else {
                 live.media.artist.trim()
             };
@@ -1237,7 +1746,7 @@ pub unsafe fn draw_rainmeter_skin(
                 dw,
                 custom_fonts,
                 &display_fams,
-                20.0 * s,
+                19.0 * s,
                 DWRITE_FONT_WEIGHT_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -1248,9 +1757,9 @@ pub unsafe fn draw_rainmeter_skin(
                     title,
                     &tf_t,
                     D2D_RECT_F {
-                        left: ox + 118.0 * s,
+                        left: tx,
                         top: oy + 20.0 * s,
-                        right: ox + w - 6.0 * s,
+                        right: ox + w - 4.0 * s,
                         bottom: oy + 46.0 * s,
                     },
                     &ink,
@@ -1274,9 +1783,9 @@ pub unsafe fn draw_rainmeter_skin(
                     artist,
                     &tf_a,
                     D2D_RECT_F {
-                        left: ox + 118.0 * s,
+                        left: tx,
                         top: oy + 46.0 * s,
-                        right: ox + w - 6.0 * s,
+                        right: ox + w - 4.0 * s,
                         bottom: oy + 66.0 * s,
                     },
                     &ink_soft,
@@ -1285,233 +1794,409 @@ pub unsafe fn draw_rainmeter_skin(
                     true,
                 );
             }
-            if let Some(rects) = rainmeter_media_button_rects(id) {
-                draw_transport_icons(
-                    rt,
-                    rects,
-                    ox,
-                    oy,
-                    s,
-                    live.media.is_playing || live.is_preview,
-                    live.hover_btn,
-                    &ink,
+            if live.is_hovered || live.hover_btn.is_some() || live.is_preview {
+                if let Some(rects) = rainmeter_media_button_rects(RainmeterSkinId::VinylMinimal) {
+                    draw_transport_icons(
+                        rt,
+                        rects,
+                        ox,
+                        oy,
+                        s,
+                        live.media.is_playing || live.is_preview,
+                        live.hover_btn,
+                        &ink_soft,
+                        &accent,
+                        sh_ref,
+                    );
+                }
+            } else {
+                // Subtle equalizer accent bar at rest
+                rt.DrawLine(
+                    Vector2 { X: tx, Y: oy + 82.0 * s },
+                    Vector2 { X: tx + 86.0 * s, Y: oy + 82.0 * s },
                     &accent,
-                    sh_ref,
+                    1.5 * s,
+                    None,
                 );
             }
         }
 
         RainmeterSkinId::VisBubbleRing => {
-            // Iconic VisBubble: 48 frameless radial audio bars expanding around a thin luminous halo
+            // Iconic VisBubble: 64 gradient radial bars, pulsing inner halo aura,
+            // thin precision base ring, and floating outer gravity peak orbs!
             let cx = ox + w * 0.5;
             let cy = oy + h * 0.5;
-            let r_inner = 64.0 * s;
-            let max_bar = 44.0 * s;
+            let base_r = 62.0 * s;
+            let max_bar = 48.0 * s;
+            let count = 64usize;
+
+            let bass = sample_band(live.bands, 0.12, live.anim_phase, live.is_preview);
+            // Soft radial inner atmosphere glow reacting to bass
+            if let Some(aura) = solid(rt, col_rgb(cfg.accent_rgb, alpha * (0.08 + bass * 0.14))) {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: cx, Y: cy },
+                        radiusX: base_r * (0.86 + bass * 0.14),
+                        radiusY: base_r * (0.86 + bass * 0.14),
+                    },
+                    &aura,
+                );
+            }
+            // Inner crisp harmonic ring
             rt.DrawEllipse(
                 &D2D1_ELLIPSE {
                     point: Vector2 { X: cx, Y: cy },
-                    radiusX: r_inner,
-                    radiusY: r_inner,
+                    radiusX: base_r - 2.0 * s,
+                    radiusY: base_r - 2.0 * s,
                 },
                 &ink_dim,
                 1.25 * s,
                 None,
             );
-            let count = 48usize;
+            rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: cx, Y: cy },
+                    radiusX: base_r * (0.72 + bass * 0.08),
+                    radiusY: base_r * (0.72 + bass * 0.08),
+                },
+                &accent,
+                0.9 * s,
+                None,
+            );
+
+            let stroke_style = rt.GetFactory().ok().and_then(|f| {
+                f.CreateStrokeStyle(
+                    &D2D1_STROKE_STYLE_PROPERTIES {
+                        startCap: D2D1_CAP_STYLE_ROUND,
+                        endCap: D2D1_CAP_STYLE_ROUND,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .ok()
+            });
+
             for i in 0..count {
-                let ang = -PI * 0.5 + (i as f32 / count as f32) * TAU;
-                // Mirror spectrum symmetrically across left/right halves
-                let half = if i <= count / 2 {
-                    i as f32 / (count as f32 * 0.5)
-                } else {
-                    (count - i) as f32 / (count as f32 * 0.5)
-                };
-                let amp = sample_band(live.bands, half, live.anim_phase, live.is_preview);
-                let len = (4.0 * s) + amp * max_bar;
-                let (sa, ca) = ang.sin_cos();
+                let frac = i as f32 / count as f32;
+                let ang = frac * TAU - FRAC_PI_2;
+                let sym = (1.0 - (frac * 2.0 - 1.0).abs()).clamp(0.0, 1.0);
+                let amp = sample_band(live.bands, sym, live.anim_phase, live.is_preview);
+                let len = (5.0 * s) + amp * max_bar;
                 let p0 = Vector2 {
-                    X: cx + ca * (r_inner + 3.0 * s),
-                    Y: cy + sa * (r_inner + 3.0 * s),
+                    X: cx + ang.cos() * base_r,
+                    Y: cy + ang.sin() * base_r,
                 };
                 let p1 = Vector2 {
-                    X: cx + ca * (r_inner + 3.0 * s + len),
-                    Y: cy + sa * (r_inner + 3.0 * s + len),
+                    X: cx + ang.cos() * (base_r + len),
+                    Y: cy + ang.sin() * (base_r + len),
                 };
-                let br = if amp > 0.56 { &accent } else { &ink };
-                rt.DrawLine(p0, p1, br, 2.8 * s, None);
-            }
-            // Subtle center clock time inside ring
-            let center_t = format!("{}:{}", hh, mm);
-            if let Some(tf_c) = make_resolved_tf(
-                dw,
-                custom_fonts,
-                &light_fams,
-                22.0 * s,
-                DWRITE_FONT_WEIGHT_LIGHT,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            ) {
-                let _ = tf_c.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                draw_shadowed_text(
-                    rt,
-                    &center_t,
-                    &tf_c,
-                    D2D_RECT_F {
-                        left: cx - 52.0 * s,
-                        top: cy - 18.0 * s,
-                        right: cx + 52.0 * s,
-                        bottom: cy + 18.0 * s,
-                    },
-                    &ink_soft,
-                    sh_ref,
-                    s,
-                    false,
-                );
+                if let Some(sh) = sh_ref {
+                    rt.DrawLine(
+                        Vector2 { X: p0.X, Y: p0.Y + 1.5 * s },
+                        Vector2 { X: p1.X, Y: p1.Y + 1.5 * s },
+                        sh,
+                        2.6 * s,
+                        stroke_style.as_ref(),
+                    );
+                }
+                if let Some(bar_br) = solid(rt, lerp_rgb(cfg.accent_rgb, cfg.color_rgb, sym, alpha * (0.68 + amp * 0.32))) {
+                    rt.DrawLine(p0, p1, &bar_br, 2.5 * s, stroke_style.as_ref());
+                }
+                // Floating peak orb hovering cleanly beyond every 2nd bar
+                if i % 2 == 0 {
+                    let peak_r = base_r + len + 6.5 * s;
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 {
+                                X: cx + ang.cos() * peak_r,
+                                Y: cy + ang.sin() * peak_r,
+                            },
+                            radiusX: 1.55 * s,
+                            radiusY: 1.55 * s,
+                        },
+                        &ink,
+                    );
+                }
             }
         }
 
         RainmeterSkinId::LanoSpectrum => {
-            // Iconic Lano Visualizer: 36 frameless vertical rounded equalizer bars + mirror reflection
-            let count = 36usize;
-            let pad_x = 12.0 * s;
-            let usable_w = w - pad_x * 2.0;
-            let step = usable_w / count as f32;
-            let bar_w = (step * 0.56).max(2.5 * s);
-            let horizon_y = oy + h * 0.72;
-            let max_up = h * 0.62;
-            let refl_br = solid(rt, col_rgb(cfg.color_rgb, alpha * 0.22));
-            let accent_refl = solid(rt, col_rgb(cfg.accent_rgb, alpha * 0.28));
+            // Iconic Fountain of Colors / Lano Bars: 48 smooth gradient rounded bars,
+            // bright floating peak-hold caps, hairline horizon, and soft downward reflection!
+            let count = 48usize;
+            let gap = 3.2 * s;
+            let bar_w = ((w - 16.0 * s - gap * (count - 1) as f32) / count as f32).max(2.6 * s);
+            let base_y = oy + h * 0.72;
+            let max_up = h * 0.60;
+            let max_ref = h * 0.22;
 
-            rt.DrawLine(
-                Vector2 {
-                    X: ox + pad_x,
-                    Y: horizon_y,
-                },
-                Vector2 {
-                    X: ox + w - pad_x,
-                    Y: horizon_y,
-                },
-                &ink_dim,
-                1.0 * s,
-                None,
-            );
+            // Hairline luminous horizon rule
+            if let Some(hg) = create_linear_grad(
+                rt,
+                (ox, base_y),
+                (ox + w, base_y),
+                &[
+                    D2D1_GRADIENT_STOP { position: 0.0, color: col_rgb(cfg.color_rgb, 0.0) },
+                    D2D1_GRADIENT_STOP { position: 0.5, color: col_rgb(cfg.accent_rgb, alpha * 0.55) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: col_rgb(cfg.color_rgb, 0.0) },
+                ],
+            ) {
+                rt.DrawLine(
+                    Vector2 { X: ox + 4.0 * s, Y: base_y },
+                    Vector2 { X: ox + w - 4.0 * s, Y: base_y },
+                    &hg,
+                    1.0 * s,
+                    None,
+                );
+            }
+
             for i in 0..count {
-                let nx = i as f32 / (count - 1) as f32;
-                let amp = sample_band(live.bands, nx, live.anim_phase, live.is_preview);
-                let bh = (4.0 * s) + amp * max_up;
-                let bx = ox + pad_x + (i as f32) * step + (step - bar_w) * 0.5;
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: bx,
-                        top: horizon_y - bh,
-                        right: bx + bar_w,
-                        bottom: horizon_y - 1.2 * s,
-                    },
-                    radiusX: bar_w * 0.45,
-                    radiusY: bar_w * 0.45,
-                };
-                if let Some(sh) = sh_ref {
-                    let mut sr = rr;
-                    sr.rect.top += 1.5 * s;
-                    rt.FillRoundedRectangle(&sr, sh);
+                let frac = i as f32 / (count - 1) as f32;
+                let amp = sample_band(live.bands, frac, live.anim_phase, live.is_preview);
+                let bh = (5.0 * s) + amp * max_up;
+                let bx = ox + 8.0 * s + (i as f32) * (bar_w + gap);
+                let c_top = lerp_rgb(cfg.accent_rgb, cfg.color_rgb, frac, alpha * 0.96);
+                let c_bot = lerp_rgb(cfg.color_rgb, cfg.accent_rgb, frac, alpha * 0.65);
+
+                if let Some(bg) = create_linear_grad(
+                    rt,
+                    (bx, base_y - bh),
+                    (bx, base_y),
+                    &[
+                        D2D1_GRADIENT_STOP { position: 0.0, color: c_top },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: c_bot },
+                    ],
+                ) {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: bx,
+                                top: base_y - bh,
+                                right: bx + bar_w,
+                                bottom: base_y - 1.0 * s,
+                            },
+                            radiusX: bar_w * 0.45,
+                            radiusY: bar_w * 0.45,
+                        },
+                        &bg,
+                    );
                 }
-                let use_acc = amp > 0.62;
-                rt.FillRoundedRectangle(&rr, if use_acc { &accent } else { &ink });
-                // Subtle downward mirror reflection
-                let r_h = (bh * 0.30).min(h * 0.24);
-                let r_rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: bx,
-                        top: horizon_y + 1.8 * s,
-                        right: bx + bar_w,
-                        bottom: horizon_y + 1.8 * s + r_h,
+
+                // Bright floating peak-hold cap
+                let cap_y = base_y - bh - (4.5 + (1.0 - amp) * 3.0) * s;
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: bx,
+                            top: cap_y - 2.2 * s,
+                            right: bx + bar_w,
+                            bottom: cap_y,
+                        },
+                        radiusX: 1.1 * s,
+                        radiusY: 1.1 * s,
                     },
-                    radiusX: bar_w * 0.4,
-                    radiusY: bar_w * 0.4,
-                };
-                if let Some(rb) = if use_acc {
-                    accent_refl.as_ref()
-                } else {
-                    refl_br.as_ref()
-                } {
-                    rt.FillRoundedRectangle(&r_rr, rb);
+                    &ink,
+                );
+
+                // Soft mirrored downward horizon reflection
+                let ref_h = (amp * max_ref).max(2.0 * s);
+                if let Some(rb) = solid(rt, lerp_rgb(cfg.accent_rgb, cfg.color_rgb, frac, alpha * 0.22)) {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: bx,
+                                top: base_y + 2.0 * s,
+                                right: bx + bar_w,
+                                bottom: base_y + 2.0 * s + ref_h,
+                            },
+                            radiusX: bar_w * 0.4,
+                            radiusY: bar_w * 0.4,
+                        },
+                        &rb,
+                    );
                 }
             }
         }
 
         RainmeterSkinId::WaveRibbon => {
-            // Smooth multi-harmonic frameless Ocean Wave ribbons reacting to live audio
-            let segs = 48usize;
-            let pad_x = 12.0 * s;
-            let usable_w = w - pad_x * 2.0;
-            let mid_y = oy + h * 0.54;
-            let wave_layers = [
-                (1.0f32, 0.0f32, 2.4 * s, col_rgb(cfg.accent_rgb, alpha * 0.95)),
-                (0.76, 1.35, 1.8 * s, col_rgb(cfg.color_rgb, alpha * 0.68)),
-                (0.52, 2.75, 1.3 * s, col_rgb(cfg.color_rgb, alpha * 0.34)),
+            // Iconic Ocean Wave: Three layered filled silk-gradient wave curtains with luminous
+            // crests reacting smoothly to live audio!
+            let segs = 60usize;
+            let base_y = oy + h * 0.86;
+            let layers: [(f32, f32, f32, u32, f32); 3] = [
+                (0.55, 0.72, 1.8, cfg.color_rgb, 0.16),
+                (0.82, 0.88, 0.85, cfg.accent_rgb, 0.24),
+                (1.00, 1.00, 0.0, cfg.accent_rgb, 0.36),
             ];
-            for (amp_mul, phase_off, stroke_w, color) in wave_layers {
-                let Some(br) = solid(rt, color) else {
-                    continue;
-                };
-                let mut prev: Option<Vector2> = None;
+            for (li, &(amp_mul, freq_mul, ph_off, tint_rgb, fill_a)) in layers.iter().enumerate() {
+                let mut poly: Vec<Vector2> = Vec::with_capacity(segs + 3);
+                let mut crest: Vec<Vector2> = Vec::with_capacity(segs + 1);
+                poly.push(Vector2 { X: ox + 6.0 * s, Y: base_y });
                 for i in 0..=segs {
-                    let nx = i as f32 / segs as f32;
-                    let env = (nx * PI).sin().powf(1.25);
-                    let band = sample_band(live.bands, nx, live.anim_phase, live.is_preview);
-                    let y_off = (nx * 11.5 - live.anim_phase * 2.2 + phase_off).sin()
-                        * (8.0 + band * 32.0)
-                        * env
-                        * amp_mul
-                        * s;
-                    let pt = Vector2 {
-                        X: ox + pad_x + nx * usable_w,
-                        Y: mid_y + y_off,
-                    };
-                    if let Some(p0) = prev {
-                        rt.DrawLine(p0, pt, &br, stroke_w, None);
+                    let frac = i as f32 / segs as f32;
+                    let env = (frac * PI).sin().powf(0.55);
+                    let amp = sample_band(live.bands, frac, live.anim_phase + ph_off, live.is_preview);
+                    let ripple = (frac * 10.5 * freq_mul - live.anim_phase * 2.1 + ph_off).sin() * 0.28 + 0.72;
+                    let y = base_y - (amp * amp_mul * ripple * env * (h * 0.74));
+                    let pt = Vector2 { X: ox + 6.0 * s + frac * (w - 12.0 * s), Y: y };
+                    poly.push(pt);
+                    crest.push(pt);
+                }
+                poly.push(Vector2 { X: ox + w - 6.0 * s, Y: base_y });
+
+                if let Some(grad) = create_linear_grad(
+                    rt,
+                    (ox, oy + h * 0.12),
+                    (ox, base_y),
+                    &[
+                        D2D1_GRADIENT_STOP { position: 0.0, color: col_rgb(tint_rgb, alpha * fill_a) },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: col_rgb(tint_rgb, 0.0) },
+                    ],
+                ) {
+                    fill_polygon(rt, &poly, &grad);
+                }
+
+                // Luminous crest ribbon line
+                let line_a = if li == 2 { 0.96 } else if li == 1 { 0.56 } else { 0.34 };
+                if let Some(lbr) = solid(rt, col_rgb(if li == 2 { cfg.color_rgb } else { tint_rgb }, alpha * line_a)) {
+                    for pair in crest.windows(2) {
+                        rt.DrawLine(
+                            pair[0],
+                            pair[1],
+                            &lbr,
+                            if li == 2 { 2.2 * s } else { 1.3 * s },
+                            None,
+                        );
                     }
-                    prev = Some(pt);
                 }
             }
+            // Delicate baseline shimmer
+            rt.DrawLine(
+                Vector2 { X: ox + 8.0 * s, Y: base_y },
+                Vector2 { X: ox + w - 8.0 * s, Y: base_y },
+                &ink_dim,
+                0.9 * s,
+                None,
+            );
         }
 
         RainmeterSkinId::SonderWeather => {
-            // Sonder Weather: pure floating sun/cloud glyph + light large temp + tracked city/condition
-            let icx = ox + 42.0 * s;
-            let icy = oy + 46.0 * s;
-            // Minimal geometric sun & soft cloud arc
-            rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: Vector2 { X: icx, Y: icy },
-                    radiusX: 13.0 * s,
-                    radiusY: 13.0 * s,
-                },
-                &accent,
-            );
-            for k in 0..8 {
-                let ang = (k as f32) * (PI / 4.0) + live.anim_phase * 0.08;
-                let (sa, ca) = ang.sin_cos();
+            // Iconic Sonder Weather: Layered radiant sun + frosted multi-lobe vector cloud
+            // silhouette + ultra-light giant temperature + crisp city & condition caption!
+            let cond_low = live.weather_cond.to_ascii_lowercase();
+            let is_rain = cond_low.contains("rain") || cond_low.contains("shower") || cond_low.contains("drizzle");
+            let is_cloud = cond_low.contains("cloud") || cond_low.contains("overcast") || cond_low.contains("mist");
+
+            let sun_cx = ox + 52.0 * s;
+            let sun_cy = oy + 46.0 * s;
+
+            // Radiant sun glow + delicate geometric rays
+            if let Some(halo) = solid(rt, col_rgb(cfg.accent_rgb, alpha * 0.24)) {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: sun_cx, Y: sun_cy },
+                        radiusX: 28.0 * s,
+                        radiusY: 28.0 * s,
+                    },
+                    &halo,
+                );
+            }
+            for k in 0..8usize {
+                let ang = (k as f32 / 8.0) * TAU + live.anim_phase * 0.14;
                 rt.DrawLine(
                     Vector2 {
-                        X: icx + ca * 17.5 * s,
-                        Y: icy + sa * 17.5 * s,
+                        X: sun_cx + ang.cos() * 17.5 * s,
+                        Y: sun_cy + ang.sin() * 17.5 * s,
                     },
                     Vector2 {
-                        X: icx + ca * 22.5 * s,
-                        Y: icy + sa * 22.5 * s,
+                        X: sun_cx + ang.cos() * 23.0 * s,
+                        Y: sun_cy + ang.sin() * 23.0 * s,
                     },
                     &accent,
-                    1.8 * s,
+                    1.6 * s,
                     None,
                 );
             }
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: sun_cx, Y: sun_cy },
+                    radiusX: 13.5 * s,
+                    radiusY: 13.5 * s,
+                },
+                &accent,
+            );
+
+            // Layered frosted vector cloud overlapping lower-left of sun (shown on cloudy/rain/preview)
+            if is_cloud || is_rain || live.is_preview || !cond_low.contains("clear") {
+                if let Some(cld_sh) = solid(rt, rgba_u8(0, 0, 0, alpha * 0.25)) {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: ox + 22.0 * s,
+                                top: oy + 54.0 * s,
+                                right: ox + 76.0 * s,
+                                bottom: oy + 76.0 * s,
+                            },
+                            radiusX: 11.0 * s,
+                            radiusY: 11.0 * s,
+                        },
+                        &cld_sh,
+                    );
+                }
+                if let Some(cld_br) = solid(rt, col_rgb(cfg.color_rgb, alpha * 0.90)) {
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 { X: ox + 40.0 * s, Y: oy + 56.0 * s },
+                            radiusX: 14.0 * s,
+                            radiusY: 14.0 * s,
+                        },
+                        &cld_br,
+                    );
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 { X: ox + 56.0 * s, Y: oy + 59.0 * s },
+                            radiusX: 11.5 * s,
+                            radiusY: 11.5 * s,
+                        },
+                        &cld_br,
+                    );
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: ox + 22.0 * s,
+                                top: oy + 52.0 * s,
+                                right: ox + 74.0 * s,
+                                bottom: oy + 72.0 * s,
+                            },
+                            radiusX: 10.0 * s,
+                            radiusY: 10.0 * s,
+                        },
+                        &cld_br,
+                    );
+                }
+            }
+            if is_rain {
+                for r_i in 0..3usize {
+                    let rx = ox + (34.0 + r_i as f32 * 13.0) * s;
+                    let drop_t = (live.anim_phase * 1.4 + r_i as f32 * 0.35).fract();
+                    let ry = oy + (75.0 + drop_t * 10.0) * s;
+                    rt.DrawLine(
+                        Vector2 { X: rx, Y: ry },
+                        Vector2 { X: rx - 2.0 * s, Y: ry + 5.5 * s },
+                        &accent,
+                        1.5 * s,
+                        None,
+                    );
+                }
+            }
+
+            // Ultra-light oversized temperature + crisp city & condition line
             let temp_str = format!("{}°", live.weather_temp_c.round() as i32);
             if let Some(tf_t) = make_resolved_tf(
                 dw,
                 custom_fonts,
                 &light_fams,
-                46.0 * s,
+                52.0 * s,
                 DWRITE_FONT_WEIGHT_LIGHT,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -1522,10 +2207,10 @@ pub unsafe fn draw_rainmeter_skin(
                     &temp_str,
                     &tf_t,
                     D2D_RECT_F {
-                        left: ox + 84.0 * s,
+                        left: ox + 90.0 * s,
                         top: oy + 12.0 * s,
-                        right: ox + w,
-                        bottom: oy + 70.0 * s,
+                        right: ox + w - 4.0 * s,
+                        bottom: oy + 76.0 * s,
                     },
                     &ink,
                     sh_ref,
@@ -1534,12 +2219,130 @@ pub unsafe fn draw_rainmeter_skin(
                 );
             }
             let city = if live.weather_city.trim().is_empty() {
-                "LOCAL SKY"
+                "LOCAL"
             } else {
                 live.weather_city.trim()
             };
-            let cond_line = format!("{}  •  {}", live.weather_cond.to_uppercase(), city.to_uppercase());
+            let cond = if live.weather_cond.trim().is_empty() {
+                "Clear Sky"
+            } else {
+                live.weather_cond.trim()
+            };
+            rt.DrawLine(
+                Vector2 { X: ox + 22.0 * s, Y: oy + 86.0 * s },
+                Vector2 { X: ox + w - 18.0 * s, Y: oy + 86.0 * s },
+                &ink_dim,
+                0.9 * s,
+                None,
+            );
+            let sub = format!("{}  •  {}", cond, city.to_uppercase());
             if let Some(tf_c) = make_resolved_tf(
+                dw,
+                custom_fonts,
+                &light_fams,
+                11.8 * s,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            ) {
+                let _ = tf_c.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                draw_shadowed_text(
+                    rt,
+                    &sub,
+                    &tf_c,
+                    D2D_RECT_F {
+                        left: ox + 22.0 * s,
+                        top: oy + 92.0 * s,
+                        right: ox + w - 8.0 * s,
+                        bottom: oy + 116.0 * s,
+                    },
+                    &ink_soft,
+                    sh_ref,
+                    s,
+                    true,
+                );
+            }
+        }
+
+        RainmeterSkinId::MinimalQuote => {
+            // Iconic Origami Editorial: Oversized Morganite condensed day number (`01`) +
+            // crisp glowing diagonal slash divider (`/`) + Georgia serif motto + tracked month/weekday
+            let day_txt = format!("{:02}", t.day);
+            if let Some(tf_dn) = make_resolved_tf(
+                dw,
+                custom_fonts,
+                &tall_fams,
+                84.0 * s,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            ) {
+                let _ = tf_dn.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                draw_shadowed_text(
+                    rt,
+                    &day_txt,
+                    &tf_dn,
+                    D2D_RECT_F {
+                        left: ox + 10.0 * s,
+                        top: oy + 4.0 * s,
+                        right: ox + 106.0 * s,
+                        bottom: oy + h - 4.0 * s,
+                    },
+                    &ink,
+                    sh_ref,
+                    s,
+                    false,
+                );
+            }
+
+            // Bold diagonal architectural accent slash
+            let slash_p0 = Vector2 { X: ox + 112.0 * s, Y: oy + h - 16.0 * s };
+            let slash_p1 = Vector2 { X: ox + 138.0 * s, Y: oy + 16.0 * s };
+            if let Some(sh) = sh_ref {
+                rt.DrawLine(
+                    Vector2 { X: slash_p0.X, Y: slash_p0.Y + 2.0 * s },
+                    Vector2 { X: slash_p1.X, Y: slash_p1.Y + 2.0 * s },
+                    sh,
+                    2.6 * s,
+                    None,
+                );
+            }
+            rt.DrawLine(slash_p0, slash_p1, &accent, 2.5 * s, None);
+
+            let quote = match t.hour {
+                5..=11 => "Begin gently, create with clarity.",
+                12..=17 => "Focus on what matters right now.",
+                18..=21 => "Slow down and watch the horizon.",
+                _ => "Quiet nights belong to dreamers.",
+            };
+            if let Some(tf_q) = make_resolved_tf(
+                dw,
+                custom_fonts,
+                &serif_fams,
+                21.0 * s,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            ) {
+                let _ = tf_q.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                draw_shadowed_text(
+                    rt,
+                    quote,
+                    &tf_q,
+                    D2D_RECT_F {
+                        left: ox + 150.0 * s,
+                        top: oy + 16.0 * s,
+                        right: ox + w - 8.0 * s,
+                        bottom: oy + 56.0 * s,
+                    },
+                    &ink,
+                    sh_ref,
+                    s,
+                    true,
+                );
+            }
+            let tag = spaced_upper(&format!("{}  •  {} {}", t.weekday_name, t.month_name, t.year));
+            if let Some(tf_tag) = make_resolved_tf(
                 dw,
                 custom_fonts,
                 &light_fams,
@@ -1548,176 +2351,111 @@ pub unsafe fn draw_rainmeter_skin(
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             ) {
-                let _ = tf_c.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = tf_tag.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 draw_shadowed_text(
                     rt,
-                    &cond_line,
-                    &tf_c,
+                    &tag,
+                    &tf_tag,
                     D2D_RECT_F {
-                        left: ox + 16.0 * s,
-                        top: oy + 80.0 * s,
-                        right: ox + w,
-                        bottom: oy + 104.0 * s,
+                        left: ox + 152.0 * s,
+                        top: oy + 56.0 * s,
+                        right: ox + w - 8.0 * s,
+                        bottom: oy + 84.0 * s,
                     },
-                    &ink_soft,
+                    &accent,
                     sh_ref,
                     s,
                     true,
                 );
             }
-            rt.DrawLine(
-                Vector2 {
-                    X: ox + 16.0 * s,
-                    Y: oy + 107.0 * s,
-                },
-                Vector2 {
-                    X: ox + 96.0 * s,
-                    Y: oy + 107.0 * s,
-                },
-                &accent,
-                1.5 * s,
-                None,
-            );
-        }
-
-        RainmeterSkinId::MinimalQuote => {
-            // Timeless short Rainmeter desktop motto (rotates by weekday, zero fluff)
-            let quotes = [
-                "Still water runs deep.",
-                "Clarity comes from simplicity.",
-                "Quiet focus builds great craft.",
-                "Less noise, more meaning.",
-                "Move calmly, create boldly.",
-                "Simplicity is the highest form.",
-                "Stay present in every frame.",
-            ];
-            let q = quotes[(t.day as usize) % quotes.len()];
-            if let Some(tf_q) = make_resolved_tf(
-                dw,
-                custom_fonts,
-                &serif_fams,
-                22.0 * s,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            ) {
-                let _ = tf_q.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                draw_shadowed_text(
-                    rt,
-                    q,
-                    &tf_q,
-                    D2D_RECT_F {
-                        left: ox,
-                        top: oy + 10.0 * s,
-                        right: ox + w,
-                        bottom: oy + 48.0 * s,
-                    },
-                    &ink,
-                    sh_ref,
-                    s,
-                    false,
-                );
-            }
-            let cx = ox + w * 0.5;
-            rt.DrawLine(
-                Vector2 {
-                    X: cx - 34.0 * s,
-                    Y: oy + 54.0 * s,
-                },
-                Vector2 {
-                    X: cx + 34.0 * s,
-                    Y: oy + 54.0 * s,
-                },
-                &accent,
-                1.5 * s,
-                None,
-            );
-            let sig = spaced_upper(&format!("{} • {}", t.weekday_name, t.month_name));
-            if let Some(tf_s) = make_resolved_tf(
-                dw,
-                custom_fonts,
-                &light_fams,
-                10.5 * s,
-                DWRITE_FONT_WEIGHT_LIGHT,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            ) {
-                let _ = tf_s.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                draw_shadowed_text(
-                    rt,
-                    &sig,
-                    &tf_s,
-                    D2D_RECT_F {
-                        left: ox,
-                        top: oy + 60.0 * s,
-                        right: ox + w,
-                        bottom: oy + 82.0 * s,
-                    },
-                    &ink_soft,
-                    sh_ref,
-                    s,
-                    false,
-                );
-            }
         }
 
         RainmeterSkinId::CleanSysLine => {
-            // Simplic System: frameless horizontal CPU • RAM • BAT line with whisper-thin progress bars
-            let metrics = [
+            // Iconic CircuitousTwo Frameless Circular Telemetry Rings:
+            // Three sleek 270° circular progress arc gauges side-by-side (`CPU`, `RAM`, `BAT`)
+            // with luminous progress tip orbs — zero card box!
+            let gauges: [(&str, f32); 3] = [
                 ("CPU", live.cpu_pct.clamp(0.0, 100.0)),
                 ("RAM", live.ram_pct.clamp(0.0, 100.0)),
                 ("BAT", live.bat_pct.clamp(0.0, 100.0)),
             ];
-            let col_w = w / 3.0;
-            let tf_lbl = make_resolved_tf(
-                dw,
-                custom_fonts,
-                &light_fams,
-                10.5 * s,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-            );
-            let tf_val = make_resolved_tf(
-                dw,
-                custom_fonts,
-                &display_fams,
-                15.0 * s,
-                DWRITE_FONT_WEIGHT_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-            );
-            for (i, (lbl, pct)) in metrics.into_iter().enumerate() {
-                let bx0 = ox + (i as f32) * col_w + 14.0 * s;
-                let bx1 = ox + ((i + 1) as f32) * col_w - 14.0 * s;
-                if let Some(ref tf) = tf_lbl {
-                    draw_shadowed_text(
+            let radius = 34.0 * s;
+            let start_rad = 135.0f32.to_radians();
+            let full_sweep = 270.0f32.to_radians();
+
+            for (idx, &(lbl, val)) in gauges.iter().enumerate() {
+                let gcx = ox + (58.0 + (idx as f32) * 116.0) * s;
+                let gcy = oy + 50.0 * s;
+                let frac = (val / 100.0).clamp(0.02, 1.0);
+
+                // Subtle shadow track + translucent background ring track
+                if let Some(sh) = sh_ref {
+                    draw_arc_segments(rt, gcx, gcy + 1.8 * s, radius, start_rad, full_sweep, 28, sh, 4.4 * s);
+                }
+                if let Some(trk) = solid(rt, col_rgb(cfg.color_rgb, alpha * 0.22)) {
+                    draw_arc_segments(rt, gcx, gcy, radius, start_rad, full_sweep, 28, &trk, 3.6 * s);
+                }
+
+                // Active progress arc
+                let prog_sweep = full_sweep * frac;
+                let prog_col = lerp_rgb(cfg.accent_rgb, cfg.color_rgb, idx as f32 * 0.22, alpha * 0.98);
+                if let Some(pbr) = solid(rt, prog_col) {
+                    draw_arc_segments(
                         rt,
-                        lbl,
-                        tf,
-                        D2D_RECT_F {
-                            left: bx0,
-                            top: oy + 10.0 * s,
-                            right: bx0 + 48.0 * s,
-                            bottom: oy + 28.0 * s,
-                        },
-                        &ink_soft,
-                        sh_ref,
-                        s,
-                        false,
+                        gcx,
+                        gcy,
+                        radius,
+                        start_rad,
+                        prog_sweep,
+                        ((28.0 * frac).ceil() as usize).max(3),
+                        &pbr,
+                        4.2 * s,
                     );
                 }
-                if let Some(ref tf) = tf_val {
-                    let vtxt = format!("{}%", pct.round() as u32);
+
+                // Luminous head orb at arc tip
+                let tip_ang = start_rad + prog_sweep;
+                let tx = gcx + tip_ang.cos() * radius;
+                let ty = gcy + tip_ang.sin() * radius;
+                if let Some(gl) = solid(rt, col_rgb(cfg.accent_rgb, alpha * 0.36)) {
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 { X: tx, Y: ty },
+                            radiusX: 6.0 * s,
+                            radiusY: 6.0 * s,
+                        },
+                        &gl,
+                    );
+                }
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: tx, Y: ty },
+                        radiusX: 2.8 * s,
+                        radiusY: 2.8 * s,
+                    },
+                    &ink,
+                );
+
+                // Crisp centered numeric percentage
+                let pct_txt = format!("{}%", val.round() as i32);
+                if let Some(tf_val) = make_resolved_tf(
+                    dw,
+                    custom_fonts,
+                    &display_fams,
+                    18.0 * s,
+                    DWRITE_FONT_WEIGHT_BOLD,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                ) {
                     draw_shadowed_text(
                         rt,
-                        &vtxt,
-                        tf,
+                        &pct_txt,
+                        &tf_val,
                         D2D_RECT_F {
-                            left: bx0 + 44.0 * s,
-                            top: oy + 7.0 * s,
-                            right: bx1,
-                            bottom: oy + 29.0 * s,
+                            left: gcx - radius,
+                            top: gcy - 14.0 * s,
+                            right: gcx + radius,
+                            bottom: gcy + 12.0 * s,
                         },
                         &ink,
                         sh_ref,
@@ -1725,22 +2463,32 @@ pub unsafe fn draw_rainmeter_skin(
                         false,
                     );
                 }
-                let bar_y = oy + 36.0 * s;
-                rt.DrawLine(
-                    Vector2 { X: bx0, Y: bar_y },
-                    Vector2 { X: bx1, Y: bar_y },
-                    &ink_dim,
-                    2.0 * s,
-                    None,
-                );
-                let fill_x = bx0 + (bx1 - bx0) * (pct / 100.0);
-                rt.DrawLine(
-                    Vector2 { X: bx0, Y: bar_y },
-                    Vector2 { X: fill_x, Y: bar_y },
-                    &accent,
-                    2.4 * s,
-                    None,
-                );
+                // Tracked bottom label resting inside the 90° bottom arc gap
+                if let Some(tf_lbl) = make_resolved_tf(
+                    dw,
+                    custom_fonts,
+                    &light_fams,
+                    10.2 * s,
+                    DWRITE_FONT_WEIGHT_BOLD,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                ) {
+                    draw_shadowed_text(
+                        rt,
+                        &spaced_upper(lbl),
+                        &tf_lbl,
+                        D2D_RECT_F {
+                            left: gcx - radius,
+                            top: gcy + 20.0 * s,
+                            right: gcx + radius,
+                            bottom: gcy + 40.0 * s,
+                        },
+                        &accent,
+                        sh_ref,
+                        s,
+                        false,
+                    );
+                }
             }
         }
     }

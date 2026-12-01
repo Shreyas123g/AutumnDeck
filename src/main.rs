@@ -1709,6 +1709,15 @@ unsafe extern "system" fn global_wnd_proc(
                             );
                         }
                     }
+                    n if (30..30 + crate::config::RainmeterSkinId::COUNT).contains(&n) => {
+                        if let Some(id) = crate::config::RainmeterSkinId::from_idx(n - 30) {
+                            state.settings.open_custom_skin(
+                                &state.config,
+                                state.hider.is_hidden,
+                                id,
+                            );
+                        }
+                    }
                     _ => state.settings.open(&state.config, state.hider.is_hidden),
                 }
                 update_viz_timer(state);

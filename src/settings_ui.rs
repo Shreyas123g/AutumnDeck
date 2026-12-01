@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::w;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
     D2D_RECT_F, D2D_SIZE_U,
@@ -33,11 +33,11 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, RedrawWindow,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
-    MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
-    SRCCOPY,
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC,
+    DeleteObject, EndPaint, FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
+    MonitorFromRect, MonitorFromWindow, SelectObject, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
@@ -49,9 +49,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetClientRect, GetForegroundWindow, GetWindowRect, IsIconic,
     IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW, SendMessageW, SetCursor,
-    SetForegroundWindow, SetWindowPos, ShowWindow, HTCAPTION, HWND_TOP, IDC_ARROW, IDC_HAND,
-    SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED,
+    SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HTCAPTION, HWND_TOP,
+    IDC_ARROW, IDC_HAND, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SW_HIDE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED,
     WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_MINIMIZEBOX, WS_POPUP,
     WS_SYSMENU,
@@ -124,6 +124,7 @@ const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
 const WM_APP_INSTALLED_READY: u32 = 0x8000 + 402;
 const WM_APP_WP_THUMB_READY: u32 = 0x8000 + 403;
 const WM_APP_WP_LIST_READY: u32 = 0x8000 + 404;
+const WM_APP_STUDIO_RESCALE: u32 = 0x8000 + 405;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WallpaperStatusKind {
@@ -2546,6 +2547,7 @@ pub fn register_settings_class(
     unsafe {
         let mut wc = WNDCLASSEXW::default();
         wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
+        wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = Some(wnd_proc);
         wc.hInstance = hinst;
         wc.hCursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
@@ -2714,6 +2716,42 @@ fn create_settings_dc_rt(f: &ID2D1Factory) -> Option<ID2D1DCRenderTarget> {
         ..Default::default()
     };
     unsafe { f.CreateDCRenderTarget(&props).ok() }
+}
+
+fn studio_theme_bg_colorref(theme: StudioTheme) -> COLORREF {
+    match theme {
+        StudioTheme::WarmDark => COLORREF(0x000F1216),   // RGB(22, 18, 15)
+        StudioTheme::SlateDark => COLORREF(0x001C1511),  // RGB(17, 21, 28)
+        StudioTheme::CleanLight => COLORREF(0x00F4F6F7), // RGB(247, 246, 244)
+        StudioTheme::Forest => COLORREF(0x0013160E),     // RGB(14, 22, 19)
+    }
+}
+
+fn studio_theme_bg_clear(theme: StudioTheme) -> D2D1_COLOR_F {
+    match theme {
+        StudioTheme::WarmDark => rgb_u8(16, 13, 11, 1.0),
+        StudioTheme::SlateDark => rgb_u8(13, 17, 23, 1.0),
+        StudioTheme::CleanLight => rgb_u8(241, 240, 237, 1.0),
+        StudioTheme::Forest => rgb_u8(11, 18, 15, 1.0),
+    }
+}
+
+fn compute_studio_window_metrics(scale_pct: u16, base_u: f32, work: RECT) -> (f32, i32, i32) {
+    let work_w = (work.right - work.left).max(640) as f32;
+    let work_h = (work.bottom - work.top).max(520) as f32;
+    let max_u = (((work_w - 12.0) / LOGICAL_W).min((work_h - 12.0) / LOGICAL_H)).max(0.75);
+    let pct = scale_pct.clamp(85, 140);
+    let raw_u = base_u * (pct as f32 / 100.0);
+    let target_u = if pct == 115 && base_u * 1.15 >= max_u && max_u > base_u + 0.04 {
+        // Keep 115% a distinct intermediate step between 100% and 130% on 150% DPI laptops.
+        (base_u + max_u) * 0.5
+    } else {
+        raw_u.clamp(0.75, max_u)
+    };
+    let w = (LOGICAL_W * target_u).round() as i32;
+    let h = (LOGICAL_H * target_u).round() as i32;
+    let fit_u = (w as f32 / LOGICAL_W).min(h as f32 / LOGICAL_H).clamp(0.75, 2.5);
+    (fit_u, w, h)
 }
 
 pub fn compute_canvas_snap(
@@ -4468,6 +4506,19 @@ impl SettingsController {
         }
     }
 
+    pub fn open_custom_skin(
+        &mut self,
+        cfg: &AppConfig,
+        taskbar_hidden: bool,
+        id: RainmeterSkinId,
+    ) {
+        self.active_tab = StudioTab::CustomSkins;
+        self.selected_custom_skin = id;
+        self.custom_skin_cat = id.category();
+        self.custom_skin_page = 0;
+        self.open(cfg, taskbar_hidden);
+    }
+
     pub fn open_taskbar_customize(&mut self, cfg: &AppConfig, taskbar_hidden: bool) {
         self.active_tab = StudioTab::Taskbar;
         self.taskbar_page = TaskbarPage::Customize;
@@ -4527,9 +4578,10 @@ impl SettingsController {
         self.lively_running = is_lively_running();
 
         if self.hwnd.0.is_null() {
-            self.create_window();
+            self.create_window(cfg);
+        } else {
+            self.sync_studio_window_scale(cfg);
         }
-        self.sync_studio_window_scale(cfg);
         self.sync_studio_dwm_chrome(cfg.studio_theme);
         if self.active_tab == StudioTab::Wallpaper {
             self.ensure_wp_discovery_scan(false);
@@ -4540,6 +4592,7 @@ impl SettingsController {
                 let _ = ShowWindow(self.hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(self.hwnd);
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
+                let _ = UpdateWindow(self.hwnd);
             }
         }
     }
@@ -4616,17 +4669,17 @@ impl SettingsController {
         }
     }
 
-    fn create_window(&mut self) {
+    fn create_window(&mut self, cfg: &AppConfig) {
         unsafe {
             let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
             let mut mi = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
-            let mon_rc = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                mi.rcMonitor
+            let work = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                mi.rcWork
             } else {
-                RECT { left: 0, top: 0, right: 1920, bottom: 1200 }
+                RECT { left: 0, top: 0, right: 1920, bottom: 1040 }
             };
 
             let Ok(hwnd) = CreateWindowExW(
@@ -4634,8 +4687,8 @@ impl SettingsController {
                 w!("AutumnSettingsWnd"),
                 w!("AutumnDeck Studio"),
                 WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX,
-                100,
-                100,
+                work.left + 80,
+                work.top + 40,
                 800,
                 600,
                 None,
@@ -4645,23 +4698,34 @@ impl SettingsController {
             ) else {
                 return;
             };
-            self.hwnd = hwnd;
 
             let raw_dpi = GetDpiForWindow(hwnd);
             let dpi = if raw_dpi == 0 { 144 } else { raw_dpi };
-            self.u = dpi as f32 / 96.0;
-            self.win_w = (LOGICAL_W * self.u).round() as i32;
-            self.win_h = (LOGICAL_H * self.u).round() as i32;
+            let base_u = dpi as f32 / 96.0;
+            let (fit_u, win_w, win_h) =
+                compute_studio_window_metrics(cfg.studio_scale_pct, base_u, work);
+            self.u = fit_u;
+            self.win_w = win_w;
+            self.win_h = win_h;
+            self.res = None;
+            self.dc_rt = None;
+            self.backbuf.release();
 
-            let x = mon_rc.left + ((mon_rc.right - mon_rc.left) - self.win_w) / 2;
-            let y = mon_rc.top + ((mon_rc.bottom - mon_rc.top) - self.win_h) / 2;
+            let x = (work.left + ((work.right - work.left) - win_w) / 2)
+                .clamp(work.left, (work.right - win_w).max(work.left));
+            let y = (work.top + ((work.bottom - work.top) - win_h) / 2)
+                .clamp(work.top, (work.bottom - win_h).max(work.top));
 
-            let dark: i32 = 1;
-            let _ = DwmSetWindowAttribute(
+            // Position & size while still hidden so DWM allocates the rounded surface at the
+            // exact final scaled dimensions (never growing from 100% -> 130% while visible).
+            let _ = SetWindowPos(
                 hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                (&dark as *const i32) as *const _,
-                4,
+                Some(HWND_TOP),
+                x,
+                y,
+                win_w,
+                win_h,
+                SWP_NOACTIVATE,
             );
             let round = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
@@ -4670,23 +4734,8 @@ impl SettingsController {
                 (&round as *const _) as *const _,
                 4,
             );
-            let border_col: u32 = 0x00243D56;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_BORDER_COLOR,
-                (&border_col as *const u32) as *const _,
-                4,
-            );
-
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOP),
-                x,
-                y,
-                self.win_w,
-                self.win_h,
-                SWP_SHOWWINDOW,
-            );
+            self.hwnd = hwnd;
+            self.sync_studio_dwm_chrome(cfg.studio_theme);
         }
     }
 
@@ -4718,6 +4767,15 @@ impl SettingsController {
     }
 
     fn sync_studio_window_scale(&mut self, cfg: &AppConfig) {
+        self.sync_studio_window_scale_with_hint(cfg, None, None);
+    }
+
+    fn sync_studio_window_scale_with_hint(
+        &mut self,
+        cfg: &AppConfig,
+        dpi_hint: Option<u32>,
+        suggested_rc: Option<RECT>,
+    ) {
         let scale_mult = (cfg.studio_scale_pct.clamp(85, 140) as f32) / 100.0;
         if self.hwnd.0.is_null() {
             let new_u = scale_mult.clamp(0.75, 2.5);
@@ -4730,10 +4788,14 @@ impl SettingsController {
             return;
         }
         unsafe {
-            let raw_dpi = GetDpiForWindow(self.hwnd);
+            let raw_dpi = dpi_hint.unwrap_or_else(|| GetDpiForWindow(self.hwnd));
             let dpi = if raw_dpi == 0 { 144 } else { raw_dpi };
             let base_u = dpi as f32 / 96.0;
-            let hmon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY);
+            let hmon = if let Some(ref srec) = suggested_rc {
+                MonitorFromRect(srec, MONITOR_DEFAULTTONEAREST)
+            } else {
+                MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY)
+            };
             let mut mi = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -4743,12 +4805,8 @@ impl SettingsController {
             } else {
                 RECT { left: 0, top: 0, right: 1920, bottom: 1040 }
             };
-            let work_w = (work.right - work.left).max(640) as f32;
-            let work_h = (work.bottom - work.top).max(520) as f32;
-            let max_u = ((work_w * 0.96) / LOGICAL_W).min((work_h * 0.96) / LOGICAL_H);
-            let new_u = (base_u * scale_mult).clamp(0.75, max_u.max(0.75));
-            let new_w = (LOGICAL_W * new_u).round() as i32;
-            let new_h = (LOGICAL_H * new_u).round() as i32;
+            let (new_u, new_w, new_h) =
+                compute_studio_window_metrics(cfg.studio_scale_pct, base_u, work);
             let mut cli_rc = RECT::default();
             let cli_mismatch = GetClientRect(self.hwnd, &mut cli_rc).is_ok()
                 && ((cli_rc.right - cli_rc.left) != new_w
@@ -4759,14 +4817,17 @@ impl SettingsController {
                 || cli_mismatch
             {
                 let mut cur_rc = RECT::default();
-                let (cx, cy) = if GetWindowRect(self.hwnd, &mut cur_rc).is_ok() {
+                let (cx, cy) = if let Some(srec) = suggested_rc {
+                    ((srec.left + srec.right) / 2, (srec.top + srec.bottom) / 2)
+                } else if GetWindowRect(self.hwnd, &mut cur_rc).is_ok() {
                     ((cur_rc.left + cur_rc.right) / 2, (cur_rc.top + cur_rc.bottom) / 2)
                 } else {
                     ((work.left + work.right) / 2, (work.top + work.bottom) / 2)
                 };
-                self.u = new_u;
-                self.win_w = new_w;
-                self.win_h = new_h;
+                let nx = (cx - new_w / 2).clamp(work.left, (work.right - new_w).max(work.left));
+                let ny = (cy - new_h / 2).clamp(work.top, (work.bottom - new_h).max(work.top));
+                let was_visible = IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool();
+
                 self.res = None;
                 if let Some(ref rt) = self.dc_rt {
                     crate::realistic_pbr::evict_rt(rt);
@@ -4776,8 +4837,55 @@ impl SettingsController {
                 }
                 self.dc_rt = None;
                 self.backbuf.release();
-                let nx = (cx - new_w / 2).clamp(work.left, (work.right - new_w).max(work.left));
-                let ny = (cy - new_h / 2).clamp(work.top, (work.bottom - new_h).max(work.top));
+
+                if was_visible {
+                    // Recreate the WS_POPUP + DWMWCP_ROUND HWND directly at the exact target
+                    // pixel bounds so Windows 11 DWM always allocates a fresh redirection surface
+                    // and rounded-corner mask matching (new_w, new_h) with zero right/bottom gap.
+                    let old_hwnd = self.hwnd;
+                    if let Ok(new_hwnd) = CreateWindowExW(
+                        Default::default(),
+                        w!("AutumnSettingsWnd"),
+                        w!("AutumnDeck Studio"),
+                        WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX,
+                        nx,
+                        ny,
+                        new_w,
+                        new_h,
+                        None,
+                        None,
+                        Some(self.hinst),
+                        None,
+                    ) {
+                        let round = DWMWCP_ROUND;
+                        let _ = DwmSetWindowAttribute(
+                            new_hwnd,
+                            DWMWA_WINDOW_CORNER_PREFERENCE,
+                            (&round as *const _) as *const _,
+                            4,
+                        );
+                        self.hwnd = new_hwnd;
+                        self.u = new_u;
+                        self.win_w = new_w;
+                        self.win_h = new_h;
+                        self.tracking_mouse = false;
+                        self.hovered = HitZone::None;
+                        self.pressed_zone = HitZone::None;
+                        self.dragging_slider = None;
+                        self.sync_studio_dwm_chrome(cfg.studio_theme);
+                        let _ = ShowWindow(new_hwnd, SW_SHOW);
+                        let _ = SetForegroundWindow(new_hwnd);
+                        let _ = InvalidateRect(Some(new_hwnd), None, false);
+                        let _ = UpdateWindow(new_hwnd);
+                        let _ = DestroyWindow(old_hwnd);
+                        return;
+                    }
+                }
+
+                // Fallback (hidden window or CreateWindowExW failure)
+                self.u = new_u;
+                self.win_w = new_w;
+                self.win_h = new_h;
                 let _ = SetWindowPos(
                     self.hwnd,
                     None,
@@ -4785,14 +4893,9 @@ impl SettingsController {
                     ny,
                     new_w,
                     new_h,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_FRAMECHANGED,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
                 );
-                let _ = RedrawWindow(
-                    Some(self.hwnd),
-                    None,
-                    None,
-                    RDW_INVALIDATE | RDW_UPDATENOW | RDW_FRAME,
-                );
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
         }
     }
@@ -4849,6 +4952,10 @@ impl SettingsController {
                 }
                 Some((LRESULT(0), SettingsCommand::None))
             }
+            WM_APP_STUDIO_RESCALE => {
+                self.sync_studio_window_scale(cfg);
+                Some((LRESULT(0), SettingsCommand::None))
+            }
             WM_SIZE => {
                 if wparam.0 as u32 == SIZE_MINIMIZED {
                     self.release_idle_resources();
@@ -4879,7 +4986,17 @@ impl SettingsController {
                 Some((LRESULT(0), SettingsCommand::None))
             }
             WM_DPICHANGED => {
-                self.sync_studio_window_scale(cfg);
+                let new_dpi = (wparam.0 & 0xFFFF) as u32;
+                let suggested = if lparam.0 != 0 {
+                    Some(unsafe { *(lparam.0 as *const RECT) })
+                } else {
+                    None
+                };
+                self.sync_studio_window_scale_with_hint(
+                    cfg,
+                    if new_dpi >= 72 { Some(new_dpi) } else { None },
+                    suggested,
+                );
                 Some((LRESULT(0), SettingsCommand::None))
             }
             WM_CLOSE => {
@@ -4887,10 +5004,27 @@ impl SettingsController {
                 Some((LRESULT(0), SettingsCommand::None))
             }
             0x0002 => {
-                self.hwnd = HWND::default();
+                if hwnd == self.hwnd {
+                    self.hwnd = HWND::default();
+                }
                 Some((LRESULT(0), SettingsCommand::None))
             }
-            WM_ERASEBKGND => Some((LRESULT(1), SettingsCommand::None)),
+            WM_ERASEBKGND => {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                if !hdc.0.is_null() {
+                    unsafe {
+                        let mut rc = RECT::default();
+                        if GetClientRect(self.hwnd, &mut rc).is_ok() {
+                            let hbr = CreateSolidBrush(studio_theme_bg_colorref(cfg.studio_theme));
+                            if !hbr.0.is_null() {
+                                let _ = FillRect(hdc, &rc, hbr);
+                                let _ = DeleteObject(HGDIOBJ(hbr.0));
+                            }
+                        }
+                    }
+                }
+                Some((LRESULT(1), SettingsCommand::None))
+            }
             WM_SETCURSOR => {
                 let interactive = !matches!(
                     self.hovered,
@@ -7710,7 +7844,18 @@ impl SettingsController {
                 if cfg.studio_scale_pct != clamped {
                     cfg.studio_scale_pct = clamped;
                     self.draft_cfg.studio_scale_pct = clamped;
-                    self.sync_studio_window_scale(cfg);
+                    if self.hwnd.0.is_null() {
+                        self.sync_studio_window_scale(cfg);
+                    } else {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(self.hwnd),
+                                WM_APP_STUDIO_RESCALE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
                     SettingsCommand::StudioAppearanceUpdated
                 } else {
                     SettingsCommand::None
@@ -11734,27 +11879,27 @@ impl SettingsController {
                                 }
                             }
                             DockCustomTab::Animations => {
-                                // Hover animation 3x2 live cards (288..442)
+                                // Hover animation 3x2 live cards (286..436)
                                 for (i, &anim) in DockHoverAnim::ALL.iter().enumerate() {
                                     let col = (i % 3) as f32;
                                     let row = (i / 3) as f32;
                                     let cx0 = 36.0 + col * 232.0;
-                                    let cy0 = 288.0 + row * 80.0;
-                                    if in_rect(x, y, cx0, cy0, cx0 + 224.0, cy0 + 74.0) {
+                                    let cy0 = 286.0 + row * 78.0;
+                                    if in_rect(x, y, cx0, cy0, cx0 + 224.0, cy0 + 72.0) {
                                         return HitZone::SetDockHoverAnim(anim);
                                     }
                                 }
-                                // Click/Launch animation 5 pills (479..506)
+                                // Click/Launch animation 5 cards (475..505)
                                 for (i, &anim) in DockClickAnim::ALL.iter().enumerate() {
                                     let px0 = 36.0 + (i as f32) * 138.8;
-                                    if in_rect(x, y, px0, 479.0, px0 + 132.8, 506.0) {
+                                    if in_rect(x, y, px0, 475.0, px0 + 132.8, 505.0) {
                                         return HitZone::SetDockClickAnim(anim);
                                     }
                                 }
-                                // Idle/Ambient motion 5 pills (539..566)
+                                // Idle/Ambient motion 5 cards (537..567)
                                 for (i, &anim) in DockIdleAnim::ALL.iter().enumerate() {
                                     let px0 = 36.0 + (i as f32) * 138.8;
-                                    if in_rect(x, y, px0, 539.0, px0 + 132.8, 566.0) {
+                                    if in_rect(x, y, px0, 537.0, px0 + 132.8, 567.0) {
                                         return HitZone::SetDockIdleAnim(anim);
                                     }
                                 }
@@ -14340,6 +14485,9 @@ impl SettingsController {
             };
 
             rt.BeginDraw();
+            rt.SetTransform(&Matrix3x2::identity());
+            let bg_clear = studio_theme_bg_clear(cfg.studio_theme);
+            rt.Clear(Some(&bg_clear));
 
             if let Some(bg_br) = &r.bg_grad {
                 rt.FillRectangle(
@@ -14868,6 +15016,7 @@ impl SettingsController {
             weather_cond: self.weather_preview_cond,
             anim_phase: self.tb_anim_phase * 0.55,
             hover_btn: None,
+            is_hovered: true,
             is_preview: true,
         };
 
@@ -18385,28 +18534,22 @@ impl SettingsController {
                             );
                         }
                         DockCustomTab::Animations => {
-                            // Card 1 (264..450): Live Hover Animation Gallery (6 visual cards in 3x2 grid)
-                            let c1 = rrect(26.0, 264.0, 734.0, 450.0, 12.0, u);
+                            // Card 1 (264..446): Hover Animation Gallery (6 genuinely distinct motions, zero slop text)
+                            let c1 = rrect(26.0, 264.0, 734.0, 446.0, 12.0, u);
                             rt.FillRoundedRectangle(&c1, &r.card_bg);
                             rt.DrawRoundedRectangle(&c1, &r.card_border, 1.0 * u, None);
                             draw_txt(
                                 rt,
                                 "HOVER ANIMATION",
                                 &r.tf_sec,
-                                rect_f(38.0, 270.0, 320.0, 285.0, u),
+                                rect_f(38.0, 269.0, 320.0, 284.0, u),
                                 &r.sun_gold,
                             );
-                            draw_txt(
-                                rt,
-                                "Click any motion to apply",
-                                &r.tf_sub,
-                                rect_f(480.0, 268.0, 722.0, 285.0, u),
-                                &r.warm_sub,
-                            );
 
-                            let phase = self.tb_anim_phase * 0.52;
-                            // Sweeping virtual pointer across 5 mini icons (0..4)
-                            let sweep = 2.0 + (phase * 1.15).sin() * 2.15;
+                            let t = self.tb_anim_phase * 0.55;
+                            let sweep = 2.0 + (t * 1.15).sin() * 2.15;
+                            let stepped_idx = ((t * 0.65).floor() as usize) % 5;
+                            let step_frac = (t * 0.65).fract();
                             let icon_colors: [(u8, u8, u8); 5] = [
                                 (76, 166, 255),
                                 (72, 214, 152),
@@ -18419,8 +18562,8 @@ impl SettingsController {
                                 let col = (i % 3) as f32;
                                 let row = (i / 3) as f32;
                                 let cx0 = 36.0 + col * 232.0;
-                                let cy0 = 288.0 + row * 80.0;
-                                let crr = rrect(cx0, cy0, cx0 + 224.0, cy0 + 74.0, 10.0, u);
+                                let cy0 = 286.0 + row * 78.0;
+                                let crr = rrect(cx0, cy0, cx0 + 224.0, cy0 + 72.0, 10.0, u);
                                 let act = cfg.dock_hover_anim == anim;
                                 let hov = self.hovered == HitZone::SetDockHoverAnim(anim);
                                 rt.FillRoundedRectangle(
@@ -18440,54 +18583,129 @@ impl SettingsController {
                                     None,
                                 );
 
-                                // Mini glass shelf stage inside top half of card
-                                let sh_rr = rrect(cx0 + 20.0, cy0 + 23.0, cx0 + 204.0, cy0 + 42.0, 8.0, u);
+                                // Mini dock shelf stage
+                                let sh_rr = rrect(cx0 + 18.0, cy0 + 27.0, cx0 + 206.0, cy0 + 46.0, 9.0, u);
                                 rt.FillRoundedRectangle(&sh_rr, &r.card_bg);
                                 rt.DrawRoundedRectangle(&sh_rr, &r.card_border, 0.85 * u, None);
 
-                                // 5 animated mini app icons demonstrating this hover curve live
                                 for (k, &(ir, ig, ib)) in icon_colors.iter().enumerate() {
                                     let kf = k as f32;
-                                    let dist = (kf - sweep).abs();
-                                    let g = (-(dist * dist) / 1.45).exp();
-                                    let (sc, lift, glow_a, tilt_dx) = match anim {
+                                    let is_stepped = k == stepped_idx;
+                                    let step_env = (step_frac * std::f32::consts::PI).sin().powf(0.55);
+                                    let mut base_x = cx0 + 42.0 + kf * 35.0;
+                                    let mut sz = 15.0f32;
+                                    let mut lift = 0.0f32;
+                                    let mut rot_deg = 0.0f32;
+                                    let mut icon_alpha = 0.96f32;
+
+                                    match anim {
                                         DockHoverAnim::ClassicWave => {
-                                            (1.0 + g * 0.56, g * 6.5, 0.0f32, 0.0f32)
+                                            // Classic macOS parabolic fish-eye wave: big zoom + neighbors part cleanly
+                                            let dist = (kf - sweep).abs();
+                                            let g = (-(dist * dist) / 1.30).exp();
+                                            sz = 14.5 * (1.0 + g * 0.70);
+                                            lift = g * 5.0;
+                                            let push = (kf - sweep).signum() * (1.0 - g) * g * 6.5;
+                                            base_x += push;
                                         }
                                         DockHoverAnim::SpringLift => {
-                                            (1.0 + g * 0.34, g * 11.5, g * 0.25, 0.0)
+                                            // Pop Up: SINGLE icon rockets straight up, normal size, crisp drop shadow below
+                                            if is_stepped {
+                                                lift = step_env * 15.5;
+                                                sz = 15.0 * (1.0 + step_env * 0.08);
+                                                if let Some(shb) = solid(rt, rgb_u8(0, 0, 0, 0.44 * step_env)) {
+                                                    rt.FillEllipse(
+                                                        &D2D1_ELLIPSE {
+                                                            point: Vector2 {
+                                                                X: base_x * u,
+                                                                Y: (cy0 + 40.5) * u,
+                                                            },
+                                                            radiusX: (6.5 * (1.0 - step_env * 0.25)) * u,
+                                                            radiusY: 2.0 * u,
+                                                        },
+                                                        &shb,
+                                                    );
+                                                }
+                                            }
                                         }
                                         DockHoverAnim::TiltPop => {
-                                            let dir = if kf >= sweep { 1.0 } else { -1.0 };
-                                            (1.0 + g * 0.48, g * 7.5, g * 0.35, dir * g * 2.4)
+                                            // Tilt: SINGLE icon visibly rocks left & right via real 2D rotation
+                                            if is_stepped {
+                                                rot_deg = (step_frac * std::f32::consts::TAU * 1.5).sin() * 20.0;
+                                                lift = 3.5 * step_env;
+                                                sz = 16.5;
+                                            }
                                         }
                                         DockHoverAnim::RippleGlow => {
-                                            (1.0 + g * 0.28, g * 3.5, g * 0.72, 0.0)
+                                            // Glow Ring: icons stay 100% flat & anchored while dual concentric rings pulse
+                                            if is_stepped {
+                                                let iy_c = cy0 + 33.5;
+                                                let r1 = step_frac;
+                                                let r2 = (step_frac + 0.45).fract();
+                                                if let Some(hb) = solid(rt, rgb_u8(ir, ig, ib, 0.24)) {
+                                                    rt.FillEllipse(
+                                                        &D2D1_ELLIPSE {
+                                                            point: Vector2 { X: base_x * u, Y: iy_c * u },
+                                                            radiusX: 11.5 * u,
+                                                            radiusY: 11.5 * u,
+                                                        },
+                                                        &hb,
+                                                    );
+                                                }
+                                                for rp in [r1, r2] {
+                                                    if let Some(rb) = solid(rt, rgb_u8(ir, ig, ib, (1.0 - rp) * 0.92)) {
+                                                        let rr_rad = (8.0 + rp * 9.5) * u;
+                                                        rt.DrawEllipse(
+                                                            &D2D1_ELLIPSE {
+                                                                point: Vector2 { X: base_x * u, Y: iy_c * u },
+                                                                radiusX: rr_rad,
+                                                                radiusY: rr_rad,
+                                                            },
+                                                            &rb,
+                                                            1.4 * u,
+                                                            None,
+                                                        );
+                                                    }
+                                                }
+                                            }
                                         }
                                         DockHoverAnim::SubtleScale => {
-                                            (1.0 + g * 0.20, g * 2.2, 0.0, 0.0)
+                                            // Spotlight: active tile illuminated with crisp focus frame; neighbors dim to 32%
+                                            if is_stepped {
+                                                sz = 16.5;
+                                                let iy_s = cy0 + 41.0 - sz;
+                                                let spot = rrect(
+                                                    base_x - sz * 0.5 - 3.0,
+                                                    iy_s - 3.0,
+                                                    base_x + sz * 0.5 + 3.0,
+                                                    iy_s + sz + 3.0,
+                                                    6.0,
+                                                    u,
+                                                );
+                                                if let Some(sb) = solid(rt, rgb_u8(255, 255, 255, 0.14)) {
+                                                    rt.FillRoundedRectangle(&spot, &sb);
+                                                }
+                                                if let Some(sr) = solid(rt, rgb_u8(255, 255, 255, 0.72)) {
+                                                    rt.DrawRoundedRectangle(&spot, &sr, 1.15 * u, None);
+                                                }
+                                                icon_alpha = 1.0;
+                                            } else {
+                                                icon_alpha = 0.30;
+                                            }
                                         }
-                                        DockHoverAnim::Off => (1.0, 0.0, 0.0, 0.0),
-                                    };
-                                    let base_x = cx0 + 42.0 + kf * 35.0 + tilt_dx;
-                                    let sz = 15.0 * sc;
-                                    let iy = cy0 + 36.0 - sz - lift;
-                                    if glow_a > 0.08 {
-                                        if let Some(gb) = solid(rt, rgb_u8(ir, ig, ib, glow_a * 0.52)) {
-                                            rt.FillEllipse(
-                                                &D2D1_ELLIPSE {
-                                                    point: Vector2 {
-                                                        X: base_x * u,
-                                                        Y: (iy + sz * 0.5) * u,
-                                                    },
-                                                    radiusX: (sz * 0.72) * u,
-                                                    radiusY: (sz * 0.72) * u,
-                                                },
-                                                &gb,
-                                            );
-                                        }
+                                        DockHoverAnim::Off => {}
                                     }
-                                    if let Some(ib_br) = solid(rt, rgb_u8(ir, ig, ib, 0.96)) {
+
+                                    let iy = cy0 + 41.0 - sz - lift;
+                                    let cx_px = base_x * u;
+                                    let cy_px = (iy + sz * 0.5) * u;
+                                    if rot_deg.abs() > 0.1 {
+                                        rt.SetTransform(&Matrix3x2::rotation_around(
+                                            rot_deg,
+                                            Vector2 { X: cx_px, Y: cy_px },
+                                        ));
+                                    }
+                                    if let Some(ib_br) = solid(rt, rgb_u8(ir, ig, ib, icon_alpha)) {
                                         let irr = rrect(
                                             base_x - sz * 0.5,
                                             iy,
@@ -18498,104 +18716,228 @@ impl SettingsController {
                                         );
                                         rt.FillRoundedRectangle(&irr, &ib_br);
                                     }
+                                    if rot_deg.abs() > 0.1 {
+                                        rt.SetTransform(&Matrix3x2::identity());
+                                    }
                                 }
 
-                                // Label & short description
+                                // Clean 1–2 word title only (zero AI slop subtitles)
                                 draw_txt(
                                     rt,
                                     anim.label(),
                                     &r.tf_badge,
-                                    rect_f(cx0 + 10.0, cy0 + 44.0, cx0 + 196.0, cy0 + 59.0, u),
+                                    rect_f(cx0 + 12.0, cy0 + 50.0, cx0 + 212.0, cy0 + 67.0, u),
                                     if act { &r.sun_gold } else { &r.cream },
-                                );
-                                draw_txt(
-                                    rt,
-                                    anim.desc(),
-                                    &r.tf_sub,
-                                    rect_f(cx0 + 10.0, cy0 + 57.0, cx0 + 214.0, cy0 + 72.0, u),
-                                    &r.warm_sub,
                                 );
                                 if act {
                                     rt.FillEllipse(
                                         &D2D1_ELLIPSE {
                                             point: Vector2 {
-                                                X: (cx0 + 210.0) * u,
-                                                Y: (cy0 + 51.0) * u,
+                                                X: (cx0 + 208.0) * u,
+                                                Y: (cy0 + 58.5) * u,
                                             },
-                                            radiusX: 3.6 * u,
-                                            radiusY: 3.6 * u,
+                                            radiusX: 3.4 * u,
+                                            radiusY: 3.4 * u,
                                         },
                                         &r.sun_gold,
                                     );
                                 }
                             }
 
-                            // Card 2 (458..512): Click / Launch Animation (5 pills)
-                            let c2 = rrect(26.0, 458.0, 734.0, 512.0, 12.0, u);
+                            // Card 2 (454..510): Click / Launch Animation (5 live animated mini-icon cards)
+                            let c2 = rrect(26.0, 454.0, 734.0, 510.0, 12.0, u);
                             rt.FillRoundedRectangle(&c2, &r.card_bg);
                             rt.DrawRoundedRectangle(&c2, &r.card_border, 1.0 * u, None);
                             draw_txt(
                                 rt,
-                                "CLICK / LAUNCH ANIMATION",
+                                "CLICK ANIMATION",
                                 &r.tf_sec,
-                                rect_f(38.0, 463.0, 340.0, 476.0, u),
+                                rect_f(38.0, 459.0, 340.0, 472.0, u),
                                 &r.sun_gold,
                             );
+                            let c_cyc = (t * 0.85).fract();
                             for (i, &ca) in DockClickAnim::ALL.iter().enumerate() {
                                 let px0 = 36.0 + (i as f32) * 138.8;
-                                let prr = rrect(px0, 479.0, px0 + 132.8, 506.0, 7.5, u);
+                                let prr = rrect(px0, 475.0, px0 + 132.8, 505.0, 8.0, u);
                                 let act = cfg.dock_click_anim == ca;
                                 let hov = self.hovered == HitZone::SetDockClickAnim(ca);
-                                if act {
-                                    rt.FillRoundedRectangle(&prr, &r.sun_gold);
-                                    draw_txt(rt, ca.label(), &r.tf_badge, prr.rect, &r.dark_ink);
-                                } else {
-                                    rt.FillRoundedRectangle(
-                                        &prr,
-                                        if hov { &r.card_hover } else { &r.card_active },
-                                    );
-                                    rt.DrawRoundedRectangle(
-                                        &prr,
-                                        if hov { &r.sun_gold } else { &r.card_border },
-                                        1.0 * u,
-                                        None,
-                                    );
-                                    draw_txt(rt, ca.label(), &r.tf_badge, prr.rect, &r.cream);
+                                rt.FillRoundedRectangle(
+                                    &prr,
+                                    if act {
+                                        &r.card_active
+                                    } else if hov {
+                                        &r.card_hover
+                                    } else {
+                                        &r.card_bg
+                                    },
+                                );
+                                rt.DrawRoundedRectangle(
+                                    &prr,
+                                    if act || hov { &r.sun_gold } else { &r.card_border },
+                                    if act { 1.35 * u } else { 1.0 * u },
+                                    None,
+                                );
+
+                                // Live mini click preview icon on left of card (cx = px0 + 21)
+                                let ix = px0 + 21.0;
+                                let base_iy = 490.0f32;
+                                let mut dy = 0.0f32;
+                                let mut sx_m = 1.0f32;
+                                let mut sy_m = 1.0f32;
+                                match ca {
+                                    DockClickAnim::SpringBounce => {
+                                        dy = -(c_cyc * std::f32::consts::PI * 2.0).sin().abs() * 7.5;
+                                    }
+                                    DockClickAnim::PulseRipple => {
+                                        let rad = (5.0 + c_cyc * 8.5) * u;
+                                        if let Some(rb) = solid(rt, rgb_u8(102, 200, 255, (1.0 - c_cyc) * 0.90)) {
+                                            rt.DrawEllipse(
+                                                &D2D1_ELLIPSE {
+                                                    point: Vector2 { X: ix * u, Y: base_iy * u },
+                                                    radiusX: rad,
+                                                    radiusY: rad,
+                                                },
+                                                &rb,
+                                                1.35 * u,
+                                                None,
+                                            );
+                                        }
+                                    }
+                                    DockClickAnim::SquashPop => {
+                                        let w = (c_cyc * std::f32::consts::TAU).sin();
+                                        sx_m = 1.0 + w * 0.32;
+                                        sy_m = 1.0 - w * 0.28;
+                                        dy = (-w).max(0.0) * -4.0;
+                                    }
+                                    DockClickAnim::DoubleHop => {
+                                        dy = if c_cyc < 0.22 {
+                                            -(c_cyc / 0.22 * std::f32::consts::PI).sin() * 7.5
+                                        } else if (0.28..0.50).contains(&c_cyc) {
+                                            -((c_cyc - 0.28) / 0.22 * std::f32::consts::PI).sin() * 6.5
+                                        } else {
+                                            0.0
+                                        };
+                                    }
+                                    DockClickAnim::Off => {}
                                 }
+                                let bw = 11.0 * sx_m;
+                                let bh = 11.0 * sy_m;
+                                let b_rr = rrect(
+                                    ix - bw * 0.5,
+                                    base_iy + dy - bh * 0.5,
+                                    ix + bw * 0.5,
+                                    base_iy + dy + bh * 0.5,
+                                    3.2,
+                                    u,
+                                );
+                                rt.FillRoundedRectangle(&b_rr, if act { &r.sun_gold } else { &r.rzp_blue });
+                                draw_txt(
+                                    rt,
+                                    ca.label(),
+                                    &r.tf_badge,
+                                    rect_f(px0 + 34.0, 475.0, px0 + 128.0, 505.0, u),
+                                    if act { &r.sun_gold } else { &r.cream },
+                                );
                             }
 
-                            // Card 3 (518..572): Idle / Ambient Motion (5 pills)
-                            let c3 = rrect(26.0, 518.0, 734.0, 572.0, 12.0, u);
+                            // Card 3 (516..572): Idle Motion (5 live animated mini-shelf cards)
+                            let c3 = rrect(26.0, 516.0, 734.0, 572.0, 12.0, u);
                             rt.FillRoundedRectangle(&c3, &r.card_bg);
                             rt.DrawRoundedRectangle(&c3, &r.card_border, 1.0 * u, None);
                             draw_txt(
                                 rt,
                                 "IDLE MOTION",
                                 &r.tf_sec,
-                                rect_f(38.0, 523.0, 340.0, 536.0, u),
+                                rect_f(38.0, 521.0, 340.0, 534.0, u),
                                 &r.sun_gold,
                             );
                             for (i, &ia) in DockIdleAnim::ALL.iter().enumerate() {
                                 let px0 = 36.0 + (i as f32) * 138.8;
-                                let prr = rrect(px0, 539.0, px0 + 132.8, 566.0, 7.5, u);
+                                let prr = rrect(px0, 537.0, px0 + 132.8, 567.0, 8.0, u);
                                 let act = cfg.dock_idle_anim == ia;
                                 let hov = self.hovered == HitZone::SetDockIdleAnim(ia);
-                                if act {
-                                    rt.FillRoundedRectangle(&prr, &r.sun_gold);
-                                    draw_txt(rt, ia.label(), &r.tf_badge, prr.rect, &r.dark_ink);
-                                } else {
-                                    rt.FillRoundedRectangle(
-                                        &prr,
-                                        if hov { &r.card_hover } else { &r.card_active },
-                                    );
-                                    rt.DrawRoundedRectangle(
-                                        &prr,
-                                        if hov { &r.sun_gold } else { &r.card_border },
-                                        1.0 * u,
-                                        None,
-                                    );
-                                    draw_txt(rt, ia.label(), &r.tf_badge, prr.rect, &r.cream);
+                                rt.FillRoundedRectangle(
+                                    &prr,
+                                    if act {
+                                        &r.card_active
+                                    } else if hov {
+                                        &r.card_hover
+                                    } else {
+                                        &r.card_bg
+                                    },
+                                );
+                                rt.DrawRoundedRectangle(
+                                    &prr,
+                                    if act || hov { &r.sun_gold } else { &r.card_border },
+                                    if act { 1.35 * u } else { 1.0 * u },
+                                    None,
+                                );
+
+                                // Live mini idle stage on left of card (px0 + 10 .. px0 + 36)
+                                let mx0 = px0 + 10.0;
+                                let mx1 = px0 + 36.0;
+                                let my_c = 552.0f32;
+                                match ia {
+                                    DockIdleAnim::ThemeDefault => {
+                                        let m_rr = rrect(mx0 + 2.0, my_c - 5.0, mx1 - 2.0, my_c + 5.0, 5.0, u);
+                                        rt.DrawRoundedRectangle(&m_rr, if act { &r.sun_gold } else { &r.warm_sub }, 1.1 * u, None);
+                                        rt.FillEllipse(
+                                            &D2D1_ELLIPSE {
+                                                point: Vector2 { X: ((mx0 + mx1) * 0.5) * u, Y: my_c * u },
+                                                radiusX: 2.6 * u,
+                                                radiusY: 2.6 * u,
+                                            },
+                                            if act { &r.sun_gold } else { &r.sage },
+                                        );
+                                    }
+                                    DockIdleAnim::BreathingGlow => {
+                                        let pulse = (t * 2.2).sin() * 0.5 + 0.5;
+                                        let m_rr = rrect(mx0 + 1.0, my_c - 5.5, mx1 - 1.0, my_c + 5.5, 5.5, u);
+                                        if let Some(gb) = solid(rt, rgb_u8(245, 174, 76, 0.14 + pulse * 0.34)) {
+                                            rt.FillRoundedRectangle(&m_rr, &gb);
+                                        }
+                                        if let Some(rb) = solid(rt, rgb_u8(245, 174, 76, 0.35 + pulse * 0.62)) {
+                                            rt.DrawRoundedRectangle(&m_rr, &rb, (1.1 + pulse * 0.8) * u, None);
+                                        }
+                                    }
+                                    DockIdleAnim::FloatingWave => {
+                                        for k in 0..3usize {
+                                            let dx = mx0 + 4.5 + (k as f32) * 8.5;
+                                            let dy = (t * 3.0 + k as f32 * 1.15).sin() * 3.2;
+                                            rt.FillEllipse(
+                                                &D2D1_ELLIPSE {
+                                                    point: Vector2 { X: dx * u, Y: (my_c + dy) * u },
+                                                    radiusX: 2.6 * u,
+                                                    radiusY: 2.6 * u,
+                                                },
+                                                if act { &r.sun_gold } else { &r.sage },
+                                            );
+                                        }
+                                    }
+                                    DockIdleAnim::AuroraSweep => {
+                                        let m_rr = rrect(mx0 + 1.0, my_c - 5.0, mx1 - 1.0, my_c + 5.0, 5.0, u);
+                                        rt.FillRoundedRectangle(&m_rr, &r.card_bg);
+                                        let sw = (t * 0.72).fract();
+                                        let gx = mx0 + 3.0 + sw * (mx1 - mx0 - 6.0);
+                                        if let Some(gl) = solid(rt, rgb_u8(255, 255, 255, 0.72)) {
+                                            let g_rr = rrect(gx - 3.5, my_c - 4.0, gx + 3.5, my_c + 4.0, 3.0, u);
+                                            rt.FillRoundedRectangle(&g_rr, &gl);
+                                        }
+                                        rt.DrawRoundedRectangle(&m_rr, &r.card_border, 0.9 * u, None);
+                                    }
+                                    DockIdleAnim::Off => {
+                                        let m_rr = rrect(mx0 + 2.0, my_c - 4.5, mx1 - 2.0, my_c + 4.5, 4.5, u);
+                                        rt.DrawRoundedRectangle(&m_rr, &r.muted_txt, 1.0 * u, None);
+                                    }
                                 }
+
+                                draw_txt(
+                                    rt,
+                                    ia.label(),
+                                    &r.tf_badge,
+                                    rect_f(px0 + 38.0, 537.0, px0 + 128.0, 567.0, u),
+                                    if act { &r.sun_gold } else { &r.cream },
+                                );
                             }
                         }
                     }
@@ -35248,8 +35590,229 @@ mod tests {
             assert!(lay.panel_r.bottom > lay.panel_r.top);
         }
 
+        // 7. All 4 Rainmeter Packs have zero bounding-box overlaps and zero-jump drag roundtrip
+        for &pack in &RainmeterPackId::ALL {
+            let skins = pack.skins();
+            for a in 0..skins.len() {
+                for b in (a + 1)..skins.len() {
+                    let sa = skins[a];
+                    let sb = skins[b];
+                    let (ax, ay) = sa.default_pos();
+                    let (aw, ah) = sa.logical_size();
+                    let (bx, by) = sb.default_pos();
+                    let (bw, bh) = sb.logical_size();
+                    let overlap_x = (ax as f32) < (bx as f32 + bw) && (ax as f32 + aw) > (bx as f32);
+                    let overlap_y = (ay as f32) < (by as f32 + bh) && (ay as f32 + ah) > (by as f32);
+                    assert!(
+                        !(overlap_x && overlap_y),
+                        "Pack {:?} skins {:?} and {:?} must not overlap",
+                        pack, sa, sb
+                    );
+                }
+            }
+        }
+        {
+            let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1200 };
+            let work = RECT { left: 0, top: 32, right: 1920, bottom: 1120 };
+            let vp = crate::desktop_widgets::ViewportLayout::compute(mon, work, &cfg);
+            for &skin_id in &RainmeterSkinId::ALL {
+                let (lw, lh) = skin_id.logical_size();
+                let sf = 1.0f32;
+                let pw = lw * sf * vp.u;
+                let ph = lh * sf * vp.u;
+                // Simulate dragging to every corner edge (clamped to safe bounds)
+                for &(raw_x, raw_y) in &[(-200.0f32, -100.0f32), (2400.0, 1500.0), (500.0, 320.0)] {
+                    let tx = raw_x.clamp(vp.safe_l, (vp.safe_r - pw).max(vp.safe_l));
+                    let ty = raw_y.clamp(vp.safe_t, (vp.safe_b - ph).max(vp.safe_t));
+                    let (nx, ny) = vp.unproject_pos(tx, ty, lw, lh, 100);
+                    let (drop_x, drop_y) = vp.project_pos_clamped(nx, ny, lw, lh, 100);
+                    assert!(
+                        (drop_x - tx).abs() <= 2.0 && (drop_y - ty).abs() <= 2.0,
+                        "Skin {:?} jumped on drop: live=({:.1},{:.1}) vs drop=({:.1},{:.1})",
+                        skin_id, tx, ty, drop_x, drop_y
+                    );
+                }
+            }
+        }
+        // 8. Verify all 3 pages of upgraded Rainmeter skins + Packs render cleanly
+        sc.active_tab = StudioTab::CustomSkins;
+        sc.custom_skin_cat = RainmeterCategory::All;
+        for page in 0..3 {
+            sc.custom_skin_page = page;
+            assert!(sc.render_d2d(&cfg), "Custom All Skins page {} must render cleanly", page);
+        }
+        // Verify VinylMinimal hit-test matches updated layout
+        assert_eq!(
+            crate::rainmeter_skins::hit_rainmeter_skin_button(RainmeterSkinId::VinylMinimal, 202.0, 95.0),
+            Some(1)
+        );
+
         sc.release_idle_resources();
         unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn studio_130_real_hwnd_check() {
+        use std::cell::Cell;
+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DefWindowProcW, DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+        };
+
+        struct Pair {
+            sc: SettingsController,
+            cfg: AppConfig,
+        }
+        thread_local! {
+            static TEST_PTR: Cell<*mut Pair> = const { Cell::new(std::ptr::null_mut()) };
+        }
+
+        unsafe extern "system" fn test_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            let p = TEST_PTR.with(|c| c.get());
+            if !p.is_null() {
+                let pair = &mut *p;
+                if let Some((res, _cmd)) =
+                    pair.sc.handle_message(hwnd, msg, wparam, lparam, &mut pair.cfg, false)
+                {
+                    return res;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        fn check_window_pixels_edge_to_edge(hwnd: HWND, w: i32, h: i32) -> (u32, u32, u32, u32) {
+            #[link(name = "user32")]
+            extern "system" {
+                fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: u32) -> i32;
+            }
+            unsafe {
+                let mut buf = DibBuffer::new();
+                assert!(buf.ensure_size(w, h));
+                for i in 0..(w * h) as usize {
+                    let off = i * 4;
+                    *buf.bits.add(off) = 0xFF;     // B
+                    *buf.bits.add(off + 1) = 0x00; // G
+                    *buf.bits.add(off + 2) = 0xFF; // R
+                    *buf.bits.add(off + 3) = 0xFF; // A
+                }
+                let ok = PrintWindow(hwnd, buf.mem_dc, 2); // PW_RENDERFULLCONTENT
+                assert!(ok != 0, "PrintWindow must succeed");
+                let px = |px_x: i32, px_y: i32| -> u32 {
+                    let cx = px_x.clamp(0, w - 1) as usize;
+                    let cy = px_y.clamp(0, h - 1) as usize;
+                    let off = (cy * w as usize + cx) * 4;
+                    let b = *buf.bits.add(off) as u32;
+                    let g = *buf.bits.add(off + 1) as u32;
+                    let r = *buf.bits.add(off + 2) as u32;
+                    (r << 16) | (g << 8) | b
+                };
+                (px(24, 24), px(w - 6, h / 2), px(w / 2, h - 6), px(w - 10, h - 10))
+            }
+        }
+
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            register_settings_class(hinst, test_wnd_proc);
+
+            let mut cfg = AppConfig::default();
+            cfg.studio_theme = StudioTheme::Forest;
+            cfg.studio_scale_pct = 100;
+            let mut sc = SettingsController::new(hinst);
+            sc.active_tab = StudioTab::Settings;
+            let mut pair = Box::new(Pair { sc, cfg });
+            TEST_PTR.with(|c| c.set(&mut *pair as *mut Pair));
+
+            let pump = || {
+                let mut m = MSG::default();
+                for _ in 0..200 {
+                    if !PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                        break;
+                    }
+                    let _ = TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+            };
+
+            let cfg_snap = pair.cfg.clone();
+            pair.sc.open(&cfg_snap, false);
+            pump();
+
+            let verify = |pair: &Pair, tag: &str| -> (i32, i32) {
+                let mut wr = RECT::default();
+                let mut cr = RECT::default();
+                let mut er = RECT::default();
+                assert!(GetWindowRect(pair.sc.hwnd, &mut wr).is_ok());
+                assert!(GetClientRect(pair.sc.hwnd, &mut cr).is_ok());
+                let _ = DwmGetWindowAttribute(
+                    pair.sc.hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    (&mut er as *mut RECT) as *mut _,
+                    size_of::<RECT>() as u32,
+                );
+                let ww = wr.right - wr.left;
+                let wh = wr.bottom - wr.top;
+                let cw = cr.right - cr.left;
+                let ch = cr.bottom - cr.top;
+                let ew = er.right - er.left;
+                let eh = er.bottom - er.top;
+                let (tl, mr, bm, br) = check_window_pixels_edge_to_edge(pair.sc.hwnd, ww, wh);
+                eprintln!(
+                    "[{}] pct={} u={:.4} win={}x{} buf={}x{} Win={}x{} Cli={}x{} Ext={}x{} tl=0x{:06X} mr=0x{:06X} bm=0x{:06X} br=0x{:06X}",
+                    tag, pair.cfg.studio_scale_pct, pair.sc.u, pair.sc.win_w, pair.sc.win_h,
+                    pair.sc.backbuf.width, pair.sc.backbuf.height, ww, wh, cw, ch, ew, eh, tl, mr, bm, br
+                );
+                assert_eq!((ww, wh), (pair.sc.win_w, pair.sc.win_h), "{tag}: WinRect != win_w/h");
+                assert_eq!((cw, ch), (pair.sc.win_w, pair.sc.win_h), "{tag}: CliRect != win_w/h");
+                assert_eq!((ew, eh), (pair.sc.win_w, pair.sc.win_h), "{tag}: DWM ExtFrame != win_w/h");
+                assert_eq!((pair.sc.backbuf.width, pair.sc.backbuf.height), (ww, wh), "{tag}: backbuf != WinRect");
+                assert_ne!(tl, 0xFF00FF, "{tag}: top-left unpainted");
+                assert_ne!(mr, 0xFF00FF, "{tag}: right edge unpainted");
+                assert_ne!(bm, 0xFF00FF, "{tag}: bottom edge unpainted");
+                assert_ne!(br, 0xFF00FF, "{tag}: bottom-right corner unpainted");
+                (ww, wh)
+            };
+
+            let (w100, h100) = verify(&pair, "OPEN_100");
+
+            let _ = pair.sc.activate_zone(HitZone::SetStudioScale(90), &mut pair.cfg);
+            pump();
+            let (w90, h90) = verify(&pair, "SCALE_90");
+
+            let _ = pair.sc.activate_zone(HitZone::SetStudioScale(115), &mut pair.cfg);
+            pump();
+            let (w115, h115) = verify(&pair, "SCALE_115");
+
+            let _ = pair.sc.activate_zone(HitZone::SetStudioScale(130), &mut pair.cfg);
+            pump();
+            let (w130, h130) = verify(&pair, "SCALE_130");
+
+            assert!(w90 < w100 && h90 < h100, "90% must be smaller than 100%");
+            assert!(w100 < w115 && h100 < h115, "115% must be larger than 100%");
+            assert!(w115 < w130 && h115 < h130, "130% must be larger than 115%");
+
+            // Also verify direct fresh open at 130%
+            pair.sc.cleanup();
+            let cfg_130 = pair.cfg.clone();
+            pair.sc.open(&cfg_130, false);
+            pump();
+            let (wf130, hf130) = verify(&pair, "FRESH_OPEN_130");
+            assert_eq!((wf130, hf130), (w130, h130));
+
+            TEST_PTR.with(|c| c.set(std::ptr::null_mut()));
+            pair.sc.cleanup();
             CoUninitialize();
         }
     }

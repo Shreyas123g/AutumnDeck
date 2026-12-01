@@ -4567,22 +4567,11 @@ impl DockHoverAnim {
     pub fn label(self) -> &'static str {
         match self {
             Self::ClassicWave => "Wave Zoom",
-            Self::SpringLift => "Spring Lift",
-            Self::TiltPop => "Tilt Pop",
-            Self::RippleGlow => "Ripple Halo",
-            Self::SubtleScale => "Subtle Scale",
-            Self::Off => "None",
-        }
-    }
-
-    pub fn desc(self) -> &'static str {
-        match self {
-            Self::ClassicWave => "Parabolic macOS wave",
-            Self::SpringLift => "High buoyancy float",
-            Self::TiltPop => "Crisp pop & tilt glow",
-            Self::RippleGlow => "Luminous halo pulse",
-            Self::SubtleScale => "Compact micro-zoom",
-            Self::Off => "Static icon row",
+            Self::SpringLift => "Pop Up",
+            Self::TiltPop => "Tilt",
+            Self::RippleGlow => "Glow Ring",
+            Self::SubtleScale => "Spotlight",
+            Self::Off => "Off",
         }
     }
 }
@@ -4628,10 +4617,10 @@ impl DockClickAnim {
     pub fn label(self) -> &'static str {
         match self {
             Self::SpringBounce => "Bounce",
-            Self::PulseRipple => "Pulse Ring",
-            Self::SquashPop => "Squash Pop",
+            Self::PulseRipple => "Pulse",
+            Self::SquashPop => "Squash",
             Self::DoubleHop => "Double Hop",
-            Self::Off => "None",
+            Self::Off => "Off",
         }
     }
 }
@@ -4676,11 +4665,11 @@ impl DockIdleAnim {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::ThemeDefault => "Theme Auto",
-            Self::BreathingGlow => "Breath Glow",
-            Self::FloatingWave => "Float Drift",
-            Self::AuroraSweep => "Glass Sweep",
-            Self::Off => "Still",
+            Self::ThemeDefault => "Auto",
+            Self::BreathingGlow => "Breath",
+            Self::FloatingWave => "Float",
+            Self::AuroraSweep => "Light Sweep",
+            Self::Off => "Off",
         }
     }
 }
@@ -4760,35 +4749,35 @@ impl RainmeterSkinId {
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::MondClock => "Mond Editorial",
-            Self::JaxEditorial => "Jax Stacked Clock",
-            Self::AestheticScript => "Sonder Script",
+            Self::MondClock => "Mond Display",
+            Self::JaxEditorial => "JaxCore Stacked",
+            Self::AestheticScript => "Ageo Script",
             Self::SwissTypoBar => "Simple Epoca",
             Self::CleartextMusic => "Cleartext Pure",
-            Self::VinylMinimal => "Floating Vinyl",
-            Self::VisBubbleRing => "VisBubble Halo",
-            Self::LanoSpectrum => "Lano Bars",
+            Self::VinylMinimal => "Vinyl Sleeve",
+            Self::VisBubbleRing => "VisBubble Rings",
+            Self::LanoSpectrum => "Fountain Bars",
             Self::WaveRibbon => "Ocean Wave",
             Self::SonderWeather => "Sonder Weather",
-            Self::MinimalQuote => "Zen Motto",
-            Self::CleanSysLine => "Simplic System",
+            Self::MinimalQuote => "Origami Editorial",
+            Self::CleanSysLine => "Circuitous Rings",
         }
     }
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Self::MondClock => "Wide-tracked weekday & thin time",
-            Self::JaxEditorial => "Bold stacked hours + accent line",
-            Self::AestheticScript => "Flowing calligraphy over thin clock",
-            Self::SwissTypoBar => "Left-aligned Swiss rule & date",
-            Self::CleartextMusic => "Frameless two-line Now Playing",
-            Self::VinylMinimal => "Spinning disc & borderless title",
-            Self::VisBubbleRing => "48-bar circular audio ring",
-            Self::LanoSpectrum => "Frameless live equalizer bars",
-            Self::WaveRibbon => "Smooth harmonic audio wave",
-            Self::SonderWeather => "Minimal temperature & sun glyph",
-            Self::MinimalQuote => "Clean serif quote & day tag",
-            Self::CleanSysLine => "Hairline CPU • RAM • NET • BAT",
+            Self::MondClock => "Wide stencil weekday & hairline date",
+            Self::JaxEditorial => "Bold + light stacked editorial clock",
+            Self::AestheticScript => "Watermark day & calligraphy script",
+            Self::SwissTypoBar => "Floating analog dial + digital clock",
+            Self::CleartextMusic => "Pure typography, hover controls",
+            Self::VinylMinimal => "Album sleeve + spinning vinyl disc",
+            Self::VisBubbleRing => "Dual-ring circular audio spectrum",
+            Self::LanoSpectrum => "Gradient bars + peak-hold reflection",
+            Self::WaveRibbon => "Layered silk harmonic wave",
+            Self::SonderWeather => "Layered sun-cloud & thin temp",
+            Self::MinimalQuote => "Diagonal accent slash & serif motto",
+            Self::CleanSysLine => "Frameless CPU • RAM • BAT arcs",
         }
     }
 
@@ -4810,35 +4799,35 @@ impl RainmeterSkinId {
 
     pub fn default_pos(self) -> (i32, i32) {
         match self {
-            Self::MondClock => (390, 96),
-            Self::JaxEditorial => (68, 92),
-            Self::AestheticScript => (400, 118),
-            Self::SwissTypoBar => (68, 120),
+            Self::MondClock => (390, 76),
+            Self::JaxEditorial => (72, 76),
+            Self::AestheticScript => (400, 82),
+            Self::SwissTypoBar => (72, 86),
             Self::CleartextMusic => (68, 560),
-            Self::VinylMinimal => (72, 536),
-            Self::VisBubbleRing => (520, 260),
-            Self::LanoSpectrum => (360, 588),
-            Self::WaveRibbon => (350, 578),
-            Self::SonderWeather => (956, 94),
-            Self::MinimalQuote => (380, 446),
-            Self::CleanSysLine => (760, 650),
+            Self::VinylMinimal => (68, 536),
+            Self::VisBubbleRing => (512, 240),
+            Self::LanoSpectrum => (560, 564),
+            Self::WaveRibbon => (350, 566),
+            Self::SonderWeather => (948, 82),
+            Self::MinimalQuote => (380, 348),
+            Self::CleanSysLine => (868, 558),
         }
     }
 
     pub fn logical_size(self) -> (f32, f32) {
         match self {
             Self::MondClock => (500.0, 146.0),
-            Self::JaxEditorial => (268.0, 168.0),
-            Self::AestheticScript => (480.0, 152.0),
-            Self::SwissTypoBar => (360.0, 128.0),
-            Self::CleartextMusic => (360.0, 96.0),
-            Self::VinylMinimal => (350.0, 112.0),
-            Self::VisBubbleRing => (240.0, 240.0),
-            Self::LanoSpectrum => (560.0, 112.0),
-            Self::WaveRibbon => (580.0, 108.0),
-            Self::SonderWeather => (256.0, 118.0),
-            Self::MinimalQuote => (520.0, 88.0),
-            Self::CleanSysLine => (460.0, 56.0),
+            Self::JaxEditorial => (280.0, 176.0),
+            Self::AestheticScript => (480.0, 164.0),
+            Self::SwissTypoBar => (400.0, 134.0),
+            Self::CleartextMusic => (340.0, 96.0),
+            Self::VinylMinimal => (360.0, 120.0),
+            Self::VisBubbleRing => (256.0, 256.0),
+            Self::LanoSpectrum => (560.0, 114.0),
+            Self::WaveRibbon => (580.0, 110.0),
+            Self::SonderWeather => (268.0, 126.0),
+            Self::MinimalQuote => (520.0, 100.0),
+            Self::CleanSysLine => (348.0, 108.0),
         }
     }
 

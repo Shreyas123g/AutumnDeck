@@ -1,13 +1,13 @@
-// AutumnXamlTap v5 — Minimal, non-blocking Windows 11 taskbar background TAP.
+// AutumnXamlTap v6 — Minimal, non-blocking Windows 11 multi-monitor taskbar background TAP.
 // Design goals for 100% Explorer stability on Win11 24H2/25H2/26100+:
 //   1. Wait for AdviseVisualTreeChange initial tree walk; if NO Taskbar.TaskbarFrame exists
 //      on this XAML thread (e.g. Start/Search/Tooltip/Thumbnail/Explorer tabs), immediately
 //      UnadviseVisualTreeChange and detach so non-taskbar UI threads run with ZERO hooks.
-//   2. Strictly target ONLY `ScreenEdgeStroke` (under TaskbarFrame -> RootGrid) and
-//      `BackgroundFill` / `BackgroundStroke` (under Taskbar.TaskbarBackground). Never
-//      touch BackgroundBorder, hover thumbnails, flyouts, Gripper, Grid, Height, or Visibility.
-//   3. Mutate ONLY `Opacity` ("0" when active, "1" on restore/detach) using a cached
-//      PropertyIndex and coalesced async messages on a single MsgWnd per taskbar thread.
+//   2. Target `Taskbar.TaskbarBackground` (`BackgroundControl`), `ScreenEdgeStroke`, and
+//      `BackgroundFill` / `BackgroundStroke` across both primary and secondary taskbars
+//      (with per-element Opacity property index resolution so secondary monitors work cleanly!).
+//   3. Mutate ONLY `Opacity` ("0" when active, "1" on restore/detach) via coalesced async
+//      messages on `AutumnTapMsgWndV6`.
 //   4. Zero synchronous disk file logging on Explorer's XAML thread.
 
 #define WIN32_LEAN_AND_MEAN
@@ -18,6 +18,7 @@
 #include <xamlOM.h>
 #include <initguid.h>
 #include <atomic>
+#include <utility>
 #include <vector>
 
 DEFINE_GUID(CLSID_AutumnXamlTap,
@@ -27,14 +28,14 @@ DEFINE_GUID(CLSID_AutumnXamlTap,
 #define WM_APP_TAP_DETACH   (WM_USER + 78)
 #define WM_APP_TAP_SCHEDULE (WM_USER + 79)
 #define WM_APP_TAP_VERSION  (WM_USER + 80)
-#define AUTUMN_TAP_PROTO_VER 5
+#define AUTUMN_TAP_PROTO_VER 6
 #define TIMER_TAP_COALESCE  1
 
 struct TapSharedConfig {
     UINT32 version;
     UINT32 active;
     UINT32 tint_argb;
-    UINT32 border_argb;
+    UINT32 border_argb; // bit 0: 1 = include secondary taskbars, 0 = primary only
 };
 
 static std::atomic<long> g_dllRefs{ 0 };
@@ -87,13 +88,14 @@ class AutumnTap final : public IObjectWithSite, public IVisualTreeServiceCallbac
     std::vector<InstanceHandle> m_bgControls;
     std::vector<InstanceHandle> m_bgContainers;
     std::vector<InstanceHandle> m_bgRects;
-    std::vector<InstanceHandle> m_hiddenRects;
+    std::vector<InstanceHandle> m_hiddenHandles;
+    std::vector<std::pair<InstanceHandle, InstanceHandle>> m_parentMap;
 
-    int m_opacityPropIdx = -1;
+    int m_rectOpacityPropIdx = -1;
+    int m_ctrlOpacityPropIdx = -1;
     bool m_inTreeInit = false;
     bool m_applying = false;
-    UINT32 m_lastCfgVer = 0;
-    TapSharedConfig m_lastCfg{ 0, 1, 0, 0 };
+    TapSharedConfig m_lastCfg{ 0, 1, 0, 1 };
 
 public:
     AutumnTap() {
@@ -183,14 +185,18 @@ public:
         VisualElement element,
         VisualMutationType mutationType) override {
         if (mutationType == Add) {
-            bool addedBgRect = false;
+            if (element.Handle != 0 && relation.Parent != 0) {
+                SetParentLink(element.Handle, relation.Parent);
+            }
+            bool addedBg = false;
             if (IsTaskbarFrameType(element.Name, element.Type)) {
                 AddUnique(m_taskbarFrames, element.Handle);
             } else if (IsTaskbarBgType(element.Name, element.Type)) {
                 AddUnique(m_bgControls, element.Handle);
+                addedBg = true;
             } else if (element.Name && wcscmp(element.Name, L"ScreenEdgeStroke") == 0) {
                 AddUnique(m_bgRects, element.Handle);
-                addedBgRect = true;
+                addedBg = true;
             } else if (ContainsHandle(m_taskbarFrames, relation.Parent)) {
                 if (element.Name && wcscmp(element.Name, L"RootGrid") == 0) {
                     AddUnique(m_rootGrids, element.Handle);
@@ -199,7 +205,7 @@ public:
                 if (element.Name && (wcscmp(element.Name, L"BackgroundFill") == 0 ||
                                      wcscmp(element.Name, L"BackgroundStroke") == 0)) {
                     AddUnique(m_bgRects, element.Handle);
-                    addedBgRect = true;
+                    addedBg = true;
                 } else {
                     AddUnique(m_bgContainers, element.Handle);
                 }
@@ -207,13 +213,13 @@ public:
                 if (element.Name && (wcscmp(element.Name, L"BackgroundFill") == 0 ||
                                      wcscmp(element.Name, L"BackgroundStroke") == 0)) {
                     AddUnique(m_bgRects, element.Handle);
-                    addedBgRect = true;
+                    addedBg = true;
                 } else if (element.Type && wcsstr(element.Type, L"Grid") != nullptr) {
                     AddUnique(m_bgContainers, element.Handle);
                 }
             }
 
-            if (addedBgRect && !m_inTreeInit && m_msgWnd && m_lastCfg.active) {
+            if (addedBg && !m_inTreeInit && m_msgWnd && m_lastCfg.active) {
                 PostMessageW(m_msgWnd, WM_APP_TAP_SCHEDULE, 0, 0);
             }
         } else if (mutationType == Remove) {
@@ -222,7 +228,8 @@ public:
             RemoveHandle(m_bgControls, element.Handle);
             RemoveHandle(m_bgContainers, element.Handle);
             RemoveHandle(m_bgRects, element.Handle);
-            RemoveHandle(m_hiddenRects, element.Handle);
+            RemoveHandle(m_hiddenHandles, element.Handle);
+            RemoveParentLink(element.Handle);
         }
         return S_OK;
     }
@@ -235,21 +242,68 @@ public:
         if (m_applying || !m_msgWnd || !m_lastCfg.active) {
             return S_OK;
         }
-        // Only react if VisualStateManager changed one of our tracked taskbar background shapes
-        // or its TaskbarBackground control (never react to icon hover, tooltips, or Start).
         if (!ContainsHandle(m_bgRects, element) && !ContainsHandle(m_bgControls, element)) {
             return S_OK;
         }
         if (ContainsHandle(m_bgRects, element)) {
-            RemoveHandle(m_hiddenRects, element);
+            RemoveHandle(m_hiddenHandles, element);
         } else {
-            m_hiddenRects.clear();
+            m_hiddenHandles.clear();
         }
         PostMessageW(m_msgWnd, WM_APP_TAP_SCHEDULE, 0, 0);
         return S_OK;
     }
 
 private:
+    void SetParentLink(InstanceHandle child, InstanceHandle parent) {
+        for (size_t i = 0; i < m_parentMap.size(); ++i) {
+            if (m_parentMap[i].first == child) {
+                m_parentMap[i].second = parent;
+                return;
+            }
+        }
+        if (m_parentMap.size() < 4096) {
+            m_parentMap.push_back(std::make_pair(child, parent));
+        }
+    }
+
+    void RemoveParentLink(InstanceHandle child) {
+        for (size_t i = 0; i < m_parentMap.size();) {
+            if (m_parentMap[i].first == child) {
+                m_parentMap[i] = m_parentMap.back();
+                m_parentMap.pop_back();
+            } else {
+                ++i;
+            }
+        }
+    }
+
+    InstanceHandle FindOwnerTaskbarFrame(InstanceHandle h) const {
+        InstanceHandle cur = h;
+        for (int depth = 0; depth < 16 && cur != 0; ++depth) {
+            if (ContainsHandle(m_taskbarFrames, cur)) {
+                return cur;
+            }
+            InstanceHandle next = 0;
+            for (size_t i = 0; i < m_parentMap.size(); ++i) {
+                if (m_parentMap[i].first == cur) {
+                    next = m_parentMap[i].second;
+                    break;
+                }
+            }
+            cur = next;
+        }
+        return 0;
+    }
+
+    bool ShouldHideElement(InstanceHandle h, bool active, bool includeSecondary) const {
+        if (!active) return false;
+        if (includeSecondary || m_taskbarFrames.size() <= 1) return true;
+        InstanceHandle owner = FindOwnerTaskbarFrame(h);
+        if (owner == 0) return true;
+        return owner == m_taskbarFrames[0];
+    }
+
     static bool ReadSharedConfig(TapSharedConfig& outCfg) {
         HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\AutumnTaskbarTapCfg");
         if (!hMap) return false;
@@ -270,10 +324,10 @@ private:
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = MsgWndProc;
         wc.hInstance = g_hMod ? g_hMod : GetModuleHandleW(nullptr);
-        wc.lpszClassName = L"AutumnTapMsgWndV5";
+        wc.lpszClassName = L"AutumnTapMsgWndV6";
         RegisterClassExW(&wc);
         m_msgWnd = CreateWindowExW(
-            0, L"AutumnTapMsgWndV5", L"AutumnTapCtrlV5",
+            0, L"AutumnTapMsgWndV6", L"AutumnTapCtrlV6",
             0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, this);
     }
 
@@ -297,8 +351,10 @@ private:
         m_bgControls.clear();
         m_bgContainers.clear();
         m_bgRects.clear();
-        m_hiddenRects.clear();
-        m_opacityPropIdx = -1;
+        m_hiddenHandles.clear();
+        m_parentMap.clear();
+        m_rectOpacityPropIdx = -1;
+        m_ctrlOpacityPropIdx = -1;
     }
 
     static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -318,13 +374,13 @@ private:
             TapSharedConfig cfg = self->m_lastCfg;
             if (!ReadSharedConfig(cfg)) {
                 cfg.active = (wp != 0) ? 1 : 0;
+                cfg.border_argb = 1;
             }
-            if (cfg.version != self->m_lastCfgVer || cfg.active != self->m_lastCfg.active) {
-                self->m_hiddenRects.clear();
-            }
+            // Always clear cache on explicit APPLY so hotplugged secondary taskbars or
+            // Secondary Display toggles refresh immediately.
+            self->m_hiddenHandles.clear();
             self->m_lastCfg = cfg;
-            self->m_lastCfgVer = cfg.version;
-            self->ApplyOpacityToBgRects(cfg.active != 0);
+            self->ApplyOpacityToBgTargets(cfg.active != 0, (cfg.border_argb & 1) != 0);
             return 1;
         }
         if (msg == WM_APP_TAP_SCHEDULE) {
@@ -334,22 +390,22 @@ private:
         if (msg == WM_TIMER && wp == TIMER_TAP_COALESCE) {
             KillTimer(hwnd, TIMER_TAP_COALESCE);
             if (self->m_lastCfg.active) {
-                self->ApplyOpacityToBgRects(true);
+                self->ApplyOpacityToBgTargets(true, (self->m_lastCfg.border_argb & 1) != 0);
             }
             return 0;
         }
         if (msg == WM_APP_TAP_DETACH) {
             KillTimer(hwnd, TIMER_TAP_COALESCE);
             self->m_lastCfg.active = 0;
-            self->m_hiddenRects.clear();
-            self->ApplyOpacityToBgRects(false);
+            self->m_hiddenHandles.clear();
+            self->ApplyOpacityToBgTargets(false, true);
             return 1;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
-    int ResolveOpacityPropIndex(InstanceHandle handle) {
-        if (m_opacityPropIdx >= 0) return m_opacityPropIdx;
+    int ResolveOpacityPropIndex(InstanceHandle handle, int& cacheSlot) {
+        if (cacheSlot >= 0) return cacheSlot;
         if (!m_vts) return -1;
         unsigned int srcCount = 0, propCount = 0;
         PropertyChainSource* sources = nullptr;
@@ -378,37 +434,55 @@ private:
         if (sources) CoTaskMemFree(sources);
         if (props) CoTaskMemFree(props);
         if (found >= 0) {
-            m_opacityPropIdx = found;
+            cacheSlot = found;
         }
         return found;
     }
 
-    void ApplyOpacityToBgRects(bool hide) {
-        if (!m_vts || m_applying || m_bgRects.empty()) return;
-        m_applying = true;
-        auto rects = m_bgRects;
-        BSTR bstrType = SysAllocString(L"Windows.Foundation.Double");
-        BSTR bstrVal = SysAllocString(hide ? L"0" : L"1");
-        if (bstrType && bstrVal) {
-            for (size_t i = 0; i < rects.size(); ++i) {
-                InstanceHandle h = rects[i];
-                if (hide && ContainsHandle(m_hiddenRects, h)) {
-                    continue;
-                }
-                int idx = ResolveOpacityPropIndex(h);
-                if (idx < 0) continue;
-                InstanceHandle valInst = 0;
-                if (SUCCEEDED(m_vts->CreateInstance(bstrType, bstrVal, &valInst)) && valInst) {
-                    if (SUCCEEDED(m_vts->SetProperty(h, valInst, (unsigned int)idx))) {
-                        if (hide) {
-                            AddUnique(m_hiddenRects, h);
-                        }
+    void ApplyOpacityBatch(
+        const std::vector<InstanceHandle>& handles,
+        int& propCache,
+        bool active,
+        bool includeSecondary,
+        BSTR bstrType,
+        BSTR bstrZero,
+        BSTR bstrOne) {
+        for (size_t i = 0; i < handles.size(); ++i) {
+            InstanceHandle h = handles[i];
+            bool wantHide = ShouldHideElement(h, active, includeSecondary);
+            if (wantHide && ContainsHandle(m_hiddenHandles, h)) {
+                continue;
+            }
+            int idx = ResolveOpacityPropIndex(h, propCache);
+            if (idx < 0) continue;
+            InstanceHandle valInst = 0;
+            if (SUCCEEDED(m_vts->CreateInstance(bstrType, wantHide ? bstrZero : bstrOne, &valInst)) && valInst) {
+                if (SUCCEEDED(m_vts->SetProperty(h, valInst, (unsigned int)idx))) {
+                    if (wantHide) {
+                        AddUnique(m_hiddenHandles, h);
+                    } else {
+                        RemoveHandle(m_hiddenHandles, h);
                     }
                 }
             }
         }
+    }
+
+    void ApplyOpacityToBgTargets(bool active, bool includeSecondary) {
+        if (!m_vts || m_applying || (m_bgRects.empty() && m_bgControls.empty())) return;
+        m_applying = true;
+        auto rects = m_bgRects;
+        auto ctrls = m_bgControls;
+        BSTR bstrType = SysAllocString(L"Windows.Foundation.Double");
+        BSTR bstrZero = SysAllocString(L"0");
+        BSTR bstrOne = SysAllocString(L"1");
+        if (bstrType && bstrZero && bstrOne) {
+            ApplyOpacityBatch(rects, m_rectOpacityPropIdx, active, includeSecondary, bstrType, bstrZero, bstrOne);
+            ApplyOpacityBatch(ctrls, m_ctrlOpacityPropIdx, active, includeSecondary, bstrType, bstrZero, bstrOne);
+        }
         if (bstrType) SysFreeString(bstrType);
-        if (bstrVal) SysFreeString(bstrVal);
+        if (bstrZero) SysFreeString(bstrZero);
+        if (bstrOne) SysFreeString(bstrOne);
         m_applying = false;
     }
 };

@@ -1314,6 +1314,54 @@ struct DockMonitorPane {
     smooth_cursor_rest: Option<f32>,
 }
 
+/// Picks the visually topmost dock slot at client coordinates `(lx, ly)`.
+///
+/// Mirrors the icon draw order (`draw_order` in `paint_pane`): when a magnified icon
+/// (e.g. 200%–250% hover zoom) overlaps neighboring slots to its left or right, clicking
+/// its left/right side MUST resolve to the front-most magnified icon rather than whichever
+/// adjacent neighbor appears earlier in linear `0..N` order.
+fn pick_topmost_dock_slot_hit(
+    layout: &[DockLayoutSlot],
+    hovered_idx: Option<usize>,
+    lx: f32,
+    ly: f32,
+) -> Option<usize> {
+    let mut best: Option<(usize, (u8, i32, i64))> = None;
+    for (idx, item) in layout.iter().enumerate() {
+        if item.is_divider || item.is_spacer {
+            continue;
+        }
+        if lx < item.hit_rect.left
+            || lx > item.hit_rect.right
+            || ly < item.hit_rect.top
+            || ly > item.hit_rect.bottom
+        {
+            continue;
+        }
+        let half = item.icon_size * 0.52;
+        let in_visual_icon = lx >= item.center_x - half
+            && lx <= item.center_x + half
+            && ly >= item.center_y - half
+            && ly <= item.center_y + half;
+        let hov_tier = if hovered_idx == Some(item.slot_idx) {
+            if in_visual_icon { 2u8 } else { 1u8 }
+        } else {
+            0u8
+        };
+        let sz_key = (item.icon_size * 100.0).round() as i32;
+        let dx = lx - item.center_x;
+        let dy = ly - item.center_y;
+        let neg_dist_sq = -((dx * dx + dy * dy) * 100.0).round() as i64;
+        let rank = (hov_tier, sz_key, neg_dist_sq);
+        match best {
+            None => best = Some((idx, rank)),
+            Some((_, prev_rank)) if rank > prev_rank => best = Some((idx, rank)),
+            _ => {}
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
 impl DockMonitorPane {
     fn new(mon_rect: RECT, is_primary: bool) -> Self {
         Self {
@@ -1532,18 +1580,7 @@ impl DockMonitorPane {
     }
 
     fn hit_slot_at_client(&self, lx: f32, ly: f32) -> Option<usize> {
-        for (idx, item) in self.layout.iter().enumerate() {
-            if !item.is_divider
-                && !item.is_spacer
-                && lx >= item.hit_rect.left
-                && lx <= item.hit_rect.right
-                && ly >= item.hit_rect.top
-                && ly <= item.hit_rect.bottom
-            {
-                return Some(idx);
-            }
-        }
-        None
+        pick_topmost_dock_slot_hit(&self.layout, self.hovered_idx, lx, ly)
     }
 
     fn is_point_in_dock_band(
@@ -2499,7 +2536,7 @@ impl MacDockEngine {
         if !want_top_bar && !want_dock {
             return Vec::new();
         }
-        self.reconcile_monitors(true);
+        self.reconcile_monitors(true, cfg.secondary_display_enabled);
         for pane in &mut self.panes {
             pane.update_dpi();
         }
@@ -3172,7 +3209,7 @@ impl MacDockEngine {
         }
     }
 
-    fn reconcile_monitors(&mut self, ensure_windows: bool) {
+    fn reconcile_monitors(&mut self, ensure_windows: bool, include_secondary: bool) {
         let mut infos = crate::taskbar_hide::TaskbarHider::query_all_monitors();
         if infos.is_empty() {
             infos.push(windows::Win32::Graphics::Gdi::MONITORINFO {
@@ -3186,6 +3223,9 @@ impl MacDockEngine {
             let is_primary = (m.dwFlags & 1) != 0;
             (!is_primary, m.rcMonitor.left, m.rcMonitor.top)
         });
+        if !include_secondary && infos.len() > 1 {
+            infos.truncate(1);
+        }
         let mut old = std::mem::take(&mut self.panes);
         let mut next = Vec::with_capacity(infos.len());
         for (idx, mi) in infos.into_iter().enumerate() {
@@ -3296,7 +3336,7 @@ impl MacDockEngine {
             return;
         }
         TRAY_OVERFLOW_ABORT.store(false, std::sync::atomic::Ordering::SeqCst);
-        self.reconcile_monitors(true);
+        self.reconcile_monitors(true, cfg.secondary_display_enabled);
         self.dirty_windows = true;
         self.mark_dirty_paint();
         self.tick(cfg);
@@ -3875,7 +3915,7 @@ impl MacDockEngine {
             return;
         }
         if self.panes.is_empty() {
-            self.reconcile_monitors(true);
+            self.reconcile_monitors(true, cfg.secondary_display_enabled);
             if self.panes.is_empty() {
                 return;
             }
@@ -3974,7 +4014,7 @@ impl MacDockEngine {
             || now.duration_since(self.last_full_sync) >= self.fallback_full_sync_interval()
         {
             let was_dirty = self.dirty_windows;
-            self.reconcile_monitors(true);
+            self.reconcile_monitors(true, cfg.secondary_display_enabled);
             let slots_changed = self.rebuild_slots(cfg);
             if was_dirty || slots_changed {
                 self.mark_dirty_paint();
@@ -6529,24 +6569,30 @@ impl MacDockEngine {
             DockSlotKind::StartLauncher => {
                 self.thumb_popup.hide();
                 self.thumb_owner_hwnd = HWND::default();
-                self.pop_until
-                    .insert(id_key, Instant::now() + Duration::from_millis(180));
+                if cfg.mac_dock_bounce {
+                    self.pop_until
+                        .insert(id_key, Instant::now() + Duration::from_millis(180));
+                }
                 trigger_start_menu();
                 MacDockAction::None
             }
             DockSlotKind::SearchButton => {
                 self.thumb_popup.hide();
                 self.thumb_owner_hwnd = HWND::default();
-                self.pop_until
-                    .insert(id_key, Instant::now() + Duration::from_millis(180));
+                if cfg.mac_dock_bounce {
+                    self.pop_until
+                        .insert(id_key, Instant::now() + Duration::from_millis(180));
+                }
                 send_win_chord(0x53); // Win+S Search
                 MacDockAction::None
             }
             DockSlotKind::TaskViewButton | DockSlotKind::ActiveAppChip { .. } => {
                 self.thumb_popup.hide();
                 self.thumb_owner_hwnd = HWND::default();
-                self.pop_until
-                    .insert(id_key, Instant::now() + Duration::from_millis(180));
+                if cfg.mac_dock_bounce {
+                    self.pop_until
+                        .insert(id_key, Instant::now() + Duration::from_millis(180));
+                }
                 send_win_chord(0x09); // Win+Tab Task View
                 MacDockAction::None
             }
@@ -6556,8 +6602,10 @@ impl MacDockEngine {
                 self.thumb_owner_hwnd = HWND::default();
                 self.panes[pi].hovered_idx = None;
                 self.mark_dirty_paint();
-                self.pop_until
-                    .insert(id_key, Instant::now() + Duration::from_millis(180));
+                if cfg.mac_dock_bounce {
+                    self.pop_until
+                        .insert(id_key, Instant::now() + Duration::from_millis(180));
+                }
                 let anchor_rc = self.slot_screen_rect(pi, idx);
                 toggle_hidden_tray_overflow(
                     self.hinst,
@@ -6575,8 +6623,10 @@ impl MacDockEngine {
                 self.thumb_owner_hwnd = HWND::default();
                 self.panes[pi].hovered_idx = None;
                 self.mark_dirty_paint();
-                self.pop_until
-                    .insert(id_key, Instant::now() + Duration::from_millis(180));
+                if cfg.mac_dock_bounce {
+                    self.pop_until
+                        .insert(id_key, Instant::now() + Duration::from_millis(180));
+                }
                 let anchor_rc = self.slot_screen_rect(pi, idx);
                 toggle_anchored_emoji_panel(anchor_rc, cfg.mac_dock_edge);
                 MacDockAction::None
@@ -6587,8 +6637,10 @@ impl MacDockEngine {
                 self.thumb_owner_hwnd = HWND::default();
                 self.panes[pi].hovered_idx = None;
                 self.mark_dirty_paint();
-                self.pop_until
-                    .insert(id_key, Instant::now() + Duration::from_millis(180));
+                if cfg.mac_dock_bounce {
+                    self.pop_until
+                        .insert(id_key, Instant::now() + Duration::from_millis(180));
+                }
                 let anchor_rc = self.slot_screen_rect(pi, idx);
                 self.show_input_language_menu(pi, anchor_rc, cfg);
                 MacDockAction::None
@@ -6598,8 +6650,10 @@ impl MacDockEngine {
                 self.thumb_owner_hwnd = HWND::default();
                 self.panes[pi].hovered_idx = None;
                 self.mark_dirty_paint();
-                self.pop_until
-                    .insert(id_key, Instant::now() + Duration::from_millis(180));
+                if cfg.mac_dock_bounce {
+                    self.pop_until
+                        .insert(id_key, Instant::now() + Duration::from_millis(180));
+                }
                 let anchor_rc = self.slot_screen_rect(pi, idx);
                 let mon_rc = self.panes[pi].mon_rect;
                 let dpi_u = self.panes[pi].dpi_u;
@@ -6618,8 +6672,10 @@ impl MacDockEngine {
                 self.thumb_owner_hwnd = HWND::default();
                 self.panes[pi].hovered_idx = None;
                 self.mark_dirty_paint();
-                self.pop_until
-                    .insert(id_key, Instant::now() + Duration::from_millis(180));
+                if cfg.mac_dock_bounce {
+                    self.pop_until
+                        .insert(id_key, Instant::now() + Duration::from_millis(180));
+                }
                 let anchor_rc = self.slot_screen_rect(pi, idx);
                 let mon_rc = self.panes[pi].mon_rect;
                 let dpi_u = self.panes[pi].dpi_u;
@@ -6636,8 +6692,10 @@ impl MacDockEngine {
             DockSlotKind::ShowDesktopSliver => {
                 self.thumb_popup.hide();
                 self.thumb_owner_hwnd = HWND::default();
-                self.pop_until
-                    .insert(id_key, Instant::now() + Duration::from_millis(180));
+                if cfg.mac_dock_bounce {
+                    self.pop_until
+                        .insert(id_key, Instant::now() + Duration::from_millis(180));
+                }
                 send_win_chord(0x44); // Win+D Show Desktop
                 MacDockAction::None
             }
@@ -7252,40 +7310,46 @@ impl MacDockEngine {
         let active_hkl = query_active_hkl_for_window(&self.panes, target_fg);
 
         self.menu_open = true;
-        let (menu_hw, menu_mon) = self
+        let (menu_hw, menu_mon, dpi_u) = self
             .panes
             .get(pi)
-            .map(|p| (p.hwnd, p.mon_rect))
-            .unwrap_or_else(|| (self.menu_hwnd(), self.menu_mon_rect()));
+            .map(|p| (p.hwnd, p.mon_rect, p.dpi_u))
+            .unwrap_or_else(|| (self.menu_hwnd(), self.menu_mon_rect(), 1.0));
+        let half_est_w = (128.0 * dpi_u).round() as i32;
+        let anchor_cx = (anchor_rc.left + anchor_rc.right) / 2;
         let popup_pt = match cfg.mac_dock_edge {
             MacDockEdge::Bottom => POINT {
-                x: (anchor_rc.left + anchor_rc.right) / 2,
-                y: anchor_rc.top - 6,
+                x: (anchor_cx - half_est_w).max(menu_mon.left + 8),
+                y: anchor_rc.top - (8.0 * dpi_u).round() as i32,
             },
             MacDockEdge::Top => POINT {
-                x: (anchor_rc.left + anchor_rc.right) / 2,
-                y: anchor_rc.bottom + 6,
+                x: (anchor_cx - half_est_w).max(menu_mon.left + 8),
+                y: anchor_rc.bottom + (8.0 * dpi_u).round() as i32,
             },
             MacDockEdge::Left => POINT {
-                x: anchor_rc.right + 6,
+                x: anchor_rc.right + (8.0 * dpi_u).round() as i32,
                 y: (anchor_rc.top + anchor_rc.bottom) / 2,
             },
             MacDockEdge::Right => POINT {
-                x: anchor_rc.left - 6,
+                x: anchor_rc.left - (8.0 * dpi_u).round() as i32,
                 y: (anchor_rc.top + anchor_rc.bottom) / 2,
             },
         };
 
-        let chosen = unsafe {
+        let mut keep_focus = false;
+        let (chosen, prev_fg) = unsafe {
+            let prev_fg = force_foreground_for_menu(menu_hw);
             let Ok(hmenu) = CreatePopupMenu() else {
                 self.menu_open = false;
+                restore_prev_fg(menu_hw, prev_fg);
                 return;
             };
             let hdr = to_wide("Keyboard & Input");
             let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, PCWSTR(hdr.as_ptr()));
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             for (i, lay) in layouts.iter().enumerate() {
-                let lbl = to_wide(&lay.display_name);
+                let tag = lay.badge_tag().replace('\n', " ");
+                let lbl = to_wide(&format!("{}  —  {}", tag, lay.display_name));
                 let flags = if lay.hkl == active_hkl
                     || (active_hkl == 0 && i == 0)
                     || ((lay.hkl & 0xFFFF) == (active_hkl & 0xFFFF) && layouts.len() == 1)
@@ -7306,7 +7370,7 @@ impl MacDockEngine {
 
             let cmd = self.track_glass_hmenu(menu_hw, hmenu, popup_pt, cfg, menu_mon);
             let _ = DestroyMenu(hmenu);
-            cmd
+            (cmd, prev_fg)
         };
         self.menu_open = false;
 
@@ -7329,12 +7393,20 @@ impl MacDockEngine {
                 }
             }
             send_win_chord(0x20);
+            keep_focus = true;
             self.dirty_windows = true;
             self.mark_dirty_paint();
         } else if chosen == 2002 {
+            keep_focus = true;
             launch_app_path("TabTip.exe");
         } else if chosen == 2003 {
+            keep_focus = true;
             launch_app_path("ms-settings:regionlanguage");
+        }
+        if !keep_focus {
+            unsafe {
+                restore_prev_fg(menu_hw, prev_fg);
+            }
         }
     }
 
@@ -13815,9 +13887,16 @@ pub(crate) struct TrayCutoutWell {
     pub bottom: f32,
 }
 
-/// Computes local physical-pixel rounded keycap cutout wells inside `ov_rc` for each
-/// UIA-discovered native tray button rectangle. Empty slots and outer padding stay covered
-/// by our front glass overlay.
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: u32) -> BOOL;
+}
+
+const PW_RENDERFULLCONTENT_FLAG: u32 = 0x0000_0002;
+
+/// Computes tight local physical-pixel icon cutout wells inside `ov_rc` for each
+/// UIA-discovered native tray button rectangle. Sized tightly to Windows 11's 16x16
+/// logical px tray glyphs so dark native button padding never leaks around icons.
 pub(crate) fn compute_tray_overflow_cutout_wells(
     ov_rc: RECT,
     btn_rects: &[RECT],
@@ -13859,10 +13938,11 @@ pub(crate) fn compute_tray_overflow_cutout_wells(
         if dup {
             continue;
         }
-        let inset = (bw.min(bh) * 0.13).clamp(2.5 * scale, 6.0 * scale);
-        let side = (bw.min(bh) - inset * 2.0)
-            .clamp(22.0 * scale, 38.0 * scale)
-            .min(bw.min(bh));
+        // Windows 11 tray icons are 16x16 DIP centered inside ~40x40 DIP button cells.
+        // Fit tightly around the icon glyph (~18.5 DIP) so the native dark box stays covered.
+        let side = (18.5 * scale)
+            .clamp(16.0 * scale, 22.0 * scale)
+            .min((bw.min(bh) - 2.0 * scale).max(12.0 * scale));
         let half = side * 0.5;
         let left = (cx - half).max(2.0 * scale);
         let top = (cy - half).max(2.0 * scale);
@@ -13881,10 +13961,15 @@ pub(crate) fn compute_tray_overflow_cutout_wells(
     wells
 }
 
-/// Renders premultiplied BGRA pixels for our front glass bar with anti-aliased transparent
-/// rounded cutout wells (`alpha = 0` inside each live icon well, sculpted bezel rim around wells).
-pub(crate) fn render_tray_overflow_front_bits(
+/// Renders premultiplied BGRA pixels for our front glass bar with icon-only transparent cutouts.
+/// When `captured_ov_bgra` contains a live `PrintWindow` capture of Explorer's overflow island,
+/// masks strictly around each icon's actual non-background glyph pixels so ZERO black/dark native
+/// background boxes appear around icons (and automatically dark-tints white-outline monochrome
+/// dark-mode tray icons when rendered on a light glass theme).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_tray_overflow_front_bits_with_capture(
     bits: &mut [u8],
+    captured_ov_bgra: Option<&[u8]>,
     w: i32,
     h: i32,
     wells: &[TrayCutoutWell],
@@ -13899,23 +13984,149 @@ pub(crate) fn render_tray_overflow_front_bits(
     let scale = u.clamp(1.0, 4.0);
     let wf = w as f32;
     let hf = h as f32;
-    let outer_rad = (7.5 * scale).min(wf * 0.25).min(hf * 0.25);
-    let fill_a: f32 = if wells.is_empty() { 232.0 } else { 246.0 };
-    let rim_a: f32 = 224.0;
-    let well_rad_base = 7.5 * scale;
-    let bevel_col: (f32, f32, f32) = if is_light {
-        (
-            (rim.0 as f32 * 0.72),
-            (rim.1 as f32 * 0.74),
-            (rim.2 as f32 * 0.78),
-        )
-    } else {
-        (
-            (rim.0 as f32 + 28.0).min(255.0),
-            (rim.1 as f32 + 28.0).min(255.0),
-            (rim.2 as f32 + 32.0).min(255.0),
-        )
-    };
+    let outer_rad = (8.0 * scale).min(wf * 0.25).min(hf * 0.25);
+    let fill_a: f32 = if wells.is_empty() { 236.0 } else { 250.0 };
+    let rim_a: f32 = 228.0;
+    let well_rad_base = 3.5 * scale;
+    let px_count = (w as usize) * (h as usize);
+
+    // Optional per-pixel glyph mask derived from captured Explorer overflow surface:
+    // mask_cov[p] == 0   -> cover with our glass surface (100% hides native dark box)
+    // mask_cov[p] == 255 -> transparent hole showing live native icon pixel
+    // mono_ink[p] > 0    -> paint dark ink on light glass for dark-mode white monochrome icons
+    let mut mask_cov: Vec<u8> = Vec::new();
+    let mut mono_ink: Vec<u8> = Vec::new();
+    let mut pixel_masked_well = vec![false; wells.len()];
+
+    if let Some(cap) = captured_ov_bgra.filter(|c| c.len() >= px_count * 4) {
+        mask_cov.resize(px_count, 0);
+        mono_ink.resize(px_count, 0);
+        let sample_px = |sx: i32, sy: i32| -> (u8, u8, u8) {
+            let x = sx.clamp(0, w - 1);
+            let y = sy.clamp(0, h - 1);
+            let o = ((y * w + x) * 4) as usize;
+            (cap[o + 2], cap[o + 1], cap[o])
+        };
+        let min_fg_pixels = (5.0 * scale * scale).round().max(4.0) as usize;
+        let sample_half = (13.0 * scale).round() as i32;
+        let icon_half = (10.5 * scale).round() as i32;
+
+        for (wi, well) in wells.iter().enumerate() {
+            let cx = ((well.left + well.right) * 0.5).round() as i32;
+            let cy = ((well.top + well.bottom) * 0.5).round() as i32;
+            let sx0 = (cx - sample_half).max(1);
+            let sy0 = (cy - sample_half).max(1);
+            let sx1 = (cx + sample_half).min(w - 2);
+            let sy1 = (cy + sample_half).min(h - 2);
+            if sx1 <= sx0 + 4 || sy1 <= sy0 + 4 {
+                continue;
+            }
+            // Estimate native cell background RGB from the 4 outer corners around the 16x16 icon
+            let c0 = sample_px(sx0, sy0);
+            let c1 = sample_px(sx1, sy0);
+            let c2 = sample_px(sx0, sy1);
+            let c3 = sample_px(sx1, sy1);
+            let mut rs = [c0.0, c1.0, c2.0, c3.0];
+            let mut gs = [c0.1, c1.1, c2.1, c3.1];
+            let mut bs = [c0.2, c1.2, c2.2, c3.2];
+            rs.sort_unstable();
+            gs.sort_unstable();
+            bs.sort_unstable();
+            let nb = (
+                ((rs[1] as u16 + rs[2] as u16) / 2) as u8,
+                ((gs[1] as u16 + gs[2] as u16) / 2) as u8,
+                ((bs[1] as u16 + bs[2] as u16) / 2) as u8,
+            );
+            let nb_luma = rgb_luma(nb);
+
+            let ix0 = (cx - icon_half).max(1);
+            let iy0 = (cy - icon_half).max(1);
+            let ix1 = (cx + icon_half).min(w - 2);
+            let iy1 = (cy + icon_half).min(h - 2);
+
+            let mut fg_cnt = 0usize;
+            let mut fg_luma_sum = 0.0f32;
+            let mut fg_sat_sum = 0.0f32;
+            for py in iy0..=iy1 {
+                for px in ix0..=ix1 {
+                    let (r, g, b) = sample_px(px, py);
+                    let diff = r.abs_diff(nb.0).max(g.abs_diff(nb.1)).max(b.abs_diff(nb.2));
+                    if diff >= 18 {
+                        fg_cnt += 1;
+                        fg_luma_sum += rgb_luma((r, g, b));
+                        let cmax = r.max(g).max(b) as f32;
+                        let cmin = r.min(g).min(b) as f32;
+                        fg_sat_sum += (cmax - cmin) / 255.0;
+                    }
+                }
+            }
+            if fg_cnt < min_fg_pixels {
+                continue;
+            }
+            pixel_masked_well[wi] = true;
+            let avg_luma = fg_luma_sum / fg_cnt as f32;
+            let avg_sat = fg_sat_sum / fg_cnt as f32;
+            let is_white_mono_on_light =
+                is_light && nb_luma < 0.36 && avg_luma > 0.70 && avg_sat < 0.16;
+
+            for py in iy0..=iy1 {
+                for px in ix0..=ix1 {
+                    let (r, g, b) = sample_px(px, py);
+                    let diff = r.abs_diff(nb.0).max(g.abs_diff(nb.1)).max(b.abs_diff(nb.2));
+                    if diff < 12 {
+                        continue;
+                    }
+                    let idx = (py * w + px) as usize;
+                    if is_white_mono_on_light {
+                        let pl = rgb_luma((r, g, b));
+                        let strength = ((pl - nb_luma) / (1.0 - nb_luma).max(0.15)).clamp(0.0, 1.0);
+                        let ink = (strength * 245.0).round().clamp(0.0, 245.0) as u8;
+                        if ink > mono_ink[idx] {
+                            mono_ink[idx] = ink;
+                        }
+                    } else if diff >= 22 {
+                        mask_cov[idx] = 255;
+                    } else {
+                        let soft = (((diff - 12) as f32 / 10.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        if soft > mask_cov[idx] {
+                            mask_cov[idx] = soft;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Precompute fallback geometric wells once (skip any well already cleanly pixel-masked)
+    struct PreWell {
+        l: f32,
+        t: f32,
+        r: f32,
+        b: f32,
+        rad: f32,
+        y_min: f32,
+        y_max: f32,
+    }
+    let pad = 1.5 * scale;
+    let fallback_wells: Vec<PreWell> = wells
+        .iter()
+        .enumerate()
+        .filter(|&(wi, _)| !pixel_masked_well[wi])
+        .map(|(_, well)| {
+            let wrad = well_rad_base
+                .min((well.right - well.left) * 0.28)
+                .min((well.bottom - well.top) * 0.28);
+            PreWell {
+                l: well.left,
+                t: well.top,
+                r: well.right,
+                b: well.bottom,
+                rad: wrad,
+                y_min: well.top - pad,
+                y_max: well.bottom + pad,
+            }
+        })
+        .collect();
 
     #[inline]
     fn rbox_sdf(px: f32, py: f32, l: f32, t: f32, r: f32, b: f32, rad: f32) -> f32 {
@@ -13928,20 +14139,33 @@ pub(crate) fn render_tray_overflow_front_bits(
         qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad
     }
 
+    let has_pixel_mask = !mask_cov.is_empty();
+    let aa = 0.8 * scale;
+    let mut row_wells: Vec<usize> = Vec::with_capacity(fallback_wells.len());
+
     for y in 0..h {
         let py = y as f32 + 0.5;
         let dy = (outer_rad - py).max(py - (hf - outer_rad)).max(0.0);
         let grad_t = py / hf.max(1.0);
-        let sheen = 9.0 - 15.0 * grad_t;
+        let sheen = 7.0 - 12.0 * grad_t;
         let fb_r = (bg.0 as f32 + sheen).clamp(0.0, 255.0);
         let fb_g = (bg.1 as f32 + sheen).clamp(0.0, 255.0);
         let fb_b = (bg.2 as f32 + sheen * 1.05).clamp(0.0, 255.0);
+
+        row_wells.clear();
+        for (fi, fw) in fallback_wells.iter().enumerate() {
+            if py >= fw.y_min && py <= fw.y_max {
+                row_wells.push(fi);
+            }
+        }
+        let row_base = (y * w) as usize;
 
         for x in 0..w {
             let px = x as f32 + 0.5;
             let dx = (outer_rad - px).max(px - (wf - outer_rad)).max(0.0);
             let dist = dx.hypot(dy) - outer_rad;
-            let off = ((y * w + x) * 4) as usize;
+            let p_idx = row_base + x as usize;
+            let off = p_idx * 4;
 
             if dist > 0.6 * scale {
                 bits[off] = 0;
@@ -13951,27 +14175,44 @@ pub(crate) fn render_tray_overflow_front_bits(
                 continue;
             }
 
-            // Compute minimum rounded-rect distance to any live icon cutout well
+            if has_pixel_mask {
+                let mcov = mask_cov[p_idx];
+                if mcov == 255 {
+                    bits[off] = 0;
+                    bits[off + 1] = 0;
+                    bits[off + 2] = 0;
+                    bits[off + 3] = 0;
+                    continue;
+                }
+                let mink = mono_ink[p_idx];
+                if mink > 0 {
+                    let outer_cov = ((0.6 * scale - dist) / (1.1 * scale)).clamp(0.0, 1.0);
+                    let t = mink as f32 / 255.0;
+                    let cr = fb_r * (1.0 - t) + 24.0 * t;
+                    let cg = fb_g * (1.0 - t) + 30.0 * t;
+                    let cb = fb_b * (1.0 - t) + 42.0 * t;
+                    let ca = fill_a * outer_cov;
+                    let af = (ca / 255.0).clamp(0.0, 1.0);
+                    bits[off] = (cb * af).round().clamp(0.0, 255.0) as u8;
+                    bits[off + 1] = (cg * af).round().clamp(0.0, 255.0) as u8;
+                    bits[off + 2] = (cr * af).round().clamp(0.0, 255.0) as u8;
+                    bits[off + 3] = ca.round().clamp(0.0, 255.0) as u8;
+                    continue;
+                }
+            }
+
+            // Fallback tight icon-only cutout when PrintWindow capture wasn't available for this cell
             let mut min_wd = f32::MAX;
-            for well in wells {
-                let wrad = well_rad_base
-                    .min((well.right - well.left) * 0.36)
-                    .min((well.bottom - well.top) * 0.36);
-                let pad = 2.0 * scale;
-                if px >= well.left - pad
-                    && px <= well.right + pad
-                    && py >= well.top - pad
-                    && py <= well.bottom + pad
-                {
-                    let wd = rbox_sdf(px, py, well.left, well.top, well.right, well.bottom, wrad);
+            for &fi in &row_wells {
+                let fw = &fallback_wells[fi];
+                if px >= fw.l - pad && px <= fw.r + pad {
+                    let wd = rbox_sdf(px, py, fw.l, fw.t, fw.r, fw.b, fw.rad);
                     if wd < min_wd {
                         min_wd = wd;
                     }
                 }
             }
 
-            // Interior of live cutout well -> 100% transparent so underlying Explorer icon shows cleanly
-            let aa = 0.85 * scale;
             if min_wd <= -aa {
                 bits[off] = 0;
                 bits[off + 1] = 0;
@@ -13980,25 +14221,25 @@ pub(crate) fn render_tray_overflow_front_bits(
                 continue;
             }
 
-            // Outer glass surface color & outer rim blend
             let outer_cov = ((0.6 * scale - dist) / (1.1 * scale)).clamp(0.0, 1.0);
             let rim_mix = if dist > -1.35 * scale {
                 ((dist + 1.35 * scale) / (1.35 * scale)).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let mut cr = fb_r + (rim.0 as f32 - fb_r) * rim_mix;
-            let mut cg = fb_g + (rim.1 as f32 - fb_g) * rim_mix;
-            let mut cb = fb_b + (rim.2 as f32 - fb_b) * rim_mix;
+            let cr = fb_r + (rim.0 as f32 - fb_r) * rim_mix;
+            let cg = fb_g + (rim.1 as f32 - fb_g) * rim_mix;
+            let cb = fb_b + (rim.2 as f32 - fb_b) * rim_mix;
             let mut ca = (fill_a + (rim_a - fill_a) * rim_mix) * outer_cov;
 
-            // Smooth cutout AA + sculpted inner keycap socket bezel
-            if min_wd < 1.35 * scale {
+            if has_pixel_mask {
+                let mcov = mask_cov[p_idx];
+                if mcov > 0 {
+                    ca *= 1.0 - (mcov as f32 / 255.0);
+                }
+            }
+            if min_wd < aa {
                 let hole_cov = ((min_wd + aa) / (2.0 * aa)).clamp(0.0, 1.0);
-                let inner_rim_w = ((1.35 * scale - min_wd) / (1.35 * scale)).clamp(0.0, 1.0) * 0.72;
-                cr += (bevel_col.0 - cr) * inner_rim_w;
-                cg += (bevel_col.1 - cg) * inner_rim_w;
-                cb += (bevel_col.2 - cb) * inner_rim_w;
                 ca *= hole_cov;
             }
 
@@ -14009,6 +14250,22 @@ pub(crate) fn render_tray_overflow_front_bits(
             bits[off + 3] = ca.round().clamp(0.0, 255.0) as u8;
         }
     }
+}
+
+/// Renders premultiplied BGRA pixels for our front glass bar with anti-aliased tight icon-only
+/// transparent cutouts (fallback entry point when no live `PrintWindow` capture is supplied).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn render_tray_overflow_front_bits(
+    bits: &mut [u8],
+    w: i32,
+    h: i32,
+    wells: &[TrayCutoutWell],
+    bg: (u8, u8, u8),
+    rim: (u8, u8, u8),
+    is_light: bool,
+    u: f32,
+) {
+    render_tray_overflow_front_bits_with_capture(bits, None, w, h, wells, bg, rim, is_light, u);
 }
 
 struct TrayOverflowUia {
@@ -14112,6 +14369,7 @@ struct TrayOverflowBackdrop {
     hwnd: HWND,
     uia: Option<TrayOverflowUia>,
     dib: DibSurface,
+    capture_dib: DibSurface,
     last_rc: RECT,
     last_wells: Vec<TrayCutoutWell>,
     last_theme_key: Option<((u8, u8, u8), (u8, u8, u8), bool)>,
@@ -14172,6 +14430,7 @@ impl TrayOverflowBackdrop {
             hwnd,
             uia: TrayOverflowUia::new(),
             dib: DibSurface::new(),
+            capture_dib: DibSurface::new(),
             last_rc: RECT::default(),
             last_wells: Vec::new(),
             last_theme_key: None,
@@ -14262,13 +14521,13 @@ impl TrayOverflowBackdrop {
 
         let size_changed = rc != self.last_rc;
         // Poll UIA aggressively (6-16ms) until icons settle on open so the bar snaps on
-        // immediately alongside Explorer, then back off to 90ms steady-state polling.
+        // immediately alongside Explorer, then back off to 350ms steady-state polling for low CPU.
         let poll_interval_ms = if self.ready_ms.is_none() || self.last_wells.is_empty() {
             6
-        } else if elapsed_ms < 360 {
+        } else if elapsed_ms < 320 {
             16
         } else {
-            90
+            350
         };
         let should_poll_uia = size_changed
             || self.last_uia_poll.elapsed() >= Duration::from_millis(poll_interval_ms);
@@ -14373,8 +14632,22 @@ impl TrayOverflowBackdrop {
             self.last_wells = next_wells;
             self.last_theme_key = Some(tkey);
             if self.dib.ensure_size(w, h) {
-                render_tray_overflow_front_bits(
+                // Capture Explorer's XAML overflow surface once per layout change so we can mask
+                // strictly around each icon's true glyph pixels (zero black boxes around icons!).
+                let cap_ok = !self.last_wells.is_empty()
+                    && self.capture_dib.ensure_size(w, h)
+                    && {
+                        self.capture_dib.bits_mut().fill(0);
+                        PrintWindow(ov, self.capture_dib.mem_dc, PW_RENDERFULLCONTENT_FLAG).as_bool()
+                    };
+                let cap_slice = if cap_ok {
+                    Some(self.capture_dib.bits_mut() as &[u8])
+                } else {
+                    None
+                };
+                render_tray_overflow_front_bits_with_capture(
                     self.dib.bits_mut(),
+                    cap_slice,
                     w,
                     h,
                     &self.last_wells,
@@ -14560,10 +14833,10 @@ unsafe fn anchor_and_monitor_tray_overflow(
         }
         let step_ms = if backdrop.ready_ms.is_none() {
             6
-        } else if wait_start.elapsed() < Duration::from_millis(360) {
+        } else if wait_start.elapsed() < Duration::from_millis(320) {
             16
         } else {
-            24
+            45
         };
         std::thread::sleep(Duration::from_millis(step_ms));
     }
@@ -14890,17 +15163,27 @@ fn send_win_chord(vk_byte: u16) {
 pub(crate) fn compute_dock_glass_menu_theme(cfg: &AppConfig) -> crate::glass_menu::GlassMenuTheme {
     let pal = effective_taskbar_palette(cfg);
     let spec = resolve_shelf_spec(cfg);
+    let font_size_px = cfg.w_apps.label_font_size_px.clamp(10, 20) as f32;
+    let custom_font_rgb = cfg
+        .w_apps
+        .custom_font_rgb
+        .or(cfg.w_clock.custom_text_rgb)
+        .or(cfg.w_tray.custom_icon_rgb)
+        .map(unpack_rgb);
     if is_dock_surface_transparent(cfg) {
         let rim = if cfg.amber_border && cfg.tb_theme == TaskbarTheme::AutumnCrystal {
             Some((spec.rim_outer.0, spec.rim_outer.1, spec.rim_outer.2))
         } else {
             Some((188, 198, 214))
         };
+        let font_rgb = custom_font_rgb.filter(|&c| rgb_luma(c) < 0.72);
         return crate::glass_menu::GlassMenuTheme {
             is_light: true,
             accent_rgb: pal.accent,
             bg_rgb: Some((250, 251, 254)),
             rim_rgb: rim,
+            font_rgb,
+            font_size_px,
         };
     }
     let bg_rgb = if let Some(hex) = cfg.w_shelf.custom_bg_rgb {
@@ -14913,17 +15196,21 @@ pub(crate) fn compute_dock_glass_menu_theme(cfg: &AppConfig) -> crate::glass_men
     } else {
         spec.bg_mid
     };
-    let is_light = rgb_luma(bg_rgb) > 0.54;
+    let bg_luma = rgb_luma(bg_rgb);
+    let is_light = bg_luma > 0.54;
     let rim_rgb = if cfg.amber_border && cfg.tb_theme == TaskbarTheme::AutumnCrystal {
         Some((spec.rim_outer.0, spec.rim_outer.1, spec.rim_outer.2))
     } else {
         Some(shade_rgb(bg_rgb, if is_light { -34 } else { 42 }))
     };
+    let font_rgb = custom_font_rgb.filter(|&c| (rgb_luma(c) - bg_luma).abs() > 0.22);
     crate::glass_menu::GlassMenuTheme {
         is_light,
         accent_rgb: pal.accent,
         bg_rgb: Some(bg_rgb),
         rim_rgb,
+        font_rgb,
+        font_size_px,
     }
 }
 
@@ -19294,11 +19581,13 @@ mod tests {
                 th
             );
 
-            // Even if audio/net/battery meters are hidden while the dock stays active,
+            // Even if audio/net/battery/emoji/input tray elements are hidden while the dock stays active,
             // HiddenTrayChevron MUST stay reachable on Clean & Minimal bottom docks
             cfg.w_tray.show_audio = false;
             cfg.w_tray.show_net = false;
             cfg.w_tray.show_battery = false;
+            cfg.w_tray.show_emoji = false;
+            cfg.w_tray.show_input = false;
             assert!(cfg.w_tray.is_all_elements_off());
             assert!(!cfg.is_dock_all_elements_off());
             eng.rebuild_slots(&cfg);
@@ -19884,11 +20173,11 @@ mod tests {
         eng.panes[0].window_shown = true;
         eng.panes[0].canvas_rect = RECT { left: 260, top: 960, right: 1660, bottom: 1080 };
 
-        // 1. Default PillsDetached: HiddenTrayChevron present, Emoji/Input hidden, unified capsule enabled
+        // 1. Default PillsDetached: HiddenTrayChevron, Emoji & Input all enabled by default; unified capsule enabled
         eng.rebuild_slots(&cfg);
         assert!(eng.slots.iter().any(|s| matches!(s, DockSlotKind::HiddenTrayChevron)));
-        assert!(!eng.slots.iter().any(|s| matches!(s, DockSlotKind::EmojiButton)));
-        assert!(!eng.slots.iter().any(|s| matches!(s, DockSlotKind::InputIndicator { .. })));
+        assert!(eng.slots.iter().any(|s| matches!(s, DockSlotKind::EmojiButton)));
+        assert!(eng.slots.iter().any(|s| matches!(s, DockSlotKind::InputIndicator { .. })));
         eng.tick_panes_only(&cfg);
         assert!(
             eng.panes[0].unified_tray_rect_local.is_some(),
@@ -21195,5 +21484,126 @@ mod tests {
         // 3. Dismiss instantly when Explorer closes or cloaks its overflow window.
         assert!(should_hide_tray_overflow_overlay(false, true, false, 1, false, 11, true, 500));
         assert!(should_hide_tray_overflow_overlay(false, true, false, 1, false, 0, true, 500));
+    }
+
+    #[test]
+    fn magnified_icon_side_click_hits_topmost_hovered_app_not_neighbor() {
+        let make_slot = |idx: usize, cx: f32, cy: f32, ico: f32| DockLayoutSlot {
+            slot_idx: idx,
+            is_divider: false,
+            is_spacer: false,
+            center_x: cx,
+            center_y: cy,
+            icon_size: ico,
+            slot_rect: D2D_RECT_F {
+                left: cx - 22.0,
+                top: cy - 22.0,
+                right: cx + 22.0,
+                bottom: cy + 22.0,
+            },
+            hit_rect: D2D_RECT_F {
+                left: cx - ico * 0.5 - 2.0,
+                top: cy - ico * 0.5 - 2.0,
+                right: cx + ico * 0.5 + 2.0,
+                bottom: cy + ico * 0.5 + 2.0,
+            },
+            label: format!("App{}", idx),
+            inline_text: String::new(),
+            inline_alpha: 0.0,
+            dot_count: 1,
+            has_windows: true,
+            is_active: false,
+            is_flashing: false,
+        };
+        // Calculator (idx 0, base 40px) | CapCut (idx 1, hovered 250% = 100px!) | IDM (idx 2, base 40px)
+        let layout = vec![
+            make_slot(0, 100.0, 80.0, 40.0),
+            make_slot(1, 148.0, 62.0, 100.0),
+            make_slot(2, 196.0, 80.0, 40.0),
+        ];
+        // Left side of CapCut overlaps Calculator's hit_rect (x=112, y=80) -> MUST hit CapCut (idx 1)
+        assert_eq!(pick_topmost_dock_slot_hit(&layout, Some(1), 112.0, 80.0), Some(1));
+        // Right side of CapCut overlaps IDM's hit_rect (x=184, y=80) -> MUST hit CapCut (idx 1)
+        assert_eq!(pick_topmost_dock_slot_hit(&layout, Some(1), 184.0, 80.0), Some(1));
+        // Far left strictly on Calculator (x=86, y=80) -> hits Calculator (idx 0)
+        assert_eq!(pick_topmost_dock_slot_hit(&layout, Some(1), 86.0, 80.0), Some(0));
+    }
+
+    #[test]
+    fn tray_overflow_pixel_capture_eliminates_dark_box_and_tints_white_mono_icons() {
+        let w = 100;
+        let h = 60;
+        let ov_rc = RECT { left: 0, top: 0, right: w, bottom: h };
+        let btns = [
+            RECT { left: 10, top: 10, right: 50, bottom: 50 }, // cell 0: colorful blue icon
+            RECT { left: 50, top: 10, right: 90, bottom: 50 }, // cell 1: white monochrome icon
+        ];
+        let wells = compute_tray_overflow_cutout_wells(ov_rc, &btns, 1.0);
+        assert_eq!(wells.len(), 2);
+        // Tight icon-only fallback width (~18.5px, NOT ~32px black box)
+        assert!((wells[0].right - wells[0].left) <= 22.0);
+
+        // Build synthetic dark-mode Explorer capture (#242424 native background)
+        let mut cap = vec![0u8; (w * h * 4) as usize];
+        for p in cap.chunks_exact_mut(4) {
+            p[0] = 36;
+            p[1] = 36;
+            p[2] = 36;
+            p[3] = 255;
+        }
+        // Cell 0 center (30,30): 8x8 blue Bluetooth icon
+        for y in 26..34 {
+            for x in 26..34 {
+                let o = ((y * w + x) * 4) as usize;
+                cap[o] = 240;
+                cap[o + 1] = 120;
+                cap[o + 2] = 20;
+            }
+        }
+        // Cell 1 center (70,30): 8x8 white monochrome USB icon
+        for y in 26..34 {
+            for x in 66..74 {
+                let o = ((y * w + x) * 4) as usize;
+                cap[o] = 245;
+                cap[o + 1] = 245;
+                cap[o + 2] = 245;
+            }
+        }
+
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        render_tray_overflow_front_bits_with_capture(
+            &mut out,
+            Some(&cap),
+            w,
+            h,
+            &wells,
+            (244, 247, 252),
+            (196, 206, 224),
+            true,
+            1.0,
+        );
+        let px = |x: i32, y: i32| -> (u8, u8, u8, u8) {
+            let o = ((y * w + x) * 4) as usize;
+            (out[o + 2], out[o + 1], out[o], out[o + 3])
+        };
+        // Cell 0 dark padding right beside icon (x=21, y=30) MUST be covered by white glass (NOT transparent black box!)
+        assert!(px(21, 30).3 >= 230, "Dark cell padding around icon must be covered by glass");
+        // Cell 0 colorful icon center (x=30, y=30) MUST be transparent so live icon shines through
+        assert_eq!(px(30, 30).3, 0, "Colorful icon glyph must punch transparent hole");
+        // Cell 1 white monochrome icon on light glass MUST be tinted dark ink on our front surface
+        let (mr, mg, mb, ma) = px(70, 30);
+        assert!(ma >= 220 && mr < 90 && mg < 90 && mb < 100, "White mono icon on light glass must render crisp dark ink");
+    }
+
+    #[test]
+    fn dock_glass_menu_theme_propagates_font_color_and_size() {
+        let mut cfg = AppConfig::default();
+        cfg.w_apps.label_font_size_px = 16;
+        cfg.w_apps.custom_font_rgb = Some(0xF5D061);
+        cfg.w_shelf.custom_bg_rgb = Some(0x142A1E); // dark green dock
+        let th = compute_dock_glass_menu_theme(&cfg);
+        assert_eq!(th.bg_rgb, Some((0x14, 0x2A, 0x1E)));
+        assert_eq!(th.font_rgb, Some((0xF5, 0xD0, 0x61)));
+        assert_eq!(th.font_size_px, 16.0);
     }
 }

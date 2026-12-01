@@ -7713,9 +7713,12 @@ pub unsafe fn draw_dock_slot_fx_styled(
     let card_h_px = (aligned_card_rect.bottom - aligned_card_rect.top).max(1.0);
     let card_min_side = card_w_px.min(card_h_px);
 
-    // Per-App Brand Glow aura only on floating/carded docks (never draw an unclipped circular
-    // halo behind lifted/magnified icons in Super Taskbar / FullEdgeTaskbar).
-    if card_style != DockSlotCardStyle::MinimalNone && spec.layout != DockLayoutKind::FullEdgeTaskbar {
+    // Per-App Brand Glow aura only when Hover FX is enabled on floating/carded docks
+    // (never draw an unclipped circular halo behind lifted/magnified icons when Hover FX is off).
+    if cfg.tb_hover_react
+        && card_style != DockSlotCardStyle::MinimalNone
+        && spec.layout != DockLayoutKind::FullEdgeTaskbar
+    {
         if let Some((br_r, br_g, br_b)) = brand_rgb {
             if is_active || is_hovered || has_windows {
                 let aura_a = if is_hovered { 0.28 } else if is_active { 0.20 } else { 0.11 };
@@ -7743,7 +7746,7 @@ pub unsafe fn draw_dock_slot_fx_styled(
 
     match card_style {
         DockSlotCardStyle::MinimalNone => {
-            if is_hovered && spec.layout != DockLayoutKind::FullEdgeTaskbar {
+            if is_hovered && cfg.tb_hover_react && spec.layout != DockLayoutKind::FullEdgeTaskbar {
                 let glow = brand_rgb.unwrap_or(spec.dot_glow);
                 br.SetColor(&rgba(glow.0, glow.1, glow.2, 0.09));
                 rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: icon_cx, Y: icon_cy }, radiusX: sz * 0.62, radiusY: sz * 0.62 }, br);

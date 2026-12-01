@@ -38,21 +38,23 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
     HDC, HGDIOBJ,
 };
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LEFT, VK_MBUTTON, VK_RBUTTON, VK_RETURN,
     VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, GetMenuItemCount, GetMenuItemInfoW, LoadCursorW, MsgWaitForMultipleObjects,
-    PeekMessageW, RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowPos,
-    TranslateMessage, UpdateLayeredWindow, HMENU, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    MENUITEMINFOW, MFS_CHECKED, MFS_DISABLED, MFS_GRAYED, MFT_SEPARATOR, MIIM_FTYPE, MIIM_ID,
-    MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, MSG, PM_REMOVE, QS_ALLINPUT, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, ULW_ALPHA, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetCursorPos, GetForegroundWindow, GetMenuItemCount, GetMenuItemInfoW,
+    GetWindowThreadProcessId, LoadCursorW, MsgWaitForMultipleObjects, PeekMessageW,
+    RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowPos, TranslateMessage,
+    UpdateLayeredWindow, HMENU, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MENUITEMINFOW, MFS_CHECKED,
+    MFS_DISABLED, MFS_GRAYED, MFT_SEPARATOR, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING,
+    MIIM_SUBMENU, MSG, PM_REMOVE, QS_ALLINPUT, SWP_NOACTIVATE, SWP_SHOWWINDOW, ULW_ALPHA,
+    WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_numerics::Vector2;
 
@@ -128,6 +130,10 @@ pub struct GlassMenuTheme {
     pub bg_rgb: Option<(u8, u8, u8)>,
     /// Optional dock-matched rim/border RGB.
     pub rim_rgb: Option<(u8, u8, u8)>,
+    /// Optional explicit font/glyph RGB matching dock label font color (Issue #5).
+    pub font_rgb: Option<(u8, u8, u8)>,
+    /// Item font size in DIPs matching the active dock label/tooltip size (Issue #5).
+    pub font_size_px: f32,
 }
 
 impl Default for GlassMenuTheme {
@@ -137,6 +143,8 @@ impl Default for GlassMenuTheme {
             accent_rgb: (116, 178, 255),
             bg_rgb: None,
             rim_rgb: None,
+            font_rgb: None,
+            font_size_px: 12.5,
         }
     }
 }
@@ -375,11 +383,17 @@ struct PanelLayout {
     rows: Vec<RowMetrics>,
 }
 
-fn measure_panel(items: &[GlassMenuItem], u: f32) -> PanelLayout {
+fn measure_panel(items: &[GlassMenuItem], u: f32, font_size_px: f32) -> PanelLayout {
+    let fs = if font_size_px.is_finite() && font_size_px >= 9.0 {
+        font_size_px.clamp(10.0, 20.0)
+    } else {
+        12.5
+    };
+    let fscale = (fs / 12.5).clamp(0.84, 1.55);
     let pad = (12.0 * u).round();
     let pad_y = (7.0 * u).round();
-    let row_h = (31.0 * u).round();
-    let hdr_h = (25.0 * u).round();
+    let row_h = ((31.0 * fscale).clamp(27.0, 44.0) * u).round();
+    let hdr_h = ((25.0 * fscale).clamp(22.0, 36.0) * u).round();
     let sep_h = (11.0 * u).round();
 
     let mut max_chars = 16usize;
@@ -395,10 +409,10 @@ fn measure_panel(items: &[GlassMenuItem], u: f32) -> PanelLayout {
             GlassMenuItem::Separator => {}
         }
     }
-    let est_text_w = (max_chars as f32) * (6.75 * u);
+    let est_text_w = (max_chars as f32) * (6.75 * fscale * u);
     let extra_w = (68.0 + if has_sub { 18.0 } else { 0.0 }) * u;
     let card_w = (est_text_w + extra_w)
-        .clamp(206.0 * u, 336.0 * u)
+        .clamp(206.0 * u, (336.0 * fscale.max(1.0)).min(460.0) * u)
         .round();
 
     let mut cur_y = pad + pad_y;
@@ -1438,7 +1452,9 @@ impl MenuPanel {
                         }
                     }
                     GlassMenuItem::Header(title) => {
-                        br.SetColor(&if theme.is_light {
+                        br.SetColor(&if let Some((fr, fg, fb)) = theme.font_rgb {
+                            rgba(fr, fg, fb, 0.78)
+                        } else if theme.is_light {
                             rgba(32, 40, 56, 0.80)
                         } else {
                             rgba(220, 228, 240, 0.82)
@@ -1532,6 +1548,8 @@ impl MenuPanel {
                             } else {
                                 rgba(244, 108, 120, 0.92)
                             }
+                        } else if let Some((fr, fg, fb)) = theme.font_rgb {
+                            rgba(fr, fg, fb, if is_hov || *checked { 1.0 } else { 0.92 })
                         } else if *checked {
                             if theme.bg_rgb.is_some() {
                                 if theme.is_light {
@@ -1588,6 +1606,8 @@ impl MenuPanel {
                             } else {
                                 rgba(255, 142, 152, 1.0)
                             }
+                        } else if let Some((fr, fg, fb)) = theme.font_rgb {
+                            rgba(fr, fg, fb, if is_hov { 1.0 } else { 0.95 })
                         } else if theme.is_light {
                             rgba(22, 27, 38, 0.96)
                         } else if is_hov {
@@ -1650,7 +1670,9 @@ impl MenuPanel {
                             });
                             base_rt.DrawRoundedRectangle(&pill_r, &br, (0.9 * u).max(0.8), None);
                         }
-                        br.SetColor(&if is_hov {
+                        br.SetColor(&if let Some((fr, fg, fb)) = theme.font_rgb {
+                            rgba(fr, fg, fb, if is_hov { 1.0 } else { 0.92 })
+                        } else if is_hov {
                             if theme.bg_rgb.is_some() {
                                 if theme.is_light {
                                     rgba(12, 16, 24, 1.0)
@@ -1682,7 +1704,9 @@ impl MenuPanel {
                             (1.35 * u).max(1.1),
                         );
 
-                        br.SetColor(&if theme.is_light {
+                        br.SetColor(&if let Some((fr, fg, fb)) = theme.font_rgb {
+                            rgba(fr, fg, fb, if is_hov { 1.0 } else { 0.95 })
+                        } else if theme.is_light {
                             rgba(22, 27, 38, 0.96)
                         } else if is_hov {
                             rgba(255, 255, 255, 1.0)
@@ -1797,7 +1821,7 @@ impl ActiveGlassMenu {
             }
             _ => return,
         };
-        let sub_layout = measure_panel(&sub_items, self.u);
+        let sub_layout = measure_panel(&sub_items, self.u, self.theme.font_size_px);
         let Some(sub_dib) = MenuDib::create(sub_layout.win_w, sub_layout.win_h) else {
             return;
         };
@@ -2231,13 +2255,19 @@ pub unsafe fn track_glass_popup_menu(
     let Ok(dc_rt) = d2d.CreateDCRenderTarget(&rt_props) else {
         return 0;
     };
+    let item_fs = if theme.font_size_px.is_finite() && theme.font_size_px >= 9.0 {
+        theme.font_size_px.clamp(10.0, 20.0)
+    } else {
+        12.5
+    };
+    let hdr_fs = (item_fs - 2.0).clamp(9.0, 18.0);
     let Ok(tf_item) = dw.CreateTextFormat(
         w!("Segoe UI Variable Text"),
         None,
         DWRITE_FONT_WEIGHT_MEDIUM,
         DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL,
-        12.5 * u,
+        item_fs * u,
         w!("en-US"),
     ) else {
         return 0;
@@ -2252,7 +2282,7 @@ pub unsafe fn track_glass_popup_menu(
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL,
-        10.5 * u,
+        hdr_fs * u,
         w!("en-US"),
     ) else {
         return 0;
@@ -2261,7 +2291,7 @@ pub unsafe fn track_glass_popup_menu(
     let _ = tf_hdr.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     let _ = tf_hdr.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 
-    let layout = measure_panel(&items, u);
+    let layout = measure_panel(&items, u, item_fs);
     let Some(dib) = MenuDib::create(layout.win_w, layout.win_h) else {
         return 0;
     };
@@ -2346,7 +2376,21 @@ pub unsafe fn track_glass_popup_menu(
         state.panels[0].layout.win_h,
         SWP_SHOWWINDOW,
     );
+    // Reliably promote the glass popup to foreground even when invoked from a WS_EX_NOACTIVATE
+    // dock/tray window (prevents poll_tick from dismissing the popup on non-focused clicks).
+    let prev_fg = GetForegroundWindow();
+    let fg_tid = if !prev_fg.0.is_null() {
+        GetWindowThreadProcessId(prev_fg, None)
+    } else {
+        0
+    };
+    let cur_tid = GetCurrentThreadId();
+    let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+    let _ = BringWindowToTop(state.panels[0].hwnd);
     let _ = SetForegroundWindow(state.panels[0].hwnd);
+    if attached {
+        let _ = AttachThreadInput(cur_tid, fg_tid, false);
+    }
 
     let mut msg = MSG::default();
     while !state.done {

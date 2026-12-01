@@ -1296,6 +1296,7 @@ pub struct VideoWallpaperEngine {
     /// for both active video playback and zero-CPU/zero-GPU static image wallpapers.
     video_hwnd: HWND,
     sec_panes: Vec<SecWallpaperPane>,
+    secondary_enabled: bool,
     screen_rect: RECT,
     backdrop_dib: Option<StaticDib>,
     static_mode: bool,
@@ -1378,6 +1379,7 @@ impl VideoWallpaperEngine {
             hwnd: HWND::default(),
             video_hwnd: HWND::default(),
             sec_panes: Vec::new(),
+            secondary_enabled: true,
             screen_rect: RECT {
                 left: 0,
                 top: 0,
@@ -1770,6 +1772,8 @@ impl VideoWallpaperEngine {
         let path_changed = !self.active_path.eq_ignore_ascii_case(&cfg.wallpaper_path);
         let was_enabled = self.enabled;
         let prev_pause_max = self.pause_when_covered;
+        let sec_changed = self.secondary_enabled != cfg.secondary_display_enabled;
+        self.secondary_enabled = cfg.secondary_display_enabled;
         self.enabled = want_enabled;
         self.mute = cfg.wallpaper_mute;
         self.volume_pct = cfg.wallpaper_volume_pct;
@@ -1800,7 +1804,7 @@ impl VideoWallpaperEngine {
                 || (!self.swap_chain_has_frame
                     && self.backdrop_dib.is_none()
                     && self.static_load_state != StaticLoadState::Loading);
-            if needs_reload {
+            if needs_reload || sec_changed {
                 self.pending_resume_sec = 0.0;
                 self.active_path = cfg.wallpaper_path.clone();
                 self.start_static_image(&cfg.wallpaper_path);
@@ -1836,6 +1840,9 @@ impl VideoWallpaperEngine {
             self.active_path = cfg.wallpaper_path.clone();
             self.start_player(&cfg.wallpaper_path);
         } else {
+            if sec_changed {
+                self.ensure_window();
+            }
             if prev_pause_max && !self.pause_when_covered && self.paused_by_cover {
                 self.update_pause_for_cover(false);
             }
@@ -2365,7 +2372,11 @@ impl VideoWallpaperEngine {
         self.screen_w = (primary_rect.right - primary_rect.left).max(2);
         self.screen_h = (primary_rect.bottom - primary_rect.top).max(2);
 
-        let sec_rects: Vec<RECT> = mons.iter().skip(1).map(|(_, r)| *r).collect();
+        let sec_rects: Vec<RECT> = if self.secondary_enabled {
+            mons.iter().skip(1).map(|(_, r)| *r).collect()
+        } else {
+            Vec::new()
+        };
 
         unsafe {
             if self.hwnd.0.is_null() || !IsWindow(Some(self.hwnd)).as_bool() {

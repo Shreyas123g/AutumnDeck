@@ -54,6 +54,7 @@ pub struct MonitorWorkState {
 pub struct TaskbarHider {
     pub is_hidden: bool,
     pub peek_visible: bool,
+    pub include_secondary: bool,
     monitors: Vec<MonitorWorkState>,
     last_geom: Option<TaskbarEdgeGeometry>,
     last_geoms: Vec<TaskbarEdgeGeometry>,
@@ -64,10 +65,115 @@ impl TaskbarHider {
         Self {
             is_hidden: false,
             peek_visible: false,
+            include_secondary: true,
             monitors: Vec::new(),
             last_geom: None,
             last_geoms: Vec::new(),
         }
+    }
+
+    /// Enables or disables hiding/modifying secondary monitor taskbars (`Shell_SecondaryTrayWnd`).
+    /// When switched OFF while hidden, immediately reveals any hidden secondary taskbars and
+    /// restores secondary monitors' native work areas so the 2nd display returns to normal Windows.
+    pub fn set_include_secondary(&mut self, include: bool) -> bool {
+        if self.include_secondary == include {
+            return false;
+        }
+        self.include_secondary = include;
+        if !include {
+            let mut wa_changed = false;
+            unsafe {
+                let uncloak: u32 = 0;
+                for hw in Self::collect_secondary_taskbar_hwnds() {
+                    if !hw.0.is_null() && !IsHungAppWindow(hw).as_bool() {
+                        let _ = DwmSetWindowAttribute(
+                            hw,
+                            DWMWA_CLOAK,
+                            (&uncloak as *const u32) as *const c_void,
+                            size_of::<u32>() as u32,
+                        );
+                        let _ = SetWindowRgn(hw, None, true);
+                        let _ = ShowWindowAsync(hw, SW_SHOWNA);
+                        let _ = SetWindowPos(
+                            hw,
+                            None,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOACTIVATE
+                                | SWP_NOMOVE
+                                | SWP_NOSIZE
+                                | SWP_NOZORDER
+                                | SWP_SHOWWINDOW
+                                | SWP_NOSENDCHANGING,
+                        );
+                    }
+                }
+                let bar_rects = Self::collect_bar_rects();
+                for mi in Self::query_all_monitors() {
+                    if (mi.dwFlags & 1) != 0 {
+                        continue; // leave primary monitor untouched
+                    }
+                    let mut rest = self.resolve_monitor_work(&mi, &bar_rects, false);
+                    if rest != mi.rcMonitor && mi.rcWork != rest {
+                        let _ = SystemParametersInfoW(
+                            SPI_SETWORKAREA,
+                            0,
+                            Some((&mut rest as *mut RECT) as *mut c_void),
+                            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                        );
+                        wa_changed = true;
+                    }
+                }
+                if wa_changed {
+                    Self::refit_maximized_windows();
+                }
+            }
+            return wa_changed;
+        }
+        false
+    }
+
+    pub fn collect_secondary_taskbar_hwnds() -> Vec<HWND> {
+        let mut result = Vec::new();
+        unsafe {
+            unsafe extern "system" fn enum_sec(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                let vec = &mut *(lparam.0 as *mut Vec<HWND>);
+                let mut buf = [0u16; 128];
+                let len = GetClassNameW(hwnd, &mut buf);
+                if len > 0 {
+                    let cls = String::from_utf16_lossy(&buf[..len as usize]);
+                    if cls == "Shell_SecondaryTrayWnd" && !vec.contains(&hwnd) {
+                        vec.push(hwnd);
+                    }
+                }
+                BOOL(1)
+            }
+            let _ = EnumWindows(Some(enum_sec), LPARAM((&mut result as *mut Vec<HWND>) as isize));
+        }
+        result
+    }
+
+    fn target_taskbar_hwnds(&self) -> Vec<HWND> {
+        if self.include_secondary {
+            Self::collect_taskbar_hwnds()
+        } else {
+            let mut out = Vec::with_capacity(1);
+            unsafe {
+                let cls_main = to_wide("Shell_TrayWnd");
+                if let Ok(main_hw) = FindWindowW(PCWSTR(cls_main.as_ptr()), PCWSTR::null()) {
+                    if !main_hw.0.is_null() {
+                        out.push(main_hw);
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    fn monitor_is_managed(&self, mi: &MONITORINFO) -> bool {
+        self.include_secondary || (mi.dwFlags & 1) != 0
     }
 
     pub fn last_edge_geometry(&mut self) -> TaskbarEdgeGeometry {
@@ -407,8 +513,8 @@ impl TaskbarHider {
                 }
             }
 
-            // Hide taskbar windows asynchronously FIRST so Explorer cannot hang our UI thread
-            for hw in Self::collect_taskbar_hwnds() {
+            // Hide target taskbar windows asynchronously FIRST so Explorer cannot hang our UI thread
+            for hw in self.target_taskbar_hwnds() {
                 if IsWindowVisible(hw).as_bool() {
                     let _ = ShowWindowAsync(hw, SW_HIDE);
                 }
@@ -418,6 +524,9 @@ impl TaskbarHider {
                 // Keep fWinIni = 0 and do NOT broadcast WM_SETTINGCHANGE here;
                 // broadcasting causes Explorer to re-assert its AppBar workarea back to (72,0).
                 for mi in Self::query_all_monitors() {
+                    if !self.monitor_is_managed(&mi) {
+                        continue;
+                    }
                     if mi.rcWork != mi.rcMonitor {
                         let mut full = mi.rcMonitor;
                         let _ = SystemParametersInfoW(
@@ -443,13 +552,16 @@ impl TaskbarHider {
         }
         let mut wa_changed = false;
         unsafe {
-            for hw in Self::collect_taskbar_hwnds() {
+            for hw in self.target_taskbar_hwnds() {
                 if IsWindowVisible(hw).as_bool() {
                     let _ = ShowWindowAsync(hw, SW_HIDE);
                 }
             }
             if expand_workarea {
                 for mi in Self::query_all_monitors() {
+                    if !self.monitor_is_managed(&mi) {
+                        continue;
+                    }
                     if mi.rcWork != mi.rcMonitor {
                         let mut full = mi.rcMonitor;
                         let _ = SystemParametersInfoW(
@@ -531,11 +643,17 @@ impl TaskbarHider {
         }
     }
 
-    /// Always-Visible Interactive Docks so maximized windows never extend behind any monitor's dock.
+    /// Always-Visible Interactive Docks so maximized windows never extend behind any managed monitor's dock.
     pub fn apply_dock_work_area(reserves: &[(RECT, TaskbarEdge, i32)]) -> bool {
         unsafe {
             let mut changed = false;
             for mi in Self::query_all_monitors() {
+                let has_for_mon = reserves.iter().any(|(rc, _, _)| *rc == mi.rcMonitor);
+                // When Secondary Display is OFF, `reserves` contains only primary monitor; never
+                // overwrite an unmanaged secondary monitor's native Windows taskbar work area!
+                if !has_for_mon && (mi.dwFlags & 1) == 0 {
+                    continue;
+                }
                 let target = reserves
                     .iter()
                     .filter(|(rc, _, _)| *rc == mi.rcMonitor)
@@ -577,7 +695,7 @@ impl TaskbarHider {
         self.peek_visible = true;
         unsafe {
             if overlay_only {
-                let hwnds = Self::collect_taskbar_hwnds();
+                let hwnds = self.target_taskbar_hwnds();
                 for &hw in &hwnds {
                     let _ = SetWindowPos(
                         hw,
@@ -597,6 +715,9 @@ impl TaskbarHider {
                 // Safety net only: if Explorer still externally mutated rcWork, restore it.
                 let mut wa_restored = false;
                 for mi in Self::query_all_monitors() {
+                    if !self.monitor_is_managed(&mi) {
+                        continue;
+                    }
                     if mi.rcWork != mi.rcMonitor {
                         let mut full = mi.rcMonitor;
                         let _ = SystemParametersInfoW(
@@ -723,7 +844,7 @@ impl TaskbarHider {
         }
         self.peek_visible = false;
         unsafe {
-            for hw in Self::collect_taskbar_hwnds() {
+            for hw in self.target_taskbar_hwnds() {
                 if IsWindowVisible(hw).as_bool() {
                     if overlay_only {
                         let _ = SetWindowPos(
@@ -756,6 +877,9 @@ impl TaskbarHider {
             }
             let mut wa_restored = false;
             for mi in Self::query_all_monitors() {
+                if !self.monitor_is_managed(&mi) {
+                    continue;
+                }
                 if mi.rcWork != mi.rcMonitor {
                     let mut full = mi.rcMonitor;
                     let _ = SystemParametersInfoW(
@@ -1080,7 +1204,9 @@ impl TaskbarHider {
             let len = GetClassNameW(hwnd, &mut buf);
             if len > 0 {
                 let cls = String::from_utf16_lossy(&buf[..len as usize]);
-                if cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" {
+                if cls == "Shell_TrayWnd"
+                    || (self.include_secondary && cls == "Shell_SecondaryTrayWnd")
+                {
                     if IsWindowVisible(hwnd).as_bool() {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }

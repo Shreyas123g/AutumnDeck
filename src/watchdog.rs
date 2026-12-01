@@ -191,6 +191,7 @@ fn infer_work_from_bar(mon: RECT, bar: RECT) -> RECT {
 unsafe fn find_all_tap_msg_wnds(exp_pid: u32) -> Vec<HWND> {
     let mut out = Vec::new();
     for cls in [
+        w!("AutumnTapMsgWndV6"),
         w!("AutumnTapMsgWndV5"),
         w!("AutumnTapMsgWndV4"),
         w!("AutumnTapMsgWndV3"),

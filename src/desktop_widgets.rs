@@ -88,7 +88,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_HAND, IDC_SIZEALL, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWNORMAL, ULW_ALPHA, WM_SETCURSOR,
     WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -12350,6 +12350,7 @@ pub enum CtxAction {
     RemoveApp(usize),
     ToggleIndividualMove,
     ToggleLock,
+    #[allow(dead_code)]
     CycleMonitor,
     OpenStudioApps,
     OpenStudioMusic,
@@ -12404,6 +12405,7 @@ pub struct WidgetMonitorInfo {
 }
 
 impl WidgetMonitorInfo {
+    #[allow(dead_code)]
     pub fn label(&self) -> String {
         let w = (self.rc_monitor.right - self.rc_monitor.left).max(1);
         let h = (self.rc_monitor.bottom - self.rc_monitor.top).max(1);
@@ -12527,6 +12529,7 @@ pub fn next_widget_monitor_idx(current: u8, monitor_count: usize) -> u8 {
 }
 
 /// Compact badge label for Studio header / widget context bar (e.g. `"Screen 1"`, `"Screen 2"`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn widget_monitor_short_label(monitor_idx: u8, monitor_count: usize) -> String {
     let count = monitor_count.min(8);
     let eff = if monitor_idx == 0 || (monitor_idx as usize) > count.max(1) {
@@ -12765,8 +12768,81 @@ impl ViewportLayout {
     }
 }
 
+struct SecondaryWidgetMirror {
+    hwnd: HWND,
+    mon_rect: RECT,
+    work_rect: RECT,
+    d2d_factory: Option<ID2D1Factory>,
+    dc_rt: Option<ID2D1DCRenderTarget>,
+    backbuf: DibBuffer,
+    icon_cache: AppIconCache,
+    cover_cache: CoverBitmapCache,
+    fg_bmp_cache: WidgetFgBmpCache,
+    visible: bool,
+}
+
+impl SecondaryWidgetMirror {
+    unsafe fn new(hinst: HINSTANCE, owner: HWND, mon_rect: RECT, work_rect: RECT) -> Self {
+        let owner_opt = if !owner.0.is_null() { Some(owner) } else { None };
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("AutumnDesktopWidgetsWnd"),
+            w!("Autumn Desktop Widgets Mirror"),
+            WS_POPUP,
+            mon_rect.left,
+            mon_rect.top,
+            2,
+            2,
+            owner_opt,
+            None,
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+        let d2d_factory: Option<ID2D1Factory> =
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok();
+        let dc_rt = d2d_factory.as_ref().and_then(create_widgets_dc_rt);
+        Self {
+            hwnd,
+            mon_rect,
+            work_rect,
+            d2d_factory,
+            dc_rt,
+            backbuf: DibBuffer::new(),
+            icon_cache: AppIconCache::new(),
+            cover_cache: CoverBitmapCache::new(),
+            fg_bmp_cache: WidgetFgBmpCache::default(),
+            visible: false,
+        }
+    }
+
+    fn destroy(&mut self) {
+        self.icon_cache.invalidate();
+        self.cover_cache.invalidate();
+        self.fg_bmp_cache.clear();
+        if let Some(ref rt) = self.dc_rt {
+            crate::realistic_pbr::evict_rt(rt);
+            crate::horology_pbr::evict_rt(rt);
+            crate::taskbar_styler::evict_styler_rt(rt);
+            crate::dock_themes::evict_luxury_hud_rt(rt);
+        }
+        self.dc_rt = None;
+        self.d2d_factory = None;
+        self.backbuf.release();
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
+            }
+            self.hwnd = HWND::default();
+        }
+        self.visible = false;
+    }
+}
+
 pub struct DesktopWidgets {
     hwnd: HWND,
+    sec_mirrors: Vec<SecondaryWidgetMirror>,
     desktop_host: HWND,
     cmd_hwnd: HWND,
     cmd_msg_24h: u32,
@@ -13063,6 +13139,7 @@ impl DesktopWidgets {
 
         let mut instance = Self {
             hwnd,
+            sec_mirrors: Vec::new(),
             desktop_host,
             cmd_hwnd,
             cmd_msg_24h,
@@ -13941,7 +14018,7 @@ impl DesktopWidgets {
             "Move Solo"
         };
 
-        let mut specs: Vec<(String, CtxAction, f32, bool, bool)> = match zone {
+        let specs: Vec<(String, CtxAction, f32, bool, bool)> = match zone {
             WidgetHitZone::AppSlot(i) if i < self.cfg.apps.len() => vec![
                 ("+ Add App".to_string(), CtxAction::AddApp, 92.0, true, false),
                 (move_lbl.to_string(), CtxAction::ToggleIndividualMove, 92.0, false, false),
@@ -13998,22 +14075,6 @@ impl DesktopWidgets {
                 ("×".to_string(), CtxAction::Dismiss, 28.0, false, false),
             ],
         };
-        let mon_cnt = enumerate_widget_monitors().len();
-        if mon_cnt > 1 {
-            let next_m = next_widget_monitor_idx(self.cfg.widgets_monitor_idx, mon_cnt);
-            let next_disp = if next_m == 0 { 1 } else { next_m };
-            let insert_at = specs.len().saturating_sub(1);
-            specs.insert(
-                insert_at,
-                (
-                    format!("Screen {} →", next_disp),
-                    CtxAction::CycleMonitor,
-                    88.0,
-                    false,
-                    false,
-                ),
-            );
-        }
 
         let pad_x = 7.0;
         let pad_y = 5.0;
@@ -14202,12 +14263,15 @@ impl DesktopWidgets {
                     seen_desktop = true;
                     break;
                 } else {
-                    let ex = GetWindowLongPtrW(cur, GWL_EXSTYLE);
-                    let is_topmost = (ex & (WS_EX_TOPMOST.0 as isize)) != 0;
-                    if !is_topmost && (IsWindowVisible(cur).as_bool() || cur == settings_hwnd) {
-                        last_vis_non_topmost_above_desktop = cur;
-                        if seen_self {
-                            vis_app_below_self = true;
+                    let is_sec_mirror = self.sec_mirrors.iter().any(|m| m.hwnd == cur);
+                    if !is_sec_mirror {
+                        let ex = GetWindowLongPtrW(cur, GWL_EXSTYLE);
+                        let is_topmost = (ex & (WS_EX_TOPMOST.0 as isize)) != 0;
+                        if !is_topmost && (IsWindowVisible(cur).as_bool() || cur == settings_hwnd) {
+                            last_vis_non_topmost_above_desktop = cur;
+                            if seen_self {
+                                vis_app_below_self = true;
+                            }
                         }
                     }
                 }
@@ -14220,6 +14284,7 @@ impl DesktopWidgets {
                     let mut prev = GetWindow(self.desktop_host, GW_HWNDPREV).unwrap_or_default();
                     while !prev.0.is_null()
                         && (prev == self.hwnd
+                            || self.sec_mirrors.iter().any(|m| m.hwnd == prev)
                             || (GetWindowLongPtrW(prev, GWL_EXSTYLE) & (WS_EX_TOPMOST.0 as isize)) != 0)
                     {
                         prev = GetWindow(prev, GW_HWNDPREV).unwrap_or_default();
@@ -14244,6 +14309,19 @@ impl DesktopWidgets {
                     0,
                     SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
                 );
+            }
+            for mir in &self.sec_mirrors {
+                if mir.visible && !mir.hwnd.0.is_null() {
+                    let _ = SetWindowPos(
+                        mir.hwnd,
+                        Some(self.hwnd),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+                    );
+                }
             }
         }
     }
@@ -14289,6 +14367,13 @@ impl DesktopWidgets {
                 self.hwnd = HWND::default();
             }
             self.backbuf.release();
+        }
+        self.destroy_secondary_mirrors();
+    }
+
+    fn destroy_secondary_mirrors(&mut self) {
+        for mut m in self.sec_mirrors.drain(..) {
+            m.destroy();
         }
     }
 
@@ -14404,17 +14489,26 @@ impl DesktopWidgets {
         if visible {
             self.ensure_above_desktop();
         } else {
+            self.destroy_secondary_mirrors();
             self.release_render_surfaces();
         }
     }
 
     pub fn apply_config(&mut self, cfg: &AppConfig) {
-        let mon_changed = self.cfg.widgets_monitor_idx != cfg.widgets_monitor_idx;
+        let mon_changed = self.cfg.widgets_monitor_idx != cfg.widgets_monitor_idx
+            || self.cfg.secondary_display_enabled != cfg.secondary_display_enabled;
         self.cfg = cfg.clone();
         self.visible = cfg.widgets_enabled;
         if mon_changed {
             self.dcomp_win_rect = None;
             self.fg_bmp_cache.clear();
+            if !cfg.secondary_display_enabled {
+                self.destroy_secondary_mirrors();
+            } else {
+                for m in &mut self.sec_mirrors {
+                    m.fg_bmp_cache.clear();
+                }
+            }
         }
         self.media_engine
             .set_cc_active(!self.covered_by_maximized && cfg.widgets_enabled && cfg.show_cc);
@@ -14778,13 +14872,17 @@ impl DesktopWidgets {
     pub fn handle_display_change(&mut self) {
         self.fg_bmp_cache.clear();
         self.dcomp_win_rect = None;
+        self.destroy_secondary_mirrors();
     }
 
     pub fn render(&mut self) {
         if self.hwnd.0.is_null() || !self.visible {
+            self.destroy_secondary_mirrors();
             return;
         }
-        let (mon, work) = resolve_widget_monitor_rects(self.cfg.widgets_monitor_idx);
+        // Primary widgets always anchor on Primary display; when Secondary Display is enabled,
+        // `render_secondary_mirrors` mirrors all active widgets cleanly onto every 2nd display.
+        let (mon, work) = resolve_widget_monitor_rects(0);
         self.refresh_viewport(mon, work);
 
         let Some((bx, by, bw, bh)) = self.compute_tight_bounds() else {
@@ -14799,6 +14897,7 @@ impl DesktopWidgets {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_HIDEWINDOW,
                 );
             }
+            self.destroy_secondary_mirrors();
             self.release_render_surfaces();
             return;
         };
@@ -15314,6 +15413,434 @@ impl DesktopWidgets {
                 );
             }
         }
+
+        self.render_secondary_mirrors(&media_snap, &bands, &ext_cc_snap, bright_t_override, vol_t_override);
+    }
+
+    fn compute_tight_bounds_for_vp(&self, vp: &ViewportLayout, mon_w: i32, mon_h: i32) -> Option<(i32, i32, i32, i32)> {
+        let u = vp.u;
+        let mut any = false;
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+        let mut include_rect = |x0: f32, y0: f32, x1: f32, y1: f32, pad: f32| {
+            any = true;
+            min_x = min_x.min(x0 - pad);
+            min_y = min_y.min(y0 - pad);
+            max_x = max_x.max(x1 + pad);
+            max_y = max_y.max(y1 + pad);
+        };
+        if self.cfg.show_datetime {
+            let s = u * (self.cfg.dt_scale_pct as f32 / 100.0);
+            let (lw, lh) = dt_logical_size(&self.cfg);
+            let (dx, dy) = vp.project_pos_clamped(self.cfg.dt_x, self.cfg.dt_y, lw, lh, self.cfg.dt_scale_pct);
+            include_rect(dx, dy, dx + lw * s, dy + lh * s, 56.0 * s);
+        }
+        if self.cfg.show_apps {
+            let s = u * (self.cfg.apps_scale_pct as f32 / 100.0);
+            let show_add = self.cfg.apps_show_add_tile && self.cfg.apps.len() < 12;
+            let total_tiles = self.cfg.apps.len() + usize::from(show_add);
+            if total_tiles > 0 {
+                let (offsets, total_w, total_h) = apps_layout_offsets(total_tiles, self.cfg.apps_cols.max(1) as usize);
+                let (bx, by) = vp.project_pos_clamped(self.cfg.apps_x, self.cfg.apps_y, total_w, total_h, self.cfg.apps_scale_pct);
+                include_rect(bx - 12.0 * s, by - 10.0 * s, bx + (total_w + 12.0) * s, by + (total_h + 10.0) * s, 28.0 * s);
+                for (i, &(rx, ry)) in offsets.iter().enumerate() {
+                    let (ox, oy) = if i < self.cfg.apps.len() {
+                        (self.cfg.apps[i].offset_x as f32, self.cfg.apps[i].offset_y as f32)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let ax = bx + (rx + ox) * s;
+                    let ay = by + (ry + oy) * s;
+                    include_rect(ax, ay, ax + 64.0 * s, ay + 94.0 * s, 22.0 * s);
+                }
+            }
+        }
+        if self.cfg.show_vitals {
+            let s = u * (self.cfg.vitals_scale_pct as f32 / 100.0);
+            let (vw, vh) = vitals_logical_size(&self.cfg);
+            let (vx, vy) = vp.project_pos_clamped(self.cfg.vitals_x, self.cfg.vitals_y, vw, vh, self.cfg.vitals_scale_pct);
+            include_rect(vx, vy, vx + vw * s, vy + vh * s, 28.0 * s);
+        }
+        if self.cfg.show_cc {
+            let s = u * (self.cfg.cc_scale_pct as f32 / 100.0);
+            let (cx, cy) = vp.project_pos_clamped(self.cfg.cc_x, self.cfg.cc_y, 388.0, 298.0, self.cfg.cc_scale_pct);
+            include_rect(cx, cy, cx + 388.0 * s, cy + 298.0 * s, 32.0 * s);
+        }
+        if self.cfg.show_music {
+            let s = u * (self.cfg.music_scale_pct as f32 / 100.0);
+            let (mlw, mlh) = music_logical_size(&self.cfg);
+            let (mx, my) = vp.project_pos_clamped(self.cfg.music_x, self.cfg.music_y, mlw, mlh, self.cfg.music_scale_pct);
+            include_rect(mx, my, mx + mlw * s, my + mlh * s, 48.0 * s);
+        }
+        for id in ExtWidgetId::ALL {
+            let wcfg = &self.cfg.ext_widgets[id.idx()];
+            if wcfg.enabled {
+                let s = (u * (wcfg.scale_pct as f32 / 100.0)).max(0.25);
+                let (lw, lh) = wcfg.logical_size(id);
+                let (wx, wy) = vp.project_pos_clamped(wcfg.x, wcfg.y, lw, lh, wcfg.scale_pct);
+                include_rect(wx, wy, wx + lw * s, wy + lh * s, 36.0 * s);
+            }
+        }
+        if !any {
+            return None;
+        }
+        let x0 = ((min_x.floor() as i32) & !63).clamp(0, (mon_w - 2).max(0));
+        let y0 = ((min_y.floor() as i32) & !63).clamp(0, (mon_h - 2).max(0));
+        let x1 = (((max_x.ceil() as i32) + 63) & !63).clamp(x0 + 2, mon_w.max(2));
+        let y1 = (((max_y.ceil() as i32) + 63) & !63).clamp(y0 + 2, mon_h.max(2));
+        Some((x0, y0, x1 - x0, y1 - y0))
+    }
+
+    fn render_secondary_mirrors(
+        &mut self,
+        media_snap: &MediaSnapshot,
+        bands: &[f32; 12],
+        ext_cc_snap: &CcSnapshot,
+        bright_t_override: Option<f32>,
+        vol_t_override: Option<(f32, bool)>,
+    ) {
+        if !self.visible || !self.cfg.secondary_display_enabled {
+            self.destroy_secondary_mirrors();
+            return;
+        }
+        let sec_mons: Vec<WidgetMonitorInfo> = enumerate_widget_monitors()
+            .into_iter()
+            .filter(|m| !m.is_primary)
+            .collect();
+        if sec_mons.is_empty() {
+            self.destroy_secondary_mirrors();
+            return;
+        }
+        let hinst = unsafe {
+            windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+                .map(HINSTANCE::from)
+                .unwrap_or_default()
+        };
+        let mut old = std::mem::take(&mut self.sec_mirrors);
+        let mut next = Vec::with_capacity(sec_mons.len());
+        for m in &sec_mons {
+            if let Some(pos) = old.iter().position(|o| {
+                o.mon_rect == m.rc_monitor
+                    && !o.hwnd.0.is_null()
+                    && unsafe { IsWindow(Some(o.hwnd)).as_bool() }
+            }) {
+                let mut exist = old.swap_remove(pos);
+                exist.work_rect = m.rc_work;
+                next.push(exist);
+            } else {
+                next.push(unsafe {
+                    SecondaryWidgetMirror::new(hinst, self.desktop_host, m.rc_monitor, m.rc_work)
+                });
+            }
+        }
+        for mut unused in old {
+            unused.destroy();
+        }
+        self.sec_mirrors = next;
+
+        let Some(dw) = self.dwrite_factory.clone() else {
+            return;
+        };
+        let (v_cpu, v_gpu, v_ram, v_temp) =
+            if crate::config::vitals_uses_quad_telemetry(self.cfg.vitals_style) {
+                (self.hud_smooth[0], self.hud_smooth[1], self.hud_smooth[2], self.hud_smooth[3])
+            } else {
+                (self.cpu_pct, self.gpu_pct, self.ram_pct, self.temp_c)
+            };
+
+        let mut mirrors = std::mem::take(&mut self.sec_mirrors);
+        for mir in &mut mirrors {
+            if mir.hwnd.0.is_null() {
+                continue;
+            }
+            let mon_w = (mir.mon_rect.right - mir.mon_rect.left).max(320);
+            let mon_h = (mir.mon_rect.bottom - mir.mon_rect.top).max(240);
+            let vp = ViewportLayout::compute(mir.mon_rect, mir.work_rect, &self.cfg);
+            let Some((bx, by, bw, bh)) = self.compute_tight_bounds_for_vp(&vp, mon_w, mon_h) else {
+                if mir.visible {
+                    unsafe {
+                        let _ = ShowWindow(mir.hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+                    }
+                    mir.visible = false;
+                }
+                continue;
+            };
+            if !mir.backbuf.ensure_size(bw, bh) {
+                continue;
+            }
+            if mir.dc_rt.is_none() {
+                mir.dc_rt = mir.d2d_factory.as_ref().and_then(create_widgets_dc_rt);
+            }
+            let Some(ref gdi_rt) = mir.dc_rt else {
+                continue;
+            };
+            let bind_rc = RECT { left: 0, top: 0, right: bw, bottom: bh };
+            if unsafe { gdi_rt.BindDC(mir.backbuf.mem_dc, &bind_rc).is_err() } {
+                continue;
+            }
+            let dc_rt: &ID2D1RenderTarget = gdi_rt;
+            let u = vp.u;
+
+            unsafe {
+                mir.icon_cache.sync_apps(
+                    &self.cfg.apps,
+                    self.wic_factory.as_ref(),
+                    dc_rt,
+                    resolve_apps_icon_tint(&self.cfg),
+                );
+                let cover_bmp = if self.cfg.show_music {
+                    mir.cover_cache
+                        .resolve(dc_rt, self.wic_factory.as_ref(), media_snap)
+                } else {
+                    None
+                };
+                dc_rt.BeginDraw();
+                dc_rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                dc_rt.SetTransform(&Matrix3x2::translation(-(bx as f32), -(by as f32)));
+                let active_d2d: Option<ID2D1Factory> =
+                    dc_rt.GetFactory().ok().or_else(|| mir.d2d_factory.clone());
+                let d2d_ref = active_d2d.as_ref();
+
+                if self.cfg.show_datetime {
+                    let s = u * (self.cfg.dt_scale_pct as f32 / 100.0);
+                    let (lw, lh) = dt_logical_size(&self.cfg);
+                    let (dx, dy) = vp.project_pos_clamped(self.cfg.dt_x, self.cfg.dt_y, lw, lh, self.cfg.dt_scale_pct);
+                    let clip = widget_clip_rect_with_transforms(dx, dy, lw * s, lh * s, 56.0 * s, &self.cfg.dt_elem_transforms, s);
+                    dc_rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    let fg_gen = mir.fg_bmp_cache.cache_gen;
+                    draw_datetime_widget_full_cached(
+                        dc_rt,
+                        &dw,
+                        self.custom_fonts.as_ref(),
+                        dx,
+                        dy,
+                        s,
+                        &self.cfg,
+                        false,
+                        Some(&self.widget_sims[0]),
+                        &mut mir.fg_bmp_cache.clock,
+                        &mut mir.fg_bmp_cache.clock_sec,
+                        fg_gen,
+                    );
+                    dc_rt.PopAxisAlignedClip();
+                }
+
+                if self.cfg.show_apps {
+                    let s = u * (self.cfg.apps_scale_pct as f32 / 100.0);
+                    let show_add = self.cfg.apps_show_add_tile && self.cfg.apps.len() < 12;
+                    let total_tiles = self.cfg.apps.len() + usize::from(show_add);
+                    if total_tiles > 0 {
+                        let (offsets, total_w, total_h) = apps_layout_offsets(total_tiles, self.cfg.apps_cols.max(1) as usize);
+                        let (ax, ay) = vp.project_pos_clamped(self.cfg.apps_x, self.cfg.apps_y, total_w, total_h, self.cfg.apps_scale_pct);
+                        let mut items: Vec<AppTileDrawItem<'_>> = self
+                            .cfg
+                            .apps
+                            .iter()
+                            .enumerate()
+                            .map(|(i, app)| AppTileDrawItem {
+                                label: &app.name,
+                                bmp: mir.icon_cache.slot(i),
+                                rel_x: offsets[i].0 + app.offset_x as f32,
+                                rel_y: offsets[i].1 + app.offset_y as f32,
+                                hovered: false,
+                                is_add_tile: false,
+                            })
+                            .collect();
+                        if show_add {
+                            let add_idx = self.cfg.apps.len();
+                            items.push(AppTileDrawItem {
+                                label: "Add",
+                                bmp: None,
+                                rel_x: offsets[add_idx].0,
+                                rel_y: offsets[add_idx].1,
+                                hovered: false,
+                                is_add_tile: true,
+                            });
+                        }
+                        let mut ax0 = ax - 12.0 * s;
+                        let mut ay0 = ay - 10.0 * s;
+                        let mut ax1 = ax + (total_w + 12.0) * s;
+                        let mut ay1 = ay + (total_h + 10.0) * s;
+                        for it in &items {
+                            ax0 = ax0.min(ax + it.rel_x * s);
+                            ay0 = ay0.min(ay + it.rel_y * s);
+                            ax1 = ax1.max(ax + (it.rel_x + 64.0) * s);
+                            ay1 = ay1.max(ay + (it.rel_y + 94.0) * s);
+                        }
+                        let clip = widget_clip_rect_with_transforms(ax0, ay0, (ax1 - ax0).max(2.0), (ay1 - ay0).max(2.0), 28.0 * s, &self.cfg.apps_elem_transforms, s);
+                        dc_rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        let fg_gen = mir.fg_bmp_cache.cache_gen;
+                        draw_apps_widget_with_viz_cached(
+                            dc_rt,
+                            &dw,
+                            self.custom_fonts.as_ref(),
+                            ax,
+                            ay,
+                            s,
+                            &self.cfg,
+                            &items,
+                            Some(&self.widget_sims[1]),
+                            &mut mir.fg_bmp_cache.apps,
+                            fg_gen,
+                        );
+                        dc_rt.PopAxisAlignedClip();
+                    }
+                }
+
+                if self.cfg.show_vitals {
+                    let s = u * (self.cfg.vitals_scale_pct as f32 / 100.0);
+                    let (vlw, vlh) = vitals_logical_size(&self.cfg);
+                    let (vx, vy) = vp.project_pos_clamped(self.cfg.vitals_x, self.cfg.vitals_y, vlw, vlh, self.cfg.vitals_scale_pct);
+                    let clip = widget_clip_rect_with_transforms(vx, vy, vlw * s, vlh * s, 32.0 * s, &self.cfg.vitals_elem_transforms, s);
+                    dc_rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    let fg_gen = mir.fg_bmp_cache.cache_gen;
+                    draw_vitals_widget_with_telemetry_and_viz_cached(
+                        dc_rt,
+                        &dw,
+                        d2d_ref,
+                        self.custom_fonts.as_ref(),
+                        vx,
+                        vy,
+                        s,
+                        &self.cfg,
+                        v_cpu,
+                        v_gpu,
+                        v_ram,
+                        v_temp,
+                        self.bat_pct,
+                        WidgetHitZone::None,
+                        Some(&self.widget_sims[2]),
+                        &mut mir.fg_bmp_cache.vitals,
+                        fg_gen,
+                    );
+                    dc_rt.PopAxisAlignedClip();
+                }
+
+                if self.cfg.show_cc {
+                    let s = u * (self.cfg.cc_scale_pct as f32 / 100.0);
+                    let (cx, cy) = vp.project_pos_clamped(self.cfg.cc_x, self.cfg.cc_y, 388.0, 298.0, self.cfg.cc_scale_pct);
+                    let clip = widget_clip_rect_with_transforms(cx, cy, 388.0 * s, 298.0 * s, 32.0 * s, &self.cfg.cc_elem_transforms, s);
+                    dc_rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    let fg_gen = mir.fg_bmp_cache.cache_gen;
+                    draw_control_center_widget_live_with_viz_cached(
+                        dc_rt,
+                        &dw,
+                        d2d_ref,
+                        self.custom_fonts.as_ref(),
+                        cx,
+                        cy,
+                        s,
+                        &self.cfg,
+                        ext_cc_snap,
+                        self.cc_scroll_y,
+                        WidgetHitZone::None,
+                        bright_t_override,
+                        vol_t_override,
+                        Some(&self.widget_sims[4]),
+                        &mut mir.fg_bmp_cache.cc,
+                        fg_gen,
+                    );
+                    dc_rt.PopAxisAlignedClip();
+                }
+
+                if self.cfg.show_music {
+                    let s = u * (self.cfg.music_scale_pct as f32 / 100.0);
+                    let (mlw, mlh) = music_logical_size(&self.cfg);
+                    let (mx, my) = vp.project_pos_clamped(self.cfg.music_x, self.cfg.music_y, mlw, mlh, self.cfg.music_scale_pct);
+                    let clip = widget_clip_rect_with_transforms(mx, my, mlw * s, mlh * s, 48.0 * s, &self.cfg.music_elem_transforms, s);
+                    dc_rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    let fg_gen = mir.fg_bmp_cache.cache_gen;
+                    draw_music_widget_with_viz_cached(
+                        dc_rt,
+                        &dw,
+                        d2d_ref,
+                        self.custom_fonts.as_ref(),
+                        mx,
+                        my,
+                        s,
+                        &self.cfg,
+                        media_snap,
+                        bands,
+                        cover_bmp,
+                        WidgetHitZone::None,
+                        Some(&self.widget_sims[3]),
+                        &mut mir.fg_bmp_cache.music,
+                        fg_gen,
+                    );
+                    dc_rt.PopAxisAlignedClip();
+                }
+
+                for id in ExtWidgetId::ALL {
+                    let wcfg = &self.cfg.ext_widgets[id.idx()];
+                    if wcfg.enabled {
+                        let s = u * (wcfg.scale_pct as f32 / 100.0);
+                        let (lw, lh) = wcfg.logical_size(id);
+                        let (wx, wy) = vp.project_pos_clamped(wcfg.x, wcfg.y, lw, lh, wcfg.scale_pct);
+                        let clip = widget_clip_rect_with_transforms(wx, wy, lw * s, lh * s, 36.0 * s, &wcfg.elem_transforms, s);
+                        dc_rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        let fg_gen = mir.fg_bmp_cache.cache_gen;
+                        draw_ext_widget_with_viz_cached(
+                            dc_rt,
+                            &dw,
+                            d2d_ref,
+                            self.custom_fonts.as_ref(),
+                            wx,
+                            wy,
+                            s,
+                            id,
+                            &self.cfg,
+                            &self.ext_state,
+                            ext_cc_snap,
+                            WidgetHitZone::None,
+                            Some(&self.widget_sims[5 + id.idx()]),
+                            &mut mir.fg_bmp_cache.ext[id.idx()],
+                            fg_gen,
+                        );
+                        dc_rt.PopAxisAlignedClip();
+                    }
+                }
+
+                dc_rt.SetTransform(&Matrix3x2::identity());
+                let _ = dc_rt.EndDraw(None, None);
+
+                let dst_pt = POINT { x: mir.mon_rect.left + bx, y: mir.mon_rect.top + by };
+                let size = SIZE { cx: bw, cy: bh };
+                let src_pt = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                let _ = UpdateLayeredWindow(
+                    mir.hwnd,
+                    None,
+                    Some(&dst_pt),
+                    Some(&size),
+                    Some(mir.backbuf.mem_dc),
+                    Some(&src_pt),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                );
+                if !mir.visible {
+                    let insert_after = if !self.hwnd.0.is_null() { self.hwnd } else { HWND_BOTTOM };
+                    let _ = SetWindowPos(
+                        mir.hwnd,
+                        Some(insert_after),
+                        dst_pt.x,
+                        dst_pt.y,
+                        bw,
+                        bh,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+                    );
+                    mir.visible = true;
+                }
+            }
+        }
+        self.sec_mirrors = mirrors;
     }
 
     unsafe fn draw_context_bar(

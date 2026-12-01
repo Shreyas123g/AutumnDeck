@@ -3765,6 +3765,7 @@ impl PerformanceMode {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(&self) -> &'static str {
         match self {
             Self::Smooth => "Smooth",
@@ -3773,6 +3774,7 @@ impl PerformanceMode {
         }
     }
 
+    #[allow(dead_code)]
     pub fn description(&self) -> &'static str {
         match self {
             Self::Smooth => "Always full FPS across widgets & docks",
@@ -4106,6 +4108,50 @@ pub fn resolve_or_repair_wallpaper_path(cfg: &mut AppConfig) -> bool {
     false
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StudioTheme {
+    WarmDark,
+    SlateDark,
+    CleanLight,
+    Forest,
+}
+
+impl StudioTheme {
+    pub const ALL: [StudioTheme; 4] = [
+        StudioTheme::WarmDark,
+        StudioTheme::SlateDark,
+        StudioTheme::CleanLight,
+        StudioTheme::Forest,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WarmDark => "Warm Dark",
+            Self::SlateDark => "Slate",
+            Self::CleanLight => "Light",
+            Self::Forest => "Forest",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WarmDark => "warm_dark",
+            Self::SlateDark => "slate_dark",
+            Self::CleanLight => "clean_light",
+            Self::Forest => "forest",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "slate" | "slate_dark" | "midnight" => Self::SlateDark,
+            "light" | "clean_light" | "paper" => Self::CleanLight,
+            "forest" | "emerald" | "pine" => Self::Forest,
+            _ => Self::WarmDark,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct AppConfig {
     pub active_suite: String,
@@ -4137,6 +4183,10 @@ pub struct AppConfig {
     pub widgets_enabled: bool,
     pub widgets_locked: bool,
     pub widgets_monitor_idx: u8,
+    pub secondary_display_enabled: bool,
+    pub studio_theme: StudioTheme,
+    pub studio_scale_pct: u16,
+    pub studio_font_scale_pct: u16,
     pub widgets_24h: bool,
     pub widgets_hover_react: bool,
     pub widgets_live_material: bool,
@@ -5645,8 +5695,8 @@ impl Default for DockTrayWidgetConfig {
             show_net: true,
             show_audio: true,
             show_battery: true,
-            show_emoji: false,
-            show_input: false,
+            show_emoji: true,
+            show_input: true,
         }
     }
 }
@@ -5808,6 +5858,10 @@ impl Default for AppConfig {
             widgets_enabled: true,
             widgets_locked: false,
             widgets_monitor_idx: 0,
+            secondary_display_enabled: true,
+            studio_theme: StudioTheme::WarmDark,
+            studio_scale_pct: 100,
+            studio_font_scale_pct: 100,
             widgets_24h: false,
             widgets_hover_react: true,
             widgets_live_material: true,
@@ -8136,6 +8190,18 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                         cfg.widgets_monitor_idx = v.min(8);
                     }
                 }
+                "secondary_display_enabled" => cfg.secondary_display_enabled = parse_bool(val),
+                "studio_theme" => cfg.studio_theme = StudioTheme::from_str(val),
+                "studio_scale_pct" => {
+                    if let Ok(v) = val.parse::<u16>() {
+                        cfg.studio_scale_pct = v.clamp(85, 140);
+                    }
+                }
+                "studio_font_scale_pct" => {
+                    if let Ok(v) = val.parse::<u16>() {
+                        cfg.studio_font_scale_pct = v.clamp(85, 130);
+                    }
+                }
                 "widgets_24h" => cfg.widgets_24h = parse_bool(val),
                 "widgets_hover_react" => cfg.widgets_hover_react = parse_bool(val),
                 "widgets_live_material" => cfg.widgets_live_material = parse_bool(val),
@@ -8895,6 +8961,16 @@ pub fn serialize_config_ini(cfg: &AppConfig) -> String {
     out.push_str(&format!("widgets_enabled={}\n", b(cfg.widgets_enabled)));
     out.push_str(&format!("widgets_locked={}\n", b(cfg.widgets_locked)));
     out.push_str(&format!("widgets_monitor_idx={}\n", cfg.widgets_monitor_idx));
+    out.push_str(&format!(
+        "secondary_display_enabled={}\n",
+        b(cfg.secondary_display_enabled)
+    ));
+    out.push_str(&format!("studio_theme={}\n", cfg.studio_theme.as_str()));
+    out.push_str(&format!("studio_scale_pct={}\n", cfg.studio_scale_pct));
+    out.push_str(&format!(
+        "studio_font_scale_pct={}\n",
+        cfg.studio_font_scale_pct
+    ));
     out.push_str(&format!("widgets_24h={}\n", b(cfg.widgets_24h)));
     out.push_str(&format!("widgets_hover_react={}\n", b(cfg.widgets_hover_react)));
     out.push_str(&format!("widgets_live_material={}\n", b(cfg.widgets_live_material)));
@@ -10516,11 +10592,17 @@ ext_elem_0_4=0,0,100,0,0x778899,100,1
         let mut cfg = AppConfig::default();
         assert_eq!(RAZORPAY_SUPPORT_URL, "https://razorpay.me/@AutumnDeck");
         assert!(cfg.w_tray.show_hidden_chevron);
-        assert!(!cfg.w_tray.show_emoji);
-        assert!(!cfg.w_tray.show_input);
+        assert!(cfg.w_tray.show_emoji, "Emoji key must default ON");
+        assert!(cfg.w_tray.show_input, "Input indicator must default ON");
+        assert!(!cfg.widgets_locked, "Lock Widget Positions must default OFF");
+        assert!(cfg.secondary_display_enabled, "Secondary Display must default ON");
         cfg.w_tray.show_hidden_chevron = false;
         cfg.w_tray.show_emoji = true;
         cfg.w_tray.show_input = true;
+        cfg.secondary_display_enabled = false;
+        cfg.studio_theme = StudioTheme::CleanLight;
+        cfg.studio_scale_pct = 115;
+        cfg.studio_font_scale_pct = 110;
         cfg.w_tray.card_style = DockSlotCardStyle::FlatTile;
         cfg.w_clock.card_style = DockSlotCardStyle::GlassPill;
         cfg.w_tray.set_status_icons_on(false);
@@ -10532,6 +10614,10 @@ ext_elem_0_4=0,0,100,0,0x778899,100,1
         assert!(!parsed.w_tray.show_hidden_chevron);
         assert!(parsed.w_tray.show_emoji);
         assert!(parsed.w_tray.show_input);
+        assert!(!parsed.secondary_display_enabled);
+        assert_eq!(parsed.studio_theme, StudioTheme::CleanLight);
+        assert_eq!(parsed.studio_scale_pct, 115);
+        assert_eq!(parsed.studio_font_scale_pct, 110);
         assert_eq!(parsed.w_tray.card_style, DockSlotCardStyle::FlatTile);
         assert_eq!(parsed.w_clock.card_style, DockSlotCardStyle::GlassPill);
         assert!(!parsed.w_tray.is_status_icons_any_on());

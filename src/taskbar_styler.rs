@@ -1917,10 +1917,12 @@ impl Drop for ComMtaGuard {
 /// Taskbar Styler uses its own click-through D2D layered overlay above the taskbar instead.
 pub const ENABLE_EXPLORER_TAP_INJECTION: bool = true;
 
+#[allow(dead_code)]
 pub(crate) fn any_tid_matches(tray_tids: &[u32], tap_tids: &[u32]) -> bool {
     tray_tids.iter().any(|t| *t != 0 && tap_tids.contains(t))
 }
 
+#[allow(dead_code)]
 fn collect_tray_thread_ids(tray_hwnd: HWND) -> Vec<u32> {
     let mut tids = Vec::new();
     if tray_hwnd.0.is_null() {
@@ -2054,14 +2056,14 @@ impl TapBridge {
         self.diag.lock().map(|d| d.clone()).unwrap_or_default()
     }
 
-    fn write_cfg(&self, active: bool, tint_argb: u32) {
+    fn write_cfg(&self, active: bool, tint_argb: u32, include_secondary: bool) {
         if !self.view.Value.is_null() {
             unsafe {
                 *(self.view.Value as *mut TapSharedConfig) = TapSharedConfig {
-                    version: 1,
+                    version: 6,
                     active: if active { 1 } else { 0 },
                     tint_argb,
-                    border_argb: 0,
+                    border_argb: if include_secondary { 1 } else { 0 },
                 };
             }
         }
@@ -2096,12 +2098,13 @@ impl TapBridge {
     }
 
     fn find_all_existing_msg_wnds(exp_pid: u32) -> Vec<HWND> {
-        Self::find_all_msg_wnds_by_class(exp_pid, w!("AutumnTapMsgWndV5"))
+        Self::find_all_msg_wnds_by_class(exp_pid, w!("AutumnTapMsgWndV6"))
     }
 
     fn find_legacy_msg_wnds(exp_pid: u32) -> Vec<HWND> {
         let mut out = Vec::new();
         for cls in [
+            w!("AutumnTapMsgWndV5"),
             w!("AutumnTapMsgWndV4"),
             w!("AutumnTapMsgWndV3"),
             w!("AutumnTapMsgWnd"),
@@ -2139,6 +2142,7 @@ impl TapBridge {
         }
     }
 
+    #[allow(dead_code)]
     fn msg_wnd_tids(&self) -> Vec<u32> {
         let mut tids = Vec::with_capacity(self.msg_wnds.len());
         unsafe {
@@ -2155,15 +2159,16 @@ impl TapBridge {
     }
 
     pub fn is_tray_tapped(&self, tray_hwnd: HWND) -> bool {
+        // On Windows 11, InitializeXamlDiagnosticsEx invokes SetSite on a XAML Diagnostics/Core
+        // thread whose TID can differ from Shell_TrayWnd's thread AND one VisualDiagConnection
+        // commonly hosts both Shell_TrayWnd and Shell_SecondaryTrayWnd's TaskbarFrames.
+        // Requiring strict TID equality falsely reported tap=false even when TAP v6 was active.
         if !self.tap_ok || self.msg_wnds.is_empty() || tray_hwnd.0.is_null() {
             return false;
         }
-        let tap_tids = self.msg_wnd_tids();
-        if tap_tids.is_empty() {
-            return false;
-        }
-        let tray_tids = collect_tray_thread_ids(tray_hwnd);
-        any_tid_matches(&tray_tids, &tap_tids)
+        self.msg_wnds
+            .iter()
+            .any(|&hw| !hw.0.is_null() && unsafe { IsWindow(Some(hw)).as_bool() })
     }
 
     #[cfg(test)]
@@ -2235,15 +2240,9 @@ impl TapBridge {
             self.last_connect_try = None;
         }
 
-        let tap_tids = self.msg_wnd_tids();
-        let mut uncovered_groups: Vec<Vec<u32>> = Vec::new();
-        for &tw in &valid_trays {
-            let tids = collect_tray_thread_ids(tw);
-            if !tids.is_empty() && !any_tid_matches(&tids, &tap_tids) {
-                uncovered_groups.push(tids);
-            }
-        }
-        if uncovered_groups.is_empty() {
+        let desired_wnds = valid_trays.len().max(1);
+        let needs_more_wnds = self.msg_wnds.len() < desired_wnds;
+        if !needs_more_wnds {
             return self.tap_ok;
         }
 
@@ -2303,7 +2302,7 @@ impl TapBridge {
                         init,
                         exp_pid,
                         &dll_w,
-                        &uncovered_groups,
+                        desired_wnds,
                         &slots_arc,
                     );
                     final_stage = stage_mode;
@@ -2357,9 +2356,15 @@ impl TapBridge {
         self.tap_ok
     }
 
-    fn apply_for_trays(&mut self, trays: &[HWND], active: bool, force: bool) {
+    fn apply_for_trays(
+        &mut self,
+        trays: &[HWND],
+        active: bool,
+        include_secondary: bool,
+        force: bool,
+    ) {
         let prev_cnt = self.msg_wnds.len();
-        self.write_cfg(active, 0x00000000);
+        self.write_cfg(active, 0x00000000, include_secondary);
         if active {
             if self.ensure_connected_for(trays)
                 && (force || self.last_active != Some(true) || self.msg_wnds.len() != prev_cnt)
@@ -2400,7 +2405,7 @@ impl TapBridge {
     }
 
     fn detach_all(&mut self) {
-        self.write_cfg(false, 0x00000000);
+        self.write_cfg(false, 0x00000000, false);
         self.tap_ok = false;
         if self.last_active == Some(false) {
             self.msg_wnds.clear();
@@ -3088,7 +3093,7 @@ impl TaskbarStyler {
     /// Clears the shared-memory tap override (`active = 0`) without sending
     /// cross-process `SendMessageTimeoutW` calls to `explorer.exe` (safe on OS shutdown).
     pub fn clear_shared_tap_only(&mut self) {
-        self.tap.write_cfg(false, 0x00000000);
+        self.tap.write_cfg(false, 0x00000000, false);
         self.tap.last_active = None;
     }
 
@@ -3318,7 +3323,7 @@ impl TaskbarStyler {
                     }
                 }
                 if !hws.is_empty() {
-                    self.tap.apply_for_trays(&hws, false, true);
+                    self.tap.apply_for_trays(&hws, false, false, true);
                 } else {
                     self.tap.detach_all();
                 }
@@ -3651,13 +3656,19 @@ impl TaskbarStyler {
         self.sync_taskbar_inner(cfg, force_apply, true, force_apply);
     }
 
-    /// Cheap foreground/focus guard: enforces Z-order across primary + secondary taskbars.
+    /// Cheap foreground/focus guard: enforces Z-order across primary + enabled secondary taskbars.
     pub fn ensure_zorder_only(&mut self, cfg: &AppConfig) {
         if !wants_overlay(cfg) {
             return;
         }
         let want_blur_cfg = wants_blur_backdrop(cfg);
-        for (tray_hw, _, _) in query_all_tray_geometries() {
+        let trays = query_all_tray_geometries();
+        let active_len = if cfg.secondary_display_enabled {
+            trays.len()
+        } else {
+            trays.len().min(1)
+        };
+        for &(tray_hw, _, _) in trays.iter().take(active_len) {
             let tap_ok = self.tap.is_tray_tapped(tray_hw);
             let want_blur = want_blur_cfg && tap_ok;
             if let Some(ov) = self.find_overlay_for_hwnd(tray_hw) {
@@ -3684,17 +3695,26 @@ impl TaskbarStyler {
             }
         }
         for mut unused in old {
+            let old_hw = unused.last_tray_hwnd;
             unused.destroy();
+            if !old_hw.0.is_null() && unsafe { IsWindow(Some(old_hw)).as_bool() } {
+                unsafe {
+                    Self::reset_tray_hwnd_surface(old_hw, self.swca_fn);
+                }
+            }
         }
         self.secondaries = next;
     }
 
-    /// Triggers non-blocking background UIA measurement across primary + secondary taskbars.
+    /// Triggers non-blocking background UIA measurement across primary + enabled secondary taskbars.
     pub fn request_pill_remeasure(&mut self, cfg: &AppConfig, flush_dwm_if_settled: bool) {
-        let trays = query_all_tray_geometries();
+        let mut trays = query_all_tray_geometries();
         if trays.is_empty() {
             self.hide_overlays();
             return;
+        }
+        if !cfg.secondary_display_enabled && trays.len() > 1 {
+            trays.truncate(1);
         }
         let (main_hw, main_rect, _) = trays[0];
         let sec_trays = &trays[1..];
@@ -3710,7 +3730,8 @@ impl TaskbarStyler {
         }
         let use_tap = wants_overlay(cfg);
         let all_hws: Vec<HWND> = trays.iter().map(|t| t.0).collect();
-        self.tap.apply_for_trays(&all_hws, use_tap, false);
+        self.tap
+            .apply_for_trays(&all_hws, use_tap, cfg.secondary_display_enabled, false);
         self.tap_connected = self.tap.is_tray_tapped(main_hw);
         if !use_tap {
             self.primary.pending_dwm_settle = false;
@@ -3916,7 +3937,11 @@ impl TaskbarStyler {
             return;
         };
 
-        let sec_trays = &trays[1..];
+        let sec_trays: &[(HWND, RECT, f32)] = if cfg.secondary_display_enabled {
+            &trays[1..]
+        } else {
+            &[]
+        };
         let sec_changed = sec_trays.len() != self.secondaries.len()
             || sec_trays
                 .iter()
@@ -3930,9 +3955,17 @@ impl TaskbarStyler {
         if use_tap {
             self.styled_any_hwnd = true;
         }
-        let all_tray_hwnds: Vec<HWND> = trays.iter().map(|t| t.0).collect();
-        self.tap
-            .apply_for_trays(&all_tray_hwnds, use_tap, force_tap || main_changed || sec_changed);
+        let mut active_tray_hwnds: Vec<HWND> = Vec::with_capacity(1 + sec_trays.len());
+        active_tray_hwnds.push(main_hw);
+        for &(shw, _, _) in sec_trays {
+            active_tray_hwnds.push(shw);
+        }
+        self.tap.apply_for_trays(
+            &active_tray_hwnds,
+            use_tap,
+            cfg.secondary_display_enabled,
+            force_tap || main_changed || sec_changed,
+        );
         let primary_tap = self.tap.is_tray_tapped(main_hw);
         self.tap_connected = primary_tap;
 
@@ -9985,12 +10018,13 @@ fn try_init_xaml_diagnostics(
     init_fn: InitializeXamlDiagnosticsExFn,
     exp_pid: u32,
     dll_w: &[u16],
-    uncovered_groups: &[Vec<u32>],
+    desired_wnds: usize,
     attached_slots: &Arc<Mutex<Vec<(usize, u32, isize)>>>,
 ) -> (bool, Option<HRESULT>) {
     let mut best_hr: Option<HRESULT> = None;
     let mut known_wnds = TapBridge::find_all_existing_msg_wnds(exp_pid);
     let initial_cnt = known_wnds.len();
+    let target_cnt = desired_wnds.max(1);
 
     let already_done: Vec<(usize, u32)> = attached_slots
         .lock()
@@ -10003,33 +10037,12 @@ fn try_init_xaml_diagnostics(
         })
         .unwrap_or_default();
 
-    let all_groups_covered = |wnds: &[HWND]| -> bool {
-        if wnds.is_empty() {
-            return false;
-        }
-        let mut tap_tids = Vec::with_capacity(wnds.len());
-        unsafe {
-            for &hw in wnds {
-                let tid = GetWindowThreadProcessId(hw, None);
-                if tid != 0 && !tap_tids.contains(&tid) {
-                    tap_tids.push(tid);
-                }
-            }
-        }
-        if uncovered_groups.is_empty() {
-            return !tap_tids.is_empty();
-        }
-        uncovered_groups
-            .iter()
-            .all(|grp| any_tid_matches(grp, &tap_tids))
-    };
-
     let passes: &[(PCWSTR, u32)] = &[
-        (w!("Windows.UI.Xaml.dll"), 12),
+        (w!("Windows.UI.Xaml.dll"), 16),
+        (w!("Microsoft.UI.Xaml.dll"), 12),
         (PCWSTR::null(), 8),
     ];
     for (pass_idx, &(xaml_mod_name, max_idx)) in passes.iter().enumerate() {
-        let mut any_connected = false;
         for idx in 1..=max_idx {
             if already_done.contains(&(pass_idx, idx)) {
                 continue;
@@ -10046,9 +10059,8 @@ fn try_init_xaml_diagnostics(
                 )
             };
             if hr.is_ok() {
-                any_connected = true;
                 best_hr = Some(hr);
-                // v5 creates AutumnTapMsgWndV5 strictly inside SetSite only when
+                // v6 creates AutumnTapMsgWndV6 strictly inside SetSite only when
                 // Taskbar.TaskbarFrame exists on that XAML dispatcher thread.
                 for wait_i in 0..4 {
                     let cur_wnds = TapBridge::find_all_existing_msg_wnds(exp_pid);
@@ -10063,7 +10075,7 @@ fn try_init_xaml_diagnostics(
                         }
                     }
                     if saw_new_wnd {
-                        if all_groups_covered(&known_wnds) {
+                        if known_wnds.len() >= target_cnt {
                             return (true, Some(hr));
                         }
                         break;
@@ -10080,12 +10092,12 @@ fn try_init_xaml_diagnostics(
                 best_hr = Some(hr);
             }
         }
-        if any_connected && all_groups_covered(&known_wnds) {
+        if known_wnds.len() >= target_cnt {
             return (true, best_hr);
         }
     }
     let gained_wnd = known_wnds.len() > initial_cnt;
-    ((gained_wnd || (!known_wnds.is_empty() && all_groups_covered(&known_wnds))), best_hr)
+    ((gained_wnd || !known_wnds.is_empty()), best_hr)
 }
 
 /// Read & Execute (`RX`) access on `path`.

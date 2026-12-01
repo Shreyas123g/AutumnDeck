@@ -63,7 +63,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SendMessageTimeoutW, SetForegroundWindow, SetTimer,
     SetWindowPos, TrackPopupMenu, TranslateMessage, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, HICON, HMENU,
-    HWND_TOP, ICONINFO, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    HWND_TOP, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
     SMTO_ABORTIFHUNG,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY,
@@ -734,7 +734,8 @@ fn main() {
     {
         save_config_async(&config);
     }
-    let hider = TaskbarHider::new();
+    let mut hider = TaskbarHider::new();
+    hider.include_secondary = config.secondary_display_enabled;
     let styler = TaskbarStyler::new(hinst, hidden_hwnd, WM_APP_PILLS_READY, WM_APP_TAP_READY);
     let mut mac_dock = MacDockEngine::new(hinst);
     mac_dock.set_notify_target(hidden_hwnd, WM_APP_DOCK_ICON_READY);
@@ -2974,6 +2975,39 @@ fn handle_settings_command(state: &mut AppState, cmd: SettingsCommand, prev_pill
             state.widgets.trigger_weather_refresh();
             diagnostics::record_event("WEATHER", "manual_auto_locate_refresh");
         }
+        SettingsCommand::SecondaryDisplayUpdated => {
+            schedule_config_save(state);
+            state
+                .hider
+                .set_include_secondary(state.config.secondary_display_enabled);
+            state.styler.invalidate_cache();
+            evaluate_mode_and_apply(state, true);
+            state.wallpaper.apply_config(&state.config);
+            state.widgets.apply_config(&state.config);
+            refresh_widget_cover_state(state);
+            sync_studio_live(state);
+            diagnostics::record_event(
+                "DISPLAY",
+                if state.config.secondary_display_enabled {
+                    "secondary_enabled"
+                } else {
+                    "secondary_disabled"
+                },
+            );
+            write_status_snapshot("SECONDARY_DISPLAY", state);
+        }
+        SettingsCommand::StudioAppearanceUpdated => {
+            schedule_config_save(state);
+            diagnostics::record_event(
+                "STUDIO_UI",
+                &format!(
+                    "theme={} scale={} font={}",
+                    state.config.studio_theme.as_str(),
+                    state.config.studio_scale_pct,
+                    state.config.studio_font_scale_pct
+                ),
+            );
+        }
         SettingsCommand::QuitApp => {
             shutdown_app(state);
             return;
@@ -3269,6 +3303,9 @@ fn refresh_widget_cover_state(state: &mut AppState) {
 }
 
 fn evaluate_mode_and_apply(state: &mut AppState, force_style: bool) {
+    let _ = state
+        .hider
+        .set_include_secondary(state.config.secondary_display_enabled);
     let has_max = has_maximized_or_fullscreen_window();
     state.game_mode_active = state.config.game_mode_pause && is_fullscreen_game_or_app_active();
     refresh_widget_cover_state(state);
@@ -3501,30 +3538,12 @@ fn show_tray_menu(state: &mut AppState) {
             "Lock Desktop Widget Positions",
             state.config.widgets_locked,
         );
-        if let Ok(mon_sub) = CreatePopupMenu() {
-            add_check_item(
-                mon_sub,
-                IDM_TRAY_WIDGETS_MON_BASE,
-                "Primary Display (Auto)",
-                state.config.widgets_monitor_idx == 0,
-            );
-            let mons = desktop_widgets::enumerate_widget_monitors();
-            for m in &mons {
-                add_check_item(
-                    mon_sub,
-                    IDM_TRAY_WIDGETS_MON_BASE + (m.index as usize),
-                    &m.label(),
-                    state.config.widgets_monitor_idx == m.index,
-                );
-            }
-            let mon_lbl = to_wide("Desktop Widgets Display");
-            let _ = AppendMenuW(
-                hmenu,
-                MF_POPUP,
-                mon_sub.0 as usize,
-                PCWSTR(mon_lbl.as_ptr()),
-            );
-        }
+        add_check_item(
+            hmenu,
+            IDM_TRAY_WIDGETS_MON_BASE,
+            "Extend to Secondary Display",
+            state.config.secondary_display_enabled,
+        );
         add_check_item(
             hmenu,
             IDM_TRAY_VIDEO_WALLPAPER,
@@ -3653,14 +3672,18 @@ fn show_tray_menu(state: &mut AppState) {
                 state.widgets.apply_config(&state.config);
                 state.settings.sync_from_config(&state.config);
             }
-            id if (IDM_TRAY_WIDGETS_MON_BASE..=IDM_TRAY_WIDGETS_MON_BASE + 8).contains(&id) => {
-                let target_idx = (id - IDM_TRAY_WIDGETS_MON_BASE) as u8;
-                state.config.widgets_monitor_idx = target_idx;
+            IDM_TRAY_WIDGETS_MON_BASE => {
+                state.config.secondary_display_enabled = !state.config.secondary_display_enabled;
                 schedule_config_save(state);
+                let _ = state
+                    .hider
+                    .set_include_secondary(state.config.secondary_display_enabled);
+                state.styler.invalidate_cache();
+                evaluate_mode_and_apply(state, true);
+                state.wallpaper.apply_config(&state.config);
                 state.widgets.apply_config(&state.config);
                 refresh_widget_cover_state(state);
                 state.settings.sync_from_config(&state.config);
-                evaluate_mode_and_apply(state, false);
             }
             IDM_TRAY_VIDEO_WALLPAPER => {
                 state.config.wallpaper_enabled = !state.config.wallpaper_enabled;

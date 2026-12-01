@@ -12320,6 +12320,8 @@ pub enum WidgetHitZone {
     CcMuteBtn,
     ExtCard(ExtWidgetId),
     ExtBtn(ExtWidgetId, u8),
+    CustomSkin(crate::config::RainmeterSkinId),
+    CustomSkinMediaBtn(crate::config::RainmeterSkinId, u8),
     CtxButton(usize),
     CtxBg,
 }
@@ -12333,6 +12335,7 @@ enum DragWidgetKind {
     Music,
     ControlCenter,
     Ext(ExtWidgetId),
+    CustomSkin(crate::config::RainmeterSkinId),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -12875,6 +12878,7 @@ pub struct DesktopWidgets {
     drag_start_cursor: POINT,
     drag_start_xy: (i32, i32),
     drag_start_px: (f32, f32),
+    drag_live_px: Option<(DragWidgetKind, f32, f32)>,
     drag_moved: bool,
     cc_drag: Option<CcDragMode>,
     bright_drag: Option<(f32, Instant)>,
@@ -12918,6 +12922,7 @@ pub struct DesktopWidgets {
     pub ext_state: ExtRuntimeState,
     widget_sims: Box<[VizSnapshot; 19]>,
     last_fx_tick: Instant,
+    custom_skin_phase: f32,
     last_render_at: Instant,
     last_drag_render_at: Option<Instant>,
     last_telemetry_at: Option<Instant>,
@@ -13077,7 +13082,8 @@ impl DesktopWidgets {
             .unwrap_or_default()
         };
 
-        let (dcomp, dcomp_status) = if initial_cfg.widgets_enabled {
+        let (dcomp, dcomp_status) =
+            if initial_cfg.widgets_enabled || initial_cfg.any_custom_skin_enabled() {
             match DCompSwapSurface::new(hwnd) {
                 Ok(dc) => {
                     crate::diagnostics::record_event("DCOMP", "hardware_swapchain_active");
@@ -13169,6 +13175,7 @@ impl DesktopWidgets {
             drag_start_cursor: POINT::default(),
             drag_start_xy: (0, 0),
             drag_start_px: (0.0, 0.0),
+            drag_live_px: None,
             drag_moved: false,
             cc_drag: None,
             bright_drag: None,
@@ -13209,6 +13216,7 @@ impl DesktopWidgets {
             ext_state: ExtRuntimeState::new(),
             widget_sims: Box::new(std::array::from_fn(|_| VizSnapshot::default())),
             last_fx_tick: Instant::now(),
+            custom_skin_phase: 0.0,
             last_render_at: Instant::now(),
             last_drag_render_at: None,
             last_telemetry_at: None,
@@ -13242,6 +13250,9 @@ impl DesktopWidgets {
 
     #[inline]
     fn widget_dt_pos(&self) -> (f32, f32) {
+        if let Some((DragWidgetKind::DateTime, px, py)) = self.drag_live_px {
+            return (px, py);
+        }
         let (lw, lh) = dt_logical_size(&self.cfg);
         self.viewport
             .project_pos_clamped(self.cfg.dt_x, self.cfg.dt_y, lw, lh, self.cfg.dt_scale_pct)
@@ -13257,6 +13268,9 @@ impl DesktopWidgets {
 
     #[inline]
     fn widget_apps_pos(&self) -> (f32, f32) {
+        if let Some((DragWidgetKind::Apps, px, py)) = self.drag_live_px {
+            return (px, py);
+        }
         let (lw, lh) = self.widget_apps_size();
         self.viewport
             .project_pos_clamped(self.cfg.apps_x, self.cfg.apps_y, lw, lh, self.cfg.apps_scale_pct)
@@ -13264,6 +13278,9 @@ impl DesktopWidgets {
 
     #[inline]
     fn widget_vitals_pos(&self) -> (f32, f32) {
+        if let Some((DragWidgetKind::Vitals, px, py)) = self.drag_live_px {
+            return (px, py);
+        }
         let (lw, lh) = vitals_logical_size(&self.cfg);
         self.viewport
             .project_pos_clamped(self.cfg.vitals_x, self.cfg.vitals_y, lw, lh, self.cfg.vitals_scale_pct)
@@ -13271,6 +13288,9 @@ impl DesktopWidgets {
 
     #[inline]
     fn widget_music_pos(&self) -> (f32, f32) {
+        if let Some((DragWidgetKind::Music, px, py)) = self.drag_live_px {
+            return (px, py);
+        }
         let (lw, lh) = music_logical_size(&self.cfg);
         self.viewport
             .project_pos_clamped(self.cfg.music_x, self.cfg.music_y, lw, lh, self.cfg.music_scale_pct)
@@ -13278,16 +13298,55 @@ impl DesktopWidgets {
 
     #[inline]
     fn widget_cc_pos(&self) -> (f32, f32) {
+        if let Some((DragWidgetKind::ControlCenter, px, py)) = self.drag_live_px {
+            return (px, py);
+        }
         self.viewport
             .project_pos_clamped(self.cfg.cc_x, self.cfg.cc_y, 388.0, 298.0, self.cfg.cc_scale_pct)
     }
 
     #[inline]
     fn widget_ext_pos(&self, id: ExtWidgetId) -> (f32, f32) {
+        if let Some((DragWidgetKind::Ext(did), px, py)) = self.drag_live_px {
+            if did == id {
+                return (px, py);
+            }
+        }
         let wcfg = &self.cfg.ext_widgets[id.idx()];
         let (lw, lh) = wcfg.logical_size(id);
         self.viewport
             .project_pos_clamped(wcfg.x, wcfg.y, lw, lh, wcfg.scale_pct)
+    }
+
+    #[inline]
+    fn widget_custom_skin_pos(&self, id: crate::config::RainmeterSkinId) -> (f32, f32) {
+        if let Some((DragWidgetKind::CustomSkin(did), px, py)) = self.drag_live_px {
+            if did == id {
+                return (px, py);
+            }
+        }
+        let sc = &self.cfg.custom_skins[id.idx()];
+        let (lw, lh) = id.logical_size();
+        self.viewport.project_pos_clamped(
+            sc.pos.0,
+            sc.pos.1,
+            lw,
+            lh,
+            sc.scale_pct.clamp(60, 180) as u8,
+        )
+    }
+
+    #[inline]
+    fn any_audio_custom_skin_enabled(&self) -> bool {
+        crate::config::RainmeterSkinId::ALL
+            .iter()
+            .any(|&id| id.is_audio_reactive() && self.cfg.custom_skins[id.idx()].enabled)
+    }
+
+    #[inline]
+    fn any_music_custom_skin_enabled(&self) -> bool {
+        self.cfg.custom_skins[crate::config::RainmeterSkinId::CleartextMusic.idx()].enabled
+            || self.cfg.custom_skins[crate::config::RainmeterSkinId::VinylMinimal.idx()].enabled
     }
 
     #[inline]
@@ -13317,12 +13376,23 @@ impl DesktopWidgets {
                 let (lw, lh) = wcfg.logical_size(id);
                 (self.widget_ext_pos(id), lw, lh, wcfg.scale_pct)
             }
+            DragWidgetKind::CustomSkin(id) => {
+                let sc = &self.cfg.custom_skins[id.idx()];
+                let (lw, lh) = id.logical_size();
+                (
+                    self.widget_custom_skin_pos(id),
+                    lw,
+                    lh,
+                    sc.scale_pct.clamp(60, 180) as u8,
+                )
+            }
         }
     }
 
     fn telemetry_needed(&self) -> bool {
-        self.cfg.widgets_enabled
-            && (self.cfg.show_vitals || self.cfg.ext_widgets[ExtWidgetId::Gpu.idx()].enabled)
+        (self.cfg.widgets_enabled
+            && (self.cfg.show_vitals || self.cfg.ext_widgets[ExtWidgetId::Gpu.idx()].enabled))
+            || self.cfg.custom_skins[crate::config::RainmeterSkinId::CleanSysLine.idx()].enabled
     }
 
     fn ensure_pdh_started(&mut self) {
@@ -13445,10 +13515,11 @@ impl DesktopWidgets {
     pub fn wants_wasapi_loopback(&self) -> bool {
         self.visible
             && !self.covered_by_maximized
-            && self.cfg.widgets_enabled
-            && self.cfg.show_music
-            && self.cfg.music_show_viz
-            && self.cfg.music_style != crate::config::MusicStyle::CassetteDeck
+            && ((self.cfg.widgets_enabled
+                && self.cfg.show_music
+                && self.cfg.music_show_viz
+                && self.cfg.music_style != crate::config::MusicStyle::CassetteDeck)
+                || self.any_audio_custom_skin_enabled())
     }
 
     pub fn is_ring_pill_interpolating(&self) -> bool {
@@ -13492,9 +13563,13 @@ impl DesktopWidgets {
             && self.visible
             && (self.is_ring_pill_interpolating()
                 || self.is_island_bands_decaying()
-                || (self.cfg.show_music
+                || (self.cfg.widgets_enabled
+                    && self.cfg.show_music
                     && self.cfg.music_show_viz
-                    && self.media_engine.is_audio_active()))
+                    && self.media_engine.is_audio_active())
+                || (self.any_audio_custom_skin_enabled()
+                    && (self.media_engine.is_audio_active()
+                        || self.media_engine.media_snapshot().is_playing)))
     }
 
     pub fn trigger_weather_refresh(&mut self) {
@@ -13525,8 +13600,12 @@ impl DesktopWidgets {
             self.viz_dirty = true;
             return;
         }
-        let audio_sw_on = self.cfg.ext_widgets[ExtWidgetId::AudioSwitcher.idx()].enabled;
-        if (self.cfg.show_music || self.cfg.show_cc || audio_sw_on)
+        let audio_sw_on = self.cfg.widgets_enabled
+            && self.cfg.ext_widgets[ExtWidgetId::AudioSwitcher.idx()].enabled;
+        if ((self.cfg.widgets_enabled && (self.cfg.show_music || self.cfg.show_cc))
+            || audio_sw_on
+            || self.any_music_custom_skin_enabled()
+            || self.any_audio_custom_skin_enabled())
             && self.drag_widget.is_none()
             && self.cc_drag.is_none()
         {
@@ -13640,9 +13719,15 @@ impl DesktopWidgets {
             || self.cc_drag.is_some()
             || self.hover_zone != WidgetHitZone::None
             || self.wants_fast_60fps()
-            || (self.cfg.show_music && self.cfg.music_show_viz && self.media_engine.is_audio_active())
+            || (self.cfg.widgets_enabled
+                && self.cfg.show_music
+                && self.cfg.music_show_viz
+                && self.media_engine.is_audio_active())
+            || (self.any_audio_custom_skin_enabled()
+                && (self.media_engine.is_audio_active()
+                    || self.media_engine.media_snapshot().is_playing))
             || self.viz_dirty
-            || flip_mech_anim_active(&self.cfg);
+            || (self.cfg.widgets_enabled && flip_mech_anim_active(&self.cfg));
         compute_widgets_fast_30fps(
             self.visible,
             self.covered_by_maximized,
@@ -13913,10 +13998,17 @@ impl DesktopWidgets {
         }
 
         let music_viz_on = !self.covered_by_maximized
-            && self.cfg.show_music
-            && self.cfg.music_show_viz
+            && ((self.cfg.widgets_enabled && self.cfg.show_music && self.cfg.music_show_viz)
+                || self.any_audio_custom_skin_enabled())
             && self.drag_widget.is_none()
             && self.cc_drag.is_none();
+        if self.any_audio_custom_skin_enabled()
+            && !self.covered_by_maximized
+            && (self.media_engine.is_audio_active() || self.media_engine.media_snapshot().is_playing)
+        {
+            self.custom_skin_phase = (self.custom_skin_phase + dt60 * 2.8) % 1000.0;
+            any_visual_change = true;
+        }
         let audio_active = if music_viz_on {
             self.media_engine.is_audio_active()
         } else {
@@ -14498,7 +14590,7 @@ impl DesktopWidgets {
         let mon_changed = self.cfg.widgets_monitor_idx != cfg.widgets_monitor_idx
             || self.cfg.secondary_display_enabled != cfg.secondary_display_enabled;
         self.cfg = cfg.clone();
-        self.visible = cfg.widgets_enabled;
+        self.visible = cfg.widgets_enabled || cfg.any_custom_skin_enabled();
         if mon_changed {
             self.dcomp_win_rect = None;
             self.fg_bmp_cache.clear();
@@ -14743,7 +14835,10 @@ impl DesktopWidgets {
     /// Aligning edges to 64px blocks prevents DIB reallocation churn during drag/animations
     /// while shrinking typical single/clustered widget backing surfaces by 5x-20x.
     fn compute_tight_bounds(&self) -> Option<(i32, i32, i32, i32)> {
-        if !self.cfg.widgets_enabled || self.screen_w <= 0 || self.screen_h <= 0 {
+        if (!self.cfg.widgets_enabled && !self.cfg.any_custom_skin_enabled())
+            || self.screen_w <= 0
+            || self.screen_h <= 0
+        {
             return None;
         }
         // Hold full monitor surface while actively dragging a widget so moving across 64px
@@ -14777,6 +14872,7 @@ impl DesktopWidgets {
             }
         };
 
+        if self.cfg.widgets_enabled {
         if self.cfg.show_datetime {
             let s = u * (self.cfg.dt_scale_pct as f32 / 100.0);
             let (dx, dy) = self.widget_dt_pos();
@@ -14848,6 +14944,17 @@ impl DesktopWidgets {
                 include_rect(wx, wy, wx + lw * s, wy + lh * s, 36.0 * s);
             }
         }
+        } // end if self.cfg.widgets_enabled
+
+        for id in crate::config::RainmeterSkinId::ALL {
+            let sc = &self.cfg.custom_skins[id.idx()];
+            if sc.enabled {
+                let s = (u * (sc.scale_pct.clamp(60, 180) as f32 / 100.0)).max(0.25);
+                let (sx, sy) = self.widget_custom_skin_pos(id);
+                let (lw, lh) = id.logical_size();
+                include_rect(sx, sy, sx + lw * s, sy + lh * s, 28.0 * s);
+            }
+        }
 
         if let Some(ref bar) = self.context_bar {
             include_rect(
@@ -14861,6 +14968,11 @@ impl DesktopWidgets {
 
         if !any {
             return None;
+        }
+        // While actively dragging a widget, lock the canvas to the full monitor once so the
+        // DXGI swapchain / HWND never reallocates or invokes SetWindowPos across 64px edges.
+        if self.drag_widget.is_some() && self.drag_moved {
+            return Some((0, 0, self.screen_w.max(2), self.screen_h.max(2)));
         }
         let x0 = ((min_x.floor() as i32) & !63).clamp(0, (self.screen_w - 2).max(0));
         let y0 = ((min_y.floor() as i32) & !63).clamp(0, (self.screen_h - 2).max(0));
@@ -15025,14 +15137,29 @@ impl DesktopWidgets {
             }
         });
 
+        let custom_pos: [(f32, f32); crate::config::RainmeterSkinId::COUNT] =
+            std::array::from_fn(|i| {
+                let id = crate::config::RainmeterSkinId::ALL[i];
+                if self.cfg.custom_skins[i].enabled {
+                    self.widget_custom_skin_pos(id)
+                } else {
+                    (0.0, 0.0)
+                }
+            });
+        let (weather_city, weather_temp_c, weather_cond) = self.ext_state.local_weather_summary();
+        let need_cover = (self.cfg.widgets_enabled && self.cfg.show_music)
+            || self.cfg.custom_skins[crate::config::RainmeterSkinId::VinylMinimal.idx()].enabled;
+
         unsafe {
-            self.icon_cache.sync_apps(
-                &self.cfg.apps,
-                self.wic_factory.as_ref(),
-                dc_rt,
-                resolve_apps_icon_tint(&self.cfg),
-            );
-            let cover_bmp = if self.cfg.show_music {
+            if self.cfg.widgets_enabled {
+                self.icon_cache.sync_apps(
+                    &self.cfg.apps,
+                    self.wic_factory.as_ref(),
+                    dc_rt,
+                    resolve_apps_icon_tint(&self.cfg),
+                );
+            }
+            let cover_bmp = if need_cover {
                 self.cover_cache
                     .resolve(dc_rt, self.wic_factory.as_ref(), &media_snap)
             } else {
@@ -15056,6 +15183,7 @@ impl DesktopWidgets {
 
             let u = self.u;
             if let Some(ref dw) = self.dwrite_factory {
+                if self.cfg.widgets_enabled {
                 if self.cfg.show_datetime {
                     let s = u * (self.cfg.dt_scale_pct as f32 / 100.0);
                     let (dx, dy) = dt_pos;
@@ -15307,6 +15435,47 @@ impl DesktopWidgets {
                         dc_rt.PopAxisAlignedClip();
                     }
                 }
+                } // end if self.cfg.widgets_enabled
+
+                // Frameless Rainmeter-style Custom Skins (independent of boxed widget master toggle)
+                let use_24h = self.cfg.w_clock.use_24h.unwrap_or(self.cfg.widgets_24h);
+                for id in crate::config::RainmeterSkinId::ALL {
+                    let sc = &self.cfg.custom_skins[id.idx()];
+                    if sc.enabled {
+                        let s = (u * (sc.scale_pct.clamp(60, 180) as f32 / 100.0)).max(0.25);
+                        let (sx, sy) = custom_pos[id.idx()];
+                        let hover_btn = match self.hover_zone {
+                            WidgetHitZone::CustomSkinMediaBtn(hid, b) if hid == id => Some(b),
+                            _ => None,
+                        };
+                        let live = crate::rainmeter_skins::RainmeterLiveData {
+                            use_24h,
+                            media: &media_snap,
+                            bands: &bands,
+                            cover_bmp,
+                            cpu_pct: self.cpu_pct,
+                            ram_pct: self.ram_pct,
+                            bat_pct: self.bat_pct,
+                            weather_city: &weather_city,
+                            weather_temp_c,
+                            weather_cond,
+                            anim_phase: self.custom_skin_phase,
+                            hover_btn,
+                            is_preview: false,
+                        };
+                        crate::rainmeter_skins::draw_rainmeter_skin(
+                            dc_rt,
+                            dw,
+                            self.custom_fonts.as_ref(),
+                            id,
+                            sc,
+                            sx,
+                            sy,
+                            s,
+                            &live,
+                        );
+                    }
+                }
 
                 if let Some(ref bar) = self.context_bar {
                     Self::draw_context_bar(dc_rt, dw, self.custom_fonts.as_ref(), bar, self.hover_zone, u);
@@ -15414,7 +15583,11 @@ impl DesktopWidgets {
             }
         }
 
-        self.render_secondary_mirrors(&media_snap, &bands, &ext_cc_snap, bright_t_override, vol_t_override);
+        // Skip synchronous software secondary-monitor mirrors while actively dragging so primary
+        // widget drags run at silky-smooth GPU speed; mirrors resync immediately on mouse release.
+        if self.drag_widget.is_none() || !self.drag_moved {
+            self.render_secondary_mirrors(&media_snap, &bands, &ext_cc_snap, bright_t_override, vol_t_override);
+        }
     }
 
     fn compute_tight_bounds_for_vp(&self, vp: &ViewportLayout, mon_w: i32, mon_h: i32) -> Option<(i32, i32, i32, i32)> {
@@ -15431,6 +15604,7 @@ impl DesktopWidgets {
             max_x = max_x.max(x1 + pad);
             max_y = max_y.max(y1 + pad);
         };
+        if self.cfg.widgets_enabled {
         if self.cfg.show_datetime {
             let s = u * (self.cfg.dt_scale_pct as f32 / 100.0);
             let (lw, lh) = dt_logical_size(&self.cfg);
@@ -15481,6 +15655,22 @@ impl DesktopWidgets {
                 let (lw, lh) = wcfg.logical_size(id);
                 let (wx, wy) = vp.project_pos_clamped(wcfg.x, wcfg.y, lw, lh, wcfg.scale_pct);
                 include_rect(wx, wy, wx + lw * s, wy + lh * s, 36.0 * s);
+            }
+        }
+        } // end if self.cfg.widgets_enabled
+        for id in crate::config::RainmeterSkinId::ALL {
+            let sc = &self.cfg.custom_skins[id.idx()];
+            if sc.enabled {
+                let s = (u * (sc.scale_pct.clamp(60, 180) as f32 / 100.0)).max(0.25);
+                let (lw, lh) = id.logical_size();
+                let (sx, sy) = vp.project_pos_clamped(
+                    sc.pos.0,
+                    sc.pos.1,
+                    lw,
+                    lh,
+                    sc.scale_pct.clamp(60, 180) as u8,
+                );
+                include_rect(sx, sy, sx + lw * s, sy + lh * s, 28.0 * s);
             }
         }
         if !any {
@@ -15583,14 +15773,20 @@ impl DesktopWidgets {
             let dc_rt: &ID2D1RenderTarget = gdi_rt;
             let u = vp.u;
 
+            let need_sec_cover = (self.cfg.widgets_enabled && self.cfg.show_music)
+                || self.cfg.custom_skins[crate::config::RainmeterSkinId::VinylMinimal.idx()].enabled;
+            let (sec_w_city, sec_w_temp, sec_w_cond) = self.ext_state.local_weather_summary();
+            let sec_use_24h = self.cfg.w_clock.use_24h.unwrap_or(self.cfg.widgets_24h);
             unsafe {
-                mir.icon_cache.sync_apps(
-                    &self.cfg.apps,
-                    self.wic_factory.as_ref(),
-                    dc_rt,
-                    resolve_apps_icon_tint(&self.cfg),
-                );
-                let cover_bmp = if self.cfg.show_music {
+                if self.cfg.widgets_enabled {
+                    mir.icon_cache.sync_apps(
+                        &self.cfg.apps,
+                        self.wic_factory.as_ref(),
+                        dc_rt,
+                        resolve_apps_icon_tint(&self.cfg),
+                    );
+                }
+                let cover_bmp = if need_sec_cover {
                     mir.cover_cache
                         .resolve(dc_rt, self.wic_factory.as_ref(), media_snap)
                 } else {
@@ -15603,6 +15799,7 @@ impl DesktopWidgets {
                     dc_rt.GetFactory().ok().or_else(|| mir.d2d_factory.clone());
                 let d2d_ref = active_d2d.as_ref();
 
+                if self.cfg.widgets_enabled {
                 if self.cfg.show_datetime {
                     let s = u * (self.cfg.dt_scale_pct as f32 / 100.0);
                     let (lw, lh) = dt_logical_size(&self.cfg);
@@ -15801,6 +15998,48 @@ impl DesktopWidgets {
                         dc_rt.PopAxisAlignedClip();
                     }
                 }
+                } // end if self.cfg.widgets_enabled
+
+                for id in crate::config::RainmeterSkinId::ALL {
+                    let sc = &self.cfg.custom_skins[id.idx()];
+                    if sc.enabled {
+                        let s = (u * (sc.scale_pct.clamp(60, 180) as f32 / 100.0)).max(0.25);
+                        let (lw, lh) = id.logical_size();
+                        let (sx, sy) = vp.project_pos_clamped(
+                            sc.pos.0,
+                            sc.pos.1,
+                            lw,
+                            lh,
+                            sc.scale_pct.clamp(60, 180) as u8,
+                        );
+                        let live = crate::rainmeter_skins::RainmeterLiveData {
+                            use_24h: sec_use_24h,
+                            media: media_snap,
+                            bands,
+                            cover_bmp,
+                            cpu_pct: self.cpu_pct,
+                            ram_pct: self.ram_pct,
+                            bat_pct: self.bat_pct,
+                            weather_city: &sec_w_city,
+                            weather_temp_c: sec_w_temp,
+                            weather_cond: sec_w_cond,
+                            anim_phase: self.custom_skin_phase,
+                            hover_btn: None,
+                            is_preview: false,
+                        };
+                        crate::rainmeter_skins::draw_rainmeter_skin(
+                            dc_rt,
+                            &dw,
+                            self.custom_fonts.as_ref(),
+                            id,
+                            sc,
+                            sx,
+                            sy,
+                            s,
+                            &live,
+                        );
+                    }
+                }
 
                 dc_rt.SetTransform(&Matrix3x2::identity());
                 let _ = dc_rt.EndDraw(None, None);
@@ -15949,6 +16188,28 @@ impl DesktopWidgets {
             if x >= bar.x * u && x <= (bar.x + bar.w) * u && y >= bar.y * u && y <= (bar.y + bar.h) * u {
                 return WidgetHitZone::CtxBg;
             }
+        }
+
+        // Frameless Rainmeter-style Custom Skins (highest hit priority when enabled)
+        for id in crate::config::RainmeterSkinId::ALL.into_iter().rev() {
+            let sc = &self.cfg.custom_skins[id.idx()];
+            if sc.enabled {
+                let s = (u * (sc.scale_pct.clamp(60, 180) as f32 / 100.0)).max(0.25);
+                let (sx, sy) = self.widget_custom_skin_pos(id);
+                let (lw, lh) = id.logical_size();
+                if x >= sx && x <= sx + lw * s && y >= sy && y <= sy + lh * s {
+                    let lx = (x - sx) / s;
+                    let ly = (y - sy) / s;
+                    if let Some(btn) = crate::rainmeter_skins::hit_rainmeter_skin_button(id, lx, ly) {
+                        return WidgetHitZone::CustomSkinMediaBtn(id, btn);
+                    }
+                    return WidgetHitZone::CustomSkin(id);
+                }
+            }
+        }
+
+        if !self.cfg.widgets_enabled {
+            return WidgetHitZone::None;
         }
 
         if self.cfg.show_music {
@@ -16214,6 +16475,10 @@ impl DesktopWidgets {
             WidgetHitZone::MusicPrev => self.send_media_action(CcAction::MediaPrev),
             WidgetHitZone::MusicPlayPause => self.send_media_action(CcAction::MediaPlayPause),
             WidgetHitZone::MusicNext => self.send_media_action(CcAction::MediaNext),
+            WidgetHitZone::CustomSkinMediaBtn(_, 0) => self.send_media_action(CcAction::MediaPrev),
+            WidgetHitZone::CustomSkinMediaBtn(_, 1) => self.send_media_action(CcAction::MediaPlayPause),
+            WidgetHitZone::CustomSkinMediaBtn(_, _) => self.send_media_action(CcAction::MediaNext),
+            WidgetHitZone::CustomSkin(_) => {}
             WidgetHitZone::CcScrollUp => {
                 self.cc_scroll_y = (self.cc_scroll_y - 48.0).clamp(0.0, CC_MAX_SCROLL);
                 self.render();
@@ -16614,6 +16879,7 @@ unsafe extern "system" fn widgets_wnd_proc(
                         | WidgetHitZone::MusicCard
                         | WidgetHitZone::CcBar
                         | WidgetHitZone::ExtCard(_)
+                        | WidgetHitZone::CustomSkin(_)
                 )
             {
                 LoadCursorW(None, IDC_SIZEALL).unwrap_or_default()
@@ -16770,6 +17036,10 @@ unsafe extern "system" fn widgets_wnd_proc(
                         let ew = &dw.cfg.ext_widgets[id.idx()];
                         Some((DragWidgetKind::Ext(id), (ew.x, ew.y)))
                     }
+                    WidgetHitZone::CustomSkin(id) | WidgetHitZone::CustomSkinMediaBtn(id, _) => {
+                        let sc = &dw.cfg.custom_skins[id.idx()];
+                        Some((DragWidgetKind::CustomSkin(id), sc.pos))
+                    }
                     WidgetHitZone::None
                     | WidgetHitZone::CcScrollTrack
                     | WidgetHitZone::CcBrightSlider
@@ -16783,6 +17053,7 @@ unsafe extern "system" fn widgets_wnd_proc(
                     dw.drag_start_cursor = pt;
                     dw.drag_start_xy = start_xy;
                     dw.drag_start_px = start_px;
+                    dw.drag_live_px = None;
                     dw.drag_moved = false;
                     dw.last_drag_render_at = None;
                     SetCapture(hwnd);
@@ -16816,6 +17087,9 @@ unsafe extern "system" fn widgets_wnd_proc(
                         .clamp(-40.0 * dw.u, (dw.screen_w as f32 - 30.0 * dw.u).max(0.0));
                     let target_py = (dw.drag_start_px.1 + dy as f32)
                         .clamp(-10.0 * dw.u, (dw.screen_h as f32 - 30.0 * dw.u).max(0.0));
+                    if !matches!(dk, DragWidgetKind::AppTile(_)) {
+                        dw.drag_live_px = Some((dk, target_px, target_py));
+                    }
                     let (ux, uy) = dw.viewport.unproject_pos(target_px, target_py, lw, lh, scale_pct);
                     let nx = ux.clamp(-40, 1250);
                     let ny = uy.clamp(-10, 770);
@@ -16868,11 +17142,14 @@ unsafe extern "system" fn widgets_wnd_proc(
                             dw.cfg.ext_widgets[id.idx()].x = nx;
                             dw.cfg.ext_widgets[id.idx()].y = ny;
                         }
+                        DragWidgetKind::CustomSkin(id) => {
+                            dw.cfg.custom_skins[id.idx()].pos = (nx, ny);
+                        }
                     }
                     let now = Instant::now();
                     let render_due = dw
                         .last_drag_render_at
-                        .map(|t| now.duration_since(t) >= Duration::from_millis(12))
+                        .map(|t| now.duration_since(t) >= Duration::from_millis(7))
                         .unwrap_or(true);
                     if render_due {
                         dw.last_drag_render_at = Some(now);
@@ -16917,6 +17194,7 @@ unsafe extern "system" fn widgets_wnd_proc(
             let was_moved = dw.drag_moved;
             dw.cc_drag = None;
             dw.drag_widget = None;
+            dw.drag_live_px = None;
             dw.drag_moved = false;
             dw.last_drag_render_at = None;
             dw.lbtn_down_zone = WidgetHitZone::None;
@@ -16948,6 +17226,7 @@ unsafe extern "system" fn widgets_wnd_proc(
                 return LRESULT(0);
             }
             let was_drag_widget = dw.drag_widget.take().is_some();
+            dw.drag_live_px = None;
             let was_moved = dw.drag_moved;
             dw.drag_moved = false;
             dw.last_drag_render_at = None;

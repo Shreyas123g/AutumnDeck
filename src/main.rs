@@ -10,6 +10,7 @@ mod horology_pbr;
 mod horology_widgets;
 mod liquid_backdrop;
 mod mac_dock;
+mod rainmeter_skins;
 mod realistic_pbr;
 mod settings_ui;
 mod suites;
@@ -1046,7 +1047,7 @@ unsafe extern "system" fn win_event_proc(
         if state.config.mac_dock_enabled {
             post_dock_sync();
         }
-        if state.config.widgets_enabled {
+        if state.config.widgets_enabled || state.config.any_custom_skin_enabled() {
             post_widgets_z();
         }
         if eval_needed {
@@ -1911,6 +1912,7 @@ unsafe extern "system" fn global_wnd_proc(
                         }
                     } else {
                         if state.config.widgets_enabled
+                            || state.config.any_custom_skin_enabled()
                             || (state.config.wallpaper_enabled && state.config.wallpaper_pause_maximized)
                             || state.config.game_mode_pause
                         {
@@ -2251,8 +2253,9 @@ unsafe extern "system" fn global_wnd_proc(
                             && (!state.hider.is_hidden || state.hider.peek_visible)
                             && !mac_dock::is_any_tray_overflow_open();
                         let styler_ok = !need_styler_check || state.styler.is_settled(&state.config);
-                        let widgets_ok =
-                            !state.config.widgets_enabled || state.widgets.has_desktop_host();
+                        let widgets_ok = !(state.config.widgets_enabled
+                            || state.config.any_custom_skin_enabled())
+                            || state.widgets.has_desktop_host();
                         let wp_ok = !state.config.wallpaper_enabled
                             || !state.wallpaper.is_visible_on_desktop()
                             || state.wallpaper.is_behind_defview();
@@ -2490,6 +2493,9 @@ fn sync_dock_snapshots(state: &mut AppState) {
         (ram.round() as i32).clamp(0, 100) as u8,
         &track,
     );
+    state
+        .mac_dock
+        .sync_media_status(&ms.title, &ms.artist, ms.is_playing, &state.config);
 }
 
 fn step_edge_peek(state: &mut AppState) {
@@ -3060,6 +3066,15 @@ fn handle_dock_action(state: &mut AppState, act: MacDockAction) {
         }
         MacDockAction::OpenBluetoothFlyout => {
             state.widgets.send_media_action(CcAction::OpenBtList);
+        }
+        MacDockAction::MediaPrev => {
+            state.widgets.send_media_action(CcAction::MediaPrev);
+        }
+        MacDockAction::MediaPlayPause => {
+            state.widgets.send_media_action(CcAction::MediaPlayPause);
+        }
+        MacDockAction::MediaNext => {
+            state.widgets.send_media_action(CcAction::MediaNext);
         }
     }
     update_dock_timer(state);

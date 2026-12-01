@@ -4395,6 +4395,23 @@ pub struct AppConfig {
     pub clean_top_bar_edge: CleanTopBarEdge,
     pub clean_top_bar_style: CleanTopBarStyle,
     pub clean_top_bar_desktop_only: bool,
+    pub top_bar_height_px: u8,
+    pub top_bar_opacity_pct: u8,
+    pub top_bar_custom_bg_rgb: Option<u32>,
+    pub top_bar_custom_text_rgb: Option<u32>,
+    pub top_bar_show_app_menu: bool,
+    pub top_bar_show_hidden: bool,
+    pub top_bar_show_sound: bool,
+    pub top_bar_show_wifi: bool,
+    pub top_bar_show_battery: bool,
+    pub top_bar_show_search: bool,
+    pub top_bar_show_cc: bool,
+    pub top_bar_show_clock: bool,
+
+    // Phase 5c: Selectable Dock Motion & Animation Presets
+    pub dock_hover_anim: DockHoverAnim,
+    pub dock_click_anim: DockClickAnim,
+    pub dock_idle_anim: DockIdleAnim,
 
     // Phase 6: Modular Per-Widget Hyper-Customization Engine
     pub w_shelf: DockShelfFrameConfig,
@@ -4403,6 +4420,9 @@ pub struct AppConfig {
     pub w_tray: DockTrayWidgetConfig,
     pub w_hud: DockHudWidgetConfig,
     pub w_util: DockUtilityWidgetConfig,
+
+    // Phase 7: Rainmeter-Style Frameless Custom Desktop Skins
+    pub custom_skins: [RainmeterSkinConfig; RainmeterSkinId::COUNT],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -4459,6 +4479,7 @@ pub enum CleanTopBarStyle {
     Auto,
     FullWidth,
     Floating,
+    SplitIslands,
 }
 
 impl CleanTopBarStyle {
@@ -4467,6 +4488,7 @@ impl CleanTopBarStyle {
             CleanTopBarStyle::Auto => "auto",
             CleanTopBarStyle::FullWidth => "full",
             CleanTopBarStyle::Floating => "floating",
+            CleanTopBarStyle::SplitIslands => "split_islands",
         }
     }
 
@@ -4474,6 +4496,7 @@ impl CleanTopBarStyle {
         match s.trim().to_ascii_lowercase().as_str() {
             "full" | "fullwidth" | "macos" => CleanTopBarStyle::FullWidth,
             "floating" | "pill" | "capsule" | "windhawk" => CleanTopBarStyle::Floating,
+            "split_islands" | "split" | "islands" | "waybar" => CleanTopBarStyle::SplitIslands,
             _ => CleanTopBarStyle::Auto,
         }
     }
@@ -4484,6 +4507,7 @@ impl CleanTopBarStyle {
             CleanTopBarStyle::Auto => "Auto",
             CleanTopBarStyle::FullWidth => "Full Bar",
             CleanTopBarStyle::Floating => "Glass Pill",
+            CleanTopBarStyle::SplitIslands => "Split Pills",
         }
     }
 
@@ -4492,9 +4516,492 @@ impl CleanTopBarStyle {
         match self {
             CleanTopBarStyle::Auto => CleanTopBarStyle::FullWidth,
             CleanTopBarStyle::FullWidth => CleanTopBarStyle::Floating,
-            CleanTopBarStyle::Floating => CleanTopBarStyle::Auto,
+            CleanTopBarStyle::Floating => CleanTopBarStyle::SplitIslands,
+            CleanTopBarStyle::SplitIslands => CleanTopBarStyle::Auto,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum DockHoverAnim {
+    ClassicWave,
+    SpringLift,
+    TiltPop,
+    RippleGlow,
+    SubtleScale,
+    Off,
+}
+
+impl DockHoverAnim {
+    pub const ALL: [DockHoverAnim; 6] = [
+        DockHoverAnim::ClassicWave,
+        DockHoverAnim::SpringLift,
+        DockHoverAnim::TiltPop,
+        DockHoverAnim::RippleGlow,
+        DockHoverAnim::SubtleScale,
+        DockHoverAnim::Off,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClassicWave => "classic_wave",
+            Self::SpringLift => "spring_lift",
+            Self::TiltPop => "tilt_pop",
+            Self::RippleGlow => "ripple_glow",
+            Self::SubtleScale => "subtle_scale",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "spring_lift" | "spring" | "lift" => Self::SpringLift,
+            "tilt_pop" | "tilt" | "pop" => Self::TiltPop,
+            "ripple_glow" | "ripple" | "halo" => Self::RippleGlow,
+            "subtle_scale" | "subtle" | "minimal" => Self::SubtleScale,
+            "off" | "none" => Self::Off,
+            _ => Self::ClassicWave,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ClassicWave => "Wave Zoom",
+            Self::SpringLift => "Spring Lift",
+            Self::TiltPop => "Tilt Pop",
+            Self::RippleGlow => "Ripple Halo",
+            Self::SubtleScale => "Subtle Scale",
+            Self::Off => "None",
+        }
+    }
+
+    pub fn desc(self) -> &'static str {
+        match self {
+            Self::ClassicWave => "Parabolic macOS wave",
+            Self::SpringLift => "High buoyancy float",
+            Self::TiltPop => "Crisp pop & tilt glow",
+            Self::RippleGlow => "Luminous halo pulse",
+            Self::SubtleScale => "Compact micro-zoom",
+            Self::Off => "Static icon row",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum DockClickAnim {
+    SpringBounce,
+    PulseRipple,
+    SquashPop,
+    DoubleHop,
+    Off,
+}
+
+impl DockClickAnim {
+    pub const ALL: [DockClickAnim; 5] = [
+        DockClickAnim::SpringBounce,
+        DockClickAnim::PulseRipple,
+        DockClickAnim::SquashPop,
+        DockClickAnim::DoubleHop,
+        DockClickAnim::Off,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SpringBounce => "spring_bounce",
+            Self::PulseRipple => "pulse_ripple",
+            Self::SquashPop => "squash_pop",
+            Self::DoubleHop => "double_hop",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pulse_ripple" | "pulse" | "ripple" => Self::PulseRipple,
+            "squash_pop" | "squash" | "snap" => Self::SquashPop,
+            "double_hop" | "hop" => Self::DoubleHop,
+            "off" | "none" => Self::Off,
+            _ => Self::SpringBounce,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SpringBounce => "Bounce",
+            Self::PulseRipple => "Pulse Ring",
+            Self::SquashPop => "Squash Pop",
+            Self::DoubleHop => "Double Hop",
+            Self::Off => "None",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum DockIdleAnim {
+    ThemeDefault,
+    BreathingGlow,
+    FloatingWave,
+    AuroraSweep,
+    Off,
+}
+
+impl DockIdleAnim {
+    pub const ALL: [DockIdleAnim; 5] = [
+        DockIdleAnim::ThemeDefault,
+        DockIdleAnim::BreathingGlow,
+        DockIdleAnim::FloatingWave,
+        DockIdleAnim::AuroraSweep,
+        DockIdleAnim::Off,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ThemeDefault => "theme_default",
+            Self::BreathingGlow => "breathing_glow",
+            Self::FloatingWave => "floating_wave",
+            Self::AuroraSweep => "aurora_sweep",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "breathing_glow" | "breath" | "glow" => Self::BreathingGlow,
+            "floating_wave" | "float" | "wave" => Self::FloatingWave,
+            "aurora_sweep" | "shimmer" | "aurora" => Self::AuroraSweep,
+            "off" | "still" | "none" => Self::Off,
+            _ => Self::ThemeDefault,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ThemeDefault => "Theme Auto",
+            Self::BreathingGlow => "Breath Glow",
+            Self::FloatingWave => "Float Drift",
+            Self::AuroraSweep => "Glass Sweep",
+            Self::Off => "Still",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum RainmeterCategory {
+    All,
+    DateClock,
+    Music,
+    Visualizer,
+    WeatherInfo,
+    Packs,
+}
+
+impl RainmeterCategory {
+    pub const TABS: [RainmeterCategory; 6] = [
+        RainmeterCategory::All,
+        RainmeterCategory::DateClock,
+        RainmeterCategory::Music,
+        RainmeterCategory::Visualizer,
+        RainmeterCategory::WeatherInfo,
+        RainmeterCategory::Packs,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All Skins",
+            Self::DateClock => "Date & Clock",
+            Self::Music => "Music",
+            Self::Visualizer => "Visualizer",
+            Self::WeatherInfo => "Info & Sys",
+            Self::Packs => "Packs",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum RainmeterSkinId {
+    MondClock,
+    JaxEditorial,
+    AestheticScript,
+    SwissTypoBar,
+    CleartextMusic,
+    VinylMinimal,
+    VisBubbleRing,
+    LanoSpectrum,
+    WaveRibbon,
+    SonderWeather,
+    MinimalQuote,
+    CleanSysLine,
+}
+
+impl RainmeterSkinId {
+    pub const COUNT: usize = 12;
+    pub const ALL: [RainmeterSkinId; Self::COUNT] = [
+        Self::MondClock,
+        Self::JaxEditorial,
+        Self::AestheticScript,
+        Self::SwissTypoBar,
+        Self::CleartextMusic,
+        Self::VinylMinimal,
+        Self::VisBubbleRing,
+        Self::LanoSpectrum,
+        Self::WaveRibbon,
+        Self::SonderWeather,
+        Self::MinimalQuote,
+        Self::CleanSysLine,
+    ];
+
+    pub const fn idx(self) -> usize {
+        self as usize
+    }
+
+    pub fn from_idx(i: usize) -> Option<Self> {
+        Self::ALL.get(i).copied()
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::MondClock => "Mond Editorial",
+            Self::JaxEditorial => "Jax Stacked Clock",
+            Self::AestheticScript => "Sonder Script",
+            Self::SwissTypoBar => "Simple Epoca",
+            Self::CleartextMusic => "Cleartext Pure",
+            Self::VinylMinimal => "Floating Vinyl",
+            Self::VisBubbleRing => "VisBubble Halo",
+            Self::LanoSpectrum => "Lano Bars",
+            Self::WaveRibbon => "Ocean Wave",
+            Self::SonderWeather => "Sonder Weather",
+            Self::MinimalQuote => "Zen Motto",
+            Self::CleanSysLine => "Simplic System",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::MondClock => "Wide-tracked weekday & thin time",
+            Self::JaxEditorial => "Bold stacked hours + accent line",
+            Self::AestheticScript => "Flowing calligraphy over thin clock",
+            Self::SwissTypoBar => "Left-aligned Swiss rule & date",
+            Self::CleartextMusic => "Frameless two-line Now Playing",
+            Self::VinylMinimal => "Spinning disc & borderless title",
+            Self::VisBubbleRing => "48-bar circular audio ring",
+            Self::LanoSpectrum => "Frameless live equalizer bars",
+            Self::WaveRibbon => "Smooth harmonic audio wave",
+            Self::SonderWeather => "Minimal temperature & sun glyph",
+            Self::MinimalQuote => "Clean serif quote & day tag",
+            Self::CleanSysLine => "Hairline CPU • RAM • NET • BAT",
+        }
+    }
+
+    pub fn category(self) -> RainmeterCategory {
+        match self {
+            Self::MondClock
+            | Self::JaxEditorial
+            | Self::AestheticScript
+            | Self::SwissTypoBar => RainmeterCategory::DateClock,
+            Self::CleartextMusic | Self::VinylMinimal => RainmeterCategory::Music,
+            Self::VisBubbleRing | Self::LanoSpectrum | Self::WaveRibbon => {
+                RainmeterCategory::Visualizer
+            }
+            Self::SonderWeather | Self::MinimalQuote | Self::CleanSysLine => {
+                RainmeterCategory::WeatherInfo
+            }
+        }
+    }
+
+    pub fn default_pos(self) -> (i32, i32) {
+        match self {
+            Self::MondClock => (390, 96),
+            Self::JaxEditorial => (68, 92),
+            Self::AestheticScript => (400, 118),
+            Self::SwissTypoBar => (68, 120),
+            Self::CleartextMusic => (68, 560),
+            Self::VinylMinimal => (72, 536),
+            Self::VisBubbleRing => (520, 260),
+            Self::LanoSpectrum => (360, 588),
+            Self::WaveRibbon => (350, 578),
+            Self::SonderWeather => (956, 94),
+            Self::MinimalQuote => (380, 446),
+            Self::CleanSysLine => (760, 650),
+        }
+    }
+
+    pub fn logical_size(self) -> (f32, f32) {
+        match self {
+            Self::MondClock => (500.0, 146.0),
+            Self::JaxEditorial => (268.0, 168.0),
+            Self::AestheticScript => (480.0, 152.0),
+            Self::SwissTypoBar => (360.0, 128.0),
+            Self::CleartextMusic => (360.0, 96.0),
+            Self::VinylMinimal => (350.0, 112.0),
+            Self::VisBubbleRing => (240.0, 240.0),
+            Self::LanoSpectrum => (560.0, 112.0),
+            Self::WaveRibbon => (580.0, 108.0),
+            Self::SonderWeather => (256.0, 118.0),
+            Self::MinimalQuote => (520.0, 88.0),
+            Self::CleanSysLine => (460.0, 56.0),
+        }
+    }
+
+    pub fn is_audio_reactive(self) -> bool {
+        matches!(
+            self,
+            Self::VisBubbleRing | Self::LanoSpectrum | Self::WaveRibbon | Self::VinylMinimal
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RainmeterPackId {
+    MondMinimal,
+    EditorialStudio,
+    ZenCalligraphy,
+    VisBubbleSetup,
+}
+
+impl RainmeterPackId {
+    pub const ALL: [RainmeterPackId; 4] = [
+        Self::MondMinimal,
+        Self::EditorialStudio,
+        Self::ZenCalligraphy,
+        Self::VisBubbleSetup,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::MondMinimal => "Mond Minimal",
+            Self::EditorialStudio => "Jax Editorial",
+            Self::ZenCalligraphy => "Sonder Zen",
+            Self::VisBubbleSetup => "VisBubble Audio",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::MondMinimal => "Mond Clock + Cleartext + Lano Bars",
+            Self::EditorialStudio => "Jax Clock + Floating Vinyl + System Line",
+            Self::ZenCalligraphy => "Script Clock + Sonder Weather + Ocean Wave",
+            Self::VisBubbleSetup => "Simple Epoca + VisBubble Ring + Cleartext",
+        }
+    }
+
+    pub fn skins(self) -> &'static [RainmeterSkinId] {
+        match self {
+            Self::MondMinimal => &[
+                RainmeterSkinId::MondClock,
+                RainmeterSkinId::CleartextMusic,
+                RainmeterSkinId::LanoSpectrum,
+            ],
+            Self::EditorialStudio => &[
+                RainmeterSkinId::JaxEditorial,
+                RainmeterSkinId::VinylMinimal,
+                RainmeterSkinId::CleanSysLine,
+            ],
+            Self::ZenCalligraphy => &[
+                RainmeterSkinId::AestheticScript,
+                RainmeterSkinId::SonderWeather,
+                RainmeterSkinId::WaveRibbon,
+            ],
+            Self::VisBubbleSetup => &[
+                RainmeterSkinId::SwissTypoBar,
+                RainmeterSkinId::VisBubbleRing,
+                RainmeterSkinId::CleartextMusic,
+            ],
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RainmeterSkinConfig {
+    pub enabled: bool,
+    pub pos: (i32, i32),
+    pub scale_pct: u16,
+    pub opacity_pct: u8,
+    pub color_rgb: u32,
+    pub accent_rgb: u32,
+    pub use_shadow: bool,
+}
+
+impl RainmeterSkinConfig {
+    pub fn default_for(id: RainmeterSkinId) -> Self {
+        let accent_rgb = match id {
+            RainmeterSkinId::MondClock => 0xF4D084,
+            RainmeterSkinId::JaxEditorial => 0xFF8A5B,
+            RainmeterSkinId::AestheticScript => 0xF7C88B,
+            RainmeterSkinId::SwissTypoBar => 0x6BE5B4,
+            RainmeterSkinId::CleartextMusic => 0x8CD8FF,
+            RainmeterSkinId::VinylMinimal => 0xF5A642,
+            RainmeterSkinId::VisBubbleRing => 0x70E1F5,
+            RainmeterSkinId::LanoSpectrum => 0xF5B041,
+            RainmeterSkinId::WaveRibbon => 0x9B8CFF,
+            RainmeterSkinId::SonderWeather => 0xFFD166,
+            RainmeterSkinId::MinimalQuote => 0xE6C79C,
+            RainmeterSkinId::CleanSysLine => 0x62E6A6,
+        };
+        Self {
+            enabled: false,
+            pos: id.default_pos(),
+            scale_pct: 100,
+            opacity_pct: 96,
+            color_rgb: 0xFFFFFF,
+            accent_rgb,
+            use_shadow: true,
+        }
+    }
+
+    pub fn to_csv(&self) -> String {
+        format!(
+            "{},{},{},{},{},0x{:06X},0x{:06X},{}",
+            if self.enabled { 1 } else { 0 },
+            self.pos.0,
+            self.pos.1,
+            self.scale_pct.clamp(60, 180),
+            self.opacity_pct.clamp(25, 100),
+            self.color_rgb & 0x00FF_FFFF,
+            self.accent_rgb & 0x00FF_FFFF,
+            if self.use_shadow { 1 } else { 0 },
+        )
+    }
+
+    pub fn from_csv(id: RainmeterSkinId, s: &str) -> Self {
+        let mut out = Self::default_for(id);
+        let parts: Vec<&str> = s.split(',').collect();
+        if let Some(v) = parts.first() {
+            out.enabled = parse_bool(v);
+        }
+        if let (Some(xs), Some(ys)) = (parts.get(1), parts.get(2)) {
+            if let (Ok(x), Ok(y)) = (xs.trim().parse::<i32>(), ys.trim().parse::<i32>()) {
+                out.pos = (x.clamp(-300, 1500), y.clamp(-200, 950));
+            }
+        }
+        if let Some(v) = parts.get(3) {
+            if let Ok(sc) = v.trim().parse::<u16>() {
+                out.scale_pct = sc.clamp(60, 180);
+            }
+        }
+        if let Some(v) = parts.get(4) {
+            if let Ok(op) = v.trim().parse::<u8>() {
+                out.opacity_pct = op.clamp(25, 100);
+            }
+        }
+        if let Some(v) = parts.get(5) {
+            if let Some(rgb) = parse_hex_rgb(v) {
+                out.color_rgb = rgb;
+            }
+        }
+        if let Some(v) = parts.get(6) {
+            if let Some(rgb) = parse_hex_rgb(v) {
+                out.accent_rgb = rgb;
+            }
+        }
+        if let Some(v) = parts.get(7) {
+            out.use_shadow = parse_bool(v);
+        }
+        out
+    }
+}
+
+pub fn default_custom_skins() -> [RainmeterSkinConfig; RainmeterSkinId::COUNT] {
+    std::array::from_fn(|i| RainmeterSkinConfig::default_for(RainmeterSkinId::ALL[i]))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -6048,6 +6555,22 @@ impl Default for AppConfig {
             clean_top_bar_edge: CleanTopBarEdge::Top,
             clean_top_bar_style: CleanTopBarStyle::Auto,
             clean_top_bar_desktop_only: false,
+            top_bar_height_px: 30,
+            top_bar_opacity_pct: 55,
+            top_bar_custom_bg_rgb: None,
+            top_bar_custom_text_rgb: None,
+            top_bar_show_app_menu: true,
+            top_bar_show_hidden: true,
+            top_bar_show_sound: true,
+            top_bar_show_wifi: true,
+            top_bar_show_battery: true,
+            top_bar_show_search: true,
+            top_bar_show_cc: true,
+            top_bar_show_clock: true,
+
+            dock_hover_anim: DockHoverAnim::ClassicWave,
+            dock_click_anim: DockClickAnim::SpringBounce,
+            dock_idle_anim: DockIdleAnim::ThemeDefault,
 
             w_shelf: DockShelfFrameConfig::default(),
             w_apps: DockAppWidgetConfig::default(),
@@ -6055,6 +6578,8 @@ impl Default for AppConfig {
             w_tray: DockTrayWidgetConfig::default(),
             w_hud: DockHudWidgetConfig::default(),
             w_util: DockUtilityWidgetConfig::default(),
+
+            custom_skins: default_custom_skins(),
         }
     }
 }
@@ -6095,7 +6620,7 @@ impl AppConfig {
     pub fn resolved_clean_top_bar_floating(&self) -> bool {
         match self.clean_top_bar_style {
             CleanTopBarStyle::FullWidth => false,
-            CleanTopBarStyle::Floating => true,
+            CleanTopBarStyle::Floating | CleanTopBarStyle::SplitIslands => true,
             CleanTopBarStyle::Auto => matches!(
                 self.tb_theme,
                 TaskbarTheme::LiquidGlassClear
@@ -6110,6 +6635,21 @@ impl AppConfig {
                     | TaskbarTheme::OneUiLightChips
                     | TaskbarTheme::OneUiDarkChips
             ),
+        }
+    }
+
+    pub fn any_custom_skin_enabled(&self) -> bool {
+        self.custom_skins.iter().any(|s| s.enabled)
+    }
+
+    pub fn apply_custom_skin_pack(&mut self, pack: RainmeterPackId) {
+        self.widgets_enabled = true;
+        for (i, skin) in self.custom_skins.iter_mut().enumerate() {
+            let id = RainmeterSkinId::ALL[i];
+            skin.enabled = pack.skins().contains(&id);
+            if skin.enabled {
+                skin.pos = id.default_pos();
+            }
         }
     }
 
@@ -6198,6 +6738,21 @@ impl AppConfig {
         self.clean_top_bar_edge = CleanTopBarEdge::Top;
         self.clean_top_bar_style = CleanTopBarStyle::Auto;
         self.clean_top_bar_desktop_only = false;
+        self.top_bar_height_px = 30;
+        self.top_bar_opacity_pct = 55;
+        self.top_bar_custom_bg_rgb = None;
+        self.top_bar_custom_text_rgb = None;
+        self.top_bar_show_app_menu = true;
+        self.top_bar_show_hidden = true;
+        self.top_bar_show_sound = true;
+        self.top_bar_show_wifi = true;
+        self.top_bar_show_battery = true;
+        self.top_bar_show_search = true;
+        self.top_bar_show_cc = true;
+        self.top_bar_show_clock = true;
+        self.dock_hover_anim = DockHoverAnim::ClassicWave;
+        self.dock_click_anim = DockClickAnim::SpringBounce;
+        self.dock_idle_anim = DockIdleAnim::ThemeDefault;
         self.apply_taskbar_theme_preset(cur_theme);
         if keep_super_dock {
             self.set_super_dock_mode(true);
@@ -8450,6 +9005,21 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                 "clean_top_bar_edge" => cfg.clean_top_bar_edge = CleanTopBarEdge::from_str(val),
                 "clean_top_bar_style" => cfg.clean_top_bar_style = CleanTopBarStyle::from_str(val),
                 "clean_top_bar_desktop_only" => cfg.clean_top_bar_desktop_only = parse_bool(val),
+                "top_bar_height_px" => if let Ok(v) = val.parse::<u8>() { cfg.top_bar_height_px = v.clamp(24, 42); },
+                "top_bar_opacity_pct" => if let Ok(v) = val.parse::<u8>() { cfg.top_bar_opacity_pct = v.min(100); },
+                "top_bar_custom_bg" => cfg.top_bar_custom_bg_rgb = parse_hex_rgb(val),
+                "top_bar_custom_text" => cfg.top_bar_custom_text_rgb = parse_hex_rgb(val),
+                "top_bar_show_app_menu" => cfg.top_bar_show_app_menu = parse_bool(val),
+                "top_bar_show_hidden" => cfg.top_bar_show_hidden = parse_bool(val),
+                "top_bar_show_sound" => cfg.top_bar_show_sound = parse_bool(val),
+                "top_bar_show_wifi" => cfg.top_bar_show_wifi = parse_bool(val),
+                "top_bar_show_battery" => cfg.top_bar_show_battery = parse_bool(val),
+                "top_bar_show_search" => cfg.top_bar_show_search = parse_bool(val),
+                "top_bar_show_cc" => cfg.top_bar_show_cc = parse_bool(val),
+                "top_bar_show_clock" => cfg.top_bar_show_clock = parse_bool(val),
+                "dock_hover_anim" => cfg.dock_hover_anim = DockHoverAnim::from_str(val),
+                "dock_click_anim" => cfg.dock_click_anim = DockClickAnim::from_str(val),
+                "dock_idle_anim" => cfg.dock_idle_anim = DockIdleAnim::from_str(val),
                 "dock_sync_win_pins" => {
                     cfg.dock_sync_win_pins = parse_bool(val);
                     saw_dock_sync_flag = true;
@@ -8699,6 +9269,12 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                         if let Ok(idx) = idx_s.parse::<usize>() {
                             if let Some(id) = ExtWidgetId::from_idx(idx) {
                                 cfg.ext_widgets[idx] = ExtWidgetConfig::from_csv(id, val);
+                            }
+                        }
+                    } else if let Some(idx_s) = key.strip_prefix("custom_skin_") {
+                        if let Ok(idx) = idx_s.parse::<usize>() {
+                            if let Some(id) = RainmeterSkinId::from_idx(idx) {
+                                cfg.custom_skins[idx] = RainmeterSkinConfig::from_csv(id, val);
                             }
                         }
                     } else if key == "notes_title" {
@@ -9197,6 +9773,22 @@ pub fn serialize_config_ini(cfg: &AppConfig) -> String {
     out.push_str(&format!("clean_top_bar_edge={}\n", cfg.clean_top_bar_edge.as_str()));
     out.push_str(&format!("clean_top_bar_style={}\n", cfg.clean_top_bar_style.as_str()));
     out.push_str(&format!("clean_top_bar_desktop_only={}\n", b(cfg.clean_top_bar_desktop_only)));
+    out.push_str(&format!("top_bar_height_px={}\n", cfg.top_bar_height_px.clamp(24, 42)));
+    out.push_str(&format!("top_bar_opacity_pct={}\n", cfg.top_bar_opacity_pct.min(100)));
+    out.push_str(&format!("top_bar_show_app_menu={}\n", b(cfg.top_bar_show_app_menu)));
+    out.push_str(&format!("top_bar_show_hidden={}\n", b(cfg.top_bar_show_hidden)));
+    out.push_str(&format!("top_bar_show_sound={}\n", b(cfg.top_bar_show_sound)));
+    out.push_str(&format!("top_bar_show_wifi={}\n", b(cfg.top_bar_show_wifi)));
+    out.push_str(&format!("top_bar_show_battery={}\n", b(cfg.top_bar_show_battery)));
+    out.push_str(&format!("top_bar_show_search={}\n", b(cfg.top_bar_show_search)));
+    out.push_str(&format!("top_bar_show_cc={}\n", b(cfg.top_bar_show_cc)));
+    out.push_str(&format!("top_bar_show_clock={}\n", b(cfg.top_bar_show_clock)));
+    out.push_str(&format!("dock_hover_anim={}\n", cfg.dock_hover_anim.as_str()));
+    out.push_str(&format!("dock_click_anim={}\n", cfg.dock_click_anim.as_str()));
+    out.push_str(&format!("dock_idle_anim={}\n", cfg.dock_idle_anim.as_str()));
+    for (i, skin) in cfg.custom_skins.iter().enumerate() {
+        out.push_str(&format!("custom_skin_{}={}\n", i, skin.to_csv()));
+    }
     out.push_str(&format!("dock_sync_win_pins={}\n", b(cfg.dock_sync_win_pins)));
     let dcnt = cfg.mac_dock_pinned.len().min(MAX_PINNED_APPS);
     out.push_str(&format!("dock_pin_count={}\n", dcnt));
@@ -9211,6 +9803,8 @@ pub fn serialize_config_ini(cfg: &AppConfig) -> String {
     };
     out.push_str(&format!("tb_custom_bg={}\n", opt_hex(cfg.tb_custom_bg_rgb)));
     out.push_str(&format!("tb_custom_tray_bg={}\n", opt_hex(cfg.tb_custom_tray_bg_rgb)));
+    out.push_str(&format!("top_bar_custom_bg={}\n", opt_hex(cfg.top_bar_custom_bg_rgb)));
+    out.push_str(&format!("top_bar_custom_text={}\n", opt_hex(cfg.top_bar_custom_text_rgb)));
     let icnt = cfg.dock_custom_icons.len().min(MAX_DOCK_CUSTOM_ICONS);
     out.push_str(&format!("dock_custom_icon_count={}\n", icnt));
     for (i, (k, p)) in cfg.dock_custom_icons.iter().take(icnt).enumerate() {

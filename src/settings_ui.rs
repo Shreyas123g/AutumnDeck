@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1LinearGradientBrush,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
     D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
@@ -34,9 +34,10 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, SelectObject, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
-    MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, SRCCOPY,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, RedrawWindow,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+    MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
+    SRCCOPY,
 };
 use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
@@ -46,13 +47,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
-    LoadCursorW, PostMessageW, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetWindowPos, ShowWindow, HTCAPTION, HWND_TOP, IDC_ARROW, IDC_HAND, SIZE_MINIMIZED,
-    SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    CreateWindowExW, DestroyWindow, GetClientRect, GetForegroundWindow, GetWindowRect, IsIconic,
+    IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetWindowPos, ShowWindow, HTCAPTION, HWND_TOP, IDC_ARROW, IDC_HAND,
+    SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -67,12 +69,15 @@ use crate::config::{
     vitals_style_horology, vitals_style_label, vitals_style_subtitle, vitals_styles_in_folder,
     AppConfig, AppShortcut, AppsThemeFolder, CanvasStylePreset, CcThemeFolder, CleanTopBarEdge,
     CleanTopBarStyle, ClockAlign, ClockElemId, ClockElemTransform, ClockStyle, ClockThemeFolder,
-    DockArtLayer, DockClockEngine, DockClockWheelAction, DockIndicatorStyle, DockLayoutKind,
-    DockRunningLabelMode, DockShelfShape, DockSlotCardStyle, HudTelemetryContent, HudWingMode,
-    MacDockEdge, MacDockHideMode, MusicStyle, MusicThemeFolder, PerformanceMode, PillMode,
-    StartBadgeStyle, StudioTheme, SurfaceMode, TaskbarMode, TaskbarTheme, TaskbarThemeFolder,
-    TaskbarVizStyle, TaskbarWidgetTab, TrayAudioMeterStyle, TrayBatteryMeterStyle,
-    TrayNetMeterStyle, VideoWallpaperPreset, VitalsThemeFolder, VizColorMode, WallpaperFpsCap,
+    DockArtLayer, DockClickAnim, DockClockEngine, DockClockWheelAction, DockHoverAnim,
+    DockIdleAnim, DockIndicatorStyle, DockLayoutKind, DockRunningLabelMode, DockShelfShape,
+    DockSlotCardStyle, HudTelemetryContent, HudWingMode, MacDockEdge, MacDockHideMode, MusicStyle,
+    MusicThemeFolder, PerformanceMode, PillMode, RainmeterCategory, RainmeterPackId,
+    RainmeterSkinConfig, RainmeterSkinId, StartBadgeStyle, StudioTheme, SurfaceMode, TaskbarMode,
+    TaskbarTheme,
+    TaskbarThemeFolder, TaskbarVizStyle, TaskbarWidgetTab, TrayAudioMeterStyle,
+    TrayBatteryMeterStyle, TrayNetMeterStyle, VideoWallpaperPreset, VitalsThemeFolder,
+    VizColorMode, WallpaperFpsCap,
     WidgetCanvasTarget, WinTaskbarPrefs, KOFI_SUPPORT_URL, RAZORPAY_SUPPORT_URL,
 };
 use crate::horology_pbr::{
@@ -323,6 +328,7 @@ const LOGICAL_H: f32 = 648.0;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StudioTab {
     Taskbar,
+    CustomSkins,
     DesktopWidgets,
     Wallpaper,
     SuiteGallery,
@@ -526,6 +532,46 @@ enum SliderKind {
     MacDockIconGap,
     MacDockEdgeMargin,
     MacDockCornerRadius,
+    TopBarHeight,
+    TopBarOpacity,
+    CustomSkinScale,
+    CustomSkinOpacity,
+}
+
+const CUSTOM_SKIN_SWATCHES: [u32; 8] = [
+    0xFFFFFF, // Pure White
+    0xF7E8CE, // Warm Cream
+    0xF5B041, // Autumn Gold
+    0x70E1F5, // Sky Cyan
+    0x62E6A6, // Mint Green
+    0xFF8A7A, // Coral Peach
+    0xC7A6FF, // Soft Violet
+    0x1C2029, // Ink Dark
+];
+
+fn custom_skin_cat_pill_meta(idx: usize) -> (RainmeterCategory, &'static str, f32, f32) {
+    let cat = RainmeterCategory::TABS[idx.min(RainmeterCategory::TABS.len() - 1)];
+    let (x0, x1) = match idx {
+        0 => (26.0, 96.0),
+        1 => (102.0, 198.0),
+        2 => (204.0, 274.0),
+        3 => (280.0, 366.0),
+        4 => (372.0, 456.0),
+        _ => (462.0, 534.0),
+    };
+    (cat, cat.label(), x0, x1)
+}
+
+fn custom_skins_for_cat(cat: RainmeterCategory) -> Vec<RainmeterSkinId> {
+    match cat {
+        RainmeterCategory::All => RainmeterSkinId::ALL.to_vec(),
+        RainmeterCategory::Packs => Vec::new(),
+        other => RainmeterSkinId::ALL
+            .iter()
+            .copied()
+            .filter(|id| id.category() == other)
+            .collect(),
+    }
 }
 
 const DOCK_MODULE_COLOR_SWATCHES: [u32; 10] = [
@@ -1110,10 +1156,8 @@ fn visible_dock_module_tabs(cfg: &AppConfig) -> Vec<TaskbarWidgetTab> {
         tabs.push(TaskbarWidgetTab::ShelfFrame);
     }
     tabs.push(TaskbarWidgetTab::AppDock);
-    if !cfg.is_dock_bar_on() {
-        tabs.push(TaskbarWidgetTab::Clock);
-        tabs.push(TaskbarWidgetTab::SystemTray);
-    }
+    tabs.push(TaskbarWidgetTab::Clock);
+    tabs.push(TaskbarWidgetTab::SystemTray);
     if !cfg.tb_theme.is_clean_minimal()
         && matches!(
             spec.layout,
@@ -1454,15 +1498,17 @@ pub enum DockCustomTab {
     TopBar,
     Modules,
     FxColor,
+    Animations,
 }
 
 impl DockCustomTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::LayoutHide,
         Self::SizeGlass,
         Self::TopBar,
         Self::Modules,
         Self::FxColor,
+        Self::Animations,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1472,16 +1518,18 @@ impl DockCustomTab {
             Self::TopBar => "3. Top Bar",
             Self::Modules => "4. Dock Modules",
             Self::FxColor => "5. FX & Color",
+            Self::Animations => "6. Animations",
         }
     }
 
     pub fn compact_label(self) -> &'static str {
         match self {
             Self::LayoutHide => "1. Position",
-            Self::SizeGlass => "2. Size & Glass",
+            Self::SizeGlass => "2. Size",
             Self::TopBar => "3. Top Bar",
             Self::Modules => "4. Modules",
             Self::FxColor => "5. FX & Color",
+            Self::Animations => "6. Motion",
         }
     }
 }
@@ -1535,7 +1583,7 @@ fn native_tb_elem_pill_rect(idx: usize) -> (f32, f32, f32, f32) {
 
 fn layout_toggle_rect(idx: usize, total: usize, base_y: f32, row_h: f32, row_step: f32) -> (f32, f32, f32, f32) {
     let (eff_h, eff_step) = if total > 6 {
-        (row_h.min(23.0), row_step.min(25.5))
+        (row_h.min(22.0), row_step.min(24.5))
     } else {
         (row_h, row_step)
     };
@@ -1692,7 +1740,7 @@ fn dt_layout_toggles(cfg: &AppConfig) -> Vec<(&'static str, bool, HitZone)> {
     };
     out.push((date_lbl, cfg.dt_show_date, HitZone::ToggleDtDate));
 
-    if !cfg.widgets_24h {
+    if !cfg.widgets_24h && cfg.dt_show_clock {
         out.push(("Show AM / PM Badge", cfg.dt_show_ampm, HitZone::ToggleDtAmPm));
     }
 
@@ -1762,7 +1810,7 @@ fn music_layout_toggles(cfg: &AppConfig) -> Vec<(&'static str, bool, HitZone)> {
         (viz_lbl, cfg.music_show_viz, HitZone::ToggleMusicViz),
         ("Show Header Status Badge", cfg.music_show_badge, HitZone::ToggleMusicBadge),
     ];
-    if cfg.music_style != MusicStyle::CassetteDeck {
+    if cfg.music_style != MusicStyle::CassetteDeck && cfg.music_show_viz {
         out.push(("Eco Visualizer (24 FPS)", cfg.viz_eco_fps, HitZone::ToggleVizEcoFps));
     }
     out
@@ -1822,10 +1870,26 @@ enum HitZone {
     BtnMinimize,
     BtnClose,
     TabTaskbar,
+    TabCustomSkins,
     TabWidgets,
     TabWallpaper,
     TabSuiteGallery,
     TabSettings,
+    // Custom (Rainmeter-style frameless skins) tab
+    SetCustomSkinCat(RainmeterCategory),
+    ScrollCustomSkinsPrev,
+    ScrollCustomSkinsNext,
+    ToggleCustomSkin(RainmeterSkinId),
+    SelectCustomSkin(RainmeterSkinId),
+    ApplyCustomSkinPack(RainmeterPackId),
+    ToggleCustomSkinShadow,
+    CustomSkinColorTarget,
+    CustomSkinColorSwatch(usize),
+    CustomSkinColorPick,
+    CustomSkinColorReset,
+    ResetCustomSkinPos,
+    ResetCustomSkin,
+    DisableAllCustomSkins,
 
     // Taskbar tab
     OpenTaskbarFolders,
@@ -1884,6 +1948,14 @@ enum HitZone {
     SetCleanTopBarEdge(CleanTopBarEdge),
     SetCleanTopBarDesktopOnly(bool),
     SetCleanTopBarStyle(CleanTopBarStyle),
+    TopBarColorToggleTarget,
+    TopBarColorSwatch(usize),
+    TopBarColorPick,
+    TopBarColorReset,
+    ToggleTopBarItem(u8),
+    SetDockHoverAnim(DockHoverAnim),
+    SetDockClickAnim(DockClickAnim),
+    SetDockIdleAnim(DockIdleAnim),
     BtnRescanDockPinned,
     TbWidgetTabBtn(TaskbarWidgetTab),
     TbWidgetProp1,
@@ -2520,6 +2592,11 @@ pub struct SettingsController {
     pub dock_custom_tab: DockCustomTab,
     tb_widget_tab: TaskbarWidgetTab,
     dock_mod_color_fg: bool,
+    top_bar_color_fg: bool,
+    custom_skin_cat: RainmeterCategory,
+    custom_skin_page: usize,
+    selected_custom_skin: RainmeterSkinId,
+    custom_skin_color_accent: bool,
     /// 0 = Main Pill, 1 = Right Tray, 2 = Font Color (apps + clock + tray text in Super Taskbar)
     native_tb_color_target: u8,
     tb_search_query: String,
@@ -2801,6 +2878,11 @@ impl SettingsController {
             dock_custom_tab: DockCustomTab::LayoutHide,
             tb_widget_tab: TaskbarWidgetTab::ShelfFrame,
             dock_mod_color_fg: false,
+            top_bar_color_fg: false,
+            custom_skin_cat: RainmeterCategory::All,
+            custom_skin_page: 0,
+            selected_custom_skin: RainmeterSkinId::MondClock,
+            custom_skin_color_accent: false,
             native_tb_color_target: 0,
             tb_search_query: String::new(),
             tb_search_focused: false,
@@ -2922,6 +3004,7 @@ impl SettingsController {
                 _ => 29,
             },
             StudioTab::Wallpaper => 30,
+            StudioTab::CustomSkins => 35 + (self.custom_skin_cat as u32),
             StudioTab::SuiteGallery => 40 + (self.suite_gallery_page as u32),
             StudioTab::Settings => 50,
         }
@@ -3250,6 +3333,19 @@ impl SettingsController {
                 self.wallpaper_scroll -= 1;
                 return true;
             }
+        } else if self.active_tab == StudioTab::CustomSkins
+            && self.custom_skin_cat != RainmeterCategory::Packs
+        {
+            let step = self.consume_wheel_step(delta, 160);
+            let list = custom_skins_for_cat(self.custom_skin_cat);
+            let max_page = list.len().saturating_sub(1) / 4;
+            if step < 0 && self.custom_skin_page < max_page {
+                self.custom_skin_page += 1;
+                return true;
+            } else if step > 0 && self.custom_skin_page > 0 {
+                self.custom_skin_page -= 1;
+                return true;
+            }
         } else if self.active_tab == StudioTab::SuiteGallery
             && self.suite_gallery_page == SuiteGalleryPage::Collection
         {
@@ -3332,6 +3428,16 @@ impl SettingsController {
     pub fn wants_fast_30fps_anim(&self) -> bool {
         if !self.is_visible() {
             return false;
+        }
+        if self.active_tab == StudioTab::CustomSkins {
+            return true;
+        }
+        if self.active_tab == StudioTab::Taskbar
+            && self.taskbar_page == TaskbarPage::Customize
+            && self.draft_cfg.mac_dock_enabled
+            && self.dock_custom_tab == DockCustomTab::Animations
+        {
+            return true;
         }
         if is_mouse_over_interactive_preview_pos(
             self.active_tab,
@@ -3483,6 +3589,7 @@ impl SettingsController {
                                     | WidgetPage::EditWidgetCanvas(WidgetCanvasTarget::Music)
                             ))
                 }
+                StudioTab::CustomSkins => media_changed || audio_active,
                 StudioTab::Wallpaper => wp_changed,
                 StudioTab::SuiteGallery | StudioTab::Settings => false,
             };
@@ -3507,6 +3614,7 @@ impl SettingsController {
                     TaskbarPage::Folders | TaskbarPage::Themes | TaskbarPage::Customize
                 )
             }
+            StudioTab::CustomSkins => true,
             StudioTab::DesktopWidgets => matches!(
                 self.widget_page,
                 WidgetPage::Gallery
@@ -3534,10 +3642,11 @@ impl SettingsController {
 
     pub fn is_taskbar_themes_visible(&self) -> bool {
         self.is_actively_viewed()
-            && self.active_tab == StudioTab::Taskbar
-            && (matches!(self.taskbar_page, TaskbarPage::Folders | TaskbarPage::Themes)
-                || (self.taskbar_page == TaskbarPage::Customize
-                    && self.draft_cfg.mac_dock_enabled))
+            && (self.active_tab == StudioTab::CustomSkins
+                || (self.active_tab == StudioTab::Taskbar
+                    && (matches!(self.taskbar_page, TaskbarPage::Folders | TaskbarPage::Themes)
+                        || (self.taskbar_page == TaskbarPage::Customize
+                            && self.draft_cfg.mac_dock_enabled))))
     }
 
     pub fn is_widgets_anim_visible(&self) -> bool {
@@ -4640,7 +4749,15 @@ impl SettingsController {
             let new_u = (base_u * scale_mult).clamp(0.75, max_u.max(0.75));
             let new_w = (LOGICAL_W * new_u).round() as i32;
             let new_h = (LOGICAL_H * new_u).round() as i32;
-            if (self.u - new_u).abs() > 0.005 || self.win_w != new_w || self.win_h != new_h {
+            let mut cli_rc = RECT::default();
+            let cli_mismatch = GetClientRect(self.hwnd, &mut cli_rc).is_ok()
+                && ((cli_rc.right - cli_rc.left) != new_w
+                    || (cli_rc.bottom - cli_rc.top) != new_h);
+            if (self.u - new_u).abs() > 0.005
+                || self.win_w != new_w
+                || self.win_h != new_h
+                || cli_mismatch
+            {
                 let mut cur_rc = RECT::default();
                 let (cx, cy) = if GetWindowRect(self.hwnd, &mut cur_rc).is_ok() {
                     ((cur_rc.left + cur_rc.right) / 2, (cur_rc.top + cur_rc.bottom) / 2)
@@ -4651,6 +4768,14 @@ impl SettingsController {
                 self.win_w = new_w;
                 self.win_h = new_h;
                 self.res = None;
+                if let Some(ref rt) = self.dc_rt {
+                    crate::realistic_pbr::evict_rt(rt);
+                    crate::horology_pbr::evict_rt(rt);
+                    crate::taskbar_styler::evict_styler_rt(rt);
+                    crate::dock_themes::evict_luxury_hud_rt(rt);
+                }
+                self.dc_rt = None;
+                self.backbuf.release();
                 let nx = (cx - new_w / 2).clamp(work.left, (work.right - new_w).max(work.left));
                 let ny = (cy - new_h / 2).clamp(work.top, (work.bottom - new_h).max(work.top));
                 let _ = SetWindowPos(
@@ -4660,7 +4785,13 @@ impl SettingsController {
                     ny,
                     new_w,
                     new_h,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_FRAMECHANGED,
+                );
+                let _ = RedrawWindow(
+                    Some(self.hwnd),
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_UPDATENOW | RDW_FRAME,
                 );
             }
         }
@@ -4721,7 +4852,34 @@ impl SettingsController {
             WM_SIZE => {
                 if wparam.0 as u32 == SIZE_MINIMIZED {
                     self.release_idle_resources();
+                } else {
+                    let nw = (lparam.0 & 0xFFFF) as i32;
+                    let nh = ((lparam.0 >> 16) & 0xFFFF) as i32;
+                    if nw >= 320 && nh >= 240 && (nw != self.win_w || nh != self.win_h) {
+                        self.win_w = nw;
+                        self.win_h = nh;
+                        let fit_u = (nw as f32 / LOGICAL_W).min(nh as f32 / LOGICAL_H).clamp(0.75, 2.5);
+                        if (self.u - fit_u).abs() > 0.003 {
+                            self.u = fit_u;
+                        }
+                        self.res = None;
+                        if let Some(ref rt) = self.dc_rt {
+                            crate::realistic_pbr::evict_rt(rt);
+                            crate::horology_pbr::evict_rt(rt);
+                            crate::taskbar_styler::evict_styler_rt(rt);
+                            crate::dock_themes::evict_luxury_hud_rt(rt);
+                        }
+                        self.dc_rt = None;
+                        self.backbuf.release();
+                        unsafe {
+                            let _ = InvalidateRect(Some(self.hwnd), None, false);
+                        }
+                    }
                 }
+                Some((LRESULT(0), SettingsCommand::None))
+            }
+            WM_DPICHANGED => {
+                self.sync_studio_window_scale(cfg);
                 Some((LRESULT(0), SettingsCommand::None))
             }
             WM_CLOSE => {
@@ -5411,6 +5569,8 @@ impl SettingsController {
                             | SliderKind::MacDockIconGap
                             | SliderKind::MacDockEdgeMargin
                             | SliderKind::MacDockCornerRadius
+                            | SliderKind::TopBarHeight
+                            | SliderKind::TopBarOpacity
                     ) {
                         SettingsCommand::MacDockUpdated
                     } else if matches!(
@@ -5456,6 +5616,10 @@ impl SettingsController {
                         cfg.wallpaper_volume_pct = self.draft_cfg.wallpaper_volume_pct;
                         self.applied_flash = true;
                         SettingsCommand::WallpaperConfigUpdated
+                    } else if matches!(kind, SliderKind::CustomSkinScale | SliderKind::CustomSkinOpacity) {
+                        cfg.custom_skins = self.draft_cfg.custom_skins.clone();
+                        self.applied_flash = true;
+                        SettingsCommand::WidgetsConfigUpdated
                     } else {
                         SettingsCommand::None
                     };
@@ -6351,6 +6515,10 @@ impl SettingsController {
             SliderKind::MacDockIconGap => (498.0, 658.0),
             SliderKind::MacDockEdgeMargin => (468.0, 672.0),
             SliderKind::MacDockCornerRadius => (154.0, 354.0),
+            SliderKind::TopBarHeight => (104.0, 310.0),
+            SliderKind::TopBarOpacity => (454.0, 660.0),
+            SliderKind::CustomSkinScale => (96.0, 312.0),
+            SliderKind::CustomSkinOpacity => (452.0, 666.0),
             SliderKind::TbVizOpacity => (154.0, 314.0),
             SliderKind::TbVizHue => (154.0, 628.0),
             SliderKind::DtScale | SliderKind::HoroGlare => (136.0, 318.0),
@@ -6472,6 +6640,24 @@ impl SettingsController {
             if new_rad != cfg.corner_radius {
                 cfg.corner_radius = new_rad;
                 self.draft_cfg.corner_radius = new_rad;
+                return Some(SettingsCommand::MacDockPreview);
+            }
+            return None;
+        }
+        if kind == SliderKind::TopBarHeight {
+            let new_h = (24.0 + t * 18.0).round().clamp(24.0, 42.0) as u8;
+            if new_h != cfg.top_bar_height_px {
+                cfg.top_bar_height_px = new_h;
+                self.draft_cfg.top_bar_height_px = new_h;
+                return Some(SettingsCommand::MacDockPreview);
+            }
+            return None;
+        }
+        if kind == SliderKind::TopBarOpacity {
+            let new_op = (t * 100.0).round().clamp(0.0, 100.0) as u8;
+            if new_op != cfg.top_bar_opacity_pct {
+                cfg.top_bar_opacity_pct = new_op;
+                self.draft_cfg.top_bar_opacity_pct = new_op;
                 return Some(SettingsCommand::MacDockPreview);
             }
             return None;
@@ -6791,6 +6977,24 @@ impl SettingsController {
             SliderKind::WallpaperVolume => {
                 self.draft_cfg.wallpaper_volume_pct = (t * 100.0).round() as u8;
             }
+            SliderKind::CustomSkinScale => {
+                let sc = (60.0 + t * 120.0).round().clamp(60.0, 180.0) as u16;
+                let idx = self.selected_custom_skin.idx();
+                if self.draft_cfg.custom_skins[idx].scale_pct != sc {
+                    self.draft_cfg.custom_skins[idx].scale_pct = sc;
+                    cfg.custom_skins[idx].scale_pct = sc;
+                    return Some(SettingsCommand::WidgetsConfigUpdated);
+                }
+            }
+            SliderKind::CustomSkinOpacity => {
+                let op = (25.0 + t * 75.0).round().clamp(25.0, 100.0) as u8;
+                let idx = self.selected_custom_skin.idx();
+                if self.draft_cfg.custom_skins[idx].opacity_pct != op {
+                    self.draft_cfg.custom_skins[idx].opacity_pct = op;
+                    cfg.custom_skins[idx].opacity_pct = op;
+                    return Some(SettingsCommand::WidgetsConfigUpdated);
+                }
+            }
             SliderKind::TaskbarOpacity
             | SliderKind::TbVizOpacity
             | SliderKind::TbVizHue
@@ -6802,7 +7006,9 @@ impl SettingsController {
             | SliderKind::MacDockFramePad
             | SliderKind::MacDockIconGap
             | SliderKind::MacDockEdgeMargin
-            | SliderKind::MacDockCornerRadius => {}
+            | SliderKind::MacDockCornerRadius
+            | SliderKind::TopBarHeight
+            | SliderKind::TopBarOpacity => {}
         }
         None
     }
@@ -6851,6 +7057,12 @@ impl SettingsController {
                 | HitZone::SearchWidgetThemeFocus
                 | HitZone::ClearSearchWidgetTheme
                 | HitZone::DockModColorToggleTarget
+                | HitZone::TopBarColorToggleTarget
+                | HitZone::CustomSkinColorTarget
+                | HitZone::SetCustomSkinCat(_)
+                | HitZone::ScrollCustomSkinsPrev
+                | HitZone::ScrollCustomSkinsNext
+                | HitZone::SelectCustomSkin(_)
                 | HitZone::NativeTbColorToggleTarget
                 | HitZone::ScrollFontUp
                 | HitZone::ScrollFontDown
@@ -6955,6 +7167,144 @@ impl SettingsController {
                 self.app_search_focused = false;
                 self.pick_replace_slot = None;
                 SettingsCommand::None
+            }
+            HitZone::TabCustomSkins => {
+                self.active_tab = StudioTab::CustomSkins;
+                self.prev_non_settings_tab = StudioTab::CustomSkins;
+                self.editing_app_name = None;
+                self.app_search_focused = false;
+                self.pick_replace_slot = None;
+                SettingsCommand::None
+            }
+            HitZone::SetCustomSkinCat(cat) => {
+                self.custom_skin_cat = cat;
+                self.custom_skin_page = 0;
+                if let Some(&first) = custom_skins_for_cat(cat).first() {
+                    self.selected_custom_skin = first;
+                }
+                SettingsCommand::None
+            }
+            HitZone::ScrollCustomSkinsPrev => {
+                self.custom_skin_page = self.custom_skin_page.saturating_sub(1);
+                SettingsCommand::None
+            }
+            HitZone::ScrollCustomSkinsNext => {
+                let list = custom_skins_for_cat(self.custom_skin_cat);
+                let max_p = list.len().saturating_sub(1) / 4;
+                if self.custom_skin_page < max_p {
+                    self.custom_skin_page += 1;
+                }
+                SettingsCommand::None
+            }
+            HitZone::SelectCustomSkin(id) => {
+                self.selected_custom_skin = id;
+                SettingsCommand::None
+            }
+            HitZone::ToggleCustomSkin(id) => {
+                self.selected_custom_skin = id;
+                let next = !cfg.custom_skins[id.idx()].enabled;
+                cfg.custom_skins[id.idx()].enabled = next;
+                self.draft_cfg.custom_skins[id.idx()].enabled = next;
+                self.applied_flash = true;
+                SettingsCommand::WidgetsConfigUpdated
+            }
+            HitZone::ApplyCustomSkinPack(pack) => {
+                cfg.apply_custom_skin_pack(pack);
+                self.draft_cfg.custom_skins = cfg.custom_skins.clone();
+                if let Some(&first) = pack.skins().first() {
+                    self.selected_custom_skin = first;
+                }
+                self.applied_flash = true;
+                SettingsCommand::WidgetsConfigUpdated
+            }
+            HitZone::ToggleCustomSkinShadow => {
+                let idx = self.selected_custom_skin.idx();
+                let next = !cfg.custom_skins[idx].use_shadow;
+                cfg.custom_skins[idx].use_shadow = next;
+                self.draft_cfg.custom_skins[idx].use_shadow = next;
+                self.applied_flash = true;
+                SettingsCommand::WidgetsConfigUpdated
+            }
+            HitZone::CustomSkinColorTarget => {
+                self.custom_skin_color_accent = !self.custom_skin_color_accent;
+                SettingsCommand::None
+            }
+            HitZone::CustomSkinColorSwatch(si) => {
+                if let Some(&rgb) = CUSTOM_SKIN_SWATCHES.get(si) {
+                    let idx = self.selected_custom_skin.idx();
+                    if self.custom_skin_color_accent {
+                        cfg.custom_skins[idx].accent_rgb = rgb;
+                        self.draft_cfg.custom_skins[idx].accent_rgb = rgb;
+                    } else {
+                        cfg.custom_skins[idx].color_rgb = rgb;
+                        self.draft_cfg.custom_skins[idx].color_rgb = rgb;
+                    }
+                    self.applied_flash = true;
+                    SettingsCommand::WidgetsConfigUpdated
+                } else {
+                    SettingsCommand::None
+                }
+            }
+            HitZone::CustomSkinColorPick => {
+                let idx = self.selected_custom_skin.idx();
+                let cur = if self.custom_skin_color_accent {
+                    cfg.custom_skins[idx].accent_rgb
+                } else {
+                    cfg.custom_skins[idx].color_rgb
+                };
+                if let Some(picked) = pick_custom_rgb_color(self.hwnd, cur) {
+                    if self.custom_skin_color_accent {
+                        cfg.custom_skins[idx].accent_rgb = picked;
+                        self.draft_cfg.custom_skins[idx].accent_rgb = picked;
+                    } else {
+                        cfg.custom_skins[idx].color_rgb = picked;
+                        self.draft_cfg.custom_skins[idx].color_rgb = picked;
+                    }
+                    self.applied_flash = true;
+                    SettingsCommand::WidgetsConfigUpdated
+                } else {
+                    SettingsCommand::None
+                }
+            }
+            HitZone::CustomSkinColorReset => {
+                let id = self.selected_custom_skin;
+                let def = RainmeterSkinConfig::default_for(id);
+                if self.custom_skin_color_accent {
+                    cfg.custom_skins[id.idx()].accent_rgb = def.accent_rgb;
+                    self.draft_cfg.custom_skins[id.idx()].accent_rgb = def.accent_rgb;
+                } else {
+                    cfg.custom_skins[id.idx()].color_rgb = def.color_rgb;
+                    self.draft_cfg.custom_skins[id.idx()].color_rgb = def.color_rgb;
+                }
+                self.applied_flash = true;
+                SettingsCommand::WidgetsConfigUpdated
+            }
+            HitZone::ResetCustomSkinPos => {
+                let id = self.selected_custom_skin;
+                cfg.custom_skins[id.idx()].pos = id.default_pos();
+                self.draft_cfg.custom_skins[id.idx()].pos = id.default_pos();
+                self.applied_flash = true;
+                SettingsCommand::WidgetsConfigUpdated
+            }
+            HitZone::ResetCustomSkin => {
+                let id = self.selected_custom_skin;
+                let was_on = cfg.custom_skins[id.idx()].enabled;
+                let mut def = RainmeterSkinConfig::default_for(id);
+                def.enabled = was_on;
+                cfg.custom_skins[id.idx()] = def.clone();
+                self.draft_cfg.custom_skins[id.idx()] = def;
+                self.applied_flash = true;
+                SettingsCommand::WidgetsConfigUpdated
+            }
+            HitZone::DisableAllCustomSkins => {
+                for sc in &mut cfg.custom_skins {
+                    sc.enabled = false;
+                }
+                for sc in &mut self.draft_cfg.custom_skins {
+                    sc.enabled = false;
+                }
+                self.applied_flash = true;
+                SettingsCommand::WidgetsConfigUpdated
             }
             HitZone::TabWidgets => {
                 self.active_tab = StudioTab::DesktopWidgets;
@@ -7550,6 +7900,127 @@ impl SettingsController {
                 self.draft_cfg.clean_top_bar_style = style;
                 SettingsCommand::MacDockUpdated
             }
+            HitZone::TopBarColorToggleTarget => {
+                self.top_bar_color_fg = !self.top_bar_color_fg;
+                SettingsCommand::None
+            }
+            HitZone::TopBarColorSwatch(idx) => {
+                if !cfg.is_dock_bar_on() {
+                    return SettingsCommand::None;
+                }
+                if let Some(&rgb) = DOCK_MODULE_COLOR_SWATCHES.get(idx) {
+                    if self.top_bar_color_fg {
+                        cfg.top_bar_custom_text_rgb = Some(rgb);
+                        self.draft_cfg.top_bar_custom_text_rgb = Some(rgb);
+                    } else {
+                        cfg.top_bar_custom_bg_rgb = Some(rgb);
+                        self.draft_cfg.top_bar_custom_bg_rgb = Some(rgb);
+                    }
+                    SettingsCommand::MacDockUpdated
+                } else {
+                    SettingsCommand::None
+                }
+            }
+            HitZone::TopBarColorPick => {
+                if !cfg.is_dock_bar_on() {
+                    return SettingsCommand::None;
+                }
+                let cur = if self.top_bar_color_fg {
+                    cfg.top_bar_custom_text_rgb
+                } else {
+                    cfg.top_bar_custom_bg_rgb
+                };
+                if let Some(picked) = pick_custom_rgb_color(self.hwnd, cur.unwrap_or(0xF5A63E)) {
+                    if self.top_bar_color_fg {
+                        cfg.top_bar_custom_text_rgb = Some(picked);
+                        self.draft_cfg.top_bar_custom_text_rgb = Some(picked);
+                    } else {
+                        cfg.top_bar_custom_bg_rgb = Some(picked);
+                        self.draft_cfg.top_bar_custom_bg_rgb = Some(picked);
+                    }
+                    SettingsCommand::MacDockUpdated
+                } else {
+                    SettingsCommand::None
+                }
+            }
+            HitZone::TopBarColorReset => {
+                if !cfg.is_dock_bar_on() {
+                    return SettingsCommand::None;
+                }
+                if self.top_bar_color_fg {
+                    cfg.top_bar_custom_text_rgb = None;
+                    self.draft_cfg.top_bar_custom_text_rgb = None;
+                } else {
+                    cfg.top_bar_custom_bg_rgb = None;
+                    self.draft_cfg.top_bar_custom_bg_rgb = None;
+                }
+                SettingsCommand::MacDockUpdated
+            }
+            HitZone::ToggleTopBarItem(item) => {
+                if !cfg.is_dock_bar_on() {
+                    return SettingsCommand::None;
+                }
+                match item {
+                    0 => {
+                        cfg.top_bar_show_app_menu = !cfg.top_bar_show_app_menu;
+                        self.draft_cfg.top_bar_show_app_menu = cfg.top_bar_show_app_menu;
+                    }
+                    1 => {
+                        cfg.top_bar_show_hidden = !cfg.top_bar_show_hidden;
+                        self.draft_cfg.top_bar_show_hidden = cfg.top_bar_show_hidden;
+                    }
+                    2 => {
+                        cfg.top_bar_show_sound = !cfg.top_bar_show_sound;
+                        self.draft_cfg.top_bar_show_sound = cfg.top_bar_show_sound;
+                    }
+                    3 => {
+                        cfg.top_bar_show_wifi = !cfg.top_bar_show_wifi;
+                        self.draft_cfg.top_bar_show_wifi = cfg.top_bar_show_wifi;
+                    }
+                    4 => {
+                        cfg.top_bar_show_battery = !cfg.top_bar_show_battery;
+                        self.draft_cfg.top_bar_show_battery = cfg.top_bar_show_battery;
+                    }
+                    5 => {
+                        cfg.top_bar_show_search = !cfg.top_bar_show_search;
+                        self.draft_cfg.top_bar_show_search = cfg.top_bar_show_search;
+                    }
+                    6 => {
+                        cfg.top_bar_show_cc = !cfg.top_bar_show_cc;
+                        self.draft_cfg.top_bar_show_cc = cfg.top_bar_show_cc;
+                    }
+                    _ => {
+                        cfg.top_bar_show_clock = !cfg.top_bar_show_clock;
+                        self.draft_cfg.top_bar_show_clock = cfg.top_bar_show_clock;
+                    }
+                }
+                SettingsCommand::MacDockUpdated
+            }
+            HitZone::SetDockHoverAnim(anim) => {
+                cfg.dock_hover_anim = anim;
+                self.draft_cfg.dock_hover_anim = anim;
+                if anim != DockHoverAnim::Off && cfg.mac_dock_mag_pct <= 105 {
+                    cfg.mac_dock_mag_pct = 155;
+                    self.draft_cfg.mac_dock_mag_pct = 155;
+                }
+                SettingsCommand::MacDockUpdated
+            }
+            HitZone::SetDockClickAnim(anim) => {
+                cfg.dock_click_anim = anim;
+                cfg.mac_dock_bounce = anim != DockClickAnim::Off;
+                self.draft_cfg.dock_click_anim = anim;
+                self.draft_cfg.mac_dock_bounce = cfg.mac_dock_bounce;
+                SettingsCommand::MacDockUpdated
+            }
+            HitZone::SetDockIdleAnim(anim) => {
+                cfg.dock_idle_anim = anim;
+                self.draft_cfg.dock_idle_anim = anim;
+                if anim != DockIdleAnim::Off {
+                    cfg.tb_ambient_anim = true;
+                    self.draft_cfg.tb_ambient_anim = true;
+                }
+                SettingsCommand::MacDockUpdated
+            }
             HitZone::MacDockEdgeBtn(edge) => {
                 cfg.set_mac_dock_edge_smart(edge);
                 self.draft_cfg.mac_dock_edge = cfg.mac_dock_edge;
@@ -7566,8 +8037,12 @@ impl SettingsController {
             }
             HitZone::ToggleDockBar => {
                 cfg.dock_bar_enabled = !cfg.dock_bar_enabled;
-                if cfg.dock_bar_enabled && cfg.clean_top_bar_enabled {
-                    cfg.set_clean_top_bar_edge(cfg.clean_top_bar_edge);
+                if cfg.dock_bar_enabled {
+                    cfg.mac_dock_split_tray_right = false;
+                    self.draft_cfg.mac_dock_split_tray_right = false;
+                    if cfg.clean_top_bar_enabled {
+                        cfg.set_clean_top_bar_edge(cfg.clean_top_bar_edge);
+                    }
                 }
                 self.draft_cfg.dock_bar_enabled = cfg.dock_bar_enabled;
                 self.draft_cfg.clean_top_bar_edge = cfg.clean_top_bar_edge;
@@ -7658,6 +8133,26 @@ impl SettingsController {
                             cfg.w_shelf.shape_override = Some(DockShelfShape::Pill);
                             self.draft_cfg.w_shelf.shape_override = Some(DockShelfShape::Pill);
                         }
+                    }
+                } else {
+                    // Turning Split Tray OFF cleanly reunifies the dock into a single cohesive pill.
+                    if cfg.tb_theme.supports_super_dock() {
+                        if cfg.pill_mode == PillMode::SplitPills {
+                            cfg.pill_mode = PillMode::UnifiedPill;
+                            self.draft_cfg.pill_mode = PillMode::UnifiedPill;
+                        }
+                        if cfg.w_shelf.layout_override == Some(DockLayoutKind::MultiIslandBar) {
+                            cfg.w_shelf.layout_override = None;
+                            self.draft_cfg.w_shelf.layout_override = None;
+                        }
+                    } else if cfg.w_shelf.layout_override == Some(DockLayoutKind::MultiIslandBar) {
+                        cfg.w_shelf.layout_override = None;
+                        self.draft_cfg.w_shelf.layout_override = None;
+                    } else if crate::dock_themes::dock_spec(cfg.tb_theme).layout
+                        == DockLayoutKind::MultiIslandBar
+                    {
+                        cfg.w_shelf.layout_override = Some(DockLayoutKind::FishEyeShelf);
+                        self.draft_cfg.w_shelf.layout_override = Some(DockLayoutKind::FishEyeShelf);
                     }
                 }
                 SettingsCommand::MacDockUpdated
@@ -10735,6 +11230,10 @@ impl SettingsController {
             if in_rect(x, y, 444.0, 15.0, 540.0, 45.0) {
                 return HitZone::ToggleWidgetsMaster;
             }
+        } else if self.active_tab == StudioTab::CustomSkins {
+            if in_rect(x, y, 428.0, 15.0, 540.0, 45.0) {
+                return HitZone::ToggleWidgetsLock;
+            }
         } else if self.active_tab == StudioTab::Wallpaper {
             if in_rect(x, y, 416.0, 15.0, 540.0, 45.0) {
                 return HitZone::ToggleWallpaperMaster;
@@ -10744,17 +11243,21 @@ impl SettingsController {
             return HitZone::TitleDrag;
         }
 
-        // Top Navigation Tabs (4 full-width non-overlapping tabs: 26..734)
-        if in_rect(x, y, 26.0, 56.0, 198.5, 88.0) {
+        // Top Navigation Tabs (5 full-width non-overlapping tabs: 26..734)
+        // [Taskbar] [Custom] [Widgets] [Wallpaper] [Suites]
+        if in_rect(x, y, 26.0, 56.0, 165.8, 88.0) {
             return HitZone::TabTaskbar;
         }
-        if in_rect(x, y, 204.5, 56.0, 377.0, 88.0) {
+        if in_rect(x, y, 170.3, 56.0, 307.1, 88.0) {
+            return HitZone::TabCustomSkins;
+        }
+        if in_rect(x, y, 311.6, 56.0, 448.4, 88.0) {
             return HitZone::TabWidgets;
         }
-        if in_rect(x, y, 383.0, 56.0, 555.5, 88.0) {
+        if in_rect(x, y, 452.9, 56.0, 589.7, 88.0) {
             return HitZone::TabWallpaper;
         }
-        if in_rect(x, y, 561.5, 56.0, 734.0, 88.0) {
+        if in_rect(x, y, 594.2, 56.0, 734.0, 88.0) {
             return HitZone::TabSuiteGallery;
         }
 
@@ -11004,37 +11507,74 @@ impl SettingsController {
                             }
                             DockCustomTab::TopBar => {
                                 if self.draft_cfg.is_dock_bar_on() {
-                                    if in_rect(x, y, 26.0, 266.0, 734.0, 328.0) {
+                                    if in_rect(x, y, 26.0, 264.0, 734.0, 304.0) {
                                         return HitZone::ToggleCleanTopBar;
                                     }
-                                    if in_rect(x, y, 26.0, 352.0, 256.0, 410.0) {
+                                    // Position row (310..338)
+                                    if in_rect(x, y, 106.0, 310.0, 308.0, 338.0) {
                                         return HitZone::SetCleanTopBarEdge(CleanTopBarEdge::Top);
                                     }
-                                    if in_rect(x, y, 265.0, 352.0, 495.0, 410.0) {
+                                    if in_rect(x, y, 314.0, 310.0, 516.0, 338.0) {
                                         return HitZone::SetCleanTopBarEdge(CleanTopBarEdge::Bottom);
                                     }
-                                    if in_rect(x, y, 504.0, 352.0, 734.0, 410.0) {
+                                    if in_rect(x, y, 522.0, 310.0, 724.0, 338.0) {
                                         return HitZone::SetCleanTopBarEdge(
                                             CleanTopBarEdge::BottomStacked,
                                         );
                                     }
-                                    if in_rect(x, y, 26.0, 434.0, 375.0, 474.0) {
+                                    // Visibility row (344..370)
+                                    if in_rect(x, y, 106.0, 344.0, 412.0, 370.0) {
                                         return HitZone::SetCleanTopBarDesktopOnly(false);
                                     }
-                                    if in_rect(x, y, 385.0, 434.0, 734.0, 474.0) {
+                                    if in_rect(x, y, 418.0, 344.0, 724.0, 370.0) {
                                         return HitZone::SetCleanTopBarDesktopOnly(true);
                                     }
+                                    // Height & Opacity sliders (390..418)
+                                    if in_rect(x, y, 96.0, 390.0, 318.0, 418.0) {
+                                        return HitZone::Slider(SliderKind::TopBarHeight);
+                                    }
+                                    if in_rect(x, y, 446.0, 390.0, 668.0, 418.0) {
+                                        return HitZone::Slider(SliderKind::TopBarOpacity);
+                                    }
+                                    // Custom Bar Bg / Bar Text color strip (424..456)
+                                    if in_rect(x, y, 36.0, 424.0, 144.0, 456.0) {
+                                        return HitZone::TopBarColorToggleTarget;
+                                    }
+                                    for idx in 0..DOCK_MODULE_COLOR_SWATCHES.len() {
+                                        let cx = 170.0 + (idx as f32) * 36.0;
+                                        if in_rect(x, y, cx - 15.0, 424.0, cx + 15.0, 456.0) {
+                                            return HitZone::TopBarColorSwatch(idx);
+                                        }
+                                    }
+                                    if in_rect(x, y, 532.0, 424.0, 632.0, 456.0) {
+                                        return HitZone::TopBarColorPick;
+                                    }
+                                    if in_rect(x, y, 640.0, 424.0, 724.0, 456.0) {
+                                        return HitZone::TopBarColorReset;
+                                    }
+                                    // Silhouette style 4-pills (464..500)
                                     for (i, sty) in [
                                         CleanTopBarStyle::Auto,
                                         CleanTopBarStyle::FullWidth,
                                         CleanTopBarStyle::Floating,
+                                        CleanTopBarStyle::SplitIslands,
                                     ]
                                     .into_iter()
                                     .enumerate()
                                     {
-                                        let sx0 = 26.0 + (i as f32) * 239.0;
-                                        if in_rect(x, y, sx0, 498.0, sx0 + 230.0, 562.0) {
+                                        let sx0 = 106.0 + (i as f32) * 156.0;
+                                        if in_rect(x, y, sx0, 464.0, sx0 + 150.0, 500.0) {
                                             return HitZone::SetCleanTopBarStyle(sty);
+                                        }
+                                    }
+                                    // 8 Top Bar visibility toggles (2x4 grid, 519..567)
+                                    for idx in 0..8u8 {
+                                        let col = (idx % 4) as f32;
+                                        let row = (idx / 4) as f32;
+                                        let ix0 = 114.0 + col * 154.0;
+                                        let iy0 = 519.0 + row * 26.0;
+                                        if in_rect(x, y, ix0, iy0, ix0 + 148.0, iy0 + 22.0) {
+                                            return HitZone::ToggleTopBarItem(idx);
                                         }
                                     }
                                 }
@@ -11191,6 +11731,32 @@ impl SettingsController {
                                 }
                                 if in_rect(x, y, 644.0, 528.0, 726.0, 560.0) {
                                     return HitZone::NativeTbColorReset;
+                                }
+                            }
+                            DockCustomTab::Animations => {
+                                // Hover animation 3x2 live cards (288..442)
+                                for (i, &anim) in DockHoverAnim::ALL.iter().enumerate() {
+                                    let col = (i % 3) as f32;
+                                    let row = (i / 3) as f32;
+                                    let cx0 = 36.0 + col * 232.0;
+                                    let cy0 = 288.0 + row * 80.0;
+                                    if in_rect(x, y, cx0, cy0, cx0 + 224.0, cy0 + 74.0) {
+                                        return HitZone::SetDockHoverAnim(anim);
+                                    }
+                                }
+                                // Click/Launch animation 5 pills (479..506)
+                                for (i, &anim) in DockClickAnim::ALL.iter().enumerate() {
+                                    let px0 = 36.0 + (i as f32) * 138.8;
+                                    if in_rect(x, y, px0, 479.0, px0 + 132.8, 506.0) {
+                                        return HitZone::SetDockClickAnim(anim);
+                                    }
+                                }
+                                // Idle/Ambient motion 5 pills (539..566)
+                                for (i, &anim) in DockIdleAnim::ALL.iter().enumerate() {
+                                    let px0 = 36.0 + (i as f32) * 138.8;
+                                    if in_rect(x, y, px0, 539.0, px0 + 132.8, 566.0) {
+                                        return HitZone::SetDockIdleAnim(anim);
+                                    }
                                 }
                             }
                         }
@@ -12371,10 +12937,12 @@ impl SettingsController {
 
                     match self.dt_sub_tab {
                         DtSubTab::Layout => {
-                            for (ci, &cols) in [3u8, 4, 6, 8].iter().enumerate() {
-                                let cx0 = 264.0 + (ci as f32) * 56.0;
-                                if in_rect(x, y, cx0, 348.0, cx0 + 50.0, 376.0) {
-                                    return HitZone::AppsColsBtn(cols);
+                            if !self.draft_cfg.apps_individual_move {
+                                for (ci, &cols) in [3u8, 4, 6, 8].iter().enumerate() {
+                                    let cx0 = 264.0 + (ci as f32) * 56.0;
+                                    if in_rect(x, y, cx0, 348.0, cx0 + 50.0, 376.0) {
+                                        return HitZone::AppsColsBtn(cols);
+                                    }
                                 }
                             }
                             if self.draft_cfg.apps.len() > 3 {
@@ -12774,7 +13342,7 @@ impl SettingsController {
                             if in_rect(x, y, 40.0, 428.0, 374.0, 458.0) {
                                 return HitZone::ToggleCcTiles;
                             }
-                            if in_rect(x, y, 386.0, 428.0, 720.0, 458.0) {
+                            if self.draft_cfg.cc_show_tiles && in_rect(x, y, 386.0, 428.0, 720.0, 458.0) {
                                 return HitZone::ToggleCcLabels;
                             }
                             if in_rect(x, y, 40.0, 462.0, 374.0, 492.0) {
@@ -13339,6 +13907,109 @@ impl SettingsController {
                     return HitZone::BtnQuitApp;
                 }
             }
+            StudioTab::CustomSkins => {
+                // Category pills (96..126)
+                for idx in 0..6usize {
+                    let (cat, _, px0, px1) = custom_skin_cat_pill_meta(idx);
+                    if in_rect(x, y, px0, 96.0, px1, 126.0) {
+                        return HitZone::SetCustomSkinCat(cat);
+                    }
+                }
+                if self.custom_skin_cat != RainmeterCategory::Packs {
+                    let list = custom_skins_for_cat(self.custom_skin_cat);
+                    if list.len() > 4 {
+                        if in_rect(x, y, 542.0, 98.0, 566.0, 124.0) {
+                            return HitZone::ScrollCustomSkinsPrev;
+                        }
+                        if in_rect(x, y, 602.0, 98.0, 626.0, 124.0) {
+                            return HitZone::ScrollCustomSkinsNext;
+                        }
+                    }
+                }
+                if in_rect(x, y, 632.0, 96.0, 734.0, 126.0) {
+                    return HitZone::DisableAllCustomSkins;
+                }
+
+                // 2x2 Scenic Preview Grid (134..476)
+                if self.custom_skin_cat == RainmeterCategory::Packs {
+                    for (i, &pack) in RainmeterPackId::ALL.iter().enumerate() {
+                        let col = (i % 2) as f32;
+                        let row = (i / 2) as f32;
+                        let cx0 = 26.0 + col * 360.0;
+                        let cy0 = 134.0 + row * 173.0;
+                        if in_rect(x, y, cx0, cy0, cx0 + 348.0, cy0 + 165.0) {
+                            return HitZone::ApplyCustomSkinPack(pack);
+                        }
+                    }
+                } else {
+                    let list = custom_skins_for_cat(self.custom_skin_cat);
+                    let max_page = list.len().saturating_sub(1) / 4;
+                    let page = self.custom_skin_page.min(max_page);
+                    for (i, &skin_id) in list.iter().skip(page * 4).take(4).enumerate() {
+                        let col = (i % 2) as f32;
+                        let row = (i / 2) as f32;
+                        let cx0 = 26.0 + col * 360.0;
+                        let cy0 = 134.0 + row * 173.0;
+                        let cx1 = cx0 + 348.0;
+                        let cy1 = cy0 + 165.0;
+                        if in_rect(x, y, cx0, cy0, cx1, cy1) {
+                            if in_rect(x, y, cx1 - 66.0, cy1 - 36.0, cx1 - 2.0, cy1) {
+                                return HitZone::ToggleCustomSkin(skin_id);
+                            }
+                            return HitZone::SelectCustomSkin(skin_id);
+                        }
+                    }
+                }
+
+                // Bottom Quick-Customizer Strip (482..574) for selected_custom_skin
+                if in_rect(x, y, 486.0, 487.0, 584.0, 511.0) {
+                    return HitZone::ToggleCustomSkinShadow;
+                }
+                if in_rect(x, y, 592.0, 487.0, 662.0, 511.0) {
+                    return HitZone::ResetCustomSkinPos;
+                }
+                if in_rect(x, y, 668.0, 487.0, 724.0, 511.0) {
+                    return HitZone::ResetCustomSkin;
+                }
+                if in_rect(x, y, 90.0, 514.0, 320.0, 538.0) {
+                    return HitZone::Slider(SliderKind::CustomSkinScale);
+                }
+                if in_rect(x, y, 444.0, 514.0, 674.0, 538.0) {
+                    return HitZone::Slider(SliderKind::CustomSkinOpacity);
+                }
+                if in_rect(x, y, 38.0, 542.0, 134.0, 568.0) {
+                    return HitZone::CustomSkinColorTarget;
+                }
+                for idx in 0..CUSTOM_SKIN_SWATCHES.len() {
+                    let cx = 156.0 + (idx as f32) * 34.0;
+                    if in_rect(x, y, cx - 14.0, 542.0, cx + 14.0, 568.0) {
+                        return HitZone::CustomSkinColorSwatch(idx);
+                    }
+                }
+                if in_rect(x, y, 442.0, 542.0, 534.0, 568.0) {
+                    return HitZone::CustomSkinColorPick;
+                }
+                if in_rect(x, y, 542.0, 542.0, 634.0, 568.0) {
+                    return HitZone::CustomSkinColorReset;
+                }
+                if in_rect(x, y, 642.0, 542.0, 724.0, 568.0) {
+                    return HitZone::ToggleCustomSkin(self.selected_custom_skin);
+                }
+
+                // Footer (584..622)
+                if in_rect(x, y, 26.0, 584.0, 186.0, 622.0) {
+                    return HitZone::BtnExportDiagnostics;
+                }
+                if in_rect(x, y, 198.0, 584.0, 354.0, 622.0) {
+                    return HitZone::TabWidgets;
+                }
+                if in_rect(x, y, 366.0, 584.0, 556.0, 622.0) {
+                    return HitZone::BtnToggleNow;
+                }
+                if in_rect(x, y, 568.0, 584.0, 734.0, 622.0) {
+                    return HitZone::BtnQuitApp;
+                }
+            }
             StudioTab::SuiteGallery => {
                 match self.suite_gallery_page {
                     SuiteGalleryPage::Folders => {
@@ -13458,21 +14129,21 @@ impl SettingsController {
                 if in_rect(x, y, 500.0, 444.0, 722.0, 494.0) {
                     return HitZone::BtnRunOnboarding;
                 }
-                if in_rect(x, y, 486.0, 534.0, 722.0, 566.0) {
-                    return HitZone::BtnSupportRazorpay;
-                }
 
-                // Footer (584..622)
-                if in_rect(x, y, 26.0, 584.0, 170.0, 622.0) {
+                // Footer (584..622) — Razorpay sits right beside Ko-fi
+                if in_rect(x, y, 26.0, 584.0, 118.0, 622.0) {
                     return HitZone::BtnSettingsBack;
                 }
-                if in_rect(x, y, 180.0, 584.0, 404.0, 622.0) {
+                if in_rect(x, y, 126.0, 584.0, 280.0, 622.0) {
                     return HitZone::BtnRateStore;
                 }
-                if in_rect(x, y, 414.0, 584.0, 568.0, 622.0) {
+                if in_rect(x, y, 288.0, 584.0, 428.0, 622.0) {
+                    return HitZone::BtnSupportRazorpay;
+                }
+                if in_rect(x, y, 436.0, 584.0, 576.0, 622.0) {
                     return HitZone::BtnSupportKofi;
                 }
-                if in_rect(x, y, 578.0, 584.0, 734.0, 622.0) {
+                if in_rect(x, y, 584.0, 584.0, 734.0, 622.0) {
                     return HitZone::BtnQuitApp;
                 }
             }
@@ -13483,6 +14154,28 @@ impl SettingsController {
 
     fn paint(&mut self, cfg: &AppConfig) {
         self.ensure_graphics_init();
+        let mut cli = RECT::default();
+        if !self.hwnd.0.is_null() && unsafe { GetClientRect(self.hwnd, &mut cli).is_ok() } {
+            let cw = (cli.right - cli.left).max(0);
+            let ch = (cli.bottom - cli.top).max(0);
+            if cw >= 320 && ch >= 240 && (cw != self.win_w || ch != self.win_h) {
+                self.win_w = cw;
+                self.win_h = ch;
+                let fit_u = (cw as f32 / LOGICAL_W).min(ch as f32 / LOGICAL_H).clamp(0.75, 2.5);
+                if (self.u - fit_u).abs() > 0.003 {
+                    self.u = fit_u;
+                }
+                self.res = None;
+                if let Some(ref rt) = self.dc_rt {
+                    crate::realistic_pbr::evict_rt(rt);
+                    crate::horology_pbr::evict_rt(rt);
+                    crate::taskbar_styler::evict_styler_rt(rt);
+                    crate::dock_themes::evict_luxury_hud_rt(rt);
+                }
+                self.dc_rt = None;
+                self.backbuf.release();
+            }
+        }
         let mut ps = PAINTSTRUCT::default();
         let hdc = unsafe { BeginPaint(self.hwnd, &mut ps) };
         if hdc.0.is_null() {
@@ -13683,12 +14376,16 @@ impl SettingsController {
 
             let is_widgets_gallery =
                 !self.onboarding_active && self.active_tab == StudioTab::DesktopWidgets;
+            let is_custom_tab =
+                !self.onboarding_active && self.active_tab == StudioTab::CustomSkins;
             let is_wallpaper_tab =
                 !self.onboarding_active && self.active_tab == StudioTab::Wallpaper;
             let (st_x0, st_x1) = if self.onboarding_active {
                 (404.0, 648.0)
             } else if is_widgets_gallery {
                 (204.0, 318.0)
+            } else if is_custom_tab {
+                (204.0, 420.0)
             } else if is_wallpaper_tab {
                 (204.0, 408.0)
             } else {
@@ -13703,6 +14400,13 @@ impl SettingsController {
             } else {
                 match self.active_tab {
                     StudioTab::Taskbar => if self.taskbar_hidden { &r.sun_gold } else { &r.sage },
+                    StudioTab::CustomSkins => {
+                        if self.draft_cfg.any_custom_skin_enabled() {
+                            &r.sage
+                        } else {
+                            &r.sun_gold
+                        }
+                    }
                     StudioTab::DesktopWidgets => if self.draft_cfg.widgets_enabled { &r.sage } else { &r.muted_txt },
                     StudioTab::Wallpaper => match classify_wallpaper_status(&self.wallpaper_status) {
                         WallpaperStatusKind::Active => &r.sage,
@@ -13737,6 +14441,19 @@ impl SettingsController {
                             format!("{} • {}", cfg.tb_theme.label(), cfg.tb_viz_style.label())
                         } else {
                             format!("{} • {}", cfg.tb_theme.label(), cfg.surface_mode.label())
+                        }
+                    }
+                    StudioTab::CustomSkins => {
+                        let active_cnt = self
+                            .draft_cfg
+                            .custom_skins
+                            .iter()
+                            .filter(|s| s.enabled)
+                            .count();
+                        if active_cnt == 0 {
+                            "Rainmeter Skins • Frameless".to_string()
+                        } else {
+                            format!("{} Skin{} Active", active_cnt, if active_cnt == 1 { "" } else { "s" })
                         }
                     }
                     StudioTab::DesktopWidgets => {
@@ -13815,6 +14532,19 @@ impl SettingsController {
                     "Widgets",
                     self.draft_cfg.widgets_enabled,
                     self.hovered == HitZone::ToggleWidgetsMaster,
+                );
+            } else if is_custom_tab {
+                draw_mini_toggle_pill(
+                    rt,
+                    r,
+                    u,
+                    428.0,
+                    15.0,
+                    540.0,
+                    45.0,
+                    if self.draft_cfg.widgets_locked { "Locked" } else { "Lock" },
+                    self.draft_cfg.widgets_locked,
+                    self.hovered == HitZone::ToggleWidgetsLock,
                 );
             } else if is_wallpaper_tab {
                 draw_mini_toggle_pill(
@@ -13958,10 +14688,11 @@ impl SettingsController {
                 rt.FillRoundedRectangle(&seg_track, &r.card_bg);
                 rt.DrawRoundedRectangle(&seg_track, &r.card_border, 1.0 * u, None);
                 let tabs = [
-                    ("Taskbar", StudioTab::Taskbar, HitZone::TabTaskbar, 29.0, 198.5),
-                    ("Widgets", StudioTab::DesktopWidgets, HitZone::TabWidgets, 204.5, 377.0),
-                    ("Wallpaper", StudioTab::Wallpaper, HitZone::TabWallpaper, 383.0, 555.5),
-                    ("Suites", StudioTab::SuiteGallery, HitZone::TabSuiteGallery, 561.5, 731.0),
+                    ("Taskbar", StudioTab::Taskbar, HitZone::TabTaskbar, 29.0, 165.8),
+                    ("Custom", StudioTab::CustomSkins, HitZone::TabCustomSkins, 170.3, 307.1),
+                    ("Widgets", StudioTab::DesktopWidgets, HitZone::TabWidgets, 311.6, 448.4),
+                    ("Wallpaper", StudioTab::Wallpaper, HitZone::TabWallpaper, 452.9, 589.7),
+                    ("Suites", StudioTab::SuiteGallery, HitZone::TabSuiteGallery, 594.2, 731.0),
                 ];
                 for (label, tab_id, hz, x0, x1) in tabs {
                     let tab_rr = rrect(x0, 57.0, x1, 85.0, 7.5, u);
@@ -13991,6 +14722,9 @@ impl SettingsController {
 
                 match self.active_tab {
                     StudioTab::Taskbar => self.render_taskbar_tab(rt, d2d, r, cfg, u),
+                    StudioTab::CustomSkins => {
+                        self.render_custom_skins_tab(rt, dw, r, cfg, u, cover_bmp_owned.as_ref())
+                    }
                     StudioTab::DesktopWidgets => {
                         self.render_widgets_tab(rt, dw, d2d, r, cfg, u, cover_bmp_owned.as_ref())
                     }
@@ -14105,6 +14839,529 @@ impl SettingsController {
             &r.tf_btn,
             dis_rr.rect,
             if dis_hov { &r.cream } else { &r.warm_sub },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn render_custom_skins_tab(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        dw: &IDWriteFactory,
+        r: &PaintResources,
+        cfg: &AppConfig,
+        u: f32,
+        cover_bmp: Option<&ID2D1Bitmap>,
+    ) {
+        let rt_base: &ID2D1RenderTarget = rt;
+        let use_24h = cfg.w_clock.use_24h.unwrap_or(cfg.widgets_24h);
+        let pv_bands = effective_preview_bands(&self.preview_bands);
+        let live = crate::rainmeter_skins::RainmeterLiveData {
+            use_24h,
+            media: &self.preview_media,
+            bands: &pv_bands,
+            cover_bmp,
+            cpu_pct: self.telemetry.0,
+            ram_pct: self.telemetry.1,
+            bat_pct: self.telemetry.2,
+            weather_city: &self.weather_preview_city,
+            weather_temp_c: self.weather_preview_temp_c,
+            weather_cond: self.weather_preview_cond,
+            anim_phase: self.tb_anim_phase * 0.55,
+            hover_btn: None,
+            is_preview: true,
+        };
+
+        // Top Category Bar (96..126): 6 Rainmeter categories + pagination + Clear All
+        for idx in 0..6usize {
+            let (cat, lbl, px0, px1) = custom_skin_cat_pill_meta(idx);
+            let rr = rrect(px0, 96.0, px1, 126.0, 8.0, u);
+            let act = self.custom_skin_cat == cat;
+            let hov = self.hovered == HitZone::SetCustomSkinCat(cat);
+            if act {
+                rt.FillRoundedRectangle(&rr, &r.sun_gold);
+                draw_txt(rt, lbl, &r.tf_badge, rr.rect, &r.dark_ink);
+            } else {
+                rt.FillRoundedRectangle(&rr, if hov { &r.card_hover } else { &r.card_bg });
+                rt.DrawRoundedRectangle(
+                    &rr,
+                    if hov { &r.sun_gold } else { &r.card_border },
+                    1.0 * u,
+                    None,
+                );
+                draw_txt(rt, lbl, &r.tf_badge, rr.rect, &r.cream);
+            }
+        }
+
+        if self.custom_skin_cat != RainmeterCategory::Packs {
+            let list = custom_skins_for_cat(self.custom_skin_cat);
+            if list.len() > 4 {
+                let max_p = list.len().saturating_sub(1) / 4;
+                let page = self.custom_skin_page.min(max_p);
+                let prev_rr = rrect(542.0, 98.0, 566.0, 124.0, 6.0, u);
+                let prev_hov = self.hovered == HitZone::ScrollCustomSkinsPrev;
+                rt.FillRoundedRectangle(&prev_rr, if prev_hov { &r.card_hover } else { &r.card_bg });
+                rt.DrawRoundedRectangle(
+                    &prev_rr,
+                    if prev_hov { &r.sun_gold } else { &r.card_border },
+                    1.0 * u,
+                    None,
+                );
+                draw_txt(
+                    rt,
+                    "‹",
+                    &r.tf_btn,
+                    prev_rr.rect,
+                    if page > 0 { &r.cream } else { &r.muted_txt },
+                );
+                draw_txt(
+                    rt,
+                    &format!("{}/{}", page + 1, max_p + 1),
+                    &r.tf_badge,
+                    rect_f(566.0, 98.0, 602.0, 124.0, u),
+                    &r.warm_sub,
+                );
+                let next_rr = rrect(602.0, 98.0, 626.0, 124.0, 6.0, u);
+                let next_hov = self.hovered == HitZone::ScrollCustomSkinsNext;
+                rt.FillRoundedRectangle(&next_rr, if next_hov { &r.card_hover } else { &r.card_bg });
+                rt.DrawRoundedRectangle(
+                    &next_rr,
+                    if next_hov { &r.sun_gold } else { &r.card_border },
+                    1.0 * u,
+                    None,
+                );
+                draw_txt(
+                    rt,
+                    "›",
+                    &r.tf_btn,
+                    next_rr.rect,
+                    if page < max_p { &r.cream } else { &r.muted_txt },
+                );
+            }
+        }
+
+        let any_on = cfg.any_custom_skin_enabled();
+        let clr_rr = rrect(632.0, 96.0, 734.0, 126.0, 8.0, u);
+        let clr_hov = self.hovered == HitZone::DisableAllCustomSkins;
+        rt.FillRoundedRectangle(
+            &clr_rr,
+            if clr_hov { &r.card_hover } else { &r.card_bg },
+        );
+        rt.DrawRoundedRectangle(
+            &clr_rr,
+            if clr_hov { &r.sun_gold } else { &r.card_border },
+            1.0 * u,
+            None,
+        );
+        draw_txt(
+            rt,
+            "Disable All",
+            &r.tf_badge,
+            clr_rr.rect,
+            if any_on { &r.cream } else { &r.muted_txt },
+        );
+
+        // 2x2 Scenic Wallpaper Preview Grid (134..476)
+        if self.custom_skin_cat == RainmeterCategory::Packs {
+            for (i, &pack) in RainmeterPackId::ALL.iter().enumerate() {
+                let col = (i % 2) as f32;
+                let row = (i / 2) as f32;
+                let cx0 = 26.0 + col * 360.0;
+                let cy0 = 134.0 + row * 173.0;
+                let cx1 = cx0 + 348.0;
+                let cy1 = cy0 + 165.0;
+                let card_rr = rrect(cx0, cy0, cx1, cy1, 12.0, u);
+                let hov = self.hovered == HitZone::ApplyCustomSkinPack(pack);
+                let all_enabled = pack
+                    .skins()
+                    .iter()
+                    .all(|&sid| cfg.custom_skins[sid.idx()].enabled);
+
+                crate::rainmeter_skins::draw_scenic_preview_backdrop(
+                    rt_base,
+                    cx0 * u,
+                    cy0 * u,
+                    cx1 * u,
+                    cy1 * u,
+                    12.0 * u,
+                    i + 1,
+                );
+
+                // Render the real frameless skins from this Pack composed on the scenic preview
+                let clip_rc = rect_f(cx0 + 4.0, cy0 + 4.0, cx1 - 4.0, cy1 - 38.0, u);
+                rt.PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                let pskins = pack.skins();
+                if let Some(&s0) = pskins.first() {
+                    let (lw, lh) = s0.logical_size();
+                    let fit = ((210.0 / lw).min(68.0 / lh)).clamp(0.18, 0.55) * u;
+                    let def0 = RainmeterSkinConfig::default_for(s0);
+                    crate::rainmeter_skins::draw_rainmeter_skin(
+                        rt_base,
+                        dw,
+                        self.custom_fonts.as_ref(),
+                        s0,
+                        &def0,
+                        (cx0 + 174.0) * u - (lw * fit) * 0.5,
+                        (cy0 + 10.0) * u,
+                        fit,
+                        &live,
+                    );
+                }
+                if let Some(&s1) = pskins.get(1) {
+                    let (lw, lh) = s1.logical_size();
+                    let fit = ((148.0 / lw).min(42.0 / lh)).clamp(0.16, 0.42) * u;
+                    let def1 = RainmeterSkinConfig::default_for(s1);
+                    crate::rainmeter_skins::draw_rainmeter_skin(
+                        rt_base,
+                        dw,
+                        self.custom_fonts.as_ref(),
+                        s1,
+                        &def1,
+                        (cx0 + 14.0) * u,
+                        (cy0 + 78.0) * u,
+                        fit,
+                        &live,
+                    );
+                }
+                if let Some(&s2) = pskins.get(2) {
+                    let (lw, lh) = s2.logical_size();
+                    let fit = ((156.0 / lw).min(42.0 / lh)).clamp(0.16, 0.42) * u;
+                    let def2 = RainmeterSkinConfig::default_for(s2);
+                    crate::rainmeter_skins::draw_rainmeter_skin(
+                        rt_base,
+                        dw,
+                        self.custom_fonts.as_ref(),
+                        s2,
+                        &def2,
+                        (cx0 + 182.0) * u,
+                        (cy0 + 78.0) * u,
+                        fit,
+                        &live,
+                    );
+                }
+                rt.PopAxisAlignedClip();
+
+                // Bottom frosted info bar inside scenic card
+                if let Some(bar_br) = solid(rt, rgb_u8(10, 12, 18, 0.78)) {
+                    let bar_rr = rrect(cx0, cy1 - 40.0, cx1, cy1, 10.0, u);
+                    rt.FillRoundedRectangle(&bar_rr, &bar_br);
+                }
+                draw_txt(
+                    rt,
+                    pack.title(),
+                    &r.tf_toggle,
+                    rect_f(cx0 + 12.0, cy1 - 38.0, cx1 - 104.0, cy1 - 19.0, u),
+                    &r.cream,
+                );
+                draw_txt(
+                    rt,
+                    pack.subtitle(),
+                    &r.tf_sub,
+                    rect_f(cx0 + 12.0, cy1 - 21.0, cx1 - 104.0, cy1 - 4.0, u),
+                    &r.warm_sub,
+                );
+                let ap_rr = rrect(cx1 - 96.0, cy1 - 33.0, cx1 - 10.0, cy1 - 7.0, 7.0, u);
+                rt.FillRoundedRectangle(
+                    &ap_rr,
+                    if all_enabled {
+                        &r.sage
+                    } else if hov {
+                        &r.cream
+                    } else {
+                        &r.sun_gold
+                    },
+                );
+                draw_txt(
+                    rt,
+                    if all_enabled { "Active ✓" } else { "Apply Pack" },
+                    &r.tf_badge,
+                    ap_rr.rect,
+                    &r.dark_ink,
+                );
+                rt.DrawRoundedRectangle(
+                    &card_rr,
+                    if all_enabled || hov { &r.sun_gold } else { &r.card_border },
+                    if all_enabled || hov { 1.45 * u } else { 1.0 * u },
+                    None,
+                );
+            }
+        } else {
+            let list = custom_skins_for_cat(self.custom_skin_cat);
+            let max_page = list.len().saturating_sub(1) / 4;
+            let page = self.custom_skin_page.min(max_page);
+            for (i, &skin_id) in list.iter().skip(page * 4).take(4).enumerate() {
+                let col = (i % 2) as f32;
+                let row = (i / 2) as f32;
+                let cx0 = 26.0 + col * 360.0;
+                let cy0 = 134.0 + row * 173.0;
+                let cx1 = cx0 + 348.0;
+                let cy1 = cy0 + 165.0;
+                let card_rr = rrect(cx0, cy0, cx1, cy1, 12.0, u);
+                let sc = &cfg.custom_skins[skin_id.idx()];
+                let is_sel = self.selected_custom_skin == skin_id;
+                let hov = self.hovered == HitZone::SelectCustomSkin(skin_id)
+                    || self.hovered == HitZone::ToggleCustomSkin(skin_id);
+
+                // Atmospheric scenic wallpaper backdrop (no boxed card behind the skin!)
+                crate::rainmeter_skins::draw_scenic_preview_backdrop(
+                    rt_base,
+                    cx0 * u,
+                    cy0 * u,
+                    cx1 * u,
+                    cy1 * u,
+                    12.0 * u,
+                    skin_id.idx(),
+                );
+
+                // Render the ACTUAL frameless Rainmeter skin centered & auto-fitted inside the scenic canvas
+                let stage_w = 324.0;
+                let stage_h = 114.0;
+                let (lw, lh) = skin_id.logical_size();
+                let fit = ((stage_w / lw).min(stage_h / lh)).clamp(0.24, 0.84) * u;
+                let draw_w = lw * fit;
+                let draw_h = lh * fit;
+                let sx = (cx0 + 174.0) * u - draw_w * 0.5;
+                let sy = (cy0 + 63.0) * u - draw_h * 0.5;
+                let clip_rc = rect_f(cx0 + 4.0, cy0 + 4.0, cx1 - 4.0, cy1 - 38.0, u);
+                rt.PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                crate::rainmeter_skins::draw_rainmeter_skin(
+                    rt_base,
+                    dw,
+                    self.custom_fonts.as_ref(),
+                    skin_id,
+                    sc,
+                    sx,
+                    sy,
+                    fit,
+                    &live,
+                );
+                rt.PopAxisAlignedClip();
+
+                // Sleek bottom info strip with uniform toggle switch
+                if let Some(bar_br) = solid(rt, rgb_u8(10, 12, 18, 0.78)) {
+                    let bar_rr = rrect(cx0, cy1 - 38.0, cx1, cy1, 10.0, u);
+                    rt.FillRoundedRectangle(&bar_rr, &bar_br);
+                }
+                draw_txt(
+                    rt,
+                    skin_id.title(),
+                    &r.tf_toggle,
+                    rect_f(cx0 + 12.0, cy1 - 36.0, cx1 - 68.0, cy1 - 18.0, u),
+                    if sc.enabled || is_sel { &r.sun_gold } else { &r.cream },
+                );
+                draw_txt(
+                    rt,
+                    skin_id.subtitle(),
+                    &r.tf_sub,
+                    rect_f(cx0 + 12.0, cy1 - 20.0, cx1 - 68.0, cy1 - 4.0, u),
+                    &r.warm_sub,
+                );
+                draw_switch_r(rt, r, cx1 - 54.0, cy1 - 30.0, u, sc.enabled);
+
+                rt.DrawRoundedRectangle(
+                    &card_rr,
+                    if is_sel || hov {
+                        &r.sun_gold
+                    } else if sc.enabled {
+                        &r.sage
+                    } else {
+                        &r.card_border
+                    },
+                    if is_sel { 1.65 * u } else if sc.enabled || hov { 1.25 * u } else { 1.0 * u },
+                    None,
+                );
+            }
+        }
+
+        // Bottom Quick-Customizer Strip (482..574) for the currently selected Rainmeter skin
+        let sel_id = self.selected_custom_skin;
+        let sel_sc = &cfg.custom_skins[sel_id.idx()];
+        let cust_rr = rrect(26.0, 482.0, 734.0, 574.0, 12.0, u);
+        rt.FillRoundedRectangle(&cust_rr, &r.card_bg);
+        rt.DrawRoundedRectangle(&cust_rr, &r.card_border, 1.0 * u, None);
+
+        draw_txt(
+            rt,
+            &format!("CUSTOMIZE  •  {}", sel_id.title().to_uppercase()),
+            &r.tf_sec,
+            rect_f(38.0, 488.0, 476.0, 509.0, u),
+            &r.sun_gold,
+        );
+        draw_mini_toggle_pill(
+            rt,
+            r,
+            u,
+            486.0,
+            487.0,
+            584.0,
+            511.0,
+            "Shadow",
+            sel_sc.use_shadow,
+            self.hovered == HitZone::ToggleCustomSkinShadow,
+        );
+        let rp_rr = rrect(592.0, 487.0, 662.0, 511.0, 6.0, u);
+        let rp_hov = self.hovered == HitZone::ResetCustomSkinPos;
+        rt.FillRoundedRectangle(&rp_rr, if rp_hov { &r.card_hover } else { &r.card_active });
+        rt.DrawRoundedRectangle(&rp_rr, if rp_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
+        draw_txt(rt, "Center", &r.tf_badge, rp_rr.rect, &r.cream);
+
+        let rs_rr = rrect(668.0, 487.0, 724.0, 511.0, 6.0, u);
+        let rs_hov = self.hovered == HitZone::ResetCustomSkin;
+        rt.FillRoundedRectangle(&rs_rr, if rs_hov { &r.card_hover } else { &r.card_active });
+        rt.DrawRoundedRectangle(&rs_rr, if rs_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
+        draw_txt(rt, "Reset", &r.tf_badge, rs_rr.rect, &r.cream);
+
+        // Row 1 (514..538): Scale & Opacity compact sliders
+        let sc_pct = ((sel_sc.scale_pct.clamp(60, 180) as f32 - 60.0) / 120.0).clamp(0.0, 1.0);
+        draw_compact_slider(
+            rt,
+            r,
+            u,
+            "Scale",
+            38.0,
+            96.0,
+            312.0,
+            526.0,
+            sc_pct,
+            &format!("{}%", sel_sc.scale_pct.clamp(60, 180)),
+            self.dragging_slider == Some(SliderKind::CustomSkinScale)
+                || self.hovered == HitZone::Slider(SliderKind::CustomSkinScale),
+        );
+        let op_pct = ((sel_sc.opacity_pct.clamp(25, 100) as f32 - 25.0) / 75.0).clamp(0.0, 1.0);
+        draw_compact_slider(
+            rt,
+            r,
+            u,
+            "Opacity",
+            384.0,
+            452.0,
+            666.0,
+            526.0,
+            op_pct,
+            &format!("{}%", sel_sc.opacity_pct.clamp(25, 100)),
+            self.dragging_slider == Some(SliderKind::CustomSkinOpacity)
+                || self.hovered == HitZone::Slider(SliderKind::CustomSkinOpacity),
+        );
+
+        // Row 2 (542..568): Ink/Accent Color Target + 8 Swatches + Pick + Reset Color + Active Toggle
+        let tgt_rr = rrect(38.0, 542.0, 134.0, 568.0, 7.0, u);
+        let tgt_hov = self.hovered == HitZone::CustomSkinColorTarget;
+        rt.FillRoundedRectangle(&tgt_rr, if tgt_hov { &r.card_hover } else { &r.card_active });
+        rt.DrawRoundedRectangle(&tgt_rr, if tgt_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
+        draw_txt(
+            rt,
+            if self.custom_skin_color_accent { "Accent ⇄" } else { "Text Ink ⇄" },
+            &r.tf_badge,
+            tgt_rr.rect,
+            &r.cream,
+        );
+        let cur_rgb = if self.custom_skin_color_accent {
+            sel_sc.accent_rgb
+        } else {
+            sel_sc.color_rgb
+        };
+        for (idx, &sw_rgb) in CUSTOM_SKIN_SWATCHES.iter().enumerate() {
+            let cx = 156.0 + (idx as f32) * 34.0;
+            let cy = 555.0;
+            let sel = (cur_rgb & 0x00FF_FFFF) == sw_rgb;
+            let shov = self.hovered == HitZone::CustomSkinColorSwatch(idx);
+            let (sr, sg, sb) = u32_to_rgb(sw_rgb);
+            if let Some(sb_br) = solid(rt, rgb_u8(sr, sg, sb, 1.0)) {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: cx * u, Y: cy * u },
+                        radiusX: (if sel || shov { 10.0 } else { 8.5 }) * u,
+                        radiusY: (if sel || shov { 10.0 } else { 8.5 }) * u,
+                    },
+                    &sb_br,
+                );
+            }
+            if sel || shov {
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: cx * u, Y: cy * u },
+                        radiusX: 11.8 * u,
+                        radiusY: 11.8 * u,
+                    },
+                    if sel { &r.sun_gold } else { &r.cream },
+                    1.4 * u,
+                    None,
+                );
+            }
+        }
+        let pk_rr = rrect(442.0, 542.0, 534.0, 568.0, 7.0, u);
+        let pk_hov = self.hovered == HitZone::CustomSkinColorPick;
+        rt.FillRoundedRectangle(&pk_rr, if pk_hov { &r.card_hover } else { &r.card_active });
+        rt.DrawRoundedRectangle(&pk_rr, if pk_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
+        draw_txt(rt, "Pick Color", &r.tf_badge, pk_rr.rect, &r.cream);
+
+        let cr_rr = rrect(542.0, 542.0, 634.0, 568.0, 7.0, u);
+        let cr_hov = self.hovered == HitZone::CustomSkinColorReset;
+        rt.FillRoundedRectangle(&cr_rr, if cr_hov { &r.card_hover } else { &r.card_active });
+        rt.DrawRoundedRectangle(&cr_rr, if cr_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
+        draw_txt(rt, "Reset Color", &r.tf_badge, cr_rr.rect, &r.warm_sub);
+
+        draw_mini_toggle_pill(
+            rt,
+            r,
+            u,
+            642.0,
+            542.0,
+            724.0,
+            568.0,
+            if sel_sc.enabled { "On" } else { "Off" },
+            sel_sc.enabled,
+            self.hovered == HitZone::ToggleCustomSkin(sel_id),
+        );
+
+        // Clean Footer (584..622)
+        let exp_rr = rrect(26.0, 584.0, 186.0, 622.0, 10.0, u);
+        let exp_hov = self.hovered == HitZone::BtnExportDiagnostics;
+        let exp_done = self.export_flash_active();
+        rt.FillRoundedRectangle(
+            &exp_rr,
+            if exp_done { &r.card_active } else if exp_hov { &r.card_hover } else { &r.card_bg },
+        );
+        rt.DrawRoundedRectangle(
+            &exp_rr,
+            if exp_done { &r.sage } else if exp_hov { &r.sun_gold } else { &r.card_border },
+            1.0 * u,
+            None,
+        );
+        draw_txt(
+            rt,
+            if exp_done { "Logs Saved ✓" } else { "Export Logs" },
+            &r.tf_btn,
+            exp_rr.rect,
+            if exp_done { &r.sage } else { &r.cream },
+        );
+
+        let w_rr = rrect(198.0, 584.0, 354.0, 622.0, 10.0, u);
+        let w_hov = self.hovered == HitZone::TabWidgets;
+        rt.FillRoundedRectangle(&w_rr, if w_hov { &r.card_hover } else { &r.card_bg });
+        rt.DrawRoundedRectangle(&w_rr, if w_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
+        draw_txt(rt, "Widgets →", &r.tf_btn, w_rr.rect, &r.cream);
+
+        let tog_rr = rrect(366.0, 584.0, 556.0, 622.0, 10.0, u);
+        let tog_hov = self.hovered == HitZone::BtnToggleNow;
+        rt.FillRoundedRectangle(&tog_rr, if tog_hov { &r.cream } else { &r.sun_gold });
+        draw_txt(
+            rt,
+            if self.taskbar_hidden { "Show Taskbar" } else { "Hide Taskbar" },
+            &r.tf_btn,
+            tog_rr.rect,
+            &r.dark_ink,
+        );
+
+        let quit_rr = rrect(568.0, 584.0, 734.0, 622.0, 10.0, u);
+        let quit_hov = self.hovered == HitZone::BtnQuitApp;
+        rt.FillRoundedRectangle(&quit_rr, if quit_hov { &r.coral } else { &r.card_bg });
+        rt.DrawRoundedRectangle(&quit_rr, if quit_hov { &r.coral } else { &r.card_border }, 1.0 * u, None);
+        draw_txt(
+            rt,
+            "Restore & Exit",
+            &r.tf_btn,
+            quit_rr.rect,
+            if quit_hov { &r.dark_ink } else { &r.cream },
         );
     }
 
@@ -16079,29 +17336,32 @@ impl SettingsController {
                         DockCustomTab::TopBar => {
                             let bar_on = cfg.is_dock_bar_on();
                             let tb_on = bar_on && cfg.clean_top_bar_enabled;
+
+                            // Card 1 (264..376): Enable + Position + Visibility
+                            let c1 = rrect(26.0, 264.0, 734.0, 376.0, 12.0, u);
+                            rt.FillRoundedRectangle(&c1, &r.card_bg);
+                            rt.DrawRoundedRectangle(&c1, &r.card_border, 1.0 * u, None);
+
                             let hero_hov = bar_on && self.hovered == HitZone::ToggleCleanTopBar;
-                            let hero_rr = rrect(26.0, 266.0, 734.0, 328.0, 12.0, u);
-                            rt.FillRoundedRectangle(
-                                &hero_rr,
-                                if hero_hov {
-                                    &r.card_hover
-                                } else if tb_on {
-                                    &r.card_active
-                                } else {
-                                    &r.card_bg
-                                },
-                            );
-                            rt.DrawRoundedRectangle(
-                                &hero_rr,
-                                if tb_on || hero_hov { &r.sun_gold } else { &r.card_border },
-                                if tb_on { 1.4 * u } else { 1.0 * u },
+                            let hero_rr = rrect(26.0, 264.0, 734.0, 304.0, 12.0, u);
+                            if hero_hov || tb_on {
+                                rt.FillRoundedRectangle(
+                                    &hero_rr,
+                                    if hero_hov { &r.card_hover } else { &r.card_active },
+                                );
+                            }
+                            rt.DrawLine(
+                                Vector2 { X: 36.0 * u, Y: 304.0 * u },
+                                Vector2 { X: 724.0 * u, Y: 304.0 * u },
+                                &r.card_border,
+                                1.0 * u,
                                 None,
                             );
                             draw_txt(
                                 rt,
-                                "Top Bar",
+                                "Top Menu Bar",
                                 &r.tf_title,
-                                rect_f(44.0, 273.0, 620.0, 296.0, u),
+                                rect_f(40.0, 267.0, 220.0, 287.0, u),
                                 if tb_on {
                                     &r.sun_gold
                                 } else if bar_on {
@@ -16113,228 +17373,269 @@ impl SettingsController {
                             draw_txt(
                                 rt,
                                 if !bar_on {
-                                    "All-in-One Dock active (Clock, Battery & Tray on dock). Turn on the Top Bar switch above to use the Menu Bar."
+                                    "Turn on the Top Bar switch above to customize the macOS menu bar."
                                 } else if tb_on {
-                                    "Enabled • Status bar active (clock, battery, Wi-Fi & audio)"
+                                    "Active • Click Sound, Wi-Fi, Battery, Control Center or Clock individually"
                                 } else {
-                                    "Hidden • Turn off the Top Bar switch above to place Clock & Battery directly on the dock."
+                                    "Hidden • Enable to show the macOS status bar on screen"
                                 },
                                 &r.tf_sub,
-                                rect_f(44.0, 297.0, 646.0, 320.0, u),
+                                rect_f(40.0, 285.0, 650.0, 302.0, u),
                                 if bar_on { &r.warm_sub } else { &r.muted_txt },
                             );
-                            draw_switch_r(rt, r, 666.0, 286.0, u, tb_on);
+                            draw_switch_r(rt, r, 672.0, 273.0, u, tb_on);
 
+                            // Position row (310..338)
                             draw_txt(
                                 rt,
-                                "MENU BAR POSITION",
-                                &r.tf_sec,
-                                rect_f(28.0, 336.0, 420.0, 349.0, u),
-                                if bar_on { &r.sun_gold } else { &r.muted_txt },
+                                "Position",
+                                &r.tf_sub,
+                                rect_f(38.0, 310.0, 102.0, 338.0, u),
+                                if bar_on { &r.warm_sub } else { &r.muted_txt },
                             );
-                            let pos_cards = [
+                            for (px0, lbl, act, hz) in [
                                 (
-                                    26.0f32,
+                                    106.0f32,
                                     "Top of Screen",
-                                    "Classic macOS top menu",
                                     cfg.clean_top_bar_edge == CleanTopBarEdge::Top,
                                     HitZone::SetCleanTopBarEdge(CleanTopBarEdge::Top),
                                 ),
                                 (
-                                    265.0,
+                                    314.0,
                                     "Bottom (Swap)",
-                                    "Auto-swaps dock to top",
                                     cfg.clean_top_bar_edge == CleanTopBarEdge::Bottom,
                                     HitZone::SetCleanTopBarEdge(CleanTopBarEdge::Bottom),
                                 ),
                                 (
-                                    504.0,
-                                    "Locked Below Dock",
-                                    "Stacks & auto-hides under dock",
+                                    522.0,
+                                    "Below Dock",
                                     cfg.clean_top_bar_edge == CleanTopBarEdge::BottomStacked,
                                     HitZone::SetCleanTopBarEdge(CleanTopBarEdge::BottomStacked),
                                 ),
-                            ];
-                            for (cx0, title, desc, act, hz) in pos_cards {
-                                let crr = rrect(cx0, 352.0, cx0 + 230.0, 410.0, 10.0, u);
+                            ] {
+                                let prr = rrect(px0, 310.0, px0 + 202.0, 338.0, 7.0, u);
                                 let hov = bar_on && self.hovered == hz;
-                                rt.FillRoundedRectangle(
-                                    &crr,
-                                    if act && tb_on {
-                                        &r.card_active
-                                    } else if hov {
-                                        &r.card_hover
-                                    } else {
-                                        &r.card_bg
-                                    },
-                                );
-                                rt.DrawRoundedRectangle(
-                                    &crr,
-                                    if (act && tb_on) || hov {
-                                        &r.sun_gold
-                                    } else if act && bar_on {
-                                        &r.warm_sub
-                                    } else {
-                                        &r.card_border
-                                    },
-                                    if act && bar_on { 1.3 * u } else { 1.0 * u },
-                                    None,
-                                );
-                                draw_txt(
-                                    rt,
-                                    title,
-                                    &r.tf_title,
-                                    rect_f(cx0 + 12.0, 360.0, cx0 + 218.0, 382.0, u),
-                                    if act && tb_on {
-                                        &r.sun_gold
-                                    } else if tb_on {
-                                        &r.cream
-                                    } else {
-                                        &r.muted_txt
-                                    },
-                                );
-                                draw_txt(
-                                    rt,
-                                    desc,
-                                    &r.tf_sub,
-                                    rect_f(cx0 + 12.0, 383.0, cx0 + 218.0, 403.0, u),
-                                    if bar_on { &r.warm_sub } else { &r.muted_txt },
-                                );
+                                if act && tb_on {
+                                    rt.FillRoundedRectangle(&prr, &r.sun_gold);
+                                    draw_txt(rt, lbl, &r.tf_badge, prr.rect, &r.dark_ink);
+                                } else {
+                                    rt.FillRoundedRectangle(
+                                        &prr,
+                                        if hov { &r.card_hover } else { &r.card_active },
+                                    );
+                                    rt.DrawRoundedRectangle(
+                                        &prr,
+                                        if hov || (act && bar_on) { &r.sun_gold } else { &r.card_border },
+                                        1.0 * u,
+                                        None,
+                                    );
+                                    draw_txt(
+                                        rt,
+                                        lbl,
+                                        &r.tf_badge,
+                                        prr.rect,
+                                        if bar_on { &r.cream } else { &r.muted_txt },
+                                    );
+                                }
                             }
 
+                            // Visibility row (344..370)
                             draw_txt(
                                 rt,
-                                "WINDOW VISIBILITY",
-                                &r.tf_sec,
-                                rect_f(28.0, 418.0, 420.0, 431.0, u),
-                                if bar_on { &r.sun_gold } else { &r.muted_txt },
+                                "Visibility",
+                                &r.tf_sub,
+                                rect_f(38.0, 344.0, 102.0, 370.0, u),
+                                if bar_on { &r.warm_sub } else { &r.muted_txt },
                             );
-                            let vis_cards = [
+                            for (vx0, vx1, lbl, act, hz) in [
                                 (
-                                    26.0f32,
-                                    375.0f32,
+                                    106.0f32,
+                                    412.0f32,
                                     "Show in Apps  •  Smart titlebar dodge",
                                     !cfg.clean_top_bar_desktop_only,
                                     HitZone::SetCleanTopBarDesktopOnly(false),
                                 ),
                                 (
-                                    385.0,
-                                    734.0,
-                                    "Desktop Only  •  Hides when app focused",
+                                    418.0,
+                                    724.0,
+                                    "Desktop Only  •  Hide on focused app",
                                     cfg.clean_top_bar_desktop_only,
                                     HitZone::SetCleanTopBarDesktopOnly(true),
                                 ),
-                            ];
-                            for (cx0, cx1, title, act, hz) in vis_cards {
-                                let crr = rrect(cx0, 434.0, cx1, 474.0, 9.0, u);
+                            ] {
+                                let vrr = rrect(vx0, 344.0, vx1, 370.0, 7.0, u);
                                 let hov = bar_on && self.hovered == hz;
-                                rt.FillRoundedRectangle(
-                                    &crr,
-                                    if act && tb_on {
-                                        &r.card_active
-                                    } else if hov {
-                                        &r.card_hover
-                                    } else {
-                                        &r.card_bg
-                                    },
-                                );
-                                rt.DrawRoundedRectangle(
-                                    &crr,
-                                    if (act && tb_on) || hov {
-                                        &r.sun_gold
-                                    } else if act && bar_on {
-                                        &r.warm_sub
-                                    } else {
-                                        &r.card_border
-                                    },
-                                    if act && bar_on { 1.3 * u } else { 1.0 * u },
-                                    None,
-                                );
-                                draw_txt(
-                                    rt,
-                                    title,
-                                    &r.tf_badge,
-                                    rect_f(cx0 + 14.0, 434.0, cx1 - 12.0, 474.0, u),
-                                    if act && tb_on {
-                                        &r.sun_gold
-                                    } else if tb_on {
-                                        &r.cream
-                                    } else {
-                                        &r.muted_txt
-                                    },
-                                );
+                                if act && tb_on {
+                                    rt.FillRoundedRectangle(&vrr, &r.sun_gold);
+                                    draw_txt(rt, lbl, &r.tf_badge, vrr.rect, &r.dark_ink);
+                                } else {
+                                    rt.FillRoundedRectangle(
+                                        &vrr,
+                                        if hov { &r.card_hover } else { &r.card_active },
+                                    );
+                                    rt.DrawRoundedRectangle(
+                                        &vrr,
+                                        if hov || (act && bar_on) { &r.sun_gold } else { &r.card_border },
+                                        1.0 * u,
+                                        None,
+                                    );
+                                    draw_txt(
+                                        rt,
+                                        lbl,
+                                        &r.tf_badge,
+                                        vrr.rect,
+                                        if bar_on { &r.cream } else { &r.muted_txt },
+                                    );
+                                }
                             }
+
+                            // Card 2 (382..508): Height + Opacity + Bar/Text Color Strip + 4 Silhouette Styles
+                            let c2 = rrect(26.0, 382.0, 734.0, 508.0, 12.0, u);
+                            rt.FillRoundedRectangle(&c2, &r.card_bg);
+                            rt.DrawRoundedRectangle(&c2, &r.card_border, 1.0 * u, None);
+
+                            let h_px = cfg.top_bar_height_px.clamp(24, 42);
+                            let h_pct = (h_px as f32 - 24.0) / 18.0;
+                            draw_compact_slider(
+                                rt,
+                                r,
+                                u,
+                                "Height",
+                                38.0,
+                                104.0,
+                                310.0,
+                                404.0,
+                                h_pct,
+                                &format!("{}px", h_px),
+                                bar_on
+                                    && (self.dragging_slider == Some(SliderKind::TopBarHeight)
+                                        || self.hovered == HitZone::Slider(SliderKind::TopBarHeight)),
+                            );
+                            let op_pct = cfg.top_bar_opacity_pct.min(100);
+                            draw_compact_slider(
+                                rt,
+                                r,
+                                u,
+                                "Opacity",
+                                384.0,
+                                454.0,
+                                660.0,
+                                404.0,
+                                op_pct as f32 / 100.0,
+                                &format!("{}%", op_pct),
+                                bar_on
+                                    && (self.dragging_slider == Some(SliderKind::TopBarOpacity)
+                                        || self.hovered == HitZone::Slider(SliderKind::TopBarOpacity)),
+                            );
+
+                            let (tb_col_lbl, tb_col_cur) = if self.top_bar_color_fg {
+                                ("Bar Text", cfg.top_bar_custom_text_rgb)
+                            } else {
+                                ("Bar Bg", cfg.top_bar_custom_bg_rgb)
+                            };
+                            self.draw_color_picker_strip(
+                                rt,
+                                r,
+                                u,
+                                424.0,
+                                456.0,
+                                36.0,
+                                144.0,
+                                170.0,
+                                532.0,
+                                632.0,
+                                640.0,
+                                724.0,
+                                tb_col_lbl,
+                                true,
+                                tb_col_cur,
+                                HitZone::TopBarColorToggleTarget,
+                                HitZone::TopBarColorSwatch,
+                                HitZone::TopBarColorPick,
+                                HitZone::TopBarColorReset,
+                            );
 
                             draw_txt(
                                 rt,
-                                "MENU BAR SILHOUETTE STYLE",
-                                &r.tf_sec,
-                                rect_f(28.0, 482.0, 420.0, 495.0, u),
-                                if bar_on { &r.sun_gold } else { &r.muted_txt },
+                                "Style",
+                                &r.tf_sub,
+                                rect_f(38.0, 464.0, 102.0, 500.0, u),
+                                if bar_on { &r.warm_sub } else { &r.muted_txt },
                             );
-                            let styles = [
-                                (
-                                    CleanTopBarStyle::Auto,
-                                    "Auto (Match Theme)",
-                                    "Picks band or pill per dock theme",
-                                ),
-                                (
-                                    CleanTopBarStyle::FullWidth,
-                                    "Full-Width Band",
-                                    "Edge-to-edge macOS status bar",
-                                ),
-                                (
-                                    CleanTopBarStyle::Floating,
-                                    "Floating Glass Pill",
-                                    "Rounded detached glass bar",
-                                ),
-                            ];
-                            for (i, (sty, title, desc)) in styles.into_iter().enumerate() {
-                                let sx0 = 26.0 + (i as f32) * 239.0;
-                                let srr = rrect(sx0, 498.0, sx0 + 230.0, 562.0, 10.0, u);
+                            for (i, (sty, lbl)) in [
+                                (CleanTopBarStyle::Auto, "Auto (Theme)"),
+                                (CleanTopBarStyle::FullWidth, "Full Bar"),
+                                (CleanTopBarStyle::Floating, "Glass Pill"),
+                                (CleanTopBarStyle::SplitIslands, "Split Islands"),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let sx0 = 106.0 + (i as f32) * 156.0;
+                                let srr = rrect(sx0, 464.0, sx0 + 150.0, 500.0, 8.0, u);
                                 let act = cfg.clean_top_bar_style == sty;
                                 let hov = bar_on && self.hovered == HitZone::SetCleanTopBarStyle(sty);
-                                rt.FillRoundedRectangle(
-                                    &srr,
-                                    if act && tb_on {
-                                        &r.card_active
-                                    } else if hov {
-                                        &r.card_hover
-                                    } else {
-                                        &r.card_bg
-                                    },
-                                );
-                                rt.DrawRoundedRectangle(
-                                    &srr,
-                                    if (act && tb_on) || hov {
-                                        &r.sun_gold
-                                    } else if act && bar_on {
-                                        &r.warm_sub
-                                    } else {
-                                        &r.card_border
-                                    },
-                                    if act && bar_on { 1.35 * u } else { 1.0 * u },
-                                    None,
-                                );
-                                draw_txt(
+                                if act && tb_on {
+                                    rt.FillRoundedRectangle(&srr, &r.sun_gold);
+                                    draw_txt(rt, lbl, &r.tf_badge, srr.rect, &r.dark_ink);
+                                } else {
+                                    rt.FillRoundedRectangle(
+                                        &srr,
+                                        if hov { &r.card_hover } else { &r.card_active },
+                                    );
+                                    rt.DrawRoundedRectangle(
+                                        &srr,
+                                        if hov || (act && bar_on) { &r.sun_gold } else { &r.card_border },
+                                        1.0 * u,
+                                        None,
+                                    );
+                                    draw_txt(
+                                        rt,
+                                        lbl,
+                                        &r.tf_badge,
+                                        srr.rect,
+                                        if bar_on { &r.cream } else { &r.muted_txt },
+                                    );
+                                }
+                            }
+
+                            // Card 3 (514..572): Visible Top Bar Items (8 toggles in 2x4 grid)
+                            let c3 = rrect(26.0, 514.0, 734.0, 572.0, 12.0, u);
+                            rt.FillRoundedRectangle(&c3, &r.card_bg);
+                            rt.DrawRoundedRectangle(&c3, &r.card_border, 1.0 * u, None);
+                            draw_txt(
+                                rt,
+                                "ITEMS",
+                                &r.tf_sec,
+                                rect_f(38.0, 520.0, 110.0, 566.0, u),
+                                if bar_on { &r.sun_gold } else { &r.muted_txt },
+                            );
+                            let items: [(&str, bool); 8] = [
+                                ("App Menu", cfg.top_bar_show_app_menu),
+                                ("Hidden Tray", cfg.top_bar_show_hidden),
+                                ("Sound", cfg.top_bar_show_sound),
+                                ("Wi-Fi", cfg.top_bar_show_wifi),
+                                ("Battery", cfg.top_bar_show_battery),
+                                ("Search", cfg.top_bar_show_search),
+                                ("Control", cfg.top_bar_show_cc),
+                                ("Clock", cfg.top_bar_show_clock),
+                            ];
+                            for (idx, (lbl, is_on)) in items.into_iter().enumerate() {
+                                let col = (idx % 4) as f32;
+                                let row = (idx / 4) as f32;
+                                let ix0 = 114.0 + col * 154.0;
+                                let iy0 = 519.0 + row * 26.0;
+                                draw_mini_toggle_pill(
                                     rt,
-                                    title,
-                                    &r.tf_title,
-                                    rect_f(sx0 + 14.0, 507.0, sx0 + 216.0, 530.0, u),
-                                    if act && tb_on {
-                                        &r.sun_gold
-                                    } else if tb_on {
-                                        &r.cream
-                                    } else {
-                                        &r.muted_txt
-                                    },
-                                );
-                                draw_txt(
-                                    rt,
-                                    desc,
-                                    &r.tf_sub,
-                                    rect_f(sx0 + 14.0, 532.0, sx0 + 216.0, 554.0, u),
-                                    if bar_on { &r.warm_sub } else { &r.muted_txt },
+                                    r,
+                                    u,
+                                    ix0,
+                                    iy0,
+                                    ix0 + 148.0,
+                                    iy0 + 22.0,
+                                    lbl,
+                                    bar_on && is_on,
+                                    bar_on && self.hovered == HitZone::ToggleTopBarItem(idx as u8),
                                 );
                             }
                         }
@@ -17082,6 +18383,220 @@ impl SettingsController {
                                 HitZone::NativeTbColorPick,
                                 HitZone::NativeTbColorReset,
                             );
+                        }
+                        DockCustomTab::Animations => {
+                            // Card 1 (264..450): Live Hover Animation Gallery (6 visual cards in 3x2 grid)
+                            let c1 = rrect(26.0, 264.0, 734.0, 450.0, 12.0, u);
+                            rt.FillRoundedRectangle(&c1, &r.card_bg);
+                            rt.DrawRoundedRectangle(&c1, &r.card_border, 1.0 * u, None);
+                            draw_txt(
+                                rt,
+                                "HOVER ANIMATION",
+                                &r.tf_sec,
+                                rect_f(38.0, 270.0, 320.0, 285.0, u),
+                                &r.sun_gold,
+                            );
+                            draw_txt(
+                                rt,
+                                "Click any motion to apply",
+                                &r.tf_sub,
+                                rect_f(480.0, 268.0, 722.0, 285.0, u),
+                                &r.warm_sub,
+                            );
+
+                            let phase = self.tb_anim_phase * 0.52;
+                            // Sweeping virtual pointer across 5 mini icons (0..4)
+                            let sweep = 2.0 + (phase * 1.15).sin() * 2.15;
+                            let icon_colors: [(u8, u8, u8); 5] = [
+                                (76, 166, 255),
+                                (72, 214, 152),
+                                (250, 184, 68),
+                                (246, 108, 134),
+                                (168, 134, 252),
+                            ];
+
+                            for (i, &anim) in DockHoverAnim::ALL.iter().enumerate() {
+                                let col = (i % 3) as f32;
+                                let row = (i / 3) as f32;
+                                let cx0 = 36.0 + col * 232.0;
+                                let cy0 = 288.0 + row * 80.0;
+                                let crr = rrect(cx0, cy0, cx0 + 224.0, cy0 + 74.0, 10.0, u);
+                                let act = cfg.dock_hover_anim == anim;
+                                let hov = self.hovered == HitZone::SetDockHoverAnim(anim);
+                                rt.FillRoundedRectangle(
+                                    &crr,
+                                    if act {
+                                        &r.card_active
+                                    } else if hov {
+                                        &r.card_hover
+                                    } else {
+                                        &r.card_bg
+                                    },
+                                );
+                                rt.DrawRoundedRectangle(
+                                    &crr,
+                                    if act || hov { &r.sun_gold } else { &r.card_border },
+                                    if act { 1.45 * u } else { 1.0 * u },
+                                    None,
+                                );
+
+                                // Mini glass shelf stage inside top half of card
+                                let sh_rr = rrect(cx0 + 20.0, cy0 + 23.0, cx0 + 204.0, cy0 + 42.0, 8.0, u);
+                                rt.FillRoundedRectangle(&sh_rr, &r.card_bg);
+                                rt.DrawRoundedRectangle(&sh_rr, &r.card_border, 0.85 * u, None);
+
+                                // 5 animated mini app icons demonstrating this hover curve live
+                                for (k, &(ir, ig, ib)) in icon_colors.iter().enumerate() {
+                                    let kf = k as f32;
+                                    let dist = (kf - sweep).abs();
+                                    let g = (-(dist * dist) / 1.45).exp();
+                                    let (sc, lift, glow_a, tilt_dx) = match anim {
+                                        DockHoverAnim::ClassicWave => {
+                                            (1.0 + g * 0.56, g * 6.5, 0.0f32, 0.0f32)
+                                        }
+                                        DockHoverAnim::SpringLift => {
+                                            (1.0 + g * 0.34, g * 11.5, g * 0.25, 0.0)
+                                        }
+                                        DockHoverAnim::TiltPop => {
+                                            let dir = if kf >= sweep { 1.0 } else { -1.0 };
+                                            (1.0 + g * 0.48, g * 7.5, g * 0.35, dir * g * 2.4)
+                                        }
+                                        DockHoverAnim::RippleGlow => {
+                                            (1.0 + g * 0.28, g * 3.5, g * 0.72, 0.0)
+                                        }
+                                        DockHoverAnim::SubtleScale => {
+                                            (1.0 + g * 0.20, g * 2.2, 0.0, 0.0)
+                                        }
+                                        DockHoverAnim::Off => (1.0, 0.0, 0.0, 0.0),
+                                    };
+                                    let base_x = cx0 + 42.0 + kf * 35.0 + tilt_dx;
+                                    let sz = 15.0 * sc;
+                                    let iy = cy0 + 36.0 - sz - lift;
+                                    if glow_a > 0.08 {
+                                        if let Some(gb) = solid(rt, rgb_u8(ir, ig, ib, glow_a * 0.52)) {
+                                            rt.FillEllipse(
+                                                &D2D1_ELLIPSE {
+                                                    point: Vector2 {
+                                                        X: base_x * u,
+                                                        Y: (iy + sz * 0.5) * u,
+                                                    },
+                                                    radiusX: (sz * 0.72) * u,
+                                                    radiusY: (sz * 0.72) * u,
+                                                },
+                                                &gb,
+                                            );
+                                        }
+                                    }
+                                    if let Some(ib_br) = solid(rt, rgb_u8(ir, ig, ib, 0.96)) {
+                                        let irr = rrect(
+                                            base_x - sz * 0.5,
+                                            iy,
+                                            base_x + sz * 0.5,
+                                            iy + sz,
+                                            (sz * 0.28).max(3.0),
+                                            u,
+                                        );
+                                        rt.FillRoundedRectangle(&irr, &ib_br);
+                                    }
+                                }
+
+                                // Label & short description
+                                draw_txt(
+                                    rt,
+                                    anim.label(),
+                                    &r.tf_badge,
+                                    rect_f(cx0 + 10.0, cy0 + 44.0, cx0 + 196.0, cy0 + 59.0, u),
+                                    if act { &r.sun_gold } else { &r.cream },
+                                );
+                                draw_txt(
+                                    rt,
+                                    anim.desc(),
+                                    &r.tf_sub,
+                                    rect_f(cx0 + 10.0, cy0 + 57.0, cx0 + 214.0, cy0 + 72.0, u),
+                                    &r.warm_sub,
+                                );
+                                if act {
+                                    rt.FillEllipse(
+                                        &D2D1_ELLIPSE {
+                                            point: Vector2 {
+                                                X: (cx0 + 210.0) * u,
+                                                Y: (cy0 + 51.0) * u,
+                                            },
+                                            radiusX: 3.6 * u,
+                                            radiusY: 3.6 * u,
+                                        },
+                                        &r.sun_gold,
+                                    );
+                                }
+                            }
+
+                            // Card 2 (458..512): Click / Launch Animation (5 pills)
+                            let c2 = rrect(26.0, 458.0, 734.0, 512.0, 12.0, u);
+                            rt.FillRoundedRectangle(&c2, &r.card_bg);
+                            rt.DrawRoundedRectangle(&c2, &r.card_border, 1.0 * u, None);
+                            draw_txt(
+                                rt,
+                                "CLICK / LAUNCH ANIMATION",
+                                &r.tf_sec,
+                                rect_f(38.0, 463.0, 340.0, 476.0, u),
+                                &r.sun_gold,
+                            );
+                            for (i, &ca) in DockClickAnim::ALL.iter().enumerate() {
+                                let px0 = 36.0 + (i as f32) * 138.8;
+                                let prr = rrect(px0, 479.0, px0 + 132.8, 506.0, 7.5, u);
+                                let act = cfg.dock_click_anim == ca;
+                                let hov = self.hovered == HitZone::SetDockClickAnim(ca);
+                                if act {
+                                    rt.FillRoundedRectangle(&prr, &r.sun_gold);
+                                    draw_txt(rt, ca.label(), &r.tf_badge, prr.rect, &r.dark_ink);
+                                } else {
+                                    rt.FillRoundedRectangle(
+                                        &prr,
+                                        if hov { &r.card_hover } else { &r.card_active },
+                                    );
+                                    rt.DrawRoundedRectangle(
+                                        &prr,
+                                        if hov { &r.sun_gold } else { &r.card_border },
+                                        1.0 * u,
+                                        None,
+                                    );
+                                    draw_txt(rt, ca.label(), &r.tf_badge, prr.rect, &r.cream);
+                                }
+                            }
+
+                            // Card 3 (518..572): Idle / Ambient Motion (5 pills)
+                            let c3 = rrect(26.0, 518.0, 734.0, 572.0, 12.0, u);
+                            rt.FillRoundedRectangle(&c3, &r.card_bg);
+                            rt.DrawRoundedRectangle(&c3, &r.card_border, 1.0 * u, None);
+                            draw_txt(
+                                rt,
+                                "IDLE MOTION",
+                                &r.tf_sec,
+                                rect_f(38.0, 523.0, 340.0, 536.0, u),
+                                &r.sun_gold,
+                            );
+                            for (i, &ia) in DockIdleAnim::ALL.iter().enumerate() {
+                                let px0 = 36.0 + (i as f32) * 138.8;
+                                let prr = rrect(px0, 539.0, px0 + 132.8, 566.0, 7.5, u);
+                                let act = cfg.dock_idle_anim == ia;
+                                let hov = self.hovered == HitZone::SetDockIdleAnim(ia);
+                                if act {
+                                    rt.FillRoundedRectangle(&prr, &r.sun_gold);
+                                    draw_txt(rt, ia.label(), &r.tf_badge, prr.rect, &r.dark_ink);
+                                } else {
+                                    rt.FillRoundedRectangle(
+                                        &prr,
+                                        if hov { &r.card_hover } else { &r.card_active },
+                                    );
+                                    rt.DrawRoundedRectangle(
+                                        &prr,
+                                        if hov { &r.sun_gold } else { &r.card_border },
+                                        1.0 * u,
+                                        None,
+                                    );
+                                    draw_txt(rt, ia.label(), &r.tf_badge, prr.rect, &r.cream);
+                                }
+                            }
                         }
                     }
                 } else {
@@ -21532,19 +23047,24 @@ impl SettingsController {
 
                 match self.dt_sub_tab {
                     DtSubTab::Layout => {
-                        let tb_lbl = format!(
-                            "Shortcuts ({}/12) • Columns:",
-                            self.draft_cfg.apps.len()
-                        );
+                        let tb_lbl = if self.draft_cfg.apps_individual_move {
+                            format!("Shortcuts ({}/12) • Free Drag Mode", self.draft_cfg.apps.len())
+                        } else {
+                            format!("Shortcuts ({}/12) • Columns:", self.draft_cfg.apps.len())
+                        };
                         draw_txt(rt, &tb_lbl, &r.tf_sub, rect_f(40.0, 348.0, 260.0, 376.0, u), &r.warm_sub);
 
-                        for (ci, &cols) in [3u8, 4, 6, 8].iter().enumerate() {
-                            let cx0 = 264.0 + (ci as f32) * 56.0;
-                            let rr = rrect(cx0, 348.0, cx0 + 50.0, 376.0, 7.0, u);
-                            let act = self.draft_cfg.apps_cols == cols;
-                            let hov = self.hovered == HitZone::AppsColsBtn(cols);
-                            rt.FillRoundedRectangle(&rr, if act { &r.sun_gold } else if hov { &r.card_hover } else { &r.card_active });
-                            draw_txt(rt, &format!("{}c", cols), &r.tf_badge, rr.rect, if act { &r.dark_ink } else { &r.cream });
+                        if !self.draft_cfg.apps_individual_move {
+                            for (ci, &cols) in [3u8, 4, 6, 8].iter().enumerate() {
+                                let cx0 = 264.0 + (ci as f32) * 56.0;
+                                let rr = rrect(cx0, 348.0, cx0 + 50.0, 376.0, 7.0, u);
+                                let act = self.draft_cfg.apps_cols == cols;
+                                let hov = self.hovered == HitZone::AppsColsBtn(cols);
+                                rt.FillRoundedRectangle(&rr, if act { &r.sun_gold } else if hov { &r.card_hover } else { &r.card_active });
+                                draw_txt(rt, &format!("{}c", cols), &r.tf_badge, rr.rect, if act { &r.dark_ink } else { &r.cream });
+                            }
+                        } else {
+                            draw_txt(rt, "Drag tiles freely on desktop", &r.tf_sub, rect_f(264.0, 348.0, 498.0, 376.0, u), &r.muted_txt);
                         }
 
                         if self.draft_cfg.apps.len() > 3 {
@@ -22463,7 +23983,14 @@ impl SettingsController {
                         draw_inline_toggle(rt, r, u, 386.0, 390.0, 720.0, 424.0, "Glass Plate Backdrop", self.draft_cfg.cc_show_plate, self.hovered == HitZone::ToggleCcPlate);
 
                         draw_inline_toggle(rt, r, u, 40.0, 428.0, 374.0, 458.0, "Show Quick-Action Tiles Grid", self.draft_cfg.cc_show_tiles, self.hovered == HitZone::ToggleCcTiles);
-                        draw_inline_toggle(rt, r, u, 386.0, 428.0, 720.0, 458.0, "Show Tile Text Captions", self.draft_cfg.cc_show_labels, self.hovered == HitZone::ToggleCcLabels);
+                        if self.draft_cfg.cc_show_tiles {
+                            draw_inline_toggle(rt, r, u, 386.0, 428.0, 720.0, 458.0, "Show Tile Text Captions", self.draft_cfg.cc_show_labels, self.hovered == HitZone::ToggleCcLabels);
+                        } else {
+                            let d_rr = rrect(386.0, 428.0, 720.0, 458.0, 10.0, u);
+                            rt.FillRoundedRectangle(&d_rr, &r.card_bg);
+                            rt.DrawRoundedRectangle(&d_rr, &r.card_border, 0.8 * u, None);
+                            draw_txt(rt, "Tile Captions (Enable Tiles first)", &r.tf_sub, rect_f(402.0, 428.0, 708.0, 458.0, u), &r.muted_txt);
+                        }
                         draw_inline_toggle(rt, r, u, 40.0, 462.0, 374.0, 492.0, "Show Display Brightness Slider", self.draft_cfg.cc_show_bright, self.hovered == HitZone::ToggleCcBright);
                         draw_inline_toggle(rt, r, u, 386.0, 462.0, 720.0, 492.0, "Show Master Volume Slider", self.draft_cfg.cc_show_vol, self.hovered == HitZone::ToggleCcVol);
                         draw_inline_toggle(rt, r, u, 40.0, 496.0, 374.0, 526.0, "Show Scrollbar Track & Arrows", self.draft_cfg.cc_show_scrollbar, self.hovered == HitZone::ToggleCcScrollbar);
@@ -23542,67 +25069,30 @@ impl SettingsController {
         cfg: &AppConfig,
         u: f32,
     ) {
-        // Active Wallpaper Hero Banner (26..734, 100..192)
+        // Active Wallpaper Showcase Card (26..734, 100..192) — 100% theme-aware
         let ban = rrect(26.0, 100.0, 734.0, 192.0, 14.0, u);
-        if let Some(ref g) = create_grad(
-            rt,
-            Vector2 { X: 26.0 * u, Y: 100.0 * u },
-            Vector2 { X: 734.0 * u, Y: 192.0 * u },
-            &[
-                D2D1_GRADIENT_STOP { position: 0.0, color: rgb_u8(48, 34, 21, 0.96) },
-                D2D1_GRADIENT_STOP { position: 0.5, color: rgb_u8(29, 21, 14, 0.98) },
-                D2D1_GRADIENT_STOP { position: 1.0, color: rgb_u8(20, 14, 10, 0.99) },
-            ],
-        ) {
-            rt.FillRoundedRectangle(&ban, g);
-        } else {
-            rt.FillRoundedRectangle(&ban, &r.card_bg);
-        }
-        if self.draft_cfg.wallpaper_enabled {
-            if let Some(ref glow) = create_grad(
-                rt,
-                Vector2 { X: 26.0 * u, Y: 100.0 * u },
-                Vector2 { X: 360.0 * u, Y: 185.0 * u },
-                &[
-                    D2D1_GRADIENT_STOP { position: 0.0, color: rgb_u8(245, 166, 62, 0.12) },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: rgb_u8(245, 166, 62, 0.0) },
-                ],
-            ) {
-                rt.FillRoundedRectangle(&ban, glow);
-            }
-        }
-        if let Some(ref rim) = solid(
-            rt,
+        rt.FillRoundedRectangle(
+            &ban,
             if self.draft_cfg.wallpaper_enabled {
-                rgb_u8(245, 178, 84, 0.62)
+                &r.card_active
             } else {
-                rgb_u8(168, 126, 84, 0.28)
+                &r.card_bg
             },
-        ) {
-            rt.DrawRoundedRectangle(&ban, rim, 1.1 * u, None);
-        }
-        if let Some(ref sheen) = create_grad(
-            rt,
-            Vector2 { X: 40.0 * u, Y: 101.0 * u },
-            Vector2 { X: 720.0 * u, Y: 101.0 * u },
-            &[
-                D2D1_GRADIENT_STOP { position: 0.0, color: rgb_u8(255, 224, 175, 0.02) },
-                D2D1_GRADIENT_STOP { position: 0.35, color: rgb_u8(255, 224, 175, 0.18) },
-                D2D1_GRADIENT_STOP { position: 1.0, color: rgb_u8(255, 224, 175, 0.02) },
-            ],
-        ) {
-            rt.DrawLine(
-                Vector2 { X: 42.0 * u, Y: 101.0 * u },
-                Vector2 { X: 718.0 * u, Y: 101.0 * u },
-                sheen,
-                1.0 * u,
-                None,
-            );
-        }
+        );
+        rt.DrawRoundedRectangle(
+            &ban,
+            if self.draft_cfg.wallpaper_enabled {
+                &r.sun_gold
+            } else {
+                &r.card_border
+            },
+            if self.draft_cfg.wallpaper_enabled { 1.3 * u } else { 1.0 * u },
+            None,
+        );
 
         let cur_is_image = is_static_image_wallpaper_path(&self.draft_cfg.wallpaper_path);
         let cur_name = if self.draft_cfg.wallpaper_path.is_empty() {
-            "No video or image wallpaper selected".to_string()
+            "No wallpaper selected".to_string()
         } else {
             std::path::Path::new(&self.draft_cfg.wallpaper_path)
                 .file_name()
@@ -23611,82 +25101,51 @@ impl SettingsController {
                 .to_string()
         };
 
-        // Real Decoded Frame / Image Preview Thumbnail in Banner (38..126, 110..182)
-        let ico = rrect(38.0, 110.0, 126.0, 182.0, 11.0, u);
+        // Widescreen Preview Thumbnail (38..134, 110..182)
+        let ico = rrect(38.0, 110.0, 134.0, 182.0, 10.0, u);
         let drew_hero_thumb = self
             .wp_thumbs
             .get(&self.draft_cfg.wallpaper_path)
             .map(|bmp| draw_rounded_bitmap_cover(rt, bmp, &ico))
             .unwrap_or(false);
         if !drew_hero_thumb {
-            let hero_hash: u32 = cur_name
-                .bytes()
-                .fold(0x9e37_79b9u32, |acc, b| acc.wrapping_mul(33).wrapping_add(b as u32));
-            let (h_top, h_bot, h_orb) = if !self.draft_cfg.wallpaper_enabled {
-                (rgb_u8(34, 28, 24, 0.98), rgb_u8(18, 15, 13, 0.99), rgb_u8(168, 126, 84, 0.20))
-            } else {
-                match hero_hash % 4 {
-                    0 => (rgb_u8(78, 44, 92, 0.98), rgb_u8(212, 108, 48, 0.95), rgb_u8(255, 198, 98, 0.68)),
-                    1 => (rgb_u8(24, 72, 108, 0.98), rgb_u8(46, 136, 124, 0.95), rgb_u8(120, 232, 224, 0.60)),
-                    2 => (rgb_u8(116, 46, 48, 0.98), rgb_u8(48, 24, 42, 0.98), rgb_u8(255, 154, 112, 0.65)),
-                    _ => (rgb_u8(58, 42, 112, 0.98), rgb_u8(26, 86, 118, 0.95), rgb_u8(188, 156, 255, 0.62)),
-                }
-            };
-            if let Some(ref tg) = create_grad(
-                rt,
-                Vector2 { X: 38.0 * u, Y: 110.0 * u },
-                Vector2 { X: 126.0 * u, Y: 182.0 * u },
-                &[
-                    D2D1_GRADIENT_STOP { position: 0.0, color: h_top },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: h_bot },
-                ],
-            ) {
-                rt.FillRoundedRectangle(&ico, tg);
-            } else {
-                rt.FillRoundedRectangle(&ico, &r.amber_dim);
-            }
+            rt.FillRoundedRectangle(&ico, &r.card_hover);
             let sun_ell = D2D1_ELLIPSE {
-                point: Vector2 { X: 105.0 * u, Y: 128.0 * u },
-                radiusX: 11.0 * u,
-                radiusY: 11.0 * u,
+                point: Vector2 { X: 112.0 * u, Y: 128.0 * u },
+                radiusX: 10.0 * u,
+                radiusY: 10.0 * u,
             };
-            if let Some(ref sb) = solid(rt, h_orb) {
-                rt.FillEllipse(&sun_ell, sb);
-            }
+            rt.FillEllipse(&sun_ell, &r.amber_dim);
         }
-        let hor = rrect(38.0, 155.0, 126.0, 182.0, 9.0, u);
-        if let Some(ref hb) = solid(rt, rgb_u8(12, 9, 8, if drew_hero_thumb { 0.42 } else { 0.56 })) {
+        let hor = rrect(38.0, 158.0, 134.0, 182.0, 8.0, u);
+        if let Some(ref hb) = solid(rt, rgb_u8(8, 12, 16, if drew_hero_thumb { 0.56 } else { 0.42 })) {
             rt.FillRoundedRectangle(&hor, hb);
         }
         if !cur_is_image {
             let play_circle = D2D1_ELLIPSE {
-                point: Vector2 { X: 82.0 * u, Y: 138.0 * u },
-                radiusX: 13.0 * u,
-                radiusY: 13.0 * u,
+                point: Vector2 { X: 86.0 * u, Y: 136.0 * u },
+                radiusX: 12.5 * u,
+                radiusY: 12.5 * u,
             };
-            if let Some(ref pc_bg) = solid(rt, rgb_u8(14, 10, 8, 0.56)) {
+            if let Some(ref pc_bg) = solid(rt, rgb_u8(10, 14, 18, 0.62)) {
                 rt.FillEllipse(&play_circle, pc_bg);
             }
-            if let Some(ref pc_rim) = solid(
-                rt,
-                if self.draft_cfg.wallpaper_enabled {
-                    rgb_u8(255, 206, 112, 0.85)
-                } else {
-                    rgb_u8(168, 126, 84, 0.45)
-                },
-            ) {
-                rt.DrawEllipse(&play_circle, pc_rim, 1.1 * u, None);
-            }
+            rt.DrawEllipse(
+                &play_circle,
+                if self.draft_cfg.wallpaper_enabled { &r.sun_gold } else { &r.card_border },
+                1.1 * u,
+                None,
+            );
             if self.draft_cfg.wallpaper_enabled {
                 if let Ok(geo) = d2d.CreatePathGeometry() {
                     if let Ok(sink) = geo.Open() {
                         sink.BeginFigure(
-                            Vector2 { X: 77.5 * u, Y: 131.5 * u },
+                            Vector2 { X: 82.0 * u, Y: 130.0 * u },
                             windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_FILLED,
                         );
                         sink.AddLines(&[
-                            Vector2 { X: 88.5 * u, Y: 138.0 * u },
-                            Vector2 { X: 77.5 * u, Y: 144.5 * u },
+                            Vector2 { X: 92.5 * u, Y: 136.0 * u },
+                            Vector2 { X: 82.0 * u, Y: 142.0 * u },
                         ]);
                         sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_CLOSED);
                         if sink.Close().is_ok() {
@@ -23695,14 +25154,14 @@ impl SettingsController {
                     }
                 }
             } else {
-                rt.FillRoundedRectangle(&rrect(77.0, 132.0, 80.5, 144.0, 1.5, u), &r.warm_sub);
-                rt.FillRoundedRectangle(&rrect(83.5, 132.0, 87.0, 144.0, 1.5, u), &r.warm_sub);
+                rt.FillRoundedRectangle(&rrect(81.5, 130.5, 84.5, 141.5, 1.3, u), &r.warm_sub);
+                rt.FillRoundedRectangle(&rrect(87.5, 130.5, 90.5, 141.5, 1.3, u), &r.warm_sub);
             }
         }
         let sw_decode_warn =
             self.draft_cfg.wallpaper_enabled && !cur_is_image && self.wallpaper_decode_mode.is_software_fallback();
-        let chip_rr = rrect(44.0, 161.0, 120.0, 177.0, 5.0, u);
-        if let Some(ref cb) = solid(rt, rgb_u8(14, 10, 8, 0.80)) {
+        let chip_rr = rrect(44.0, 161.0, 128.0, 177.0, 5.0, u);
+        if let Some(ref cb) = solid(rt, rgb_u8(8, 12, 16, 0.78)) {
             rt.FillRoundedRectangle(&chip_rr, cb);
         }
         draw_txt(
@@ -23734,32 +25193,16 @@ impl SettingsController {
         );
 
         let wp_kind = classify_wallpaper_status(&self.wallpaper_status);
-        let hero_badge_rr = rrect(140.0, 109.0, 316.0, 126.0, 6.0, u);
-        if let Some(ref hbb) = solid(
-            rt,
-            if sw_decode_warn {
-                rgb_u8(226, 92, 82, 0.22)
-            } else {
-                match wp_kind {
-                    WallpaperStatusKind::Error => rgb_u8(226, 92, 82, 0.20),
-                    WallpaperStatusKind::Loading => rgb_u8(245, 166, 66, 0.18),
-                    WallpaperStatusKind::Active if self.draft_cfg.wallpaper_enabled => {
-                        rgb_u8(74, 178, 126, 0.16)
-                    }
-                    _ => rgb_u8(168, 126, 84, 0.14),
-                }
-            },
-        ) {
-            rt.FillRoundedRectangle(&hero_badge_rr, hbb);
-        }
+        let hero_badge_rr = rrect(146.0, 110.0, 312.0, 127.0, 6.0, u);
+        rt.FillRoundedRectangle(&hero_badge_rr, &r.amber_dim);
         draw_txt(
             rt,
             if !self.draft_cfg.wallpaper_enabled {
-                "ENGINE STANDBY"
+                "STANDBY"
             } else if wp_kind == WallpaperStatusKind::Error {
                 "MEDIA LOAD ERROR"
             } else if cur_is_image {
-                "STATIC IMAGE ENGINE"
+                "IMAGE WALLPAPER"
             } else {
                 self.wallpaper_decode_mode.badge_label()
             },
@@ -23772,17 +25215,17 @@ impl SettingsController {
                     WallpaperStatusKind::Error => &r.coral,
                     WallpaperStatusKind::Loading => &r.sun_gold,
                     WallpaperStatusKind::Active if self.draft_cfg.wallpaper_enabled => &r.sage,
-                    _ => &r.warm_sub,
+                    _ => &r.sun_gold,
                 }
             },
         );
-        draw_txt(rt, &cur_name, &r.tf_title, rect_f(140.0, 127.0, 528.0, 149.0, u), &r.cream);
+        draw_txt(rt, &cur_name, &r.tf_title, rect_f(146.0, 129.0, 530.0, 151.0, u), &r.cream);
         let st_line = format!("Status: {}", self.wallpaper_status);
         draw_txt(
             rt,
             &st_line,
             &r.tf_sub,
-            rect_f(140.0, 148.0, 528.0, 166.0, u),
+            rect_f(146.0, 149.0, 530.0, 167.0, u),
             match wp_kind {
                 WallpaperStatusKind::Error => &r.coral,
                 WallpaperStatusKind::Loading => &r.sun_gold,
@@ -23791,50 +25234,19 @@ impl SettingsController {
             },
         );
         let path_disp = if self.draft_cfg.wallpaper_path.is_empty() {
-            "Pick a video or image below, or click Browse Media...".to_string()
+            "Choose a wallpaper below or browse local media".to_string()
         } else if self.draft_cfg.wallpaper_path.len() > 54 {
             format!("...{}", &self.draft_cfg.wallpaper_path[self.draft_cfg.wallpaper_path.len() - 51..])
         } else {
             self.draft_cfg.wallpaper_path.clone()
         };
-        draw_txt(rt, &path_disp, &r.tf_sub, rect_f(140.0, 166.0, 528.0, 184.0, u), &r.muted_txt);
+        draw_txt(rt, &path_disp, &r.tf_sub, rect_f(146.0, 167.0, 530.0, 185.0, u), &r.muted_txt);
 
-        // Banner Right Action Buttons (exact hit-test coords preserved)
+        // Banner Right Action Buttons (exact hit-test coords preserved, 100% theme-matched)
         let brw = rrect(542.0, 110.0, 720.0, 144.0, 9.0, u);
         let brw_hov = self.hovered == HitZone::BtnBrowseWallpaper;
-        if let Some(ref g) = create_grad(
-            rt,
-            Vector2 { X: 542.0 * u, Y: 110.0 * u },
-            Vector2 { X: 720.0 * u, Y: 144.0 * u },
-            &if brw_hov {
-                [
-                    D2D1_GRADIENT_STOP { position: 0.0, color: rgb_u8(255, 212, 128, 1.0) },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: rgb_u8(236, 156, 54, 1.0) },
-                ]
-            } else {
-                [
-                    D2D1_GRADIENT_STOP { position: 0.0, color: rgb_u8(92, 62, 28, 0.95) },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: rgb_u8(56, 38, 18, 0.98) },
-                ]
-            },
-        ) {
-            rt.FillRoundedRectangle(&brw, g);
-        } else {
-            rt.FillRoundedRectangle(&brw, if brw_hov { &r.sun_gold } else { &r.amber_dim });
-        }
-        if let Some(ref b) = solid(
-            rt,
-            if brw_hov { rgb_u8(255, 236, 188, 0.9) } else { rgb_u8(245, 166, 62, 0.55) },
-        ) {
-            rt.DrawRoundedRectangle(&brw, b, 1.0 * u, None);
-        }
-        draw_txt(
-            rt,
-            "Browse Media...",
-            &r.tf_btn,
-            brw.rect,
-            if brw_hov { &r.dark_ink } else { &r.sun_gold },
-        );
+        rt.FillRoundedRectangle(&brw, if brw_hov { &r.cream } else { &r.sun_gold });
+        draw_txt(rt, "Browse Media...", &r.tf_btn, brw.rect, &r.dark_ink);
 
         let sec_rr = rrect(542.0, 148.0, 720.0, 182.0, 9.0, u);
         if self.lively_running {
@@ -23844,57 +25256,26 @@ impl SettingsController {
             draw_txt(rt, "Stop Lively.exe", &r.tf_btn, sec_rr.rect, if lh { &r.dark_ink } else { &r.coral });
         } else {
             let rh = self.hovered == HitZone::BtnRefreshWallpapers;
-            if let Some(ref g) = create_grad(
-                rt,
-                Vector2 { X: 542.0 * u, Y: 148.0 * u },
-                Vector2 { X: 720.0 * u, Y: 182.0 * u },
-                &if rh {
-                    [
-                        D2D1_GRADIENT_STOP { position: 0.0, color: rgb_u8(74, 52, 34, 0.96) },
-                        D2D1_GRADIENT_STOP { position: 1.0, color: rgb_u8(48, 33, 21, 0.98) },
-                    ]
-                } else {
-                    [
-                        D2D1_GRADIENT_STOP { position: 0.0, color: rgb_u8(44, 32, 22, 0.94) },
-                        D2D1_GRADIENT_STOP { position: 1.0, color: rgb_u8(30, 21, 14, 0.97) },
-                    ]
-                },
-            ) {
-                rt.FillRoundedRectangle(&sec_rr, g);
-            } else {
-                rt.FillRoundedRectangle(&sec_rr, if rh { &r.card_active } else { &r.card_hover });
-            }
-            if let Some(ref b) = solid(
-                rt,
-                if rh { rgb_u8(255, 198, 102, 0.8) } else { rgb_u8(168, 126, 84, 0.28) },
-            ) {
-                rt.DrawRoundedRectangle(&sec_rr, b, 1.0 * u, None);
-            }
+            rt.FillRoundedRectangle(&sec_rr, if rh { &r.card_hover } else { &r.card_active });
+            rt.DrawRoundedRectangle(
+                &sec_rr,
+                if rh { &r.sun_gold } else { &r.card_border },
+                1.0 * u,
+                None,
+            );
             draw_txt(rt, "↻  Rescan Folders", &r.tf_btn, sec_rr.rect, &r.cream);
         }
 
-        // Discovered Wallpapers Visual 2x2 Gallery Panel (26..734, 202..424)
+        // Wallpaper Library 2x2 Gallery Panel (26..734, 202..424)
         let list_pnl = rrect(26.0, 202.0, 734.0, 424.0, 12.0, u);
-        if let Some(ref g) = create_grad(
-            rt,
-            Vector2 { X: 26.0 * u, Y: 202.0 * u },
-            Vector2 { X: 734.0 * u, Y: 424.0 * u },
-            &[
-                D2D1_GRADIENT_STOP { position: 0.0, color: rgb_u8(40, 28, 18, 0.94) },
-                D2D1_GRADIENT_STOP { position: 1.0, color: rgb_u8(22, 16, 11, 0.98) },
-            ],
-        ) {
-            rt.FillRoundedRectangle(&list_pnl, g);
-        } else {
-            rt.FillRoundedRectangle(&list_pnl, &r.card_bg);
-        }
+        rt.FillRoundedRectangle(&list_pnl, &r.card_bg);
         rt.DrawRoundedRectangle(&list_pnl, &r.card_border, 1.0 * u, None);
 
         draw_txt(
             rt,
-            "DISCOVERED WALLPAPER GALLERY (VIDEO & IMAGE)",
+            "WALLPAPER LIBRARY",
             &r.tf_sec,
-            rect_f(40.0, 208.0, 520.0, 232.0, u),
+            rect_f(40.0, 208.0, 420.0, 232.0, u),
             &r.sun_gold,
         );
         if !self.wallpaper_presets.is_empty() {
@@ -23907,13 +25288,13 @@ impl SettingsController {
             let up_rr = rrect(648.0, 208.0, 680.0, 232.0, 6.0, u);
             let up_h = self.hovered == HitZone::ScrollWpUp;
             rt.FillRoundedRectangle(&up_rr, if up_h { &r.card_hover } else { &r.card_active });
-            rt.DrawRoundedRectangle(&up_rr, &r.card_border, 1.0 * u, None);
+            rt.DrawRoundedRectangle(&up_rr, if up_h { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
             draw_txt(rt, "▲", &r.tf_btn, up_rr.rect, if self.wallpaper_scroll > 0 { &r.cream } else { &r.muted_txt });
 
             let dn_rr = rrect(686.0, 208.0, 720.0, 232.0, 6.0, u);
             let dn_h = self.hovered == HitZone::ScrollWpDown;
             rt.FillRoundedRectangle(&dn_rr, if dn_h { &r.card_hover } else { &r.card_active });
-            rt.DrawRoundedRectangle(&dn_rr, &r.card_border, 1.0 * u, None);
+            rt.DrawRoundedRectangle(&dn_rr, if dn_h { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
             let can_dn = self.wallpaper_scroll < self.wallpaper_presets.len().saturating_sub(4);
             draw_txt(rt, "▼", &r.tf_btn, dn_rr.rect, if can_dn { &r.cream } else { &r.muted_txt });
         }
@@ -23921,7 +25302,7 @@ impl SettingsController {
         if self.wallpaper_presets.is_empty() {
             draw_txt(
                 rt,
-                "No video or image wallpapers found in local folders. Click 'Browse Media...' above.",
+                "No video or image wallpapers found. Click Browse Media to pick one.",
                 &r.tf_sub,
                 rect_f(44.0, 290.0, 716.0, 340.0, u),
                 &r.muted_txt,
@@ -23951,49 +25332,27 @@ impl SettingsController {
                 let cy1 = cy0 + 82.0;
 
                 let card_rr = rrect(cx0, cy0, cx1, cy1, 10.0, u);
-                let card_stops = if is_sel {
-                    [
-                        D2D1_GRADIENT_STOP { position: 0.0, color: rgb_u8(72, 50, 26, 0.96) },
-                        D2D1_GRADIENT_STOP { position: 1.0, color: rgb_u8(38, 26, 15, 0.98) },
-                    ]
-                } else if is_hov {
-                    [
-                        D2D1_GRADIENT_STOP { position: 0.0, color: rgb_u8(62, 44, 28, 0.96) },
-                        D2D1_GRADIENT_STOP { position: 1.0, color: rgb_u8(36, 25, 16, 0.98) },
-                    ]
-                } else {
-                    [
-                        D2D1_GRADIENT_STOP { position: 0.0, color: rgb_u8(40, 29, 20, 0.94) },
-                        D2D1_GRADIENT_STOP { position: 1.0, color: rgb_u8(25, 18, 13, 0.97) },
-                    ]
-                };
-                if let Some(ref g) = create_grad(
-                    rt,
-                    Vector2 { X: cx0 * u, Y: cy0 * u },
-                    Vector2 { X: cx1 * u, Y: cy1 * u },
-                    &card_stops,
-                ) {
-                    rt.FillRoundedRectangle(&card_rr, g);
-                } else {
-                    rt.FillRoundedRectangle(&card_rr, if is_sel { &r.card_active } else { &r.card_bg });
-                }
-                if let Some(ref b) = solid(
-                    rt,
+                rt.FillRoundedRectangle(
+                    &card_rr,
                     if is_sel {
-                        rgb_u8(255, 202, 98, 0.92)
+                        &r.card_active
                     } else if is_hov {
-                        rgb_u8(245, 178, 84, 0.65)
+                        &r.card_hover
                     } else {
-                        rgb_u8(168, 126, 84, 0.24)
+                        &r.card_bg
                     },
-                ) {
-                    rt.DrawRoundedRectangle(&card_rr, b, if is_sel { 1.4 * u } else { 1.0 * u }, None);
-                }
+                );
+                rt.DrawRoundedRectangle(
+                    &card_rr,
+                    if is_sel || is_hov { &r.sun_gold } else { &r.card_border },
+                    if is_sel { 1.45 * u } else { 1.0 * u },
+                    None,
+                );
 
-                // Real Cached Video Frame / Static Image Thumbnail Poster (96x66)
+                // Thumbnail Poster (104x66)
                 let th_x0 = cx0 + 8.0;
                 let th_y0 = cy0 + 8.0;
-                let th_x1 = cx0 + 104.0;
+                let th_x1 = cx0 + 112.0;
                 let th_y1 = cy0 + 74.0;
                 let th_rr = rrect(th_x0, th_y0, th_x1, th_y1, 8.0, u);
                 let drew_thumb = self
@@ -24007,12 +25366,12 @@ impl SettingsController {
                         .bytes()
                         .fold(idx as u32 + 17, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
                     let (c_top, c_bot, c_orb) = match h % 6 {
-                        0 => (rgb_u8(88, 46, 108, 0.98), rgb_u8(216, 112, 52, 0.96), rgb_u8(255, 204, 112, 0.72)),
+                        0 => (rgb_u8(54, 42, 92, 0.98), rgb_u8(168, 96, 62, 0.95), rgb_u8(255, 204, 118, 0.68)),
                         1 => (rgb_u8(24, 68, 108, 0.98), rgb_u8(42, 138, 126, 0.96), rgb_u8(126, 236, 224, 0.66)),
-                        2 => (rgb_u8(122, 46, 54, 0.98), rgb_u8(46, 26, 52, 0.98), rgb_u8(255, 152, 114, 0.68)),
-                        3 => (rgb_u8(28, 76, 62, 0.98), rgb_u8(16, 42, 68, 0.98), rgb_u8(142, 232, 168, 0.65)),
-                        4 => (rgb_u8(54, 42, 116, 0.98), rgb_u8(26, 88, 126, 0.96), rgb_u8(184, 162, 255, 0.68)),
-                        _ => (rgb_u8(102, 64, 34, 0.98), rgb_u8(42, 28, 36, 0.98), rgb_u8(245, 186, 98, 0.72)),
+                        2 => (rgb_u8(98, 42, 62, 0.98), rgb_u8(38, 26, 56, 0.98), rgb_u8(255, 162, 132, 0.66)),
+                        3 => (rgb_u8(24, 76, 62, 0.98), rgb_u8(16, 46, 68, 0.98), rgb_u8(136, 234, 174, 0.66)),
+                        4 => (rgb_u8(48, 44, 112, 0.98), rgb_u8(26, 86, 128, 0.96), rgb_u8(178, 166, 255, 0.66)),
+                        _ => (rgb_u8(42, 62, 82, 0.98), rgb_u8(22, 34, 48, 0.98), rgb_u8(168, 212, 245, 0.66)),
                     };
                     if let Some(ref tg) = create_grad(
                         rt,
@@ -24025,46 +25384,39 @@ impl SettingsController {
                     ) {
                         rt.FillRoundedRectangle(&th_rr, tg);
                     }
-                    let orb_x = th_x0 + 72.0 - ((h % 3) as f32) * 14.0;
-                    let orb_ell = D2D1_ELLIPSE {
-                        point: Vector2 { X: orb_x * u, Y: (th_y0 + 18.0) * u },
-                        radiusX: 10.0 * u,
-                        radiusY: 10.0 * u,
-                    };
+                    let orb_x = th_x0 + 78.0 - ((h % 3) as f32) * 14.0;
                     if let Some(ref ob) = solid(rt, c_orb) {
-                        rt.FillEllipse(&orb_ell, ob);
-                    }
-                    let hill_rr = rrect(th_x0, th_y0 + 44.0, th_x1, th_y1, 7.0, u);
-                    if let Some(ref hb) = solid(rt, rgb_u8(14, 10, 8, 0.46)) {
-                        rt.FillRoundedRectangle(&hill_rr, hb);
+                        rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2 { X: orb_x * u, Y: (th_y0 + 18.0) * u },
+                                radiusX: 9.5 * u,
+                                radiusY: 9.5 * u,
+                            },
+                            ob,
+                        );
                     }
                 }
                 if !is_img_preset {
-                    let p_cen_x = th_x0 + 48.0;
-                    let p_cen_y = th_y0 + 35.0;
+                    let p_cen_x = th_x0 + 52.0;
+                    let p_cen_y = th_y0 + 34.0;
                     let p_ell = D2D1_ELLIPSE {
                         point: Vector2 { X: p_cen_x * u, Y: p_cen_y * u },
                         radiusX: 10.5 * u,
                         radiusY: 10.5 * u,
                     };
-                    if let Some(ref pb_fill) = solid(rt, rgb_u8(12, 9, 7, if drew_thumb { 0.54 } else { 0.62 })) {
+                    if let Some(ref pb_fill) = solid(rt, rgb_u8(10, 14, 18, 0.58)) {
                         rt.FillEllipse(&p_ell, pb_fill);
                     }
-                    if let Some(ref pb_rim) = solid(
-                        rt,
-                        if is_sel || is_hov { rgb_u8(255, 208, 118, 0.92) } else { rgb_u8(255, 240, 214, 0.58) },
-                    ) {
-                        rt.DrawEllipse(&p_ell, pb_rim, 1.0 * u, None);
-                    }
+                    rt.DrawEllipse(&p_ell, if is_sel || is_hov { &r.sun_gold } else { &r.cream }, 1.0 * u, None);
                     if let Ok(geo) = d2d.CreatePathGeometry() {
                         if let Ok(sink) = geo.Open() {
                             sink.BeginFigure(
-                                Vector2 { X: (p_cen_x - 3.2) * u, Y: (p_cen_y - 4.6) * u },
+                                Vector2 { X: (p_cen_x - 3.0) * u, Y: (p_cen_y - 4.4) * u },
                                 windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_FILLED,
                             );
                             sink.AddLines(&[
-                                Vector2 { X: (p_cen_x + 5.0) * u, Y: p_cen_y * u },
-                                Vector2 { X: (p_cen_x - 3.2) * u, Y: (p_cen_y + 4.6) * u },
+                                Vector2 { X: (p_cen_x + 4.8) * u, Y: p_cen_y * u },
+                                Vector2 { X: (p_cen_x - 3.0) * u, Y: (p_cen_y + 4.4) * u },
                             ]);
                             sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_CLOSED);
                             if sink.Close().is_ok() {
@@ -24078,21 +25430,21 @@ impl SettingsController {
                     .and_then(|s| s.to_str())
                     .unwrap_or("vid")
                     .to_ascii_uppercase();
-                let ext_rr = rrect(th_x0 + 4.0, th_y0 + 4.0, th_x0 + 42.0, th_y0 + 18.0, 4.0, u);
-                if let Some(ref ebg) = solid(rt, rgb_u8(12, 9, 7, 0.76)) {
+                let ext_rr = rrect(th_x0 + 4.0, th_y0 + 4.0, th_x0 + 40.0, th_y0 + 18.0, 4.0, u);
+                if let Some(ref ebg) = solid(rt, rgb_u8(10, 14, 18, 0.78)) {
                     rt.FillRoundedRectangle(&ext_rr, ebg);
                 }
                 draw_txt(rt, &ext_str, &r.tf_badge, ext_rr.rect, &r.cream);
-                if let Some(ref trim) = solid(
-                    rt,
-                    if is_sel { rgb_u8(255, 204, 102, 0.78) } else { rgb_u8(255, 240, 214, 0.24) },
-                ) {
-                    rt.DrawRoundedRectangle(&th_rr, trim, 1.0 * u, None);
-                }
+                rt.DrawRoundedRectangle(
+                    &th_rr,
+                    if is_sel { &r.sun_gold } else { &r.card_border },
+                    1.0 * u,
+                    None,
+                );
 
-                // Right Metadata & Action Row
-                let disp_title = if preset.title.chars().count() > 36 {
-                    let s: String = preset.title.chars().take(34).collect();
+                // Metadata & Action Row
+                let disp_title = if preset.title.chars().count() > 30 {
+                    let s: String = preset.title.chars().take(28).collect();
                     format!("{}…", s.trim_end())
                 } else {
                     preset.title.clone()
@@ -24101,47 +25453,34 @@ impl SettingsController {
                     rt,
                     &disp_title,
                     &r.tf_title,
-                    rect_f(cx0 + 114.0, cy0 + 8.0, cx1 - 10.0, cy0 + 44.0, u),
+                    rect_f(cx0 + 122.0, cy0 + 8.0, cx1 - 10.0, cy0 + 42.0, u),
                     &r.cream,
                 );
 
                 let low_p = preset.path.to_ascii_lowercase();
-                let (src_lbl, src_bg, src_fg) = if is_failed {
-                    ("Error", rgb_u8(226, 92, 82, 0.22), &r.coral)
+                let (src_lbl, src_fg) = if is_failed {
+                    ("Error", &r.coral)
                 } else if is_applied {
-                    ("Active", rgb_u8(74, 178, 126, 0.22), &r.sage)
+                    ("Active", &r.sage)
                 } else if is_sel {
-                    ("Selected", rgb_u8(245, 166, 62, 0.20), &r.sun_gold)
+                    ("Selected", &r.sun_gold)
                 } else if low_p.contains("lively") {
-                    ("Lively", rgb_u8(118, 134, 232, 0.18), &r.cream)
+                    ("Lively", &r.warm_sub)
                 } else if low_p.contains("downloads") {
-                    ("Downloads", rgb_u8(245, 166, 62, 0.18), &r.warm_sub)
+                    ("Downloads", &r.warm_sub)
                 } else if low_p.contains("videos") {
-                    ("Videos", rgb_u8(94, 178, 146, 0.18), &r.warm_sub)
+                    ("Videos", &r.warm_sub)
                 } else {
-                    ("Local", rgb_u8(168, 126, 84, 0.16), &r.warm_sub)
+                    ("Local", &r.warm_sub)
                 };
-                let src_rr = rrect(cx0 + 114.0, cy0 + 50.0, cx0 + 196.0, cy0 + 72.0, 6.0, u);
-                if let Some(ref sbg) = solid(rt, src_bg) {
-                    rt.FillRoundedRectangle(&src_rr, sbg);
-                }
+                let src_rr = rrect(cx0 + 122.0, cy0 + 49.0, cx0 + 198.0, cy0 + 72.0, 6.0, u);
+                rt.FillRoundedRectangle(&src_rr, &r.card_hover);
+                rt.DrawRoundedRectangle(&src_rr, &r.card_border, 0.8 * u, None);
                 draw_txt(rt, src_lbl, &r.tf_badge, src_rr.rect, src_fg);
 
-                let act_rr = rrect(cx0 + 204.0, cy0 + 50.0, cx1 - 10.0, cy0 + 72.0, 6.0, u);
+                let act_rr = rrect(cx0 + 206.0, cy0 + 49.0, cx1 - 10.0, cy0 + 72.0, 6.0, u);
                 if is_sel {
-                    if let Some(ref ag) = create_grad(
-                        rt,
-                        Vector2 { X: act_rr.rect.left, Y: act_rr.rect.top },
-                        Vector2 { X: act_rr.rect.right, Y: act_rr.rect.bottom },
-                        &[
-                            D2D1_GRADIENT_STOP { position: 0.0, color: rgb_u8(255, 206, 114, 1.0) },
-                            D2D1_GRADIENT_STOP { position: 1.0, color: rgb_u8(230, 148, 48, 1.0) },
-                        ],
-                    ) {
-                        rt.FillRoundedRectangle(&act_rr, ag);
-                    } else {
-                        rt.FillRoundedRectangle(&act_rr, &r.sun_gold);
-                    }
+                    rt.FillRoundedRectangle(&act_rr, &r.sun_gold);
                     let btn_lbl = if is_failed {
                         "Retry"
                     } else if is_applied {
@@ -24155,38 +25494,22 @@ impl SettingsController {
                     };
                     draw_txt(rt, btn_lbl, &r.tf_badge, act_rr.rect, &r.dark_ink);
                 } else {
-                    rt.FillRoundedRectangle(&act_rr, if is_hov { &r.card_active } else { &r.amber_dim });
-                    if is_hov {
-                        if let Some(ref ab) = solid(rt, rgb_u8(255, 198, 102, 0.72)) {
-                            rt.DrawRoundedRectangle(&act_rr, ab, 1.0 * u, None);
-                        }
-                    }
+                    rt.FillRoundedRectangle(&act_rr, if is_hov { &r.sun_gold } else { &r.amber_dim });
+                    rt.DrawRoundedRectangle(&act_rr, &r.sun_gold, 0.9 * u, None);
                     draw_txt(
                         rt,
                         "Select",
                         &r.tf_badge,
                         act_rr.rect,
-                        &r.sun_gold,
+                        if is_hov { &r.dark_ink } else { &r.sun_gold },
                     );
                 }
             }
         }
 
-        // Playback & Audio Panel (26..734, 434..572)
+        // Playback & Audio Panel (26..734, 434..572) — 100% theme-aware
         let pb = rrect(26.0, 434.0, 734.0, 572.0, 12.0, u);
-        if let Some(ref g) = create_grad(
-            rt,
-            Vector2 { X: 26.0 * u, Y: 434.0 * u },
-            Vector2 { X: 734.0 * u, Y: 572.0 * u },
-            &[
-                D2D1_GRADIENT_STOP { position: 0.0, color: rgb_u8(40, 28, 18, 0.94) },
-                D2D1_GRADIENT_STOP { position: 1.0, color: rgb_u8(22, 16, 11, 0.98) },
-            ],
-        ) {
-            rt.FillRoundedRectangle(&pb, g);
-        } else {
-            rt.FillRoundedRectangle(&pb, &r.card_bg);
-        }
+        rt.FillRoundedRectangle(&pb, &r.card_bg);
         rt.DrawRoundedRectangle(&pb, &r.card_border, 1.0 * u, None);
 
         draw_inline_toggle(
@@ -25265,29 +26588,19 @@ impl SettingsController {
             rt,
             concat!("AutumnDeck v", env!("CARGO_PKG_VERSION"), " • Win32 Direct2D"),
             &r.tf_sub,
-            rect_f(40.0, 536.0, 476.0, 564.0, u),
+            rect_f(40.0, 536.0, 440.0, 564.0, u),
             &r.muted_txt,
-        );
-
-        let rzp_rr = rrect(486.0, 534.0, 722.0, 566.0, 8.5, u);
-        let rzp_hov = self.hovered == HitZone::BtnSupportRazorpay;
-        rt.FillRoundedRectangle(&rzp_rr, if rzp_hov { &r.sun_gold } else { &r.amber_dim });
-        rt.DrawRoundedRectangle(
-            &rzp_rr,
-            &r.sun_gold,
-            if rzp_hov { 1.35 * u } else { 1.1 * u },
-            None,
         );
         draw_txt(
             rt,
-            "₹  Tip on Razorpay (INR / UPI)",
-            &r.tf_btn,
-            rzp_rr.rect,
-            if rzp_hov { &r.dark_ink } else { &r.sun_gold },
+            "All settings saved automatically",
+            &r.tf_right,
+            rect_f(446.0, 536.0, 720.0, 564.0, u),
+            &r.muted_txt,
         );
 
-        // Footer (584..622)
-        let bk_rr = rrect(26.0, 584.0, 170.0, 622.0, 9.0, u);
+        // Footer (584..622) — Razorpay sits directly beside Ko-fi
+        let bk_rr = rrect(26.0, 584.0, 118.0, 622.0, 9.0, u);
         let bk_hov = self.hovered == HitZone::BtnSettingsBack;
         rt.FillRoundedRectangle(&bk_rr, if bk_hov { &r.card_hover } else { &r.card_bg });
         rt.DrawRoundedRectangle(
@@ -25298,7 +26611,7 @@ impl SettingsController {
         );
         draw_txt(rt, "← Back", &r.tf_btn, bk_rr.rect, &r.cream);
 
-        let rate_rr = rrect(180.0, 584.0, 404.0, 622.0, 9.0, u);
+        let rate_rr = rrect(126.0, 584.0, 280.0, 622.0, 9.0, u);
         let rate_hov = self.hovered == HitZone::BtnRateStore;
         rt.FillRoundedRectangle(&rate_rr, if rate_hov { &r.sun_gold } else { &r.card_active });
         rt.DrawRoundedRectangle(
@@ -25309,13 +26622,30 @@ impl SettingsController {
         );
         draw_txt(
             rt,
-            "★  Rate on Microsoft Store",
+            "★  Rate Store",
             &r.tf_btn,
             rate_rr.rect,
             if rate_hov { &r.dark_ink } else { &r.sun_gold },
         );
 
-        let kofi_rr = rrect(414.0, 584.0, 568.0, 622.0, 9.0, u);
+        let rzp_rr = rrect(288.0, 584.0, 428.0, 622.0, 9.0, u);
+        let rzp_hov = self.hovered == HitZone::BtnSupportRazorpay;
+        rt.FillRoundedRectangle(&rzp_rr, if rzp_hov { &r.sun_gold } else { &r.amber_dim });
+        rt.DrawRoundedRectangle(
+            &rzp_rr,
+            &r.sun_gold,
+            if rzp_hov { 1.4 * u } else { 1.15 * u },
+            None,
+        );
+        draw_txt(
+            rt,
+            "₹  Razorpay",
+            &r.tf_btn,
+            rzp_rr.rect,
+            if rzp_hov { &r.dark_ink } else { &r.sun_gold },
+        );
+
+        let kofi_rr = rrect(436.0, 584.0, 576.0, 622.0, 9.0, u);
         let kofi_hov = self.hovered == HitZone::BtnSupportKofi;
         rt.FillRoundedRectangle(&kofi_rr, if kofi_hov { &r.sun_gold } else { &r.amber_dim });
         rt.DrawRoundedRectangle(
@@ -25332,7 +26662,7 @@ impl SettingsController {
             if kofi_hov { &r.dark_ink } else { &r.sun_gold },
         );
 
-        let q_rr = rrect(578.0, 584.0, 734.0, 622.0, 9.0, u);
+        let q_rr = rrect(584.0, 584.0, 734.0, 622.0, 9.0, u);
         let q_hov = self.hovered == HitZone::BtnQuitApp;
         rt.FillRoundedRectangle(&q_rr, if q_hov { &r.coral } else { &r.card_hover });
         rt.DrawRoundedRectangle(
@@ -26287,11 +27617,18 @@ unsafe fn draw_toggle_card_inner(
     pad_left: f32,
     sw_inset: f32,
 ) {
-    let rr = rrect(x0, y0, x1, y1, 10.0, u);
+    let row_h = y1 - y0;
+    let rad = if row_h <= 25.0 { 7.5 } else { 10.0 };
+    let rr = rrect(x0, y0, x1, y1, rad, u);
     rt.FillRoundedRectangle(&rr, if hov { &r.card_hover } else { &r.card_bg });
     rt.DrawRoundedRectangle(&rr, if hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-    draw_txt(rt, label, tf, rect_f(x0 + pad_left, y0, x1 - sw_inset - 8.0, y1, u), &r.cream);
-    draw_switch_r(rt, r, x1 - sw_inset, (y0 + y1) * 0.5 - 11.0, u, is_on);
+    if row_h <= 26.0 {
+        draw_txt(rt, label, tf, rect_f(x0 + pad_left, y0, x1 - 44.0, y1, u), &r.cream);
+        draw_mini_switch(rt, r, x1 - 38.0, (y0 + y1) * 0.5 - 7.5, u, is_on, false);
+    } else {
+        draw_txt(rt, label, tf, rect_f(x0 + pad_left, y0, x1 - sw_inset - 8.0, y1, u), &r.cream);
+        draw_switch_r(rt, r, x1 - sw_inset, (y0 + y1) * 0.5 - 11.0, u, is_on);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -27863,11 +29200,12 @@ mod tests {
         let art_dir = std::env::temp_dir().join("autumn_suite_verify");
         let _ = std::fs::create_dir_all(&art_dir);
 
-        // Verify all 4 full-width non-overlapping top tabs & click Suite Gallery
-        assert_eq!(sc.hit_test(110.0, 72.0), HitZone::TabTaskbar);
-        assert_eq!(sc.hit_test(290.0, 72.0), HitZone::TabWidgets);
-        assert_eq!(sc.hit_test(470.0, 72.0), HitZone::TabWallpaper);
-        let tab_hz = sc.hit_test(650.0, 72.0);
+        // Verify all 5 full-width non-overlapping top tabs (Taskbar, Custom, Widgets, Wallpaper, Suites) & click Suite Gallery
+        assert_eq!(sc.hit_test(95.0, 72.0), HitZone::TabTaskbar);
+        assert_eq!(sc.hit_test(240.0, 72.0), HitZone::TabCustomSkins);
+        assert_eq!(sc.hit_test(380.0, 72.0), HitZone::TabWidgets);
+        assert_eq!(sc.hit_test(520.0, 72.0), HitZone::TabWallpaper);
+        let tab_hz = sc.hit_test(660.0, 72.0);
         assert_eq!(tab_hz, HitZone::TabSuiteGallery);
         sc.activate_zone(tab_hz, &mut cfg);
         assert_eq!(sc.active_tab, StudioTab::SuiteGallery);
@@ -29959,12 +31297,14 @@ mod tests {
             assert_eq!(sc.draft_cfg.performance_mode, mode);
         }
         assert!(sc.render_d2d(&cfg), "Settings tab with Performance Mode selector must render cleanly");
-        assert_eq!(sc.hit_test(100.0, 603.0), HitZone::BtnSettingsBack);
-        assert_eq!(sc.hit_test(175.0, 603.0), HitZone::None);
-        assert_eq!(sc.hit_test(292.0, 603.0), HitZone::BtnRateStore);
-        assert_eq!(sc.hit_test(409.0, 603.0), HitZone::None);
-        assert_eq!(sc.hit_test(490.0, 603.0), HitZone::BtnSupportKofi);
-        assert_eq!(sc.hit_test(573.0, 603.0), HitZone::None);
+        assert_eq!(sc.hit_test(72.0, 603.0), HitZone::BtnSettingsBack);
+        assert_eq!(sc.hit_test(122.0, 603.0), HitZone::None);
+        assert_eq!(sc.hit_test(200.0, 603.0), HitZone::BtnRateStore);
+        assert_eq!(sc.hit_test(284.0, 603.0), HitZone::None);
+        assert_eq!(sc.hit_test(358.0, 603.0), HitZone::BtnSupportRazorpay);
+        assert_eq!(sc.hit_test(432.0, 603.0), HitZone::None);
+        assert_eq!(sc.hit_test(506.0, 603.0), HitZone::BtnSupportKofi);
+        assert_eq!(sc.hit_test(580.0, 603.0), HitZone::None);
         assert_eq!(sc.hit_test(656.0, 603.0), HitZone::BtnQuitApp);
 
         sc.hovered = HitZone::BtnRateStore;
@@ -30792,8 +32132,8 @@ mod tests {
         assert!(cfg.is_dock_all_elements_off());
         assert!(!crate::dock_themes::is_ambient_animated_cfg(&cfg));
 
-        // Verify Clean & Minimal OS26 Liquid Glass Light theme-specific Modules filtering:
-        // - Bar ON hides Clock, SystemTray, and HudWing; Utilities exposes only Start, Trash, Studio!
+        // Verify Clean & Minimal OS26 Liquid Glass Light always exposes Clock & SystemTray in Modules
+        // whether Top Bar is ON or OFF; HudWing stays hidden, Utilities exposes Start, Trash, Studio!
         let mut os26 = AppConfig::default();
         os26.apply_taskbar_theme_preset(TaskbarTheme::Os26LiquidGlassLight);
         let os26_bar_on_tabs = visible_dock_module_tabs(&os26);
@@ -30802,6 +32142,8 @@ mod tests {
             vec![
                 TaskbarWidgetTab::ShelfFrame,
                 TaskbarWidgetTab::AppDock,
+                TaskbarWidgetTab::Clock,
+                TaskbarWidgetTab::SystemTray,
                 TaskbarWidgetTab::Utilities,
             ]
         );
@@ -32282,11 +33624,11 @@ mod tests {
         assert!(!sc.draft_cfg.clean_top_bar_enabled);
         assert!(sc.render_d2d(&cfg), "All Themes view with Top Menu Bar OFF pill must render cleanly");
 
-        // 2. Unified 5-Tab Dock & Taskbar Customize UI across ALL themes (including FX & Color!)
+        // 2. Unified 6-Tab Dock & Taskbar Customize UI across ALL themes (including FX & Color + Animations!)
         sc.taskbar_page = TaskbarPage::Customize;
         assert_eq!(sc.hit_test(565.0, 110.0), HitZone::ToggleDockBar);
         for (i, expected_tab) in DockCustomTab::ALL.iter().copied().enumerate() {
-            let (tx0, ty0, tx1, ty1) = dock_custom_tab_rect(i, 5);
+            let (tx0, ty0, tx1, ty1) = dock_custom_tab_rect(i, DockCustomTab::ALL.len());
             assert_eq!(
                 sc.hit_test((tx0 + tx1) * 0.5, (ty0 + ty1) * 0.5),
                 HitZone::DockCustomTabBtn(expected_tab)
@@ -32357,12 +33699,13 @@ mod tests {
         assert!(matches!(cmd_bar_on, SettingsCommand::MacDockUpdated));
         assert!(cfg.is_dock_bar_on());
         assert_eq!(cfg.mac_dock_hide, MacDockHideMode::AlwaysVisible, "ToggleDockBar must NOT hide the dock");
-        assert_eq!(sc.hit_test(380.0, 300.0), HitZone::ToggleCleanTopBar);
+        assert_eq!(sc.hit_test(380.0, 284.0), HitZone::ToggleCleanTopBar);
         let _ = sc.activate_zone(HitZone::ToggleCleanTopBar, &mut cfg);
         assert!(cfg.clean_top_bar_enabled && cfg.is_clean_top_bar_active());
-        assert_eq!(sc.hit_test(600.0, 505.0), HitZone::SetCleanTopBarStyle(CleanTopBarStyle::Floating));
+        assert_eq!(sc.hit_test(490.0, 482.0), HitZone::SetCleanTopBarStyle(CleanTopBarStyle::Floating));
         let _ = sc.activate_zone(HitZone::SetCleanTopBarStyle(CleanTopBarStyle::Floating), &mut cfg);
         assert_eq!(cfg.clean_top_bar_style, CleanTopBarStyle::Floating);
+        assert_eq!(sc.hit_test(650.0, 482.0), HitZone::SetCleanTopBarStyle(CleanTopBarStyle::SplitIslands));
         assert!(sc.render_d2d(&cfg), "Dock Customize Tab 3 (Top Bar ON) must render cleanly");
 
         // Toggle Bar OFF via header pill -> switches to all-in-one dock, locks Top Bar without stealth-hiding dock!
@@ -32371,7 +33714,7 @@ mod tests {
         assert!(!cfg.is_dock_bar_on());
         assert_eq!(cfg.mac_dock_hide, MacDockHideMode::AlwaysVisible);
         assert!(!cfg.is_clean_top_bar_active(), "Top Bar must be inactive while Bar is OFF");
-        assert_eq!(sc.hit_test(380.0, 300.0), HitZone::None, "Top Bar switch must be locked while Bar is OFF");
+        assert_eq!(sc.hit_test(380.0, 284.0), HitZone::None, "Top Bar switch must be locked while Bar is OFF");
         let cmd_locked = sc.activate_zone(HitZone::ToggleCleanTopBar, &mut cfg);
         assert!(matches!(cmd_locked, SettingsCommand::None), "ToggleCleanTopBar must no-op when Bar is OFF");
         assert!(cfg.clean_top_bar_enabled, "Saved clean_top_bar_enabled preference must remain intact while locked");
@@ -32382,7 +33725,7 @@ mod tests {
         assert!(matches!(cmd_bar_on2, SettingsCommand::MacDockUpdated));
         assert!(cfg.is_dock_bar_on());
         assert!(cfg.is_clean_top_bar_active());
-        assert_eq!(sc.hit_test(380.0, 300.0), HitZone::ToggleCleanTopBar);
+        assert_eq!(sc.hit_test(380.0, 284.0), HitZone::ToggleCleanTopBar);
 
         // Reset Style button resets dock size (36px), card opacity (100%), mag, opacity & top-bar while keeping QuartzShellDock!
         assert_eq!(sc.hit_test(684.0, 110.0), HitZone::BtnResetDockStyle);
@@ -32547,7 +33890,8 @@ mod tests {
             rzp_sc.ensure_graphics_init();
             assert!(rzp_sc.backbuf.ensure_size(760, 640));
             rzp_sc.active_tab = StudioTab::Settings;
-            assert_eq!(rzp_sc.hit_test(604.0, 549.0), HitZone::BtnSupportRazorpay);
+            assert_eq!(rzp_sc.hit_test(358.0, 603.0), HitZone::BtnSupportRazorpay);
+            assert_eq!(rzp_sc.hit_test(506.0, 603.0), HitZone::BtnSupportKofi);
             assert!(rzp_sc.render_d2d(&rzp_cfg), "Settings tab with Razorpay button must render cleanly");
             let rzp_cmd = rzp_sc.activate_zone(HitZone::BtnSupportRazorpay, &mut rzp_cfg);
             assert!(matches!(rzp_cmd, SettingsCommand::None));
@@ -32895,7 +34239,8 @@ mod tests {
         // On Settings tab, permanent footer button is shown instead of overlapping floating card
         sc.active_tab = StudioTab::Settings;
         assert!(!sc.store_rating_card_visible());
-        assert_eq!(sc.hit_test(292.0, 603.0), HitZone::BtnRateStore);
+        assert_eq!(sc.hit_test(200.0, 603.0), HitZone::BtnRateStore);
+        assert_eq!(sc.hit_test(358.0, 603.0), HitZone::BtnSupportRazorpay);
 
         // 4. Dismissing the card hides it permanently
         sc.active_tab = StudioTab::Taskbar;
@@ -33488,9 +34833,9 @@ mod tests {
         assert_eq!(cfg.w_shelf.custom_bg_rgb, Some(0x3B82F6));
         assert_eq!(cfg.w_tray.custom_bg_rgb, Some(0x1D4ED8));
 
-        // 2. Super-Dock Customize shows 5 sub-tabs including `5. FX & Color`
-        assert_eq!(dock_custom_tabs_for(&cfg).len(), 5);
-        let (fx_x0, fx_y0, fx_x1, fx_y1) = dock_custom_tab_rect(4, 5);
+        // 2. Super-Dock Customize shows 6 sub-tabs including `5. FX & Color` and `6. Motion`
+        assert_eq!(dock_custom_tabs_for(&cfg).len(), 6);
+        let (fx_x0, fx_y0, fx_x1, fx_y1) = dock_custom_tab_rect(4, 6);
         assert_eq!(
             sc.hit_test((fx_x0 + fx_x1) * 0.5, (fx_y0 + fx_y1) * 0.5),
             HitZone::DockCustomTabBtn(DockCustomTab::FxColor)
@@ -33591,7 +34936,7 @@ mod tests {
         assert_eq!(sc.hit_test(640.0, 404.0), HitZone::ToggleTrayInput);
         assert!(sc.render_d2d(&cfg));
 
-        // 5. ALL Dock & Taskbar themes (Clean & Minimal, Interactive, Realistic) now expose all 5 unified tabs including FX & Color!
+        // 5. ALL Dock & Taskbar themes (Clean & Minimal, Interactive, Realistic) now expose all 6 unified tabs including FX & Color + Animations!
         for theme in [
             TaskbarTheme::Os26LiquidGlassLight,
             TaskbarTheme::QuartzShellDock,
@@ -33599,7 +34944,7 @@ mod tests {
         ] {
             let mut t_cfg = AppConfig::default();
             t_cfg.apply_taskbar_theme_preset(theme);
-            assert_eq!(dock_custom_tabs_for(&t_cfg).len(), 5, "{:?} must expose all 5 tabs", theme);
+            assert_eq!(dock_custom_tabs_for(&t_cfg).len(), 6, "{:?} must expose all 6 tabs", theme);
             assert_eq!(
                 active_dock_custom_tab(DockCustomTab::FxColor, &t_cfg),
                 DockCustomTab::FxColor
@@ -33776,6 +35121,132 @@ mod tests {
         sc.active_tab = StudioTab::Taskbar;
         sc.taskbar_page = TaskbarPage::Customize;
         assert!(sc.render_d2d(&cfg), "Redesigned Native Taskbar Customize must render cleanly");
+
+        sc.release_idle_resources();
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn verify_12_upgrades_custom_rainmeter_topbar_anims_and_split_tray() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let mut sc = SettingsController::new(HINSTANCE::default());
+        sc.win_w = 760;
+        sc.win_h = 648;
+        sc.u = 1.0;
+        sc.ensure_graphics_init();
+        assert!(sc.backbuf.ensure_size(760, 648));
+
+        // 1. Split Tray: Right ON -> SplitPills / MultiIslandBar; OFF -> cleanly reunifies pill
+        let mut cfg = AppConfig::default();
+        cfg.apply_taskbar_theme_preset(TaskbarTheme::Os26LiquidGlassDark);
+        sc.draft_cfg = cfg.clone();
+        let _ = sc.activate_zone(HitZone::ToggleMacDockSplitTrayRight, &mut cfg);
+        assert!(cfg.mac_dock_split_tray_right);
+        assert!(!cfg.dock_bar_enabled);
+        assert_eq!(cfg.w_shelf.layout_override, Some(DockLayoutKind::MultiIslandBar));
+        let _ = sc.activate_zone(HitZone::ToggleMacDockSplitTrayRight, &mut cfg);
+        assert!(!cfg.mac_dock_split_tray_right);
+        assert_eq!(cfg.w_shelf.layout_override, None);
+
+        // 2. Live Wallpaper tab renders cleanly in all 4 Studio themes
+        sc.active_tab = StudioTab::Wallpaper;
+        for &th in &StudioTheme::ALL {
+            cfg.studio_theme = th;
+            sc.draft_cfg.studio_theme = th;
+            assert!(sc.render_d2d(&cfg), "Wallpaper tab must render cleanly in {:?}", th);
+        }
+        cfg.studio_theme = StudioTheme::WarmDark;
+        sc.draft_cfg.studio_theme = StudioTheme::WarmDark;
+
+        // 3. Top Bar Customizer controls + 4 silhouettes + 8 item toggles + sliders + color reset
+        cfg.dock_bar_enabled = true;
+        cfg.clean_top_bar_enabled = true;
+        sc.draft_cfg = cfg.clone();
+        sc.active_tab = StudioTab::Taskbar;
+        sc.taskbar_page = TaskbarPage::Customize;
+        sc.dock_custom_tab = DockCustomTab::TopBar;
+        let _ = sc.update_slider_from_x(SliderKind::TopBarHeight, 310.0, &mut cfg);
+        assert_eq!(cfg.top_bar_height_px, 42);
+        let _ = sc.update_slider_from_x(SliderKind::TopBarOpacity, 557.0, &mut cfg);
+        assert!((48..=52).contains(&cfg.top_bar_opacity_pct));
+        let _ = sc.activate_zone(HitZone::SetCleanTopBarStyle(CleanTopBarStyle::SplitIslands), &mut cfg);
+        assert_eq!(cfg.clean_top_bar_style, CleanTopBarStyle::SplitIslands);
+        let _ = sc.activate_zone(HitZone::TopBarColorSwatch(2), &mut cfg);
+        assert!(cfg.top_bar_custom_bg_rgb.is_some());
+        let _ = sc.activate_zone(HitZone::TopBarColorReset, &mut cfg);
+        assert!(cfg.top_bar_custom_bg_rgb.is_none());
+        let _ = sc.activate_zone(HitZone::ToggleTopBarItem(2), &mut cfg);
+        assert!(!cfg.top_bar_show_sound);
+        assert!(sc.render_d2d(&cfg), "Top Bar customizer tab must render cleanly");
+
+        // 4. Dock Animations tab (Hover 6 live cards, Click 5 pills, Idle 5 pills)
+        let (ax0, ay0, ax1, ay1) = dock_custom_tab_rect(5, 6);
+        assert_eq!(
+            sc.hit_test((ax0 + ax1) * 0.5, (ay0 + ay1) * 0.5),
+            HitZone::DockCustomTabBtn(DockCustomTab::Animations)
+        );
+        let _ = sc.activate_zone(HitZone::DockCustomTabBtn(DockCustomTab::Animations), &mut cfg);
+        assert_eq!(sc.dock_custom_tab, DockCustomTab::Animations);
+        let _ = sc.activate_zone(HitZone::SetDockHoverAnim(DockHoverAnim::SpringLift), &mut cfg);
+        let _ = sc.activate_zone(HitZone::SetDockClickAnim(DockClickAnim::DoubleHop), &mut cfg);
+        let _ = sc.activate_zone(HitZone::SetDockIdleAnim(DockIdleAnim::AuroraSweep), &mut cfg);
+        assert_eq!(cfg.dock_hover_anim, DockHoverAnim::SpringLift);
+        assert_eq!(cfg.dock_click_anim, DockClickAnim::DoubleHop);
+        assert_eq!(cfg.dock_idle_anim, DockIdleAnim::AuroraSweep);
+        assert!(sc.render_d2d(&cfg), "Dock Animations tab must render cleanly");
+
+        // 5. Custom (Rainmeter-style frameless skins) top nav tab next to Taskbar
+        assert_eq!(sc.hit_test(240.0, 72.0), HitZone::TabCustomSkins);
+        let _ = sc.activate_zone(HitZone::TabCustomSkins, &mut cfg);
+        assert_eq!(sc.active_tab, StudioTab::CustomSkins);
+        for &cat in &RainmeterCategory::TABS {
+            let _ = sc.activate_zone(HitZone::SetCustomSkinCat(cat), &mut cfg);
+            assert!(
+                sc.render_d2d(&cfg),
+                "Custom Rainmeter tab category {:?} must render cleanly",
+                cat
+            );
+        }
+        // Apply a 1-click Pack + tweak scale/opacity/color/shadow + verify INI roundtrip
+        let _ = sc.activate_zone(HitZone::ApplyCustomSkinPack(RainmeterPackId::MondMinimal), &mut cfg);
+        assert!(cfg.custom_skins[RainmeterSkinId::MondClock.idx()].enabled);
+        assert!(cfg.custom_skins[RainmeterSkinId::CleartextMusic.idx()].enabled);
+        assert!(cfg.custom_skins[RainmeterSkinId::LanoSpectrum.idx()].enabled);
+        let _ = sc.update_slider_from_x(SliderKind::CustomSkinScale, 258.0, &mut cfg);
+        let _ = sc.update_slider_from_x(SliderKind::CustomSkinOpacity, 560.0, &mut cfg);
+        let _ = sc.activate_zone(HitZone::CustomSkinColorSwatch(2), &mut cfg);
+        let _ = sc.activate_zone(HitZone::ToggleCustomSkinShadow, &mut cfg);
+        assert_eq!(
+            crate::rainmeter_skins::hit_rainmeter_skin_button(RainmeterSkinId::CleartextMusic, 52.0, 81.0),
+            Some(1)
+        );
+        let ini = crate::config::serialize_config_ini(&cfg);
+        let parsed = crate::config::parse_config_ini(&ini).expect("INI must parse back cleanly");
+        assert_eq!(parsed.top_bar_height_px, cfg.top_bar_height_px);
+        assert_eq!(parsed.top_bar_opacity_pct, cfg.top_bar_opacity_pct);
+        assert_eq!(parsed.clean_top_bar_style, CleanTopBarStyle::SplitIslands);
+        assert_eq!(parsed.top_bar_show_sound, false);
+        assert_eq!(parsed.dock_hover_anim, DockHoverAnim::SpringLift);
+        assert_eq!(parsed.dock_click_anim, DockClickAnim::DoubleHop);
+        assert_eq!(parsed.dock_idle_anim, DockIdleAnim::AuroraSweep);
+        assert_eq!(parsed.custom_skins, cfg.custom_skins);
+
+        // 6. All 5 macOS Top Bar popovers layout cleanly
+        for kind in [
+            crate::dock_themes::TopBarPopoverKind::ControlCenter,
+            crate::dock_themes::TopBarPopoverKind::ClockCalendar,
+            crate::dock_themes::TopBarPopoverKind::Volume,
+            crate::dock_themes::TopBarPopoverKind::Wifi,
+            crate::dock_themes::TopBarPopoverKind::Battery,
+        ] {
+            let lay = crate::dock_themes::layout_top_bar_popover(kind, 1.0);
+            assert!(lay.panel_r.right > lay.panel_r.left);
+            assert!(lay.panel_r.bottom > lay.panel_r.top);
+        }
 
         sc.release_idle_resources();
         unsafe {

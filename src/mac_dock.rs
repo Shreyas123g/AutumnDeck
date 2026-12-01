@@ -128,13 +128,16 @@ use crate::dock_themes::{
     draw_dock_shelf_and_art_with_ripple, draw_dock_slot_fx_styled, draw_dock_tooltip,
     draw_top_bar_popover, draw_unified_floating_tray_capsule, effective_dock_surface_luma,
     ensure_readable_ink, is_ambient_animated_cfg, is_dock_surface_transparent,
-    layout_clean_top_bar, layout_top_bar_popover, resolve_shelf_spec, resolve_widget_spec,
+    layout_clean_top_bar_cfg, layout_top_bar_popover, resolve_shelf_spec,
+    resolve_widget_spec,
     rgb_luma, rgba as dt_rgba, shade_rgb, top_bar_popover_dims, unpack_rgb,
     uses_inside_tile_pill_indicator, CleanTopBarItem, CleanTopBarRenderInfo,
     CleanTopBarSlot, DockArtLayer, DockBackdropCtx, DockLayoutKind, DockShelfShape,
     DockVisualSpec, TaskbarWidgetId, TopBarPopoverHit, TopBarPopoverInfo, TopBarPopoverKind,
     TopBarPopoverLayout,
 };
+#[cfg(test)]
+use crate::dock_themes::layout_clean_top_bar;
 use crate::liquid_backdrop::{
     AcrylicPillRect, BackdropBlurStyle, LiquidBackdropContext, LiquidBackdropWindow,
 };
@@ -285,6 +288,9 @@ pub enum MacDockAction {
     TrayToggleMute,
     OpenWifiFlyout,
     OpenBluetoothFlyout,
+    MediaPrev,
+    MediaPlayPause,
+    MediaNext,
 }
 
 #[derive(Clone, PartialEq)]
@@ -1807,6 +1813,7 @@ struct TopBarPopoverState {
     hovered: Option<TopBarPopoverHit>,
     dragging_vol: bool,
     tracking_leave: bool,
+    cal_month_offset: i32,
     opened_at: Instant,
 }
 
@@ -1825,6 +1832,7 @@ impl TopBarPopoverState {
             hovered: None,
             dragging_vol: false,
             tracking_leave: false,
+            cal_month_offset: 0,
             opened_at: Instant::now(),
         }
     }
@@ -1951,6 +1959,9 @@ pub struct MacDockEngine {
     cpu_pct: u8,
     ram_pct: u8,
     media_track: String,
+    media_title: String,
+    media_artist: String,
+    media_playing: bool,
 
     tray_vol_pct: u8,
     tray_vol_muted: bool,
@@ -2308,6 +2319,9 @@ impl MacDockEngine {
             cpu_pct: 12,
             ram_pct: 42,
             media_track: String::new(),
+            media_title: String::new(),
+            media_artist: String::new(),
+            media_playing: false,
             tray_vol_pct: 50,
             tray_vol_muted: false,
             tray_wifi_on: true,
@@ -2872,6 +2886,19 @@ impl MacDockEngine {
             self.media_track = clean_m.to_string();
             if self.telemetry_visible {
                 self.mark_dirty_paint();
+            }
+        }
+    }
+
+    pub fn sync_media_status(&mut self, title: &str, artist: &str, is_playing: bool, cfg: &AppConfig) {
+        let t = title.trim();
+        let a = artist.trim();
+        if self.media_title != t || self.media_artist != a || self.media_playing != is_playing {
+            self.media_title = t.to_string();
+            self.media_artist = a.to_string();
+            self.media_playing = is_playing;
+            if self.top_popover.visible && self.top_popover.kind == TopBarPopoverKind::ControlCenter {
+                self.render_top_popover(cfg);
             }
         }
     }
@@ -4799,10 +4826,10 @@ impl MacDockEngine {
                         | DockSlotKind::InputIndicator { .. }
                         | DockSlotKind::UserSpacer { .. }
                 );
-            let tgt_s = if steady_wide {
+            let tgt_s = if steady_wide || cfg.dock_hover_anim == crate::config::DockHoverAnim::Off {
                 1.0
             } else {
-                match spec.layout {
+                let raw_s = match spec.layout {
                     DockLayoutKind::FishEyeShelf => {
                         let d = (rest_centers[idx] - cursor_rest).abs();
                         if pane.hover_mix > 0.01 && eff_max_scale > 1.005 && d < mag_radius {
@@ -4849,6 +4876,27 @@ impl MacDockEngine {
                             1.0
                         }
                     }
+                };
+                match cfg.dock_hover_anim {
+                    crate::config::DockHoverAnim::ClassicWave => raw_s,
+                    crate::config::DockHoverAnim::SpringLift => {
+                        1.0 + (raw_s - 1.0) * 1.12
+                    }
+                    crate::config::DockHoverAnim::TiltPop => {
+                        let d = (rest_centers[idx] - cursor_rest).abs();
+                        if pane.hover_mix > 0.01 && d < base_sz * 0.72 {
+                            1.0 + (eff_max_scale - 1.0).max(0.24) * pane.hover_mix
+                        } else {
+                            1.0 + (raw_s - 1.0) * 0.25
+                        }
+                    }
+                    crate::config::DockHoverAnim::RippleGlow => {
+                        1.0 + (raw_s - 1.0) * 0.65
+                    }
+                    crate::config::DockHoverAnim::SubtleScale => {
+                        1.0 + (raw_s - 1.0) * 0.42
+                    }
+                    crate::config::DockHoverAnim::Off => 1.0,
                 }
             };
 
@@ -4941,14 +4989,54 @@ impl MacDockEngine {
                 }
                 _ => 0.0,
             };
+            if !steady_wide {
+                match cfg.dock_hover_anim {
+                    crate::config::DockHoverAnim::SpringLift => {
+                        lift_px = (lift_px * 1.55) + (sm_s - 1.0).max(0.0) * 6.0 * u;
+                    }
+                    crate::config::DockHoverAnim::TiltPop => {
+                        lift_px *= 1.30;
+                    }
+                    crate::config::DockHoverAnim::SubtleScale | crate::config::DockHoverAnim::Off => {
+                        lift_px = 0.0;
+                    }
+                    _ => {}
+                }
+                if cfg.tb_ambient_anim {
+                    match cfg.dock_idle_anim {
+                        crate::config::DockIdleAnim::FloatingWave => {
+                            lift_px += ((self.dock_anim_phase * 1.4 + idx as f32 * 0.72).sin() * 0.5 + 0.5)
+                                * 3.8
+                                * u;
+                        }
+                        crate::config::DockIdleAnim::BreathingGlow => {
+                            lift_px += ((self.dock_anim_phase * 1.1).sin() * 0.5 + 0.5) * 1.8 * u;
+                        }
+                        _ => {}
+                    }
+                }
+            }
 
-            if cfg.mac_dock_bounce {
+            if cfg.mac_dock_bounce && cfg.dock_click_anim != crate::config::DockClickAnim::Off {
                 if let Some(&until) = self.bounce_until.get(id_key) {
                     if until > now {
                         let rem = (until - now).as_secs_f32();
                         let t_el = (2.4 - rem).max(0.0);
                         let env = (rem / 2.4).clamp(0.0, 1.0);
-                        lift_px += (t_el * 8.2).sin().abs() * 18.0 * u * env;
+                        let amp = match cfg.dock_click_anim {
+                            crate::config::DockClickAnim::SpringBounce => (t_el * 8.2).sin().abs() * 18.0 * u * env,
+                            crate::config::DockClickAnim::PulseRipple => (t_el * 5.0).sin().abs() * 10.0 * u * env,
+                            crate::config::DockClickAnim::SquashPop => (t_el * 10.5).sin().abs() * 14.0 * u * env * env,
+                            crate::config::DockClickAnim::DoubleHop => {
+                                if t_el < 0.7 {
+                                    (t_el * 9.0).sin().abs() * 20.0 * u
+                                } else {
+                                    0.0
+                                }
+                            }
+                            crate::config::DockClickAnim::Off => 0.0,
+                        };
+                        lift_px += amp;
                         pane.dirty_paint = true;
                     }
                 }
@@ -4956,7 +5044,13 @@ impl MacDockEngine {
                     if until > now {
                         let rem = (until - now).as_secs_f32();
                         let prog = (1.0 - rem / 0.18).clamp(0.0, 1.0);
-                        lift_px += (prog * std::f32::consts::PI).sin() * 7.0 * u;
+                        let pop_h = match cfg.dock_click_anim {
+                            crate::config::DockClickAnim::SquashPop => 11.0 * u,
+                            crate::config::DockClickAnim::DoubleHop => 12.5 * u,
+                            crate::config::DockClickAnim::PulseRipple => 4.5 * u,
+                            _ => 7.0 * u,
+                        };
+                        lift_px += (prog * std::f32::consts::PI).sin() * pop_h;
                         pane.dirty_paint = true;
                     }
                 }
@@ -5091,11 +5185,33 @@ impl MacDockEngine {
         // Keep `fit_k` locked to static `rest_fit_k` (never dropping below it during hover,
         // with only a floating-point safety guard if rounding nudges `dock_span * rest_fit_k`
         // slightly above `max_mon_span`).
-        let fit_k = if dock_span * rest_fit_k > max_mon_span + 0.5 && dock_span > 1.0 {
+        let mut fit_k = if dock_span * rest_fit_k > max_mon_span + 0.5 && dock_span > 1.0 {
             (max_mon_span / dock_span).min(rest_fit_k)
         } else {
             rest_fit_k
         };
+        if let (true, Some(sgi)) = (split_tray_right_active, split_gap_idx) {
+            let mut apps_w0 = 0.0f32;
+            for i in 0..sgi {
+                apps_w0 += slot_widths[i];
+                if i + 1 < sgi && has_gap_after(i, &self.slots) {
+                    apps_w0 += gap;
+                }
+            }
+            let mut tray_w0 = 0.0f32;
+            for i in (sgi + 1)..self.slots.len() {
+                tray_w0 += slot_widths[i];
+                if has_gap_after(i, &self.slots) {
+                    tray_w0 += gap;
+                }
+            }
+            let min_air_px = 14.0 * u;
+            let max_pair_px = (mon_span - split_corner_margin * 2.0 - min_air_px).max(64.0 * u);
+            let pair_unscaled = (apps_w0 + tray_w0 + pad_span * 4.0).max(1.0);
+            if pair_unscaled * fit_k > max_pair_px {
+                fit_k = (max_pair_px / pair_unscaled).clamp(0.45, fit_k);
+            }
+        }
         dock_span *= fit_k;
 
         let slide_s = smoothstep01(pane.slide_t);
@@ -6370,14 +6486,63 @@ impl MacDockEngine {
                     self.mark_dirty_paint();
                     return MacDockAction::TraySetVolume(pct);
                 }
+                TopBarPopoverHit::VolumePreset(pct) => {
+                    self.tray_vol_pct = pct;
+                    self.tray_vol_muted = pct == 0;
+                    self.render_top_popover(cfg);
+                    self.mark_dirty_paint();
+                    return if pct == 0 {
+                        MacDockAction::TrayToggleMute
+                    } else {
+                        MacDockAction::TraySetVolume(pct)
+                    };
+                }
+                TopBarPopoverHit::MediaPrev => {
+                    return MacDockAction::MediaPrev;
+                }
+                TopBarPopoverHit::MediaPlayPause => {
+                    self.media_playing = !self.media_playing;
+                    self.render_top_popover(cfg);
+                    return MacDockAction::MediaPlayPause;
+                }
+                TopBarPopoverHit::MediaNext => {
+                    return MacDockAction::MediaNext;
+                }
                 TopBarPopoverHit::BatteryRow => {
                     self.top_popover.hide();
                     launch_app_path("ms-settings:powersleep");
                     return MacDockAction::None;
                 }
+                TopBarPopoverHit::OpenSoundSettings => {
+                    self.top_popover.hide();
+                    launch_app_path("ms-settings:sound");
+                    return MacDockAction::None;
+                }
+                TopBarPopoverHit::OpenWifiSettings => {
+                    self.top_popover.hide();
+                    launch_app_path("ms-settings:network-wifi");
+                    return MacDockAction::None;
+                }
                 TopBarPopoverHit::OpenQuickSettings => {
                     self.top_popover.hide();
                     send_win_chord(0x41);
+                    return MacDockAction::None;
+                }
+                TopBarPopoverHit::CalPrevMonth => {
+                    self.top_popover.cal_month_offset =
+                        (self.top_popover.cal_month_offset - 1).clamp(-120, 120);
+                    self.render_top_popover(cfg);
+                    return MacDockAction::None;
+                }
+                TopBarPopoverHit::CalNextMonth => {
+                    self.top_popover.cal_month_offset =
+                        (self.top_popover.cal_month_offset + 1).clamp(-120, 120);
+                    self.render_top_popover(cfg);
+                    return MacDockAction::None;
+                }
+                TopBarPopoverHit::CalToday => {
+                    self.top_popover.cal_month_offset = 0;
+                    self.render_top_popover(cfg);
                     return MacDockAction::None;
                 }
                 TopBarPopoverHit::OpenNotifications => {
@@ -6474,6 +6639,12 @@ impl MacDockEngine {
                 | CleanTopBarItem::Wifi
                 | CleanTopBarItem::Battery
                 | CleanTopBarItem::ControlCenter => {
+                    let pop_kind = match item {
+                        CleanTopBarItem::Volume => TopBarPopoverKind::Volume,
+                        CleanTopBarItem::Wifi => TopBarPopoverKind::Wifi,
+                        CleanTopBarItem::Battery => TopBarPopoverKind::Battery,
+                        _ => TopBarPopoverKind::ControlCenter,
+                    };
                     let anchor_x = slot_rect_opt
                         .map(|r| top_rc.left + ((r.left + r.right) * 0.5).round() as i32)
                         .unwrap_or(top_rc.left + lx.round() as i32);
@@ -6484,7 +6655,7 @@ impl MacDockEngine {
                         bottom: top_rc.top + bar_loc.bottom.round() as i32,
                     };
                     self.open_or_toggle_top_popover(
-                        TopBarPopoverKind::ControlCenter,
+                        pop_kind,
                         anchor_x,
                         bar_screen,
                         mon_rc,
@@ -9039,10 +9210,11 @@ impl MacDockEngine {
     ) {
         let u = pane.dpi_u;
         let floating = cfg.resolved_clean_top_bar_floating();
+        let bar_h_dip = cfg.top_bar_height_px.clamp(24, 42) as f32;
         let bar_reserve_px = if floating {
-            (36.0 * u).round() as i32
+            ((bar_h_dip + 6.0) * u).round() as i32
         } else {
-            (30.0 * u).round() as i32
+            (bar_h_dip * u).round() as i32
         };
         let stacked_bottom = cfg.is_bottom_stacked_top_bar();
         let hide_for_locked_dock = stacked_bottom
@@ -9063,11 +9235,11 @@ impl MacDockEngine {
         }
         let at_bottom = cfg.clean_top_bar_edge.is_bottom();
         let mon_w = (pane.mon_rect.right - pane.mon_rect.left).max(320);
-        let bar_h = (30.0 * u).round();
+        let bar_h = (bar_h_dip * u).round();
         let ch = if floating {
-            (46.0 * u).round() as i32
+            ((bar_h_dip + 16.0) * u).round() as i32
         } else {
-            (36.0 * u).round() as i32
+            ((bar_h_dip + 6.0) * u).round() as i32
         };
         let win_rect = if at_bottom {
             RECT {
@@ -9127,7 +9299,7 @@ impl MacDockEngine {
             floating,
             at_bottom,
         };
-        let slots = layout_clean_top_bar(bar_local, &info_for_layout, u);
+        let slots = layout_clean_top_bar_cfg(bar_local, &info_for_layout, cfg, u);
 
         // Update hover state when cursor is over this monitor's Top Bar
         let next_hov = if got_cursor
@@ -9158,6 +9330,26 @@ impl MacDockEngine {
         cfg.clean_top_bar_edge.as_str().hash(&mut h);
         cfg.clean_top_bar_style.as_str().hash(&mut h);
         cfg.clean_top_bar_desktop_only.hash(&mut h);
+        cfg.top_bar_height_px.hash(&mut h);
+        cfg.top_bar_opacity_pct.hash(&mut h);
+        cfg.top_bar_custom_bg_rgb.hash(&mut h);
+        cfg.top_bar_custom_text_rgb.hash(&mut h);
+        cfg.top_bar_show_app_menu.hash(&mut h);
+        cfg.top_bar_show_hidden.hash(&mut h);
+        cfg.top_bar_show_sound.hash(&mut h);
+        cfg.top_bar_show_wifi.hash(&mut h);
+        cfg.top_bar_show_battery.hash(&mut h);
+        cfg.top_bar_show_search.hash(&mut h);
+        cfg.top_bar_show_cc.hash(&mut h);
+        cfg.top_bar_show_clock.hash(&mut h);
+        cfg.w_clock.show_time.hash(&mut h);
+        cfg.w_clock.show_date.hash(&mut h);
+        cfg.w_clock.show_seconds.hash(&mut h);
+        cfg.w_clock.use_24h.hash(&mut h);
+        cfg.w_tray.show_audio.hash(&mut h);
+        cfg.w_tray.show_net.hash(&mut h);
+        cfg.w_tray.show_battery.hash(&mut h);
+        cfg.w_tray.show_hidden_chevron.hash(&mut h);
         cfg.tb_match_wallpaper.hash(&mut h);
         if cfg.tb_match_wallpaper {
             let wp_pal = effective_taskbar_palette(cfg);
@@ -9355,6 +9547,9 @@ impl MacDockEngine {
         self.top_popover.layout = layout_top_bar_popover(kind, u);
         self.top_popover.hovered = None;
         self.top_popover.dragging_vol = false;
+        if kind == TopBarPopoverKind::ClockCalendar {
+            self.top_popover.cal_month_offset = 0;
+        }
         self.top_popover.opened_at = Instant::now();
         self.top_popover.visible = true;
         self.render_top_popover(cfg);
@@ -9414,6 +9609,9 @@ impl MacDockEngine {
         self.top_popover.layout = layout_top_bar_popover(kind, u);
         self.top_popover.hovered = None;
         self.top_popover.dragging_vol = false;
+        if kind == TopBarPopoverKind::ClockCalendar {
+            self.top_popover.cal_month_offset = 0;
+        }
         self.top_popover.opened_at = Instant::now();
         self.top_popover.visible = true;
         self.render_top_popover(cfg);
@@ -9483,6 +9681,16 @@ impl MacDockEngine {
             st.wDay,
             st.wYear
         );
+        let cur_abs_m = (st.wYear as i32) * 12 + (st.wMonth.saturating_sub(1) as i32);
+        let view_abs_m = (cur_abs_m + self.top_popover.cal_month_offset).max(12);
+        let view_year = view_abs_m / 12;
+        let view_month = ((view_abs_m % 12) + 1) as u32;
+        let is_current_month = self.top_popover.cal_month_offset == 0;
+        let view_month_title = format!(
+            "{} {}",
+            months[view_month.saturating_sub(1).min(11) as usize],
+            view_year
+        );
         let info = TopBarPopoverInfo {
             kind: self.top_popover.kind,
             wifi_on: self.tray_wifi_on,
@@ -9492,13 +9700,19 @@ impl MacDockEngine {
             vol_muted: self.tray_vol_muted,
             bat_pct: self.tray_bat_pct,
             bat_charging: self.tray_bat_charging,
+            bat_saver: self.tray_bat_saver,
             desktop_only: cfg.clean_top_bar_desktop_only,
             bar_at_bottom: cfg.clean_top_bar_edge.is_bottom(),
+            media_title: &self.media_title,
+            media_artist: &self.media_artist,
+            media_playing: self.media_playing,
             time_big: &time_big,
             date_full: &date_full,
-            year: st.wYear as i32,
-            month: st.wMonth as u32,
+            view_month_title: &view_month_title,
+            year: view_year,
+            month: view_month,
             today: st.wDay as u32,
+            is_current_month,
             hovered: self.top_popover.hovered,
         };
 
@@ -11347,23 +11561,29 @@ fn format_top_bar_clock(cfg: &AppConfig) -> String {
     ];
     let dow = days[(st.wDayOfWeek as usize).min(6)];
     let mon = months[st.wMonth.saturating_sub(1).min(11) as usize];
-    if cfg.widgets_24h {
-        format!("{} {} {:02}  {:02}:{:02}", dow, mon, st.wDay, st.wHour, st.wMinute)
+    let use_24h = cfg.w_clock.use_24h.unwrap_or(cfg.widgets_24h);
+    let time_part = if use_24h {
+        if cfg.w_clock.show_seconds {
+            format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
+        } else {
+            format!("{:02}:{:02}", st.wHour, st.wMinute)
+        }
     } else {
         let pm = st.wHour >= 12;
         let h12 = match st.wHour % 12 {
             0 => 12,
             h => h,
         };
-        format!(
-            "{} {} {:02}  {}:{:02} {}",
-            dow,
-            mon,
-            st.wDay,
-            h12,
-            st.wMinute,
-            if pm { "PM" } else { "AM" }
-        )
+        if cfg.w_clock.show_seconds {
+            format!("{}:{:02}:{:02} {}", h12, st.wMinute, st.wSecond, if pm { "PM" } else { "AM" })
+        } else {
+            format!("{}:{:02} {}", h12, st.wMinute, if pm { "PM" } else { "AM" })
+        }
+    };
+    if cfg.w_clock.show_date {
+        format!("{} {} {:02}  {}", dow, mon, st.wDay, time_part)
+    } else {
+        time_part
     }
 }
 
@@ -19114,6 +19334,7 @@ mod tests {
                 vol_muted: false,
                 bat_pct: Some(84),
                 bat_charging: true,
+                bat_saver: false,
                 desktop_only: false,
                 bar_at_bottom: false,
                 time_big: "9:41 PM",
@@ -19121,6 +19342,11 @@ mod tests {
                 year: 2026,
                 month: 11,
                 today: 26,
+                is_current_month: true,
+                media_title: "Midnight Horizon",
+                media_artist: "Ambient Sessions",
+                media_playing: true,
+                view_month_title: "November 2026",
                 hovered: Some(if pkind == TopBarPopoverKind::ControlCenter {
                     TopBarPopoverHit::WifiRow
                 } else {

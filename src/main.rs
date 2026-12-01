@@ -4270,7 +4270,7 @@ mod tests {
     fn watchdog_skips_explorer_com_in_msix_and_windowsapps() {
         use std::path::Path;
         let store_wd = Path::new(
-            r"C:\Program Files\WindowsApps\AutumnDeck.AutumnDeck_2.1.4.0_x64__gd1qqzaw1wjw0\AutumnWatchdog.exe",
+            r"C:\Program Files\WindowsApps\AutumnDeck.AutumnDeck_2.1.5.0_x64__gd1qqzaw1wjw0\AutumnWatchdog.exe",
         );
         assert!(
             !should_use_explorer_com_for_watchdog(store_wd, false),

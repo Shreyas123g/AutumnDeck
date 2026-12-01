@@ -11208,7 +11208,7 @@ ext_elem_0_4=0,0,100,0,0x778899,100,1
         // MSIX / WindowsApps startup registration MUST use explorer.exe shell:AppsFolder\<PFN>!AutumnDeck
         // instead of raw C:\Program Files\WindowsApps\... paths (which throw permission popups!).
         let winapps_exe = Path::new(
-            r"C:\Program Files\WindowsApps\AutumnDeck.AutumnDeck_2.1.4.0_x64__gd1qqzaw1wjw0\AutumnDeck.exe",
+            r"C:\Program Files\WindowsApps\AutumnDeck.AutumnDeck_2.1.5.0_x64__gd1qqzaw1wjw0\AutumnDeck.exe",
         );
         let (run_v, cmd_v, args_v, wd_v) =
             build_startup_launch_spec(winapps_exe, Some("AutumnDeck.AutumnDeck_gd1qqzaw1wjw0"));

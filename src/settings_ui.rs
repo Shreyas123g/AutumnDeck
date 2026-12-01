@@ -34741,7 +34741,7 @@ mod tests {
             let preview_bands = [0.28, 0.56, 0.84, 0.94, 0.72, 0.62, 0.86, 0.96, 0.74, 0.52, 0.40, 0.24];
             sc.preview_ext_state.user_name = "Creator".to_string();
             if let Some(first) = sc.preview_ext_state.clip_items.first_mut() {
-                first.0 = "AutumnDeck Studio v2.1.4".to_string();
+                first.0 = "AutumnDeck Studio v2.1.5".to_string();
             }
             sc.preview_media.title = "Midnight Jazz Suite".to_string();
             sc.preview_media.artist = "Autumn Quartet".to_string();

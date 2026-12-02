@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/showcase-alpine-glass.jpg" alt="AutumnDeck Alpine Glass Suite on Windows 11" width="100%" /><br/>
+  <img src="assets/screenshots/showcase-liquid-glass-dock.jpg" alt="AutumnDeck OS26 Liquid Glass Dock and Floating Search on Windows 11" width="100%" /><br/>
   <strong>▶ <a href="https://github.com/Shreyas123g/AutumnDeck/blob/main/assets/screenshots/autumndeck-demo.mp4">Watch 13-Second Live Showcase Video (MP4)</a></strong>
 </p>
 
@@ -23,22 +23,22 @@
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="assets/screenshots/showcase-marble-sanctuary.jpg" alt="Marble Sanctuary Suite" width="100%" /><br/>
-      <sub><b>Marble Sanctuary</b> — Editorial clock, calendar, quote bar &amp; LP sleeve player</sub>
+      <img src="assets/screenshots/showcase-alpine-topbar.jpg" alt="Paired Top Menu Bar and Pure Dock on Windows 11" width="100%" /><br/>
+      <sub><b>Top Menu Bar &amp; Pure Dock</b> — Paired macOS-style top bar, system tray, floating clock &amp; dock</sub>
     </td>
     <td align="center" width="50%">
-      <img src="assets/screenshots/showcase-aero-carbon.jpg" alt="Aero-Carbon PBR Suite" width="100%" /><br/>
-      <sub><b>Aero-Carbon</b> — Carbon fiber split dock, vitals HUD &amp; Quick Settings</sub>
+      <img src="assets/screenshots/showcase-custom-rainmeter.jpg" alt="Frameless Rainmeter Ageo Script Clock and Ocean Wave Visualizer" width="100%" /><br/>
+      <sub><b>Custom Rainmeter Skins</b> — Frameless Ageo calligraphy clock, Ocean Wave ribbon, Top Bar &amp; dock</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="assets/screenshots/studio-taskbar-themes.png" alt="AutumnDeck Studio Taskbar Folders" width="100%" /><br/>
-      <sub><b>Taskbar Studio</b> — 90 curated taskbar &amp; dock themes across 8 styles</sub>
+      <img src="assets/screenshots/showcase-zen-water-widgets.jpg" alt="Interactive Live Water PBR Desktop Widgets and Dock" width="100%" /><br/>
+      <sub><b>Interactive Water PBR Widgets</b> — Live water ripples across clock, quote, weather, calendar, Pomodoro &amp; player</sub>
     </td>
     <td align="center" width="50%">
-      <img src="assets/screenshots/studio-music-players.png" alt="AutumnDeck Studio Music Players" width="100%" /><br/>
-      <sub><b>Music Players</b> — 29 reactive themes (12AX7 tubes, turntables, VU meters)</sub>
+      <img src="assets/screenshots/showcase-glacial-snow-widgets.jpg" alt="Glacial Snowfall Physics Desktop Widgets and Dynamic Island Player" width="100%" /><br/>
+      <sub><b>Glacial Snow Physics Suite</b> — Snowfall frost across clock, weather, Dynamic Island player &amp; calendar</sub>
     </td>
   </tr>
 </table>

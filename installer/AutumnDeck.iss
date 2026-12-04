@@ -4,7 +4,7 @@
 ; restoration + startup task cleanup on uninstall.
 
 #define MyAppName "AutumnDeck"
-#define MyAppVersion "2.1.5"
+#define MyAppVersion "1.7.0"
 #define MyAppPublisher "AutumnDeck"
 #define MyAppExeName "AutumnDeck.exe"
 #define MyAppDesc "Native Windows 11 Taskbar Styler, Interactive PBR Docks, Modular Desktop Widgets & Live Wallpaper Suite"
@@ -35,7 +35,7 @@ SolidCompression=yes
 WizardStyle=modern dynamic
 CloseApplications=no
 RestartIfNeededByRun=no
-VersionInfoVersion=2.1.5.0
+VersionInfoVersion=1.7.0.0
 VersionInfoProductName={#MyAppName}
 VersionInfoDescription={#MyAppName} Setup
 
@@ -61,7 +61,7 @@ Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\AutumnDeck.ico"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "AutumnDeck"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "AutumnDeck"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
 ; Repair ALL APPLICATION PACKAGES (S-1-15-2-1) RX ACL using installer permissions

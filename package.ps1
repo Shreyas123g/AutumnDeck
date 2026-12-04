@@ -58,13 +58,13 @@ try {
 
     $portableMarker = @"
 AutumnDeck Portable Mode
-Keep this file beside AutumnDeck.exe to store all settings, themes, wallpapers, and logs inside .\Data\
-Delete this file (or move it away) if you prefer storing config under %APPDATA%\AutumnDeck.
+Keep this file beside AutumnDeck.exe to store all settings, themes, wallpapers, caches, and logs inside .\Data\ with zero Windows Registry entries.
+You can also toggle Portable Mode inside AutumnDeck Studio -> Settings (desktop builds).
 "@
     Set-Content -Path (Join-Path $stageDir "portable.txt") -Value $portableMarker -Encoding UTF8
 
     $readme = @"
-AutumnDeck v2.1.5 (True Portable Edition)
+AutumnDeck v1.7.0 (True Portable Edition)
 =========================================
 
 Requirements:
@@ -74,15 +74,17 @@ Requirements:
 Quick Start:
 1. Extract all files in this folder together (keep AutumnDeck.exe, AutumnXamlTap.dll,
    and portable.txt in the same directory).
-2. Right-click AutumnDeck-2.1.5-Portable.zip -> Properties -> check 'Unblock' before extracting.
+2. Right-click AutumnDeck-1.7.0-Portable.zip -> Properties -> check 'Unblock' before extracting.
 3. Double-click AutumnDeck.exe.
-   - True Portable Mode is active by default via portable.txt: all config, backups, themes,
-     wallpapers, and diagnostics are saved inside .\Data\ beside AutumnDeck.exe.
+   - True Portable Mode is active by default via portable.txt (or .\Data\config.ini): all config,
+     backups, themes, wallpapers, TapCache, and diagnostics stay inside .\Data\ beside AutumnDeck.exe,
+     with zero AppData folders and zero Windows Registry / Task Scheduler startup entries.
    - Required permissions on AutumnXamlTap.dll are verified and repaired automatically.
    - Right-click the tray icon or run AutumnDeck.exe again to open AutumnDeck Studio.
 
 Helpful Commands:
 - Open Studio:            AutumnDeck.exe --settings
+- Start minimized:        AutumnDeck.exe --minimized
 - Force portable mode:    AutumnDeck.exe --portable
 - Exit cleanly:           AutumnDeck.exe --quit
 - Restore native taskbar: AutumnDeck.exe --restore
@@ -90,14 +92,14 @@ Helpful Commands:
 "@
     Set-Content -Path (Join-Path $stageDir "README.txt") -Value $readme -Encoding UTF8
 
-    $zipPath = Join-Path $distDir "AutumnDeck-2.1.5-Portable.zip"
+    $zipPath = Join-Path $distDir "AutumnDeck-1.7.0-Portable.zip"
     if (Test-Path $zipPath) {
         Remove-Item $zipPath -Force
     }
     Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
     Remove-Item $stageDir -Recurse -Force
 
-    $setupExe = Join-Path $distDir "AutumnDeck-Setup-2.1.5.exe"
+    $setupExe = Join-Path $distDir "AutumnDeck-Setup-1.7.0.exe"
     Write-Host ""
     Write-Host "PACKAGE_OK"
     Write-Host "  Installer: $setupExe ($((Get-Item $setupExe).Length) bytes)"

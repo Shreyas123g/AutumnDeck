@@ -9740,11 +9740,38 @@ fn set_tap_portable_fallback_note(note: Option<String>) {
 }
 
 /// Returns a human-readable diagnostic explanation when Portable Mode's `<exe_dir>\Data\TapCache`
-/// could not accept Windows `ALL APPLICATION PACKAGES (S-1-15-2-1)` NTFS ACLs (e.g. FAT32/exFAT USB)
-/// and gracefully fell back to a local NTFS cache folder for Explorer XAML injection.
+/// could not accept Windows `ALL APPLICATION PACKAGES (S-1-15-2-1)` NTFS ACLs (e.g. FAT32/exFAT USB);
+/// strict portable mode keeps `TapCache` inside `.\Data\TapCache` instead of writing to `%LOCALAPPDATA%`.
 pub fn tap_portable_fallback_reason() -> Option<String> {
     let lock = TAP_PORTABLE_FALLBACK_NOTE.get_or_init(|| Mutex::new(None));
     lock.lock().ok().and_then(|g| g.clone())
+}
+
+#[allow(dead_code)]
+fn format_strict_portable_tap_note(acl_err: u32) -> String {
+    format!(
+        "Portable drive lacks NTFS ACLs (win32={}); strict portable mode kept TapCache in .\\Data\\TapCache (zero AppData write).",
+        acl_err
+    )
+}
+
+#[allow(dead_code)]
+fn resolve_tap_cache_acl_result(
+    portable: bool,
+    primary_dir: &std::path::Path,
+    real_dll: PathBuf,
+    acl_res: Result<bool, u32>,
+) -> (PathBuf, String, Option<String>) {
+    let _ = primary_dir;
+    match acl_res {
+        Ok(changed) => (real_dll, format_acl_summary(Ok(changed)), None),
+        Err(acl_err) if portable => (
+            real_dll,
+            format!("{} [portable strict]", format_acl_summary(Err(acl_err))),
+            Some(format_strict_portable_tap_note(acl_err)),
+        ),
+        Err(acl_err) => (real_dll, format_acl_summary(Err(acl_err)), None),
+    }
 }
 
 fn tap_non_portable_cache_dir(
@@ -9833,6 +9860,9 @@ fn ensure_tap_rx_acls(path: &std::path::Path) -> Result<bool, u32> {
 fn stage_tap_dll_to_local_fallback(
     sibling_dll: &std::path::Path,
 ) -> Result<(PathBuf, String), String> {
+    if crate::config::is_portable_mode() {
+        return Err("Strict portable mode never writes TapCache outside .\\Data\\".to_string());
+    }
     let src_bytes =
         std::fs::read(sibling_dll).map_err(|e| format!("read sibling dll failed: {}", e))?;
     let profile = std::env::var("USERPROFILE")
@@ -9918,34 +9948,12 @@ fn stage_tap_dll_to_writable_cache(
     let portable = crate::config::is_portable_mode();
 
     match stage_tap_dll_into_dir(&primary_dir, &src_bytes) {
-        Ok((real_dll, Ok(changed))) => {
-            set_tap_portable_fallback_note(None);
-            Ok((real_dll, format_acl_summary(Ok(changed))))
+        Ok((real_dll, acl_res)) => {
+            let (chosen_dll, summary, note) =
+                resolve_tap_cache_acl_result(portable, &primary_dir, real_dll, acl_res);
+            set_tap_portable_fallback_note(note);
+            Ok((chosen_dll, summary))
         }
-        Ok((real_dll, Err(acl_err))) if portable => {
-            // Non-NTFS portable volume (FAT32/exFAT USB): S-1-15-2-1 RX ACL cannot be applied on
-            // the removable drive, so gracefully fall back to a local NTFS cache for Explorer XAML.
-            let profile = std::env::var("USERPROFILE")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from);
-            let local_app = std::env::var("LOCALAPPDATA")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from);
-            let fb_dir =
-                tap_non_portable_cache_dir(sibling_dll, profile.as_deref(), local_app.as_deref());
-            set_tap_portable_fallback_note(Some(format!(
-                "Portable drive lacks NTFS ACLs (win32={}); TapCache fell back to local NTFS cache for Explorer XAML.",
-                acl_err
-            )));
-            if let Ok((fb_dll, fb_acl)) = stage_tap_dll_into_dir(&fb_dir, &src_bytes) {
-                Ok((fb_dll, format!("{} [portable FAT32/exFAT fallback]", format_acl_summary(fb_acl))))
-            } else {
-                Ok((real_dll, format_acl_summary(Err(acl_err))))
-            }
-        }
-        Ok((real_dll, acl_res)) => Ok((real_dll, format_acl_summary(acl_res))),
         Err(e) => Err(e),
     }
 }
@@ -10626,6 +10634,15 @@ mod tests {
             resolve_tap_staging_cache_dir(msix_sibling, None, Some(profile), Some(local)),
             PathBuf::from(r"C:\Users\Demo\.autumndeck\TapCache")
         );
+
+        // Strict portable mode keeps TapCache in Data\TapCache even when NTFS ACLs fail (zero AppData write)
+        let strict_dll = portable_data.join("TapCache").join("AutumnXamlTap_100.dll");
+        let (kept_path, summary, note) =
+            resolve_tap_cache_acl_result(true, portable_data, strict_dll.clone(), Err(50));
+        assert_eq!(kept_path, strict_dll);
+        assert!(summary.contains("[portable strict]"));
+        let note_str = note.expect("strict portable note expected on non-NTFS ACL error");
+        assert!(note_str.contains("zero AppData write"));
     }
 
     #[test]

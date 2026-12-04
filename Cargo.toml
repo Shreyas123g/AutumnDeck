@@ -1,6 +1,6 @@
 [package]
 name = "autumn_deck"
-version = "2.1.5"
+version = "1.7.0"
 edition = "2021"
 
 [[bin]]
@@ -25,7 +25,9 @@ features = [
     "Networking_Connectivity",
     "Networking_NetworkOperators",
     "Storage_Streams",
+    "Win32_Devices_Bluetooth",
     "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Display",
     "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Globalization",
@@ -43,8 +45,10 @@ features = [
     "Win32_Graphics_Imaging_D2D",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
+    "Win32_Media_KernelStreaming",
     "Win32_Media_MediaFoundation",
     "Win32_Media_Multimedia",
+    "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WiFi",
     "Win32_Security",
     "Win32_Storage_FileSystem",

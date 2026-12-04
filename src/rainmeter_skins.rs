@@ -9,6 +9,11 @@
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
+#[path = "rainmeter_skins_flagship.rs"]
+mod flagship;
+#[path = "rainmeter_skins_artisan.rs"]
+mod artisan;
+
 use windows::core::{w, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
@@ -255,7 +260,7 @@ fn sample_band(bands: &[f32; 12], norm_x: f32, phase: f32, is_preview: bool) -> 
         let frac = f - i0 as f32;
         (bands[i0] * (1.0 - frac) + bands[i1] * frac).clamp(0.05, 1.0)
     } else {
-        let bell = (norm_x * PI).sin().powf(0.58);
+        let bell = (norm_x.clamp(0.0, 1.0) * PI).sin().max(0.0).powf(0.58);
         let w1 = (norm_x * 9.5 - phase * 2.2).sin() * 0.5 + 0.5;
         let w2 = (norm_x * 16.5 + phase * 1.5).cos() * 0.5 + 0.5;
         let w3 = (norm_x * 5.0 + phase * 0.9).sin() * 0.5 + 0.5;
@@ -266,7 +271,7 @@ fn sample_band(bands: &[f32; 12], norm_x: f32, phase: f32, is_preview: bool) -> 
 }
 
 /// Returns logical hit rectangles `[Prev, PlayPause, Next]` inside `(0..lw, 0..lh)` for
-/// interactive Rainmeter music skins (`CleartextMusic`, `VinylMinimal`).
+/// interactive Rainmeter music skins.
 pub fn rainmeter_media_button_rects(id: RainmeterSkinId) -> Option<[(f32, f32, f32, f32); 3]> {
     match id {
         RainmeterSkinId::CleartextMusic => Some([
@@ -278,6 +283,41 @@ pub fn rainmeter_media_button_rects(id: RainmeterSkinId) -> Option<[(f32, f32, f
             (154.0, 82.0, 182.0, 108.0),
             (188.0, 82.0, 216.0, 108.0),
             (222.0, 82.0, 250.0, 108.0),
+        ]),
+        RainmeterSkinId::CassetteDeckRetro => Some([
+            (210.0, 118.0, 242.0, 146.0),
+            (252.0, 118.0, 286.0, 146.0),
+            (296.0, 118.0, 328.0, 146.0),
+        ]),
+        RainmeterSkinId::GlassPrismPlayer => Some([
+            (132.0, 100.0, 162.0, 128.0),
+            (170.0, 98.0, 204.0, 130.0),
+            (212.0, 100.0, 242.0, 128.0),
+        ]),
+        RainmeterSkinId::HiFiTurntable => Some([
+            (170.0, 104.0, 200.0, 134.0),
+            (208.0, 104.0, 242.0, 134.0),
+            (250.0, 104.0, 280.0, 134.0),
+        ]),
+        RainmeterSkinId::NeonTapeRibbon => Some([
+            (316.0, 44.0, 344.0, 78.0),
+            (348.0, 42.0, 380.0, 80.0),
+            (384.0, 44.0, 412.0, 78.0),
+        ]),
+        RainmeterSkinId::VacuumTubeVuPlayer => Some([
+            (114.0, 190.0, 144.0, 218.0),
+            (154.0, 188.0, 188.0, 220.0),
+            (198.0, 190.0, 228.0, 218.0),
+        ]),
+        RainmeterSkinId::ArashiyamaVinylDeck => Some([
+            (184.0, 134.0, 214.0, 162.0),
+            (224.0, 132.0, 256.0, 164.0),
+            (266.0, 134.0, 296.0, 162.0),
+        ]),
+        RainmeterSkinId::OrbitalDriftSpectrum => Some([
+            (334.0, 92.0, 364.0, 124.0),
+            (372.0, 90.0, 406.0, 126.0),
+            (414.0, 92.0, 444.0, 124.0),
         ]),
         _ => None,
     }
@@ -312,7 +352,7 @@ pub unsafe fn draw_scenic_preview_backdrop(
         radiusX: radius,
         radiusY: radius,
     };
-    let (sky_top, sky_mid, sky_hor, sun_c, mtn_far, mtn_near) = match variant % 6 {
+    let (sky_top, sky_mid, sky_hor, sun_c, mtn_far, mtn_near) = match variant % 10 {
         0 => (
             // Golden Alpine Twilight
             rgba_u8(12, 20, 38, 1.0),
@@ -323,6 +363,60 @@ pub unsafe fn draw_scenic_preview_backdrop(
             rgba_u8(12, 16, 28, 0.94),
         ),
         1 => (
+            // Kyoto Crimson Dusk
+            rgba_u8(18, 12, 26, 1.0),
+            rgba_u8(64, 24, 42, 1.0),
+            rgba_u8(156, 56, 66, 1.0),
+            rgba_u8(255, 132, 118, 0.36),
+            rgba_u8(34, 16, 30, 0.90),
+            rgba_u8(14, 9, 18, 0.96),
+        ),
+        2 => (
+            // Borealis Fjord
+            rgba_u8(8, 22, 28, 1.0),
+            rgba_u8(18, 58, 62, 1.0),
+            rgba_u8(38, 102, 92, 1.0),
+            rgba_u8(122, 242, 208, 0.30),
+            rgba_u8(14, 36, 42, 0.88),
+            rgba_u8(8, 18, 24, 0.95),
+        ),
+        3 => (
+            // Deep Space Eclipse Nebula
+            rgba_u8(8, 10, 22, 1.0),
+            rgba_u8(24, 22, 52, 1.0),
+            rgba_u8(86, 48, 86, 1.0),
+            rgba_u8(255, 168, 96, 0.34),
+            rgba_u8(18, 16, 36, 0.90),
+            rgba_u8(8, 9, 18, 0.96),
+        ),
+        4 => (
+            // Midnight Glacier
+            rgba_u8(10, 16, 32, 1.0),
+            rgba_u8(28, 48, 82, 1.0),
+            rgba_u8(64, 96, 138, 1.0),
+            rgba_u8(152, 208, 255, 0.32),
+            rgba_u8(18, 30, 52, 0.88),
+            rgba_u8(10, 16, 28, 0.95),
+        ),
+        5 => (
+            // Cyber Neon Rain Skyline
+            rgba_u8(8, 12, 26, 1.0),
+            rgba_u8(18, 34, 62, 1.0),
+            rgba_u8(48, 28, 84, 1.0),
+            rgba_u8(62, 232, 255, 0.32),
+            rgba_u8(14, 22, 42, 0.90),
+            rgba_u8(7, 11, 22, 0.96),
+        ),
+        6 => (
+            // Amber Desert Canyon
+            rgba_u8(24, 16, 14, 1.0),
+            rgba_u8(78, 46, 28, 1.0),
+            rgba_u8(164, 102, 56, 1.0),
+            rgba_u8(255, 210, 132, 0.34),
+            rgba_u8(44, 26, 20, 0.88),
+            rgba_u8(20, 14, 12, 0.95),
+        ),
+        7 => (
             // Rose Dusk Ridge
             rgba_u8(20, 14, 34, 1.0),
             rgba_u8(66, 36, 66, 1.0),
@@ -331,32 +425,14 @@ pub unsafe fn draw_scenic_preview_backdrop(
             rgba_u8(36, 22, 46, 0.88),
             rgba_u8(16, 12, 24, 0.95),
         ),
-        2 => (
-            // Borealis Fjord
-            rgba_u8(8, 22, 28, 1.0),
-            rgba_u8(18, 58, 62, 1.0),
-            rgba_u8(38, 102, 92, 1.0),
-            rgba_u8(122, 242, 208, 0.28),
-            rgba_u8(14, 36, 42, 0.88),
-            rgba_u8(8, 18, 24, 0.95),
-        ),
-        3 => (
-            // Midnight Glacier
-            rgba_u8(10, 16, 32, 1.0),
-            rgba_u8(28, 48, 82, 1.0),
-            rgba_u8(64, 96, 138, 1.0),
-            rgba_u8(152, 208, 255, 0.30),
-            rgba_u8(18, 30, 52, 0.88),
-            rgba_u8(10, 16, 28, 0.95),
-        ),
-        4 => (
-            // Amber Desert Canyon
-            rgba_u8(24, 16, 14, 1.0),
-            rgba_u8(78, 46, 28, 1.0),
-            rgba_u8(164, 102, 56, 1.0),
-            rgba_u8(255, 210, 132, 0.34),
-            rgba_u8(44, 26, 20, 0.88),
-            rgba_u8(20, 14, 12, 0.95),
+        8 => (
+            // Emerald Solstice Valley
+            rgba_u8(9, 20, 22, 1.0),
+            rgba_u8(22, 54, 48, 1.0),
+            rgba_u8(92, 98, 66, 1.0),
+            rgba_u8(255, 214, 126, 0.30),
+            rgba_u8(16, 34, 32, 0.88),
+            rgba_u8(8, 18, 18, 0.96),
         ),
         _ => (
             // Indigo Starlight Peaks
@@ -2490,6 +2566,74 @@ pub unsafe fn draw_rainmeter_skin(
                     );
                 }
             }
+        }
+
+        // Flagship Collection (16 high-craft Rainmeter-inspired skins)
+        RainmeterSkinId::AstrolabeHorology
+        | RainmeterSkinId::FlipBoardSplit
+        | RainmeterSkinId::TokyoKanjiPoster
+        | RainmeterSkinId::CyberVisorHud
+        | RainmeterSkinId::CassetteDeckRetro
+        | RainmeterSkinId::GlassPrismPlayer
+        | RainmeterSkinId::HiFiTurntable
+        | RainmeterSkinId::NeonTapeRibbon
+        | RainmeterSkinId::SolarEclipseCorona
+        | RainmeterSkinId::AuroraSilkBorealis
+        | RainmeterSkinId::PrismMirrorEQ
+        | RainmeterSkinId::PolarRadarScope
+        | RainmeterSkinId::AtmosphericWeather
+        | RainmeterSkinId::TelemetryCockpit
+        | RainmeterSkinId::CalendarRibbonWeek
+        | RainmeterSkinId::SolarDaylightArc => {
+            flagship::draw_flagship_skin(
+                rt,
+                dw,
+                custom_fonts,
+                id,
+                cfg,
+                ox,
+                oy,
+                s,
+                live,
+                &t,
+                alpha,
+                &ink,
+                &ink_soft,
+                &ink_dim,
+                &accent,
+                sh_ref,
+            );
+        }
+
+        // Artisan Collector Collection (10 luxury handcrafted skins)
+        RainmeterSkinId::TourbillonSkeleton
+        | RainmeterSkinId::VacuumTubeVuPlayer
+        | RainmeterSkinId::SapphireComplicationRings
+        | RainmeterSkinId::KyotoCalligraphyClock
+        | RainmeterSkinId::HinokiBrassWeatherFocus
+        | RainmeterSkinId::ArashiyamaVinylDeck
+        | RainmeterSkinId::OrbitalHorizonClock
+        | RainmeterSkinId::MissionVitalsStack
+        | RainmeterSkinId::OrbitalDriftSpectrum
+        | RainmeterSkinId::PrismaticAuroraRibbons => {
+            artisan::draw_artisan_skin(
+                rt,
+                dw,
+                custom_fonts,
+                id,
+                cfg,
+                ox,
+                oy,
+                s,
+                live,
+                &t,
+                alpha,
+                &ink,
+                &ink_soft,
+                &ink_dim,
+                &accent,
+                sh_ref,
+            );
         }
     }
 }

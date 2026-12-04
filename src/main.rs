@@ -38,6 +38,7 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH, DIB_RGB_COLORS, HBITMAP, HBRUSH, HGDIOBJ,
     PAINTSTRUCT,
 };
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
@@ -109,6 +110,7 @@ const WM_APP_EXPORT_LOGS: u32 = WM_APP + 29;
 const WM_APP_OPEN_ONBOARDING: u32 = WM_APP + 30;
 const WM_APP_DOCK_ICON_READY: u32 = WM_APP + 31;
 const WM_APP_WP_STATE_CHANGED: u32 = WM_APP + 32;
+const WM_APP_DUPLICATE_LAUNCH: u32 = WM_APP + 35;
 const WM_APP_TRAY_OVERFLOW_FALLBACK: u32 = mac_dock::WM_APP_TRAY_OVERFLOW_FALLBACK;
 const WM_APP_TRAY_OVERFLOW_DONE: u32 = mac_dock::WM_APP_TRAY_OVERFLOW_DONE;
 
@@ -188,6 +190,7 @@ struct AppState {
     boot_settle_ticks: u8,
     viz_timer_ms: u32,
     dock_timer_ms: u32,
+    dock_hi_res_timer: bool,
     game_mode_active: bool,
     on_battery_or_saver: bool,
     external_app_focused: bool,
@@ -200,9 +203,50 @@ struct AppState {
     mode_switch_settle_until: Option<Instant>,
     last_eval_recheck: Option<Instant>,
     last_applied_24h: bool,
+    launch_tick: u64,
+    started_silent_or_logon: bool,
     config_dirty: bool,
     clean_exit_event: HANDLE,
     hooks: [HWINEVENTHOOK; 5],
+}
+
+fn is_minimized_cli_flag(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| a.eq_ignore_ascii_case("--minimized") || a.eq_ignore_ascii_case("--start-minimized"))
+}
+
+fn resolve_deferred_init_windows(
+    minimized_cli: bool,
+    open_onboarding_cli: bool,
+    open_settings_cli: bool,
+    onboarding_done: bool,
+) -> (bool, bool) {
+    if minimized_cli && !open_onboarding_cli && !open_settings_cli {
+        return (false, false);
+    }
+    let open_onboarding = open_onboarding_cli || !onboarding_done;
+    let open_settings = open_settings_cli && !open_onboarding;
+    (open_onboarding, open_settings)
+}
+
+fn should_suppress_duplicate_popup(
+    dup_minimized: bool,
+    dup_open_settings: bool,
+    dup_open_onboarding: bool,
+    primary_start_minimized: bool,
+    primary_silent_or_logon: bool,
+    elapsed_since_start_ms: u64,
+    os_uptime_ms: u64,
+) -> bool {
+    if dup_open_settings || dup_open_onboarding {
+        return false;
+    }
+    if dup_minimized {
+        return true;
+    }
+    primary_start_minimized
+        && elapsed_since_start_ms < 25_000
+        && (primary_silent_or_logon || os_uptime_ms < 120_000)
 }
 
 impl AppState {
@@ -623,7 +667,11 @@ fn is_instance_alive(hwnd: HWND) -> bool {
 }
 
 fn main() {
-    if std::env::args().any(|a| a.eq_ignore_ascii_case("--portable")) {
+    let cli_args: Vec<String> = std::env::args().collect();
+    let minimized_on_start = is_minimized_cli_flag(&cli_args);
+    let open_settings_on_start = cli_args.iter().any(|a| a.eq_ignore_ascii_case("--settings"));
+    let open_onboarding_on_start = cli_args.iter().any(|a| a.eq_ignore_ascii_case("--onboarding"));
+    if cli_args.iter().any(|a| a.eq_ignore_ascii_case("--portable")) {
         config::set_portable_cli_flag(true);
     }
     if let Some(ppid) = parse_watchdog_arg() {
@@ -663,12 +711,16 @@ fn main() {
                 for _ in 0..40 {
                     if let Ok(existing) = FindWindowW(w!("AutumnDeckHiddenWnd"), PCWSTR::null()) {
                         if !existing.0.is_null() && is_instance_alive(existing) {
-                            let _ = PostMessageW(
-                                Some(existing),
-                                WM_APP_OPEN_SETTINGS,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
+                            if !minimized_on_start || open_settings_on_start || open_onboarding_on_start {
+                                let dup_msg = if open_settings_on_start {
+                                    WM_APP_OPEN_SETTINGS
+                                } else if open_onboarding_on_start {
+                                    WM_APP_OPEN_ONBOARDING
+                                } else {
+                                    WM_APP_DUPLICATE_LAUNCH
+                                };
+                                let _ = PostMessageW(Some(existing), dup_msg, WPARAM(0), LPARAM(0));
+                            }
                             let _ = CloseHandle(mutex_handle);
                             CoUninitialize();
                             return;
@@ -683,12 +735,16 @@ fn main() {
                 if !owns_mutex {
                     if let Ok(existing) = FindWindowW(w!("AutumnDeckHiddenWnd"), PCWSTR::null()) {
                         if !existing.0.is_null() && is_instance_alive(existing) {
-                            let _ = PostMessageW(
-                                Some(existing),
-                                WM_APP_OPEN_SETTINGS,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
+                            if !minimized_on_start || open_settings_on_start || open_onboarding_on_start {
+                                let dup_msg = if open_settings_on_start {
+                                    WM_APP_OPEN_SETTINGS
+                                } else if open_onboarding_on_start {
+                                    WM_APP_OPEN_ONBOARDING
+                                } else {
+                                    WM_APP_DUPLICATE_LAUNCH
+                                };
+                                let _ = PostMessageW(Some(existing), dup_msg, WPARAM(0), LPARAM(0));
+                            }
                             let _ = CloseHandle(mutex_handle);
                             CoUninitialize();
                             return;
@@ -699,8 +755,6 @@ fn main() {
         }
     }
 
-    let open_settings_on_start = std::env::args().any(|a| a.eq_ignore_ascii_case("--settings"));
-    let open_onboarding_on_start = std::env::args().any(|a| a.eq_ignore_ascii_case("--onboarding"));
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap_or_default().into() };
 
     register_hidden_class(hinst);
@@ -760,6 +814,7 @@ fn main() {
     let clean_exit_event = spawn_watchdog();
 
     let initial_24h = config.w_clock.use_24h.unwrap_or(config.widgets_24h);
+    let boot_tick = unsafe { GetTickCount64() };
     let mut boxed = Box::new(AppState {
         hidden_hwnd,
         config,
@@ -776,6 +831,7 @@ fn main() {
         boot_settle_ticks: 8,
         viz_timer_ms: 0,
         dock_timer_ms: 0,
+        dock_hi_res_timer: false,
         game_mode_active: false,
         on_battery_or_saver: is_on_battery_or_power_saver(),
         external_app_focused: false,
@@ -788,6 +844,8 @@ fn main() {
         mode_switch_settle_until: None,
         last_eval_recheck: None,
         last_applied_24h: initial_24h,
+        launch_tick: boot_tick,
+        started_silent_or_logon: minimized_on_start || boot_tick < 120_000,
         config_dirty: false,
         clean_exit_event,
         hooks: [HWINEVENTHOOK::default(); 5],
@@ -795,17 +853,20 @@ fn main() {
     diagnostics::record_event(
         "BOOT",
         &format!(
-            "suite={} dock={} game_safe={}",
+            "suite={} dock={} game_safe={} minimized_cli={} start_min={}",
             boxed.config.active_suite,
             boxed.config.mac_dock_enabled,
-            boxed.config.game_mode_pause
+            boxed.config.game_mode_pause,
+            minimized_on_start,
+            boxed.config.start_minimized
         ),
     );
 
     unsafe {
         GLOBAL_STATE_PTR = &mut *boxed;
-        let init_flags = ((open_onboarding_on_start || !boxed.config.onboarding_done) as usize)
-            | ((open_settings_on_start as usize) << 1);
+        let init_flags = (open_onboarding_on_start as usize)
+            | ((open_settings_on_start as usize) << 1)
+            | ((minimized_on_start as usize) << 2);
         let _ = PostMessageW(
             Some(hidden_hwnd),
             WM_APP_DEFERRED_INIT,
@@ -1234,9 +1295,18 @@ unsafe extern "system" fn global_wnd_proc(
                     return LRESULT(0);
                 }
                 0x0100 => {
-                    if wparam.0 == 0x1B {
-                        state.mac_dock.hide_top_popover();
-                    }
+                    let act = state.mac_dock.handle_popover_keydown(
+                        hwnd,
+                        wparam.0 as u16,
+                        &state.config,
+                    );
+                    handle_dock_action(state, act);
+                    return LRESULT(0);
+                }
+                0x0102 => {
+                    state
+                        .mac_dock
+                        .handle_popover_char(hwnd, wparam.0 as u32, &state.config);
                     return LRESULT(0);
                 }
                 0x0021 => {
@@ -1454,6 +1524,28 @@ unsafe extern "system" fn global_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_DUPLICATE_LAUNCH => {
+            if !state.shutting_down {
+                let now_tick = unsafe { GetTickCount64() };
+                let elapsed = now_tick.saturating_sub(state.launch_tick);
+                let suppress = should_suppress_duplicate_popup(
+                    false,
+                    false,
+                    false,
+                    state.config.start_minimized,
+                    state.started_silent_or_logon,
+                    elapsed,
+                    now_tick,
+                );
+                if suppress {
+                    diagnostics::record_event("STARTUP", "suppressed_duplicate_settings_popup");
+                } else {
+                    sync_studio_live(state);
+                    state.settings.open(&state.config, state.hider.is_hidden);
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_OPEN_ONBOARDING => {
             if !state.shutting_down {
                 sync_studio_live(state);
@@ -1521,8 +1613,15 @@ unsafe extern "system" fn global_wnd_proc(
                 // Execute all cross-process Shell / Taskbar / WinEvent / UI initialization ONLY
                 // AFTER `GetMessageW` is actively pumping so Explorer / COM / DWM calls never
                 // stall or deadlock an un-pumped STA startup thread!
-                let open_onboarding = (wparam.0 & 1) != 0 || !state.config.onboarding_done;
-                let open_settings = (wparam.0 & 2) != 0;
+                let cli_onboard = (wparam.0 & 1) != 0;
+                let cli_settings = (wparam.0 & 2) != 0;
+                let cli_minimized = (wparam.0 & 4) != 0;
+                let (open_onboarding, open_settings) = resolve_deferred_init_windows(
+                    cli_minimized,
+                    cli_onboard,
+                    cli_settings,
+                    state.config.onboarding_done,
+                );
 
                 let _ = RegisterHotKey(
                     Some(state.hidden_hwnd),
@@ -1594,8 +1693,9 @@ unsafe extern "system" fn global_wnd_proc(
 
                 start_explorer_pref_watcher(state.hidden_hwnd, WM_APP_EXPLORER_PREF_CHANGED);
 
-                std::thread::spawn(|| {
-                    config::upgrade_startup_to_fast_logon();
+                let sm_arg = state.config.start_minimized;
+                std::thread::spawn(move || {
+                    config::upgrade_startup_to_fast_logon(sm_arg);
                     config::ensure_theme_folders_on_disk();
                 });
                 state.widgets.attach();
@@ -2472,8 +2572,11 @@ fn kill_pill_rechecks(hwnd: HWND) {
 }
 
 fn sync_dock_snapshots(state: &mut AppState) {
+    state
+        .widgets
+        .set_dock_cc_active(state.mac_dock.is_control_center_popover_open());
     let cc = state.widgets.cc_snapshot();
-    state.mac_dock.sync_tray_snapshot(&cc);
+    state.mac_dock.sync_tray_snapshot(&cc, &state.config);
     if state.config.w_tray.audio_style == config::TrayAudioMeterStyle::LiveVuEqualizer
         || (state.config.tb_theme.supports_super_dock()
             && state.config.tb_show_fx
@@ -2967,6 +3070,23 @@ fn handle_settings_command(state: &mut AppState, cmd: SettingsCommand, prev_pill
                 state.settings.mark_diagnostics_exported();
             }
         }
+        SettingsCommand::PortableModeUpdated => {
+            std::thread::spawn(|| {
+                config::ensure_theme_folders_on_disk();
+            });
+            schedule_config_save(state);
+            state.wallpaper.apply_config(&state.config);
+            sync_studio_live(state);
+            diagnostics::record_event(
+                "PORTABLE",
+                &format!(
+                    "portable={} dir={}",
+                    config::is_portable_mode(),
+                    diagnostics::sanitize_user_paths(&config::app_data_dir().to_string_lossy())
+                ),
+            );
+            write_status_snapshot("PORTABLE_MODE", state);
+        }
         SettingsCommand::OnboardingFinished => {
             schedule_config_save(state);
             diagnostics::record_event(
@@ -3070,11 +3190,79 @@ fn handle_dock_action(state: &mut AppState, act: MacDockAction) {
         MacDockAction::TrayToggleMute => {
             state.widgets.send_media_action(CcAction::ToggleMute);
         }
-        MacDockAction::OpenWifiFlyout => {
-            state.widgets.send_media_action(CcAction::OpenWifiList);
+        MacDockAction::TrayToggleWifi => {
+            state.widgets.send_media_action(CcAction::ToggleWifi);
         }
-        MacDockAction::OpenBluetoothFlyout => {
-            state.widgets.send_media_action(CcAction::OpenBtList);
+        MacDockAction::TrayRefreshWifi => {
+            state.widgets.send_media_action(CcAction::RefreshWifiList);
+        }
+        MacDockAction::TrayConnectWifi {
+            ssid,
+            profile_name,
+            password,
+            auth_kind,
+        } => {
+            state.widgets.send_media_action(CcAction::ConnectWifi {
+                ssid,
+                profile_name,
+                password,
+                auth_kind,
+            });
+        }
+        MacDockAction::TrayDisconnectWifi => {
+            state.widgets.send_media_action(CcAction::DisconnectWifi);
+        }
+        MacDockAction::TrayToggleBt => {
+            state.widgets.send_media_action(CcAction::ToggleBt);
+        }
+        MacDockAction::TrayRefreshBt => {
+            state.widgets.send_media_action(CcAction::RefreshBtList);
+        }
+        MacDockAction::TrayToggleBtDevice {
+            name,
+            address,
+            connect,
+        } => {
+            state.widgets.send_media_action(CcAction::ToggleBtDevice {
+                name,
+                address,
+                connect,
+            });
+        }
+        MacDockAction::TrayToggleHotspot => {
+            state.widgets.send_media_action(CcAction::ToggleHotspot);
+        }
+        MacDockAction::TrayToggleAirplane => {
+            state.widgets.send_media_action(CcAction::ToggleAirplane);
+        }
+        MacDockAction::TrayToggleNightLight => {
+            state.widgets.send_media_action(CcAction::ToggleNightLight);
+        }
+        MacDockAction::TrayToggleEnergySaver => {
+            state.widgets.send_media_action(CcAction::ToggleEnergySaver);
+        }
+        MacDockAction::TrayToggleNearby => {
+            state.widgets.send_media_action(CcAction::ToggleNearby);
+        }
+        MacDockAction::TrayToggleCaptions => {
+            state.widgets.send_media_action(CcAction::ToggleCaptions);
+        }
+        MacDockAction::TrayOpenCast => {
+            state.widgets.send_media_action(CcAction::OpenCast);
+        }
+        MacDockAction::TrayOpenProject => {
+            state.widgets.send_media_action(CcAction::OpenProject);
+        }
+        MacDockAction::TraySetProjectTopology(topo) => {
+            state
+                .widgets
+                .send_media_action(CcAction::SetProjectTopology(topo));
+        }
+        MacDockAction::TraySetAudioOutput(id) => {
+            state.widgets.send_media_action(CcAction::SetAudioOutput(id));
+        }
+        MacDockAction::TraySetBrightness(v) => {
+            state.widgets.send_media_action(CcAction::SetBrightness(v));
         }
         MacDockAction::MediaPrev => {
             state.widgets.send_media_action(CcAction::MediaPrev);
@@ -3086,6 +3274,9 @@ fn handle_dock_action(state: &mut AppState, act: MacDockAction) {
             state.widgets.send_media_action(CcAction::MediaNext);
         }
     }
+    state
+        .widgets
+        .set_dock_cc_active(state.mac_dock.is_control_center_popover_open());
     update_dock_timer(state);
 }
 
@@ -3158,15 +3349,32 @@ fn sync_wallpaper_interactive_yield(state: &mut AppState) {
     state.wallpaper.set_interactive_yield(yield_ui);
 }
 
+fn set_dock_hi_res_timer(state: &mut AppState, enable: bool) {
+    if state.dock_hi_res_timer == enable {
+        return;
+    }
+    unsafe {
+        if enable {
+            if timeBeginPeriod(1) == 0 {
+                state.dock_hi_res_timer = true;
+            }
+        } else {
+            let _ = timeEndPeriod(1);
+            state.dock_hi_res_timer = false;
+        }
+    }
+}
+
 fn update_dock_timer(state: &mut AppState) {
-    let eff_fps = state
-        .config
-        .effective_anim_fps(state.on_battery_or_saver, state.external_app_focused);
+    // Dock always runs at >= 60 FPS (default 60, up to 90/120 if chosen) regardless of
+    // PerformanceMode, battery/power saver, or external app focus.
+    let dock_fps = state.config.dock_anim_fps();
     let want_ms = if state.config.mac_dock_enabled {
-        state.mac_dock.desired_timer_ms_with_fps(&state.config, eff_fps)
+        state.mac_dock.desired_timer_ms_with_fps(&state.config, dock_fps)
     } else {
         0
     };
+    set_dock_hi_res_timer(state, want_ms > 0 && want_ms <= 20);
     if want_ms != state.dock_timer_ms {
         state.dock_timer_ms = want_ms;
         unsafe {
@@ -3773,6 +3981,7 @@ fn fast_os_session_shutdown(state: &mut AppState) {
     }
     state.shutting_down = true;
     state.os_session_ending = true;
+    set_dock_hi_res_timer(state, false);
     if state.config_dirty {
         state.config_dirty = false;
         flush_pending_config_save(&state.config);
@@ -3808,6 +4017,7 @@ fn restore_on_exit(state: &mut AppState) {
         return;
     }
     state.shutting_down = true;
+    set_dock_hi_res_timer(state, false);
     if state.config_dirty {
         state.config_dirty = false;
         flush_pending_config_save(&state.config);
@@ -4185,10 +4395,16 @@ mod tests {
         assert_eq!(cfg.effective_anim_fps(false, true), 20);
         assert_eq!(cfg.effective_anim_fps(true, true), 20);
 
-        // Eco always caps at <=18 FPS
+        // Eco always caps global effective_anim_fps at <=18 FPS, while dock stays >= 60 FPS
         cfg.performance_mode = PerformanceMode::Eco;
         assert_eq!(cfg.effective_anim_fps(false, false), 18);
         assert_eq!(cfg.effective_anim_fps(true, true), 18);
+        assert_eq!(cfg.dock_anim_fps(), 60);
+        cfg.set_anim_fps(24);
+        assert_eq!(cfg.dock_anim_fps(), 60);
+        cfg.set_anim_fps(90);
+        assert_eq!(cfg.dock_anim_fps(), 90);
+        cfg.set_anim_fps(60);
 
         for mode in [PerformanceMode::Smooth, PerformanceMode::Balanced, PerformanceMode::Eco] {
             cfg.performance_mode = mode;
@@ -4270,7 +4486,7 @@ mod tests {
     fn watchdog_skips_explorer_com_in_msix_and_windowsapps() {
         use std::path::Path;
         let store_wd = Path::new(
-            r"C:\Program Files\WindowsApps\AutumnDeck.AutumnDeck_2.1.5.0_x64__gd1qqzaw1wjw0\AutumnWatchdog.exe",
+            r"C:\Program Files\WindowsApps\AutumnDeck.AutumnDeck_1.7.0.0_x64__gd1qqzaw1wjw0\AutumnWatchdog.exe",
         );
         assert!(
             !should_use_explorer_com_for_watchdog(store_wd, false),
@@ -4282,10 +4498,39 @@ mod tests {
         );
         assert!(
             should_use_explorer_com_for_watchdog(
-                Path::new(r"C:\Program Files\AutumnDeck\AutumnWatchdog.exe"),
+                Path::new(r"C:\Program Files\AutumnDeck\AutumnDeck.exe"),
                 false
             ),
             "Unpackaged install keeps Explorer COM detached watchdog launch"
         );
+    }
+
+    #[test]
+    fn issue16_minimized_cli_and_duplicate_startup_suppression() {
+        assert!(is_minimized_cli_flag(&[
+            "AutumnDeck.exe".into(),
+            "--minimized".into()
+        ]));
+        assert!(is_minimized_cli_flag(&[
+            "AutumnDeck.exe".into(),
+            "--start-minimized".into()
+        ]));
+        assert!(!is_minimized_cli_flag(&["AutumnDeck.exe".into()]));
+
+        // --minimized keeps both Onboarding & Settings suppressed even before onboarding finishes
+        assert_eq!(resolve_deferred_init_windows(true, false, false, false), (false, false));
+        // Normal first run opens Onboarding; explicit --settings opens Settings when onboarding_done=true
+        assert_eq!(resolve_deferred_init_windows(false, false, false, false), (true, false));
+        assert_eq!(resolve_deferred_init_windows(false, false, true, true), (false, true));
+        assert_eq!(resolve_deferred_init_windows(false, false, false, true), (false, false));
+
+        // Duplicate instance with --minimized never pops Settings
+        assert!(should_suppress_duplicate_popup(true, false, false, false, false, 60_000, 300_000));
+        // Explicit --settings or --onboarding ALWAYS opens Studio
+        assert!(!should_suppress_duplicate_popup(true, true, false, true, true, 1_000, 10_000));
+        // Dual logon launch within 25s (MSIX or legacy Run + Task) suppresses popup when start_minimized=true
+        assert!(should_suppress_duplicate_popup(false, false, false, true, true, 3_000, 15_000));
+        // Manual relaunch >25s later still opens Studio Settings normally
+        assert!(!should_suppress_duplicate_popup(false, false, false, true, false, 35_000, 500_000));
     }
 }

@@ -64,8 +64,10 @@ use crate::config::{
     cc_style_label, cc_style_subtitle, cc_styles_in_folder, default_dock_pinned, discover_video_wallpapers, discover_wallpapers_fast_local,
     is_msix_packaged, is_portable_mode, is_startup_enabled, is_static_image_wallpaper_path,
     open_app_data_folder, open_kofi_support_page, open_microsoft_store_review,
-    open_razorpay_support_page, pick_custom_rgb_color, portable_data_dir_display,
-    read_win_taskbar_prefs, set_startup_enabled, should_show_store_rating_card, vitals_style_badge,
+    open_razorpay_support_page, portable_data_dir_display,
+    read_win_taskbar_prefs, resolve_or_repair_wallpaper_path, set_portable_mode_enabled,
+    set_startup_enabled_for_cfg, should_show_store_rating_card, sync_startup_minimized_arg,
+    vitals_style_badge,
     vitals_style_horology, vitals_style_label, vitals_style_subtitle, vitals_styles_in_folder,
     AppConfig, AppShortcut, AppsThemeFolder, CanvasStylePreset, CcThemeFolder, CleanTopBarEdge,
     CleanTopBarStyle, ClockAlign, ClockElemId, ClockElemTransform, ClockStyle, ClockThemeFolder,
@@ -550,6 +552,141 @@ const CUSTOM_SKIN_SWATCHES: [u32; 8] = [
     0x1C2029, // Ink Dark
 ];
 
+const STUDIO_COLOR_PICKER_SWATCHES: [u32; 12] = [
+    0xFFFFFF, // Pure White
+    0xF5D07E, // Champagne Gold
+    0xF5A642, // Autumn Amber
+    0xFF6B6B, // Coral Crimson
+    0xF06595, // Rose Pink
+    0xB18CFF, // Studio Violet
+    0x4ECDC4, // Seafoam Teal
+    0x38B6FF, // Sky Cyan
+    0x51CF66, // Emerald Green
+    0x94D82D, // Lime Spark
+    0x2E3440, // Slate Graphite
+    0x12151C, // Obsidian Ink
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StudioColorPickerTarget {
+    CustomSkin { id: RainmeterSkinId, accent: bool },
+    TopBar { fg: bool },
+    DockModule { tab: TaskbarWidgetTab, fg: bool },
+    NativeTaskbar { target: u8 },
+}
+
+#[derive(Clone, Debug)]
+struct StudioColorPickerModal {
+    target: StudioColorPickerTarget,
+    title: String,
+    original_rgb: Option<u32>,
+    hue: f32,
+    sat: f32,
+    val: f32,
+    hex_buf: String,
+    hex_focused: bool,
+    hex_fresh: bool,
+    dragging_sv: bool,
+    dragging_hue: bool,
+}
+
+fn rgb_u32_to_hsv(rgb: u32) -> (f32, f32, f32) {
+    let r = ((rgb >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((rgb >> 8) & 0xFF) as f32 / 255.0;
+    let b = (rgb & 0xFF) as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d < 1e-6 {
+        0.0
+    } else if (max - r).abs() < 1e-6 {
+        60.0 * (((g - b) / d).rem_euclid(6.0))
+    } else if (max - g).abs() < 1e-6 {
+        60.0 * (((b - r) / d) + 2.0)
+    } else {
+        60.0 * (((r - g) / d) + 4.0)
+    };
+    let s = if max < 1e-6 { 0.0 } else { d / max };
+    (h.clamp(0.0, 360.0), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
+}
+
+fn hsv_to_rgb_u32(h: f32, s: f32, v: f32) -> u32 {
+    let h = h.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - (((h / 60.0) % 2.0) - 1.0).abs());
+    let m = v - c;
+    let (rp, gp, bp) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    let r = ((rp + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let g = ((gp + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let b = ((bp + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    (r << 16) | (g << 8) | b
+}
+
+impl StudioColorPickerModal {
+    fn open(target: StudioColorPickerTarget, title: String, original_rgb: Option<u32>, init_rgb: u32) -> Self {
+        let rgb = init_rgb & 0x00FF_FFFF;
+        let (hue, sat, val) = rgb_u32_to_hsv(rgb);
+        Self {
+            target,
+            title,
+            original_rgb,
+            hue,
+            sat,
+            val,
+            hex_buf: format!("{:06X}", rgb),
+            hex_focused: false,
+            hex_fresh: true,
+            dragging_sv: false,
+            dragging_hue: false,
+        }
+    }
+
+    fn current_rgb(&self) -> u32 {
+        hsv_to_rgb_u32(self.hue, self.sat, self.val)
+    }
+
+    fn set_rgb(&mut self, rgb: u32) {
+        let rgb = rgb & 0x00FF_FFFF;
+        let (h, s, v) = rgb_u32_to_hsv(rgb);
+        if s > 0.005 {
+            self.hue = h;
+        }
+        self.sat = s;
+        self.val = v;
+        self.hex_buf = format!("{:06X}", rgb);
+        self.hex_fresh = true;
+    }
+
+    fn update_sv_from_xy(&mut self, x: f32, y: f32) {
+        self.sat = ((x - 192.0) / 300.0).clamp(0.0, 1.0);
+        self.val = (1.0 - (y - 166.0) / 170.0).clamp(0.0, 1.0);
+        self.hex_buf = format!("{:06X}", self.current_rgb());
+        self.hex_focused = false;
+        self.hex_fresh = true;
+    }
+
+    fn update_hue_from_y(&mut self, y: f32) {
+        self.hue = (((y - 166.0) / 170.0).clamp(0.0, 1.0) * 359.5).clamp(0.0, 359.5);
+        self.hex_buf = format!("{:06X}", self.current_rgb());
+        self.hex_focused = false;
+        self.hex_fresh = true;
+    }
+}
+
 fn custom_skin_cat_pill_meta(idx: usize) -> (RainmeterCategory, &'static str, f32, f32) {
     let cat = RainmeterCategory::TABS[idx.min(RainmeterCategory::TABS.len() - 1)];
     let (x0, x1) = match idx {
@@ -565,13 +702,21 @@ fn custom_skin_cat_pill_meta(idx: usize) -> (RainmeterCategory, &'static str, f3
 
 fn custom_skins_for_cat(cat: RainmeterCategory) -> Vec<RainmeterSkinId> {
     match cat {
-        RainmeterCategory::All => RainmeterSkinId::ALL.to_vec(),
+        RainmeterCategory::All => RainmeterSkinId::GALLERY_ORDER.to_vec(),
         RainmeterCategory::Packs => Vec::new(),
-        other => RainmeterSkinId::ALL
+        other => RainmeterSkinId::GALLERY_ORDER
             .iter()
             .copied()
             .filter(|id| id.category() == other)
             .collect(),
+    }
+}
+
+fn custom_skin_item_count(cat: RainmeterCategory) -> usize {
+    if cat == RainmeterCategory::Packs {
+        RainmeterPackId::ALL.len()
+    } else {
+        custom_skins_for_cat(cat).len()
     }
 }
 
@@ -1275,6 +1420,19 @@ fn dock_module_prop_specs(tab: TaskbarWidgetTab, cfg: &AppConfig) -> Vec<(HitZon
                     if cfg.w_apps.per_app_brand_glow { "ON" } else { "OFF" }
                 ),
             ),
+            (
+                HitZone::TbWidgetProp4,
+                format!(
+                    "Preview: {}",
+                    match cfg.dock_thumb_delay_ms {
+                        0 => "Off (Tooltip)",
+                        1..=220 => "Instant",
+                        221..=550 => "Fast (0.35s)",
+                        551..=1499 => "1.0s Delay",
+                        _ => "2.0s Delay",
+                    }
+                ),
+            ),
         ],
         TaskbarWidgetTab::Clock => vec![
             (
@@ -1317,6 +1475,17 @@ fn dock_module_prop_specs(tab: TaskbarWidgetTab, cfg: &AppConfig) -> Vec<(HitZon
             (
                 HitZone::TbWidgetProp3,
                 format!("Net: {}", cfg.w_tray.net_style.label()),
+            ),
+            (
+                HitZone::TbWidgetProp5,
+                format!(
+                    "Menu: {}",
+                    if cfg.dock_tray_native_quick_settings {
+                        "Win Quick"
+                    } else {
+                        "Custom QS"
+                    }
+                ),
             ),
         ],
         TaskbarWidgetTab::HudWing => vec![
@@ -1863,9 +2032,483 @@ fn ext_layout_toggles(id: ExtWidgetId, wcfg: &ExtWidgetConfig) -> Vec<(&'static 
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GlobalSettingTarget {
+    TaskbarFolders,
+    TaskbarDockTab(DockCustomTab),
+    TaskbarModule(TaskbarWidgetTab),
+    CustomSkins(RainmeterCategory),
+    WidgetGallery,
+    WidgetDateTime(DtSubTab),
+    WidgetDateTimeThemes,
+    WidgetApps,
+    WidgetVitals,
+    WidgetMusic,
+    WidgetControlCenter,
+    WidgetExt(ExtWidgetId),
+    Wallpaper,
+    Suites,
+    AppSettings,
+    Onboarding,
+}
+
+struct StudioSettingEntry {
+    title: &'static str,
+    subtitle: &'static str,
+    section: &'static str,
+    keywords: &'static str,
+    target: GlobalSettingTarget,
+}
+
+const GLOBAL_SEARCH_PAGE_SIZE: usize = 7;
+
+const STUDIO_SETTINGS_INDEX: &[StudioSettingEntry] = &[
+    // Taskbar & Dock
+    StudioSettingEntry {
+        title: "Taskbar & Dock Theme Gallery",
+        subtitle: "Browse macOS, Windows, Glass, Gaming & Clean dock styles",
+        section: "Taskbar • Themes",
+        keywords: "theme style dock taskbar preset macos windows linux folder gallery",
+        target: GlobalSettingTarget::TaskbarFolders,
+    },
+    StudioSettingEntry {
+        title: "Dock Position & Screen Edge",
+        subtitle: "Move the dock to Bottom, Top, Left, or Right screen edge",
+        section: "Taskbar • 1. Position",
+        keywords: "position edge bottom top left right side dock location",
+        target: GlobalSettingTarget::TaskbarDockTab(DockCustomTab::LayoutHide),
+    },
+    StudioSettingEntry {
+        title: "Auto-Hide & Hover Reveal Mode",
+        subtitle: "Switch between Always Visible, Smart Hide, and Stealth Hover",
+        section: "Taskbar • 1. Position",
+        keywords: "hide autohide intellihide stealth always visible hover reveal maximize",
+        target: GlobalSettingTarget::TaskbarDockTab(DockCustomTab::LayoutHide),
+    },
+    StudioSettingEntry {
+        title: "Floating Edge Gap & Margin",
+        subtitle: "Adjust distance between the dock bar and the screen edge",
+        section: "Taskbar • 1. Position",
+        keywords: "gap margin distance floating offset spacing bottom",
+        target: GlobalSettingTarget::TaskbarDockTab(DockCustomTab::LayoutHide),
+    },
+    StudioSettingEntry {
+        title: "Split Right Tray & Virtual Dock Bar",
+        subtitle: "Detach right system tray pill, left-align apps, or full-edge bar",
+        section: "Taskbar • 1. Position",
+        keywords: "split tray detached pill left align superdock fullbar virtual bar mode",
+        target: GlobalSettingTarget::TaskbarDockTab(DockCustomTab::LayoutHide),
+    },
+    StudioSettingEntry {
+        title: "Dock Base Icon Size",
+        subtitle: "Scale resting taskbar and dock icons from compact to large",
+        section: "Taskbar • 2. Size",
+        keywords: "icon size scale width height px compact large dock size",
+        target: GlobalSettingTarget::TaskbarDockTab(DockCustomTab::SizeGlass),
+    },
+    StudioSettingEntry {
+        title: "Hover Magnification Zoom (100%–400%)",
+        subtitle: "Adjust clean macOS-style hover zoom magnification up to 400%",
+        section: "Taskbar • 2. Size",
+        keywords: "magnification zoom hover scale fisheye 100 150 200 250 300 400 percent enlarge",
+        target: GlobalSettingTarget::TaskbarDockTab(DockCustomTab::SizeGlass),
+    },
+    StudioSettingEntry {
+        title: "Dock Glass & Shelf Opacity",
+        subtitle: "Fine-tune glass translucency and shelf card opacity",
+        section: "Taskbar • 2. Size",
+        keywords: "opacity transparency alpha glass frosted shelf card clear",
+        target: GlobalSettingTarget::TaskbarDockTab(DockCustomTab::SizeGlass),
+    },
+    StudioSettingEntry {
+        title: "Corner Radius, Padding & Icon Gap",
+        subtitle: "Customize dock roundness, frame padding, and spacing between icons",
+        section: "Taskbar • 2. Size",
+        keywords: "corner radius rounded square padding spacing gap icon distance",
+        target: GlobalSettingTarget::TaskbarDockTab(DockCustomTab::SizeGlass),
+    },
+    StudioSettingEntry {
+        title: "Top Menu Bar Toggle & Placement",
+        subtitle: "Enable macOS-style top bar or stack it cleanly at the bottom",
+        section: "Taskbar • 3. Top Bar",
+        keywords: "top bar menu bar macos enable bottom stacked desktop only edge",
+        target: GlobalSettingTarget::TaskbarDockTab(DockCustomTab::TopBar),
+    },
+    StudioSettingEntry {
+        title: "Top Bar Style, Height & Opacity",
+        subtitle: "Choose full-width or floating pill top bar height, tint & blur",
+        section: "Taskbar • 3. Top Bar",
+        keywords: "top bar style floating full width height opacity blur color",
+        target: GlobalSettingTarget::TaskbarDockTab(DockCustomTab::TopBar),
+    },
+    StudioSettingEntry {
+        title: "Shelf Backdrop, Rim & Reflections",
+        subtitle: "Toggle dock plate backdrop, border rim, and glass highlights",
+        section: "Taskbar • Modules",
+        keywords: "shelf backdrop plate border rim reflections theme art",
+        target: GlobalSettingTarget::TaskbarModule(TaskbarWidgetTab::ShelfFrame),
+    },
+    StudioSettingEntry {
+        title: "App Icons, Running Dots & Dividers",
+        subtitle: "Configure running indicators, slot cards, dividers & spacers",
+        section: "Taskbar • Modules",
+        keywords: "apps icons running dots indicators slot cards dividers spacer pin",
+        target: GlobalSettingTarget::TaskbarModule(TaskbarWidgetTab::AppDock),
+    },
+    StudioSettingEntry {
+        title: "Running App Labels, Tooltips & Thumbnail Delay",
+        subtitle: "Show open titles, tooltip-only mode & hover thumbnail delay (Off / 1s–3s)",
+        section: "Taskbar • Modules",
+        keywords: "labels text title font size color running apps icon only tooltip hover thumbnail preview delay 2s",
+        target: GlobalSettingTarget::TaskbarModule(TaskbarWidgetTab::AppDock),
+    },
+    StudioSettingEntry {
+        title: "Taskbar Clock, Seconds & Date Format",
+        subtitle: "Toggle seconds (:ss), 24-hour clock, date line, weekday & clock style",
+        section: "Taskbar • Modules",
+        keywords: "clock time seconds date weekday 24h 12h wheel scroll timezone",
+        target: GlobalSettingTarget::TaskbarModule(TaskbarWidgetTab::Clock),
+    },
+    StudioSettingEntry {
+        title: "System Tray, Quick Settings & Hidden Icons (^)",
+        subtitle: "Custom Quick Settings menu vs Windows Win+A, hidden icons bar & meters",
+        section: "Taskbar • Modules",
+        keywords: "system tray hidden icons chevron overflow secondary bar wifi network audio volume battery quick settings win+a control center menu custom native",
+        target: GlobalSettingTarget::TaskbarModule(TaskbarWidgetTab::SystemTray),
+    },
+    StudioSettingEntry {
+        title: "Tray Emoji & Input Language Switcher",
+        subtitle: "Show or hide Emoji (Win+.) and Input Language (ENG) tray buttons",
+        section: "Taskbar • Modules",
+        keywords: "emoji input language keyboard eng layout switcher tray",
+        target: GlobalSettingTarget::TaskbarModule(TaskbarWidgetTab::SystemTray),
+    },
+    StudioSettingEntry {
+        title: "HUD Telemetry Wing & Active App Chip",
+        subtitle: "Display live CPU/RAM telemetry and active window chip on the dock",
+        section: "Taskbar • Modules",
+        keywords: "hud telemetry cpu ram wing active app chip stats",
+        target: GlobalSettingTarget::TaskbarModule(TaskbarWidgetTab::HudWing),
+    },
+    StudioSettingEntry {
+        title: "Start Button, Search, Trash & Studio Icons",
+        subtitle: "Toggle Start badge style, Search, Task View, Trash & Studio icon",
+        section: "Taskbar • Modules",
+        keywords: "start button badge search task view recycle bin trash studio utilities",
+        target: GlobalSettingTarget::TaskbarModule(TaskbarWidgetTab::Utilities),
+    },
+    StudioSettingEntry {
+        title: "Taskbar Audio Visualizer FX",
+        subtitle: "Choose live reactive audio bars, glow waves, mirror & colors",
+        section: "Taskbar • 5. FX & Color",
+        keywords: "visualizer spectrum audio bars wave mirror glow fx music reactive",
+        target: GlobalSettingTarget::TaskbarDockTab(DockCustomTab::FxColor),
+    },
+    StudioSettingEntry {
+        title: "Surface Blur, Acrylic & Custom Colors",
+        subtitle: "Set Acrylic/Clear blur, match wallpaper colors, or pick custom RGB",
+        section: "Taskbar • 5. FX & Color",
+        keywords: "blur acrylic mica clear wallpaper match color tint custom background rim",
+        target: GlobalSettingTarget::TaskbarDockTab(DockCustomTab::FxColor),
+    },
+    StudioSettingEntry {
+        title: "Dock Hover & Click Animations",
+        subtitle: "Choose Wave Zoom, Spring Lift, Bounce, Subtle Scale, or None",
+        section: "Taskbar • 6. Motion",
+        keywords: "animation hover click wave zoom spring lift tilt pop ripple bounce idle motion",
+        target: GlobalSettingTarget::TaskbarDockTab(DockCustomTab::Animations),
+    },
+    // Custom Skins (Rainmeter)
+    StudioSettingEntry {
+        title: "Rainmeter Frameless Skins Gallery",
+        subtitle: "Enable 38 frameless clocks, players, visualizers, weather & Artisan skins",
+        section: "Custom • Skins",
+        keywords: "rainmeter custom skins frameless tourbillon kyoto hinoki orbital prismatic mond jax astrolabe fliqlo tokyo kanji cyber cassette turntable synthwave eclipse aurora prism radar diorama avionics calendar solstice",
+        target: GlobalSettingTarget::CustomSkins(RainmeterCategory::All),
+    },
+    StudioSettingEntry {
+        title: "Custom Skin Packs & Artisan Collector",
+        subtitle: "Apply 11 curated multi-skin packs (Tourbillon Noir, Kyoto Hinoki, Orbital MK-II)",
+        section: "Custom • Packs",
+        keywords: "packs bundle artisan collector tourbillon kyoto hinoki orbital rainmeter preset setup skin collection tokyo analog hifi cyber cockpit solar eclipse",
+        target: GlobalSettingTarget::CustomSkins(RainmeterCategory::Packs),
+    },
+    // Desktop Widgets
+    StudioSettingEntry {
+        title: "Desktop Widgets Gallery & Monitor",
+        subtitle: "Browse all widgets, toggle master switch, lock positions & monitor",
+        section: "Widgets • Gallery",
+        keywords: "widgets desktop gallery master lock unlock monitor display screen",
+        target: GlobalSettingTarget::WidgetGallery,
+    },
+    StudioSettingEntry {
+        title: "Date & Time Widget Layout",
+        subtitle: "Customize desktop clock elements, alignment, date line & AM/PM",
+        section: "Widgets • Date & Time",
+        keywords: "clock date time widget layout alignment seconds am pm weekday",
+        target: GlobalSettingTarget::WidgetDateTime(DtSubTab::Layout),
+    },
+    StudioSettingEntry {
+        title: "Date & Time Widget Fonts",
+        subtitle: "Pick calligraphy, serif, modern, or custom installed clock fonts",
+        section: "Widgets • Date & Time",
+        keywords: "font typography typeface calligraphy script serif bold clock",
+        target: GlobalSettingTarget::WidgetDateTime(DtSubTab::Fonts),
+    },
+    StudioSettingEntry {
+        title: "Date & Time Widget Colors & Materials",
+        subtitle: "Adjust clock accent colors, frosted glass plate & corner radius",
+        section: "Widgets • Date & Time",
+        keywords: "color palette accent glass material opacity plate clock",
+        target: GlobalSettingTarget::WidgetDateTime(DtSubTab::Colors),
+    },
+    StudioSettingEntry {
+        title: "Luxury Horology Watch Widgets",
+        subtitle: "Switch between mechanical watch dials, bezels & chronometers",
+        section: "Widgets • Horology",
+        keywords: "horology watch analog mechanical dial bezel rolex omega chrono",
+        target: GlobalSettingTarget::WidgetDateTimeThemes,
+    },
+    StudioSettingEntry {
+        title: "App Launcher Widget",
+        subtitle: "Manage pinned quick-launch apps, names, and icons on desktop",
+        section: "Widgets • Apps",
+        keywords: "app launcher shortcuts pinned icons desktop widget",
+        target: GlobalSettingTarget::WidgetApps,
+    },
+    StudioSettingEntry {
+        title: "System Vitals (CPU / RAM / Power) Widget",
+        subtitle: "Configure CPU, RAM, GPU thermal rings, gauges & power buttons",
+        section: "Widgets • Vitals",
+        keywords: "vitals cpu ram memory battery gpu temperature ring gauge shutdown sleep",
+        target: GlobalSettingTarget::WidgetVitals,
+    },
+    StudioSettingEntry {
+        title: "Music Player & Visualizer Widget",
+        subtitle: "Choose vinyl deck, cassette, album art & audio spectrum bars",
+        section: "Widgets • Music",
+        keywords: "music media player spotify vinyl cassette turntable visualizer album cover",
+        target: GlobalSettingTarget::WidgetMusic,
+    },
+    StudioSettingEntry {
+        title: "Quick Control Center Widget",
+        subtitle: "Customize quick toggles for volume, Wi-Fi, Bluetooth & brightness",
+        section: "Widgets • Control Center",
+        keywords: "control center quick settings volume brightness wifi bluetooth toggle",
+        target: GlobalSettingTarget::WidgetControlCenter,
+    },
+    StudioSettingEntry {
+        title: "Weather Forecast Widget",
+        subtitle: "Configure local weather city, Celsius/Fahrenheit & sky icons",
+        section: "Widgets • Weather",
+        keywords: "weather forecast temperature city celsius fahrenheit rain sun",
+        target: GlobalSettingTarget::WidgetExt(ExtWidgetId::Weather),
+    },
+    StudioSettingEntry {
+        title: "Desktop Search Bar Widget",
+        subtitle: "Add a quick Google, Bing, or DuckDuckGo desktop search bar",
+        section: "Widgets • Search Bar",
+        keywords: "search bar web google bing duckduckgo desktop launcher",
+        target: GlobalSettingTarget::WidgetExt(ExtWidgetId::SearchBar),
+    },
+    StudioSettingEntry {
+        title: "Personal Greeting & Quote Widget",
+        subtitle: "Customize desktop welcome greeting text, alignment & style",
+        section: "Widgets • Greeting",
+        keywords: "greeting quote welcome name message desktop",
+        target: GlobalSettingTarget::WidgetExt(ExtWidgetId::Greeting),
+    },
+    StudioSettingEntry {
+        title: "Network Speed Monitor Widget",
+        subtitle: "Display live upload and download bandwidth speeds on desktop",
+        section: "Widgets • Network",
+        keywords: "network speed upload download mbps wifi ethernet bandwidth",
+        target: GlobalSettingTarget::WidgetExt(ExtWidgetId::Network),
+    },
+    StudioSettingEntry {
+        title: "GPU Telemetry Widget",
+        subtitle: "Monitor GPU utilization, VRAM usage, and graphics temperature",
+        section: "Widgets • GPU",
+        keywords: "gpu graphics card vram temperature nvidia amd intel telemetry",
+        target: GlobalSettingTarget::WidgetExt(ExtWidgetId::Gpu),
+    },
+    StudioSettingEntry {
+        title: "Audio Output Switcher Widget",
+        subtitle: "Switch speakers and headphones quickly from your desktop",
+        section: "Widgets • Audio",
+        keywords: "audio output switcher speakers headphones sound device",
+        target: GlobalSettingTarget::WidgetExt(ExtWidgetId::AudioSwitcher),
+    },
+    StudioSettingEntry {
+        title: "Notes & Checklist Widget",
+        subtitle: "Edit desktop sticky notes title and interactive checklist tasks",
+        section: "Widgets • Notes",
+        keywords: "notes checklist todo tasks sticky list memo",
+        target: GlobalSettingTarget::WidgetExt(ExtWidgetId::Notes),
+    },
+    StudioSettingEntry {
+        title: "Monthly Calendar Widget",
+        subtitle: "Display an interactive month and day grid on your desktop",
+        section: "Widgets • Calendar",
+        keywords: "calendar month day date schedule grid",
+        target: GlobalSettingTarget::WidgetExt(ExtWidgetId::Calendar),
+    },
+    StudioSettingEntry {
+        title: "Pomodoro Focus Timer Widget",
+        subtitle: "Run focus and break countdown sessions right on your desktop",
+        section: "Widgets • Pomodoro",
+        keywords: "pomodoro timer focus countdown study work break",
+        target: GlobalSettingTarget::WidgetExt(ExtWidgetId::Pomodoro),
+    },
+    StudioSettingEntry {
+        title: "World Clock Multi-City Widget",
+        subtitle: "Track multiple international cities and timezones side by side",
+        section: "Widgets • World Clock",
+        keywords: "world clock timezone cities utc london tokyo new york",
+        target: GlobalSettingTarget::WidgetExt(ExtWidgetId::WorldClock),
+    },
+    StudioSettingEntry {
+        title: "Clipboard History Widget",
+        subtitle: "View and copy recent clipboard snippets quickly from desktop",
+        section: "Widgets • Clipboard",
+        keywords: "clipboard history copy paste snippets text",
+        target: GlobalSettingTarget::WidgetExt(ExtWidgetId::Clipboard),
+    },
+    StudioSettingEntry {
+        title: "Disk Drives & Storage Widget",
+        subtitle: "Monitor free and used space across SSDs and hard drives",
+        section: "Widgets • Drives",
+        keywords: "drives disk storage ssd hdd space capacity",
+        target: GlobalSettingTarget::WidgetExt(ExtWidgetId::Drives),
+    },
+    StudioSettingEntry {
+        title: "Top Processes Monitor Widget",
+        subtitle: "See top CPU and RAM consuming applications in real time",
+        section: "Widgets • Processes",
+        keywords: "processes task manager cpu ram apps monitor",
+        target: GlobalSettingTarget::WidgetExt(ExtWidgetId::Processes),
+    },
+    StudioSettingEntry {
+        title: "Recycle Bin Widget",
+        subtitle: "Monitor trash size and empty the Recycle Bin from desktop",
+        section: "Widgets • Recycle Bin",
+        keywords: "recycle bin trash empty delete files",
+        target: GlobalSettingTarget::WidgetExt(ExtWidgetId::RecycleBin),
+    },
+    // Wallpaper & Suites
+    StudioSettingEntry {
+        title: "Live Video & Static Wallpaper",
+        subtitle: "Pick MP4/image wallpapers, volume, FPS cap & pause on maximize",
+        section: "Wallpaper",
+        keywords: "wallpaper video mp4 live static background mute volume fps pause maximize",
+        target: GlobalSettingTarget::Wallpaper,
+    },
+    StudioSettingEntry {
+        title: "Complete Desktop Suites",
+        subtitle: "Apply coordinated taskbar, widget & wallpaper desktop themes",
+        section: "Suites",
+        keywords: "suites complete desktop themes bundles macos cyberpunk glass nord",
+        target: GlobalSettingTarget::Suites,
+    },
+    // App Settings
+    StudioSettingEntry {
+        title: "Studio Theme & UI Window Scale",
+        subtitle: "Switch Studio Dark/Light/Forest theme and scale UI (85%–130%)",
+        section: "Settings",
+        keywords: "studio theme warm dark slate light forest ui scale window size 85 100 115 130 zoom",
+        target: GlobalSettingTarget::AppSettings,
+    },
+    StudioSettingEntry {
+        title: "Performance Mode & Animation FPS",
+        subtitle: "Tune Smooth / Balanced / Eco mode and global animation FPS",
+        section: "Settings",
+        keywords: "performance mode smooth balanced eco fps frame rate 60 120 hz battery cpu",
+        target: GlobalSettingTarget::AppSettings,
+    },
+    StudioSettingEntry {
+        title: "Launch at Startup, Start Minimized & Game Mode",
+        subtitle: "Start with Windows, start minimized to tray (--minimized), pause in games & 24h",
+        section: "Settings",
+        keywords: "startup boot autostart minimized tray silent windows game mode fullscreen pause 24h clock",
+        target: GlobalSettingTarget::AppSettings,
+    },
+    StudioSettingEntry {
+        title: "Portable Mode, Data Folder & Diagnostics",
+        subtitle: "Toggle 0-Registry Portable Mode (.\\Data), open folder, or export logs",
+        section: "Settings",
+        keywords: "portable zero registry config ini data folder diagnostics export logs backup reset",
+        target: GlobalSettingTarget::AppSettings,
+    },
+    StudioSettingEntry {
+        title: "Quick Setup Onboarding Wizard",
+        subtitle: "Re-run the 3-step guided setup for dock style, hide mode & weather",
+        section: "Settings",
+        keywords: "onboarding quick setup wizard tutorial first run reset",
+        target: GlobalSettingTarget::Onboarding,
+    },
+];
+
+fn filter_global_settings(query: &str) -> Vec<usize> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return (0..STUDIO_SETTINGS_INDEX.len()).collect();
+    }
+    let tokens: Vec<&str> = q.split_whitespace().filter(|t| !t.is_empty()).collect();
+    if tokens.is_empty() {
+        return (0..STUDIO_SETTINGS_INDEX.len()).collect();
+    }
+    let mut scored: Vec<(i32, usize)> = Vec::new();
+    for (idx, entry) in STUDIO_SETTINGS_INDEX.iter().enumerate() {
+        let title_l = entry.title.to_ascii_lowercase();
+        let sub_l = entry.subtitle.to_ascii_lowercase();
+        let sec_l = entry.section.to_ascii_lowercase();
+        let kw_l = entry.keywords.to_ascii_lowercase();
+        let mut all_ok = true;
+        let mut score = 0i32;
+        for tok in &tokens {
+            let mut tok_score = 0i32;
+            if title_l.starts_with(tok) {
+                tok_score = tok_score.max(100);
+            } else if title_l.contains(tok) {
+                tok_score = tok_score.max(60);
+            }
+            if sec_l.contains(tok) {
+                tok_score = tok_score.max(35);
+            }
+            if sub_l.contains(tok) {
+                tok_score = tok_score.max(25);
+            }
+            if kw_l.contains(tok) {
+                tok_score = tok_score.max(18);
+            }
+            if tok_score == 0 {
+                all_ok = false;
+                break;
+            }
+            score += tok_score;
+        }
+        if all_ok {
+            if title_l.contains(&q) {
+                score += 45;
+            }
+            scored.push((score, idx));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, i)| i).collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum HitZone {
     None,
     TitleDrag,
+    OpenGlobalSearch,
+    CloseGlobalSearch,
+    GlobalSearchInput,
+    ClearGlobalSearch,
+    GlobalSearchPrevPage,
+    GlobalSearchNextPage,
+    SelectGlobalSearchResult(usize),
+    GlobalSearchModalBody,
     BtnHeaderRazorpay,
     BtnHeaderKofi,
     BtnMinimize,
@@ -1888,6 +2531,16 @@ enum HitZone {
     CustomSkinColorSwatch(usize),
     CustomSkinColorPick,
     CustomSkinColorReset,
+    ColorPickerBackdrop,
+    ColorPickerBody,
+    ColorPickerClose,
+    ColorPickerSvSquare,
+    ColorPickerHueBar,
+    ColorPickerOrigSwatch,
+    ColorPickerHexField,
+    ColorPickerSwatch(usize),
+    ColorPickerCancel,
+    ColorPickerApply,
     ResetCustomSkinPos,
     ResetCustomSkin,
     DisableAllCustomSkins,
@@ -1920,8 +2573,10 @@ enum HitZone {
     ToggleTaskView,
     ToggleWidgets,
     ToggleStartup,
+    ToggleStartMinimized,
     ToggleGameModePause,
     BtnExportDiagnostics,
+    BtnTogglePortable,
     BtnToggleNow,
     BtnQuitApp,
     OnboardStep(u8),
@@ -1963,6 +2618,7 @@ enum HitZone {
     TbWidgetProp2,
     TbWidgetProp3,
     TbWidgetProp4,
+    TbWidgetProp5,
     TbWidgetElemToggle(u8),
     ToggleTrayIconsMaster,
     ToggleTrayEmoji,
@@ -2242,6 +2898,7 @@ pub enum SettingsCommand {
     ConfigImported,
     GameModeUpdated,
     ExportDiagnostics,
+    PortableModeUpdated,
     OnboardingFinished,
     StoreReviewUpdated,
     RefreshWeatherLocation,
@@ -2601,6 +3258,10 @@ pub struct SettingsController {
     custom_skin_color_accent: bool,
     /// 0 = Main Pill, 1 = Right Tray, 2 = Font Color (apps + clock + tray text in Super Taskbar)
     native_tb_color_target: u8,
+    color_picker: Option<StudioColorPickerModal>,
+    global_search_open: bool,
+    global_search_query: String,
+    global_search_page: usize,
     tb_search_query: String,
     tb_search_focused: bool,
     suite_search_query: String,
@@ -2919,9 +3580,13 @@ impl SettingsController {
             top_bar_color_fg: false,
             custom_skin_cat: RainmeterCategory::All,
             custom_skin_page: 0,
-            selected_custom_skin: RainmeterSkinId::MondClock,
+            selected_custom_skin: RainmeterSkinId::TourbillonSkeleton,
             custom_skin_color_accent: false,
             native_tb_color_target: 0,
+            color_picker: None,
+            global_search_open: false,
+            global_search_query: String::new(),
+            global_search_page: 0,
             tb_search_query: String::new(),
             tb_search_focused: false,
             suite_search_query: String::new(),
@@ -3216,6 +3881,19 @@ impl SettingsController {
     }
 
     fn apply_mouse_wheel_delta(&mut self, delta: i16) -> bool {
+        if self.global_search_open {
+            let step = self.consume_wheel_step(delta, 120);
+            let matches = filter_global_settings(&self.global_search_query);
+            let max_page = matches.len().saturating_sub(1) / GLOBAL_SEARCH_PAGE_SIZE;
+            if step < 0 && self.global_search_page < max_page {
+                self.global_search_page += 1;
+                return true;
+            } else if step > 0 && self.global_search_page > 0 {
+                self.global_search_page -= 1;
+                return true;
+            }
+            return false;
+        }
         if self.active_tab == StudioTab::Taskbar && self.taskbar_page == TaskbarPage::Themes {
             let step = self.consume_wheel_step(delta, 180);
             let list = self.active_taskbar_themes();
@@ -3371,12 +4049,10 @@ impl SettingsController {
                 self.wallpaper_scroll -= 1;
                 return true;
             }
-        } else if self.active_tab == StudioTab::CustomSkins
-            && self.custom_skin_cat != RainmeterCategory::Packs
-        {
+        } else if self.active_tab == StudioTab::CustomSkins {
             let step = self.consume_wheel_step(delta, 160);
-            let list = custom_skins_for_cat(self.custom_skin_cat);
-            let max_page = list.len().saturating_sub(1) / 4;
+            let total = custom_skin_item_count(self.custom_skin_cat);
+            let max_page = total.saturating_sub(1) / 4;
             if step < 0 && self.custom_skin_page < max_page {
                 self.custom_skin_page += 1;
                 return true;
@@ -4515,7 +5191,8 @@ impl SettingsController {
         self.active_tab = StudioTab::CustomSkins;
         self.selected_custom_skin = id;
         self.custom_skin_cat = id.category();
-        self.custom_skin_page = 0;
+        let list = custom_skins_for_cat(self.custom_skin_cat);
+        self.custom_skin_page = list.iter().position(|&x| x == id).unwrap_or(0) / 4;
         self.open(cfg, taskbar_hidden);
     }
 
@@ -5038,6 +5715,118 @@ impl SettingsController {
                 Some((LRESULT(1), SettingsCommand::None))
             }
             WM_KEYDOWN => {
+                if self.color_picker.is_some() {
+                    match wparam.0 {
+                        VK_ESCAPE_CODE => {
+                            let cmd = self.cancel_color_picker(cfg);
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                            return Some((LRESULT(0), cmd));
+                        }
+                        VK_RETURN_CODE => {
+                            let cmd = self.commit_color_picker(cfg);
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                            return Some((LRESULT(0), cmd));
+                        }
+                        VK_BACK_CODE => {
+                            let mut live_cmd = SettingsCommand::None;
+                            if let Some(ref mut cp) = self.color_picker {
+                                cp.hex_focused = true;
+                                cp.hex_fresh = false;
+                                cp.hex_buf.pop();
+                                if cp.hex_buf.len() == 6 {
+                                    if let Ok(rgb) = u32::from_str_radix(&cp.hex_buf, 16) {
+                                        cp.set_rgb(rgb);
+                                        cp.hex_focused = true;
+                                        cp.hex_fresh = false;
+                                        let tgt = cp.target;
+                                        live_cmd = self.apply_color_picker_value(tgt, Some(rgb), cfg);
+                                    }
+                                }
+                            }
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                            return Some((LRESULT(0), live_cmd));
+                        }
+                        _ => return Some((LRESULT(0), SettingsCommand::None)),
+                    }
+                }
+                let ctrl_held = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+                if !self.onboarding_active && ctrl_held && (wparam.0 == 0x46 || wparam.0 == 0x4B) {
+                    self.global_search_open = true;
+                    self.global_search_page = 0;
+                    self.editing_app_name = None;
+                    self.editing_note_slot = None;
+                    unsafe {
+                        let _ = InvalidateRect(Some(self.hwnd), None, false);
+                    }
+                    return Some((LRESULT(0), SettingsCommand::None));
+                }
+                if self.global_search_open {
+                    match wparam.0 {
+                        VK_ESCAPE_CODE => {
+                            if !self.global_search_query.is_empty() {
+                                self.global_search_query.clear();
+                                self.global_search_page = 0;
+                            } else {
+                                self.global_search_open = false;
+                            }
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                            return Some((LRESULT(0), SettingsCommand::None));
+                        }
+                        VK_BACK_CODE => {
+                            if self.global_search_query.pop().is_some() {
+                                self.global_search_page = 0;
+                                unsafe {
+                                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                                }
+                            }
+                            return Some((LRESULT(0), SettingsCommand::None));
+                        }
+                        VK_RETURN_CODE => {
+                            let matches = filter_global_settings(&self.global_search_query);
+                            let start = self.global_search_page * GLOBAL_SEARCH_PAGE_SIZE;
+                            if let Some(&entry_idx) = matches.get(start).or_else(|| matches.first()) {
+                                self.jump_to_global_setting(entry_idx, cfg);
+                            } else {
+                                self.global_search_open = false;
+                            }
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                            return Some((LRESULT(0), SettingsCommand::None));
+                        }
+                        0x21 | 0x26 => {
+                            // PageUp / Up -> previous page
+                            if self.global_search_page > 0 {
+                                self.global_search_page -= 1;
+                                unsafe {
+                                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                                }
+                            }
+                            return Some((LRESULT(0), SettingsCommand::None));
+                        }
+                        0x22 | 0x28 => {
+                            // PageDown / Down -> next page
+                            let matches = filter_global_settings(&self.global_search_query);
+                            let max_page = matches.len().saturating_sub(1) / GLOBAL_SEARCH_PAGE_SIZE;
+                            if self.global_search_page < max_page {
+                                self.global_search_page += 1;
+                                unsafe {
+                                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                                }
+                            }
+                            return Some((LRESULT(0), SettingsCommand::None));
+                        }
+                        _ => return Some((LRESULT(0), SettingsCommand::None)),
+                    }
+                }
                 if let Some(slot) = self.editing_app_name {
                     match wparam.0 {
                         VK_RETURN_CODE | VK_ESCAPE_CODE => {
@@ -5311,6 +6100,50 @@ impl SettingsController {
                 Some((LRESULT(0), SettingsCommand::None))
             }
             WM_CHAR => {
+                if self.color_picker.is_some() {
+                    let ch = (wparam.0 & 0xFFFF) as u16;
+                    let mut live_cmd = SettingsCommand::None;
+                    if let Some(c) = char::from_u32(ch as u32) {
+                        if c.is_ascii_hexdigit() {
+                            if let Some(ref mut cp) = self.color_picker {
+                                cp.hex_focused = true;
+                                if cp.hex_fresh || cp.hex_buf.len() >= 6 {
+                                    cp.hex_buf.clear();
+                                    cp.hex_fresh = false;
+                                }
+                                cp.hex_buf.push(c.to_ascii_uppercase());
+                                if cp.hex_buf.len() == 6 {
+                                    if let Ok(rgb) = u32::from_str_radix(&cp.hex_buf, 16) {
+                                        let tgt = cp.target;
+                                        cp.set_rgb(rgb);
+                                        cp.hex_focused = true;
+                                        cp.hex_fresh = false;
+                                        live_cmd = self.apply_color_picker_value(tgt, Some(rgb), cfg);
+                                    }
+                                }
+                            }
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                        }
+                    }
+                    return Some((LRESULT(0), live_cmd));
+                }
+                if self.global_search_open {
+                    let ch = (wparam.0 & 0xFFFF) as u16;
+                    if ch >= 32 && ch != 127 {
+                        if let Some(c) = char::from_u32(ch as u32) {
+                            if self.global_search_query.chars().count() < 42 {
+                                self.global_search_query.push(c);
+                                self.global_search_page = 0;
+                            }
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                        }
+                    }
+                    return Some((LRESULT(0), SettingsCommand::None));
+                }
                 if let Some(slot) = self.editing_app_name {
                     let ch = (wparam.0 & 0xFFFF) as u16;
                     if ch >= 32 && ch != 127 {
@@ -5498,6 +6331,38 @@ impl SettingsController {
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.u;
                 self.tb_mouse_logic = Some((px, py));
 
+                if let Some((is_sv, is_hue)) = self
+                    .color_picker
+                    .as_ref()
+                    .map(|cp| (cp.dragging_sv, cp.dragging_hue))
+                {
+                    if is_sv || is_hue {
+                        let mut live_cmd = SettingsCommand::None;
+                        if let Some(ref mut cp) = self.color_picker {
+                            if is_sv {
+                                cp.update_sv_from_xy(px, py);
+                            } else {
+                                cp.update_hue_from_y(py);
+                            }
+                            let rgb = cp.current_rgb();
+                            let tgt = cp.target;
+                            let now = Instant::now();
+                            let allow = self
+                                .last_live_preview_at
+                                .map(|t| now.duration_since(t) >= Duration::from_millis(16))
+                                .unwrap_or(true);
+                            if allow {
+                                self.last_live_preview_at = Some(now);
+                                live_cmd = self.apply_color_picker_value(tgt, Some(rgb), cfg);
+                            }
+                        }
+                        unsafe {
+                            let _ = InvalidateRect(Some(self.hwnd), None, false);
+                        }
+                        return Some((LRESULT(0), live_cmd));
+                    }
+                }
+
                 if self.canvas_drag.is_some() {
                     self.update_canvas_drag(px, py);
                     unsafe {
@@ -5559,6 +6424,10 @@ impl SettingsController {
                 self.canvas_drag = None;
                 self.canvas_snap_lines = (None, None);
                 self.pressed_zone = HitZone::None;
+                if let Some(ref mut cp) = self.color_picker {
+                    cp.dragging_sv = false;
+                    cp.dragging_hue = false;
+                }
                 Some((LRESULT(0), SettingsCommand::None))
             }
             WM_LBUTTONDOWN => {
@@ -5578,6 +6447,46 @@ impl SettingsController {
                 }
 
                 let zone = self.hit_test(px, py);
+
+                if self.color_picker.is_some() {
+                    match zone {
+                        HitZone::ColorPickerSvSquare => {
+                            let mut cmd = SettingsCommand::None;
+                            if let Some(ref mut cp) = self.color_picker {
+                                cp.dragging_sv = true;
+                                cp.dragging_hue = false;
+                                cp.update_sv_from_xy(px, py);
+                                let rgb = cp.current_rgb();
+                                let tgt = cp.target;
+                                cmd = self.apply_color_picker_value(tgt, Some(rgb), cfg);
+                            }
+                            self.pressed_zone = zone;
+                            unsafe {
+                                SetCapture(self.hwnd);
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                            return Some((LRESULT(0), cmd));
+                        }
+                        HitZone::ColorPickerHueBar => {
+                            let mut cmd = SettingsCommand::None;
+                            if let Some(ref mut cp) = self.color_picker {
+                                cp.dragging_hue = true;
+                                cp.dragging_sv = false;
+                                cp.update_hue_from_y(py);
+                                let rgb = cp.current_rgb();
+                                let tgt = cp.target;
+                                cmd = self.apply_color_picker_value(tgt, Some(rgb), cfg);
+                            }
+                            self.pressed_zone = zone;
+                            unsafe {
+                                SetCapture(self.hwnd);
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                            return Some((LRESULT(0), cmd));
+                        }
+                        _ => {}
+                    }
+                }
 
                 if !matches!(zone, HitZone::EditAppName(_)) {
                     self.editing_app_name = None;
@@ -5663,6 +6572,35 @@ impl SettingsController {
                 }
             }
             WM_LBUTTONUP => {
+                if let Some((was_sv, was_hue)) = self
+                    .color_picker
+                    .as_ref()
+                    .map(|cp| (cp.dragging_sv, cp.dragging_hue))
+                {
+                    if was_sv || was_hue {
+                        self.pressed_zone = HitZone::None;
+                        let px = (lparam.0 & 0xFFFF) as i16 as f32 / self.u;
+                        let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.u;
+                        let mut cmd = SettingsCommand::None;
+                        if let Some(ref mut cp) = self.color_picker {
+                            cp.dragging_sv = false;
+                            cp.dragging_hue = false;
+                            if was_sv {
+                                cp.update_sv_from_xy(px, py);
+                            } else {
+                                cp.update_hue_from_y(py);
+                            }
+                            let rgb = cp.current_rgb();
+                            let tgt = cp.target;
+                            cmd = self.apply_color_picker_value(tgt, Some(rgb), cfg);
+                        }
+                        unsafe {
+                            let _ = ReleaseCapture();
+                            let _ = InvalidateRect(Some(self.hwnd), None, false);
+                        }
+                        return Some((LRESULT(0), cmd));
+                    }
+                }
                 if self.canvas_drag.take().is_some() {
                     self.canvas_snap_lines = (None, None);
                     self.pressed_zone = HitZone::None;
@@ -6725,7 +7663,7 @@ impl SettingsController {
             return None;
         }
         if kind == SliderKind::MacDockMagPct {
-            let new_mag = (100.0 + t * 150.0).round() as u8;
+            let new_mag = (100.0 + t * 300.0).round() as u16;
             if new_mag != cfg.mac_dock_mag_pct {
                 cfg.mac_dock_mag_pct = new_mag;
                 self.draft_cfg.mac_dock_mag_pct = new_mag;
@@ -7155,6 +8093,14 @@ impl SettingsController {
             zone,
             HitZone::None
                 | HitZone::TitleDrag
+                | HitZone::OpenGlobalSearch
+                | HitZone::CloseGlobalSearch
+                | HitZone::GlobalSearchInput
+                | HitZone::ClearGlobalSearch
+                | HitZone::GlobalSearchPrevPage
+                | HitZone::GlobalSearchNextPage
+                | HitZone::SelectGlobalSearchResult(_)
+                | HitZone::GlobalSearchModalBody
                 | HitZone::BtnHeaderRazorpay
                 | HitZone::BtnHeaderKofi
                 | HitZone::BtnRateStore
@@ -7323,8 +8269,8 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::ScrollCustomSkinsNext => {
-                let list = custom_skins_for_cat(self.custom_skin_cat);
-                let max_p = list.len().saturating_sub(1) / 4;
+                let total = custom_skin_item_count(self.custom_skin_cat);
+                let max_p = total.saturating_sub(1) / 4;
                 if self.custom_skin_page < max_p {
                     self.custom_skin_page += 1;
                 }
@@ -7344,6 +8290,7 @@ impl SettingsController {
             }
             HitZone::ApplyCustomSkinPack(pack) => {
                 cfg.apply_custom_skin_pack(pack);
+                self.draft_cfg.widgets_enabled = cfg.widgets_enabled;
                 self.draft_cfg.custom_skins = cfg.custom_skins.clone();
                 if let Some(&first) = pack.skins().first() {
                     self.selected_custom_skin = first;
@@ -7380,26 +8327,72 @@ impl SettingsController {
                 }
             }
             HitZone::CustomSkinColorPick => {
-                let idx = self.selected_custom_skin.idx();
-                let cur = if self.custom_skin_color_accent {
+                let id = self.selected_custom_skin;
+                let idx = id.idx();
+                let accent = self.custom_skin_color_accent;
+                let cur = if accent {
                     cfg.custom_skins[idx].accent_rgb
                 } else {
                     cfg.custom_skins[idx].color_rgb
                 };
-                if let Some(picked) = pick_custom_rgb_color(self.hwnd, cur) {
-                    if self.custom_skin_color_accent {
-                        cfg.custom_skins[idx].accent_rgb = picked;
-                        self.draft_cfg.custom_skins[idx].accent_rgb = picked;
-                    } else {
-                        cfg.custom_skins[idx].color_rgb = picked;
-                        self.draft_cfg.custom_skins[idx].color_rgb = picked;
+                let title = format!(
+                    "{} • {}",
+                    id.title(),
+                    if accent { "Accent" } else { "Text Ink" }
+                );
+                self.color_picker = Some(StudioColorPickerModal::open(
+                    StudioColorPickerTarget::CustomSkin { id, accent },
+                    title,
+                    Some(cur),
+                    cur,
+                ));
+                SettingsCommand::None
+            }
+            HitZone::ColorPickerBackdrop | HitZone::ColorPickerApply => {
+                self.commit_color_picker(cfg)
+            }
+            HitZone::ColorPickerClose | HitZone::ColorPickerCancel => {
+                self.cancel_color_picker(cfg)
+            }
+            HitZone::ColorPickerOrigSwatch => {
+                if let Some((tgt, orig)) = self
+                    .color_picker
+                    .as_ref()
+                    .map(|cp| (cp.target, cp.original_rgb))
+                {
+                    if let Some(rgb) = orig {
+                        if let Some(ref mut cp) = self.color_picker {
+                            cp.set_rgb(rgb);
+                        }
                     }
-                    self.applied_flash = true;
-                    SettingsCommand::WidgetsConfigUpdated
+                    self.apply_color_picker_value(tgt, orig, cfg)
                 } else {
                     SettingsCommand::None
                 }
             }
+            HitZone::ColorPickerHexField => {
+                if let Some(ref mut cp) = self.color_picker {
+                    cp.hex_focused = true;
+                    cp.hex_fresh = true;
+                }
+                SettingsCommand::None
+            }
+            HitZone::ColorPickerSwatch(si) => {
+                if let (Some(&rgb), Some(tgt)) = (
+                    STUDIO_COLOR_PICKER_SWATCHES.get(si),
+                    self.color_picker.as_ref().map(|cp| cp.target),
+                ) {
+                    if let Some(ref mut cp) = self.color_picker {
+                        cp.set_rgb(rgb);
+                    }
+                    self.apply_color_picker_value(tgt, Some(rgb), cfg)
+                } else {
+                    SettingsCommand::None
+                }
+            }
+            HitZone::ColorPickerBody
+            | HitZone::ColorPickerSvSquare
+            | HitZone::ColorPickerHueBar => SettingsCommand::None,
             HitZone::CustomSkinColorReset => {
                 let id = self.selected_custom_skin;
                 let def = RainmeterSkinConfig::default_for(id);
@@ -7532,6 +8525,43 @@ impl SettingsController {
                     true,
                     format!("Opened {} in your browser — thank you!", KOFI_SUPPORT_URL),
                 ));
+                SettingsCommand::None
+            }
+            HitZone::OpenGlobalSearch => {
+                if !self.onboarding_active {
+                    self.global_search_open = !self.global_search_open;
+                    self.global_search_page = 0;
+                    self.editing_app_name = None;
+                    self.editing_note_slot = None;
+                }
+                SettingsCommand::None
+            }
+            HitZone::CloseGlobalSearch => {
+                self.global_search_open = false;
+                SettingsCommand::None
+            }
+            HitZone::GlobalSearchInput | HitZone::GlobalSearchModalBody => SettingsCommand::None,
+            HitZone::ClearGlobalSearch => {
+                self.global_search_query.clear();
+                self.global_search_page = 0;
+                SettingsCommand::None
+            }
+            HitZone::GlobalSearchPrevPage => {
+                if self.global_search_page > 0 {
+                    self.global_search_page -= 1;
+                }
+                SettingsCommand::None
+            }
+            HitZone::GlobalSearchNextPage => {
+                let matches = filter_global_settings(&self.global_search_query);
+                let max_page = matches.len().saturating_sub(1) / GLOBAL_SEARCH_PAGE_SIZE;
+                if self.global_search_page < max_page {
+                    self.global_search_page += 1;
+                }
+                SettingsCommand::None
+            }
+            HitZone::SelectGlobalSearchResult(entry_idx) => {
+                self.jump_to_global_setting(entry_idx, cfg);
                 SettingsCommand::None
             }
             HitZone::BtnSupportRazorpay | HitZone::BtnHeaderRazorpay => {
@@ -7813,10 +8843,31 @@ impl SettingsController {
                 }
             }
             HitZone::ToggleStartup => {
-                self.startup_on = !self.startup_on;
-                set_startup_enabled(self.startup_on);
-                self.startup_on = is_startup_enabled();
+                let next = !self.startup_on;
+                match set_startup_enabled_for_cfg(next, cfg.start_minimized) {
+                    Ok(()) => {
+                        self.startup_on = is_startup_enabled();
+                    }
+                    Err(msg) => {
+                        self.startup_on = false;
+                        self.setup_feedback = Some((false, msg));
+                    }
+                }
                 SettingsCommand::None
+            }
+            HitZone::ToggleStartMinimized => {
+                cfg.start_minimized = !cfg.start_minimized;
+                self.draft_cfg.start_minimized = cfg.start_minimized;
+                sync_startup_minimized_arg(cfg.start_minimized);
+                self.setup_feedback = Some((
+                    true,
+                    if cfg.start_minimized {
+                        "Start Minimized to Tray ON (--minimized at login)".to_string()
+                    } else {
+                        "Start Minimized to Tray OFF".to_string()
+                    },
+                ));
+                SettingsCommand::WidgetsConfigUpdated
             }
             HitZone::ToggleGameModePause => {
                 cfg.game_mode_pause = !cfg.game_mode_pause;
@@ -7927,6 +8978,27 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::BtnExportDiagnostics => SettingsCommand::ExportDiagnostics,
+            HitZone::BtnTogglePortable => {
+                let enable = !is_portable_mode();
+                match set_portable_mode_enabled(enable, cfg) {
+                    Ok(_dir) => {
+                        let _ = resolve_or_repair_wallpaper_path(cfg);
+                        self.draft_cfg = cfg.clone();
+                        self.startup_on = is_startup_enabled();
+                        let msg = if enable {
+                            "Portable Mode ON → .\\Data\\ (0 Registry writes)".to_string()
+                        } else {
+                            "Portable Mode OFF → %APPDATA%\\AutumnDeck".to_string()
+                        };
+                        self.setup_feedback = Some((true, msg));
+                        SettingsCommand::PortableModeUpdated
+                    }
+                    Err(e) => {
+                        self.setup_feedback = Some((false, e));
+                        SettingsCommand::None
+                    }
+                }
+            }
             HitZone::OnboardStep(step) => {
                 self.onboarding_step = step.min(2);
                 SettingsCommand::None
@@ -8070,23 +9142,24 @@ impl SettingsController {
                 if !cfg.is_dock_bar_on() {
                     return SettingsCommand::None;
                 }
-                let cur = if self.top_bar_color_fg {
+                let fg = self.top_bar_color_fg;
+                let cur = if fg {
                     cfg.top_bar_custom_text_rgb
                 } else {
                     cfg.top_bar_custom_bg_rgb
                 };
-                if let Some(picked) = pick_custom_rgb_color(self.hwnd, cur.unwrap_or(0xF5A63E)) {
-                    if self.top_bar_color_fg {
-                        cfg.top_bar_custom_text_rgb = Some(picked);
-                        self.draft_cfg.top_bar_custom_text_rgb = Some(picked);
-                    } else {
-                        cfg.top_bar_custom_bg_rgb = Some(picked);
-                        self.draft_cfg.top_bar_custom_bg_rgb = Some(picked);
-                    }
-                    SettingsCommand::MacDockUpdated
+                let title = if fg {
+                    "Top Bar • Text Color".to_string()
                 } else {
-                    SettingsCommand::None
-                }
+                    "Top Bar • Background".to_string()
+                };
+                self.color_picker = Some(StudioColorPickerModal::open(
+                    StudioColorPickerTarget::TopBar { fg },
+                    title,
+                    cur,
+                    cur.unwrap_or(0xF5A63E),
+                ));
+                SettingsCommand::None
             }
             HitZone::TopBarColorReset => {
                 if !cfg.is_dock_bar_on() {
@@ -8181,15 +9254,23 @@ impl SettingsController {
                 SettingsCommand::StyleUpdated
             }
             HitZone::ToggleDockBar => {
-                cfg.dock_bar_enabled = !cfg.dock_bar_enabled;
-                if cfg.dock_bar_enabled {
+                if cfg.dock_bar_enabled && !cfg.clean_top_bar_enabled {
+                    cfg.clean_top_bar_enabled = true;
                     cfg.mac_dock_split_tray_right = false;
+                    self.draft_cfg.clean_top_bar_enabled = true;
                     self.draft_cfg.mac_dock_split_tray_right = false;
-                    if cfg.clean_top_bar_enabled {
-                        cfg.set_clean_top_bar_edge(cfg.clean_top_bar_edge);
+                    cfg.set_clean_top_bar_edge(cfg.clean_top_bar_edge);
+                } else {
+                    cfg.dock_bar_enabled = !cfg.dock_bar_enabled;
+                    if cfg.dock_bar_enabled {
+                        cfg.mac_dock_split_tray_right = false;
+                        self.draft_cfg.mac_dock_split_tray_right = false;
+                        if cfg.clean_top_bar_enabled {
+                            cfg.set_clean_top_bar_edge(cfg.clean_top_bar_edge);
+                        }
                     }
+                    self.draft_cfg.dock_bar_enabled = cfg.dock_bar_enabled;
                 }
-                self.draft_cfg.dock_bar_enabled = cfg.dock_bar_enabled;
                 self.draft_cfg.clean_top_bar_edge = cfg.clean_top_bar_edge;
                 self.draft_cfg.mac_dock_edge = cfg.mac_dock_edge;
                 SettingsCommand::MacDockUpdated
@@ -8333,15 +9414,18 @@ impl SettingsController {
             }
             HitZone::DockModColorPick => {
                 let active_tab = active_dock_module_tab(self.tb_widget_tab, cfg);
-                let (_, _, cur) =
-                    dock_module_color_slot_info(active_tab, self.dock_mod_color_fg, cfg);
-                if let Some(picked) = pick_custom_rgb_color(self.hwnd, cur.unwrap_or(0xF5A63E)) {
-                    set_dock_module_color(active_tab, self.dock_mod_color_fg, cfg, Some(picked));
-                    self.draft_cfg = cfg.clone();
-                    SettingsCommand::MacDockUpdated
-                } else {
-                    SettingsCommand::None
-                }
+                let fg = self.dock_mod_color_fg;
+                let (slot_lbl, _, cur) = dock_module_color_slot_info(active_tab, fg, cfg);
+                self.color_picker = Some(StudioColorPickerModal::open(
+                    StudioColorPickerTarget::DockModule {
+                        tab: active_tab,
+                        fg,
+                    },
+                    format!("Dock Module • {}", slot_lbl),
+                    cur,
+                    cur.unwrap_or(0xF5A63E),
+                ));
+                SettingsCommand::None
             }
             HitZone::DockModColorReset => {
                 let active_tab = active_dock_module_tab(self.tb_widget_tab, cfg);
@@ -8415,41 +9499,18 @@ impl SettingsController {
                     _ => cfg.tb_custom_bg_rgb.or(cfg.w_shelf.custom_bg_rgb),
                 };
                 let def_hex = if tgt == 2 { 0xFFFFFF } else { 0x181C26 };
-                if let Some(picked) = pick_custom_rgb_color(self.hwnd, cur.unwrap_or(def_hex)) {
-                    match tgt {
-                        1 => {
-                            cfg.tb_custom_tray_bg_rgb = Some(picked);
-                            self.draft_cfg.tb_custom_tray_bg_rgb = Some(picked);
-                            if cfg.mac_dock_enabled || cfg.tb_theme.supports_super_dock() {
-                                cfg.w_tray.custom_bg_rgb = Some(picked);
-                                self.draft_cfg.w_tray.custom_bg_rgb = Some(picked);
-                            }
-                        }
-                        2 => {
-                            cfg.w_apps.custom_font_rgb = Some(picked);
-                            cfg.w_clock.custom_text_rgb = Some(picked);
-                            cfg.w_tray.custom_icon_rgb = Some(picked);
-                            self.draft_cfg.w_apps.custom_font_rgb = Some(picked);
-                            self.draft_cfg.w_clock.custom_text_rgb = Some(picked);
-                            self.draft_cfg.w_tray.custom_icon_rgb = Some(picked);
-                        }
-                        _ => {
-                            cfg.tb_custom_bg_rgb = Some(picked);
-                            self.draft_cfg.tb_custom_bg_rgb = Some(picked);
-                            if cfg.mac_dock_enabled || cfg.tb_theme.supports_super_dock() {
-                                cfg.w_shelf.custom_bg_rgb = Some(picked);
-                                self.draft_cfg.w_shelf.custom_bg_rgb = Some(picked);
-                            }
-                        }
-                    }
-                    if cfg.mac_dock_enabled {
-                        SettingsCommand::MacDockUpdated
-                    } else {
-                        SettingsCommand::StyleUpdated
-                    }
-                } else {
-                    SettingsCommand::None
-                }
+                let title = match tgt {
+                    1 => "Taskbar • Right Tray Bg".to_string(),
+                    2 => "Taskbar • Font Color".to_string(),
+                    _ => "Taskbar • Main Pill Bg".to_string(),
+                };
+                self.color_picker = Some(StudioColorPickerModal::open(
+                    StudioColorPickerTarget::NativeTaskbar { target: tgt },
+                    title,
+                    cur,
+                    cur.unwrap_or(def_hex),
+                ));
+                SettingsCommand::None
             }
             HitZone::NativeTbColorReset => {
                 let tgt = if cfg.mac_dock_enabled {
@@ -8705,6 +9766,15 @@ impl SettingsController {
                 let active_tab = active_dock_module_tab(self.tb_widget_tab, cfg);
                 self.tb_widget_tab = active_tab;
                 match active_tab {
+                    TaskbarWidgetTab::AppDock => {
+                        cfg.dock_thumb_delay_ms = match cfg.dock_thumb_delay_ms {
+                            0 => 140,
+                            1..=220 => 350,
+                            221..=550 => 1000,
+                            551..=1499 => 2000,
+                            _ => 0,
+                        };
+                    }
                     TaskbarWidgetTab::SystemTray => {
                         let idx = DockSlotCardStyle::ALL
                             .iter()
@@ -8722,6 +9792,15 @@ impl SettingsController {
                             DockSlotCardStyle::ALL[(idx + 1) % DockSlotCardStyle::ALL.len()];
                     }
                     _ => {}
+                }
+                self.draft_cfg = cfg.clone();
+                SettingsCommand::MacDockUpdated
+            }
+            HitZone::TbWidgetProp5 => {
+                let active_tab = active_dock_module_tab(self.tb_widget_tab, cfg);
+                self.tb_widget_tab = active_tab;
+                if active_tab == TaskbarWidgetTab::SystemTray {
+                    cfg.dock_tray_native_quick_settings = !cfg.dock_tray_native_quick_settings;
                 }
                 self.draft_cfg = cfg.clone();
                 SettingsCommand::MacDockUpdated
@@ -11172,7 +12251,8 @@ impl SettingsController {
                 }
             }
             HitZone::BtnResetDefaultSuite => {
-                apply_suite_to_config(&SUITES[0], cfg);
+                let sanctuary = find_suite_by_id("autumn_sanctuary").unwrap_or(&SUITES[0]);
+                apply_suite_to_config(sanctuary, cfg);
                 self.draft_cfg = cfg.clone();
                 self.sync_taskbar_folder_to_active(cfg.tb_theme);
                 self.applied_flash = true;
@@ -11293,12 +12373,297 @@ impl SettingsController {
         HitZone::None
     }
 
+    fn jump_to_global_setting(&mut self, entry_idx: usize, cfg: &AppConfig) {
+        let Some(entry) = STUDIO_SETTINGS_INDEX.get(entry_idx) else {
+            self.global_search_open = false;
+            return;
+        };
+        self.global_search_open = false;
+        self.tb_search_focused = false;
+        self.suite_search_focused = false;
+        self.widget_search_focused = false;
+        self.widget_theme_search_focused = false;
+        self.app_search_focused = false;
+        self.font_search_focused = false;
+        self.editing_app_name = None;
+        self.editing_note_slot = None;
+
+        if !self.draft_initialized {
+            self.draft_cfg = cfg.clone();
+            self.draft_initialized = true;
+        }
+
+        match entry.target {
+            GlobalSettingTarget::TaskbarFolders => {
+                self.active_tab = StudioTab::Taskbar;
+                self.prev_non_settings_tab = StudioTab::Taskbar;
+                self.taskbar_page = TaskbarPage::Folders;
+            }
+            GlobalSettingTarget::TaskbarDockTab(tab) => {
+                self.active_tab = StudioTab::Taskbar;
+                self.prev_non_settings_tab = StudioTab::Taskbar;
+                self.taskbar_page = TaskbarPage::Customize;
+                self.dock_custom_tab = tab;
+            }
+            GlobalSettingTarget::TaskbarModule(mod_tab) => {
+                self.active_tab = StudioTab::Taskbar;
+                self.prev_non_settings_tab = StudioTab::Taskbar;
+                self.taskbar_page = TaskbarPage::Customize;
+                self.dock_custom_tab = DockCustomTab::Modules;
+                self.tb_widget_tab = mod_tab;
+            }
+            GlobalSettingTarget::CustomSkins(cat) => {
+                self.active_tab = StudioTab::CustomSkins;
+                self.prev_non_settings_tab = StudioTab::CustomSkins;
+                self.custom_skin_cat = cat;
+                self.custom_skin_page = 0;
+            }
+            GlobalSettingTarget::WidgetGallery => {
+                self.active_tab = StudioTab::DesktopWidgets;
+                self.prev_non_settings_tab = StudioTab::DesktopWidgets;
+                self.widget_page = WidgetPage::Gallery;
+            }
+            GlobalSettingTarget::WidgetDateTime(sub) => {
+                self.active_tab = StudioTab::DesktopWidgets;
+                self.prev_non_settings_tab = StudioTab::DesktopWidgets;
+                self.widget_page = WidgetPage::CustomizeDateTime;
+                self.dt_sub_tab = sub;
+            }
+            GlobalSettingTarget::WidgetDateTimeThemes => {
+                self.active_tab = StudioTab::DesktopWidgets;
+                self.prev_non_settings_tab = StudioTab::DesktopWidgets;
+                self.widget_page = WidgetPage::DateTimeThemes;
+                self.clock_folder = ClockThemeFolder::Horology;
+                self.clock_theme_page = 0;
+            }
+            GlobalSettingTarget::WidgetApps => {
+                self.active_tab = StudioTab::DesktopWidgets;
+                self.prev_non_settings_tab = StudioTab::DesktopWidgets;
+                self.widget_page = WidgetPage::CustomizeApps;
+            }
+            GlobalSettingTarget::WidgetVitals => {
+                self.active_tab = StudioTab::DesktopWidgets;
+                self.prev_non_settings_tab = StudioTab::DesktopWidgets;
+                self.widget_page = WidgetPage::CustomizeVitals;
+            }
+            GlobalSettingTarget::WidgetMusic => {
+                self.active_tab = StudioTab::DesktopWidgets;
+                self.prev_non_settings_tab = StudioTab::DesktopWidgets;
+                self.widget_page = WidgetPage::CustomizeMusic;
+            }
+            GlobalSettingTarget::WidgetControlCenter => {
+                self.active_tab = StudioTab::DesktopWidgets;
+                self.prev_non_settings_tab = StudioTab::DesktopWidgets;
+                self.widget_page = WidgetPage::CustomizeControlCenter;
+            }
+            GlobalSettingTarget::WidgetExt(id) => {
+                self.active_tab = StudioTab::DesktopWidgets;
+                self.prev_non_settings_tab = StudioTab::DesktopWidgets;
+                self.widget_page = WidgetPage::CustomizeExt(id);
+                self.ext_sub_tab = ExtSubTab::Layout;
+            }
+            GlobalSettingTarget::Wallpaper => {
+                self.active_tab = StudioTab::Wallpaper;
+                self.prev_non_settings_tab = StudioTab::Wallpaper;
+            }
+            GlobalSettingTarget::Suites => {
+                self.active_tab = StudioTab::SuiteGallery;
+                self.prev_non_settings_tab = StudioTab::SuiteGallery;
+            }
+            GlobalSettingTarget::AppSettings => {
+                if self.active_tab != StudioTab::Settings {
+                    self.prev_non_settings_tab = self.active_tab;
+                }
+                self.active_tab = StudioTab::Settings;
+            }
+            GlobalSettingTarget::Onboarding => {
+                self.onboarding_active = true;
+                self.onboarding_step = 0;
+            }
+        }
+    }
+
+    fn hit_test_global_search(&self, x: f32, y: f32) -> HitZone {
+        // Clicking the header Search toggle while open closes it cleanly
+        if in_rect(x, y, 198.0, 14.0, 292.0, 44.0) {
+            return HitZone::CloseGlobalSearch;
+        }
+        // Modal card bounds: (70..690, 74..566)
+        if !in_rect(x, y, 70.0, 74.0, 690.0, 566.0) {
+            return HitZone::CloseGlobalSearch;
+        }
+        if in_rect(x, y, 644.0, 86.0, 676.0, 114.0) {
+            return HitZone::CloseGlobalSearch;
+        }
+        if !self.global_search_query.is_empty() && in_rect(x, y, 636.0, 126.0, 666.0, 154.0) {
+            return HitZone::ClearGlobalSearch;
+        }
+        if in_rect(x, y, 90.0, 122.0, 670.0, 158.0) {
+            return HitZone::GlobalSearchInput;
+        }
+        let matches = filter_global_settings(&self.global_search_query);
+        let max_page = matches.len().saturating_sub(1) / GLOBAL_SEARCH_PAGE_SIZE;
+        let page = self.global_search_page.min(max_page);
+        if max_page > 0 {
+            if in_rect(x, y, 568.0, 165.0, 594.0, 189.0) {
+                return HitZone::GlobalSearchPrevPage;
+            }
+            if in_rect(x, y, 644.0, 165.0, 670.0, 189.0) {
+                return HitZone::GlobalSearchNextPage;
+            }
+        }
+        let start = page * GLOBAL_SEARCH_PAGE_SIZE;
+        let end = (start + GLOBAL_SEARCH_PAGE_SIZE).min(matches.len());
+        for (slot, &entry_idx) in matches[start..end].iter().enumerate() {
+            let y0 = 198.0 + (slot as f32) * 50.0;
+            if in_rect(x, y, 90.0, y0, 670.0, y0 + 45.0) {
+                return HitZone::SelectGlobalSearchResult(entry_idx);
+            }
+        }
+        HitZone::GlobalSearchModalBody
+    }
+
+    fn apply_color_picker_value(
+        &mut self,
+        target: StudioColorPickerTarget,
+        rgb_opt: Option<u32>,
+        cfg: &mut AppConfig,
+    ) -> SettingsCommand {
+        match target {
+            StudioColorPickerTarget::CustomSkin { id, accent } => {
+                if let Some(rgb) = rgb_opt {
+                    let idx = id.idx();
+                    let clean = rgb & 0x00FF_FFFF;
+                    if accent {
+                        cfg.custom_skins[idx].accent_rgb = clean;
+                        self.draft_cfg.custom_skins[idx].accent_rgb = clean;
+                    } else {
+                        cfg.custom_skins[idx].color_rgb = clean;
+                        self.draft_cfg.custom_skins[idx].color_rgb = clean;
+                    }
+                    self.applied_flash = true;
+                    SettingsCommand::WidgetsConfigUpdated
+                } else {
+                    SettingsCommand::None
+                }
+            }
+            StudioColorPickerTarget::TopBar { fg } => {
+                let clean = rgb_opt.map(|c| c & 0x00FF_FFFF);
+                if fg {
+                    cfg.top_bar_custom_text_rgb = clean;
+                    self.draft_cfg.top_bar_custom_text_rgb = clean;
+                } else {
+                    cfg.top_bar_custom_bg_rgb = clean;
+                    self.draft_cfg.top_bar_custom_bg_rgb = clean;
+                }
+                SettingsCommand::MacDockUpdated
+            }
+            StudioColorPickerTarget::DockModule { tab, fg } => {
+                let clean = rgb_opt.map(|c| c & 0x00FF_FFFF);
+                set_dock_module_color(tab, fg, cfg, clean);
+                self.draft_cfg = cfg.clone();
+                SettingsCommand::MacDockUpdated
+            }
+            StudioColorPickerTarget::NativeTaskbar { target: tgt } => {
+                let clean = rgb_opt.map(|c| c & 0x00FF_FFFF);
+                match tgt {
+                    1 => {
+                        cfg.tb_custom_tray_bg_rgb = clean;
+                        self.draft_cfg.tb_custom_tray_bg_rgb = clean;
+                        if cfg.mac_dock_enabled || cfg.tb_theme.supports_super_dock() {
+                            cfg.w_tray.custom_bg_rgb = clean;
+                            self.draft_cfg.w_tray.custom_bg_rgb = clean;
+                        }
+                    }
+                    2 => {
+                        cfg.w_apps.custom_font_rgb = clean;
+                        cfg.w_clock.custom_text_rgb = clean;
+                        cfg.w_tray.custom_icon_rgb = clean;
+                        self.draft_cfg.w_apps.custom_font_rgb = clean;
+                        self.draft_cfg.w_clock.custom_text_rgb = clean;
+                        self.draft_cfg.w_tray.custom_icon_rgb = clean;
+                    }
+                    _ => {
+                        cfg.tb_custom_bg_rgb = clean;
+                        self.draft_cfg.tb_custom_bg_rgb = clean;
+                        if cfg.mac_dock_enabled || cfg.tb_theme.supports_super_dock() {
+                            cfg.w_shelf.custom_bg_rgb = clean;
+                            self.draft_cfg.w_shelf.custom_bg_rgb = clean;
+                        }
+                    }
+                }
+                if cfg.mac_dock_enabled {
+                    SettingsCommand::MacDockUpdated
+                } else {
+                    SettingsCommand::StyleUpdated
+                }
+            }
+        }
+    }
+
+    fn commit_color_picker(&mut self, cfg: &mut AppConfig) -> SettingsCommand {
+        if let Some(cp) = self.color_picker.take() {
+            let rgb = cp.current_rgb();
+            self.apply_color_picker_value(cp.target, Some(rgb), cfg)
+        } else {
+            SettingsCommand::None
+        }
+    }
+
+    fn cancel_color_picker(&mut self, cfg: &mut AppConfig) -> SettingsCommand {
+        if let Some(cp) = self.color_picker.take() {
+            self.apply_color_picker_value(cp.target, cp.original_rgb, cfg)
+        } else {
+            SettingsCommand::None
+        }
+    }
+
+    fn hit_test_color_picker(&self, x: f32, y: f32) -> HitZone {
+        if !in_rect(x, y, 170.0, 112.0, 590.0, 524.0) {
+            return HitZone::ColorPickerBackdrop;
+        }
+        if in_rect(x, y, 554.0, 122.0, 580.0, 148.0) {
+            return HitZone::ColorPickerClose;
+        }
+        if in_rect(x, y, 192.0, 166.0, 492.0, 336.0) {
+            return HitZone::ColorPickerSvSquare;
+        }
+        if in_rect(x, y, 508.0, 166.0, 540.0, 336.0) {
+            return HitZone::ColorPickerHueBar;
+        }
+        if in_rect(x, y, 192.0, 352.0, 242.0, 388.0) {
+            return HitZone::ColorPickerOrigSwatch;
+        }
+        if in_rect(x, y, 304.0, 352.0, 460.0, 388.0) {
+            return HitZone::ColorPickerHexField;
+        }
+        for idx in 0..STUDIO_COLOR_PICKER_SWATCHES.len() {
+            let cx = 205.0 + (idx as f32) * 31.8;
+            if in_rect(x, y, cx - 14.0, 404.0, cx + 14.0, 436.0) {
+                return HitZone::ColorPickerSwatch(idx);
+            }
+        }
+        if in_rect(x, y, 192.0, 464.0, 320.0, 504.0) {
+            return HitZone::ColorPickerCancel;
+        }
+        if in_rect(x, y, 334.0, 464.0, 568.0, 504.0) {
+            return HitZone::ColorPickerApply;
+        }
+        HitZone::ColorPickerBody
+    }
+
     fn hit_test(&self, x: f32, y: f32) -> HitZone {
         if in_rect(x, y, 662.0, 14.0, 694.0, 44.0) {
             return HitZone::BtnMinimize;
         }
         if in_rect(x, y, 700.0, 14.0, 732.0, 44.0) {
             return HitZone::BtnClose;
+        }
+        if self.color_picker.is_some() && !self.onboarding_active {
+            return self.hit_test_color_picker(x, y);
+        }
+        if self.global_search_open && !self.onboarding_active {
+            return self.hit_test_global_search(x, y);
         }
         if self.onboarding_active {
             if y < 54.0 {
@@ -11357,6 +12722,10 @@ impl SettingsController {
                 return HitZone::OnboardFinish;
             }
             return HitZone::None;
+        }
+        // Header-integrated Global Settings Search pill (198..292, clear of TitleDrag at x=300 and status/toggles)
+        if in_rect(x, y, 198.0, 14.0, 292.0, 44.0) {
+            return HitZone::OpenGlobalSearch;
         }
         // Header-integrated Razorpay + Ko-fi icons, settings gear & master toggles (keeps top 4-tab bar 100% overlap-free)
         if in_rect(x, y, 548.0, 14.0, 580.0, 44.0) {
@@ -14060,15 +15429,13 @@ impl SettingsController {
                         return HitZone::SetCustomSkinCat(cat);
                     }
                 }
-                if self.custom_skin_cat != RainmeterCategory::Packs {
-                    let list = custom_skins_for_cat(self.custom_skin_cat);
-                    if list.len() > 4 {
-                        if in_rect(x, y, 542.0, 98.0, 566.0, 124.0) {
-                            return HitZone::ScrollCustomSkinsPrev;
-                        }
-                        if in_rect(x, y, 602.0, 98.0, 626.0, 124.0) {
-                            return HitZone::ScrollCustomSkinsNext;
-                        }
+                let total_items = custom_skin_item_count(self.custom_skin_cat);
+                if total_items > 4 {
+                    if in_rect(x, y, 542.0, 98.0, 566.0, 124.0) {
+                        return HitZone::ScrollCustomSkinsPrev;
+                    }
+                    if in_rect(x, y, 602.0, 98.0, 626.0, 124.0) {
+                        return HitZone::ScrollCustomSkinsNext;
                     }
                 }
                 if in_rect(x, y, 632.0, 96.0, 734.0, 126.0) {
@@ -14077,7 +15444,9 @@ impl SettingsController {
 
                 // 2x2 Scenic Preview Grid (134..476)
                 if self.custom_skin_cat == RainmeterCategory::Packs {
-                    for (i, &pack) in RainmeterPackId::ALL.iter().enumerate() {
+                    let max_page = RainmeterPackId::ALL.len().saturating_sub(1) / 4;
+                    let page = self.custom_skin_page.min(max_page);
+                    for (i, &pack) in RainmeterPackId::ALL.iter().skip(page * 4).take(4).enumerate() {
                         let col = (i % 2) as f32;
                         let row = (i / 2) as f32;
                         let cx0 = 26.0 + col * 360.0;
@@ -14212,10 +15581,13 @@ impl SettingsController {
             }
             StudioTab::Settings => {
                 // Card 1: General & Display (98..280)
-                if in_rect(x, y, 38.0, 126.0, 375.0, 162.0) {
+                if in_rect(x, y, 38.0, 126.0, 260.0, 162.0) {
                     return HitZone::ToggleStartup;
                 }
-                if in_rect(x, y, 385.0, 126.0, 722.0, 162.0) {
+                if in_rect(x, y, 269.0, 126.0, 491.0, 162.0) {
+                    return HitZone::ToggleStartMinimized;
+                }
+                if in_rect(x, y, 500.0, 126.0, 722.0, 162.0) {
                     return HitZone::ToggleSecondaryDisplay;
                 }
                 if in_rect(x, y, 38.0, 170.0, 260.0, 204.0) {
@@ -14273,6 +15645,9 @@ impl SettingsController {
                 }
                 if in_rect(x, y, 500.0, 444.0, 722.0, 494.0) {
                     return HitZone::BtnRunOnboarding;
+                }
+                if !is_msix_packaged() && in_rect(x, y, 564.0, 504.0, 716.0, 526.0) {
+                    return HitZone::BtnTogglePortable;
                 }
 
                 // Footer (584..622) — Razorpay sits right beside Ko-fi
@@ -14522,24 +15897,73 @@ impl SettingsController {
 
             draw_txt(rt, "AutumnDeck", &r.tf_h1, rect_f(66.0, 12.0, 196.0, 45.0, u), &r.cream);
 
+            if !self.onboarding_active {
+                let gs_act = self.global_search_open;
+                let gs_hov = self.hovered == HitZone::OpenGlobalSearch;
+                let gs_rr = rrect(198.0, 14.0, 292.0, 44.0, 9.0, u);
+                rt.FillRoundedRectangle(
+                    &gs_rr,
+                    if gs_act {
+                        &r.amber_dim
+                    } else if gs_hov {
+                        &r.card_hover
+                    } else {
+                        &r.card_bg
+                    },
+                );
+                rt.DrawRoundedRectangle(
+                    &gs_rr,
+                    if gs_act || gs_hov { &r.sun_gold } else { &r.card_border },
+                    if gs_act { 1.25 * u } else { 1.0 * u },
+                    None,
+                );
+                let g_br = if gs_act || gs_hov { &r.sun_gold } else { &r.warm_sub };
+                // Crisp magnifying glass icon
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: 214.0 * u, Y: 27.5 * u },
+                        radiusX: 4.6 * u,
+                        radiusY: 4.6 * u,
+                    },
+                    g_br,
+                    1.5 * u,
+                    None,
+                );
+                rt.DrawLine(
+                    Vector2 { X: 217.5 * u, Y: 31.0 * u },
+                    Vector2 { X: 221.0 * u, Y: 34.5 * u },
+                    g_br,
+                    1.6 * u,
+                    r.round_cap.as_ref(),
+                );
+                draw_txt(
+                    rt,
+                    "Search",
+                    &r.tf_sub,
+                    rect_f(226.0, 14.0, 286.0, 44.0, u),
+                    if gs_act || gs_hov { &r.cream } else { &r.warm_sub },
+                );
+            }
+
             let is_widgets_gallery =
                 !self.onboarding_active && self.active_tab == StudioTab::DesktopWidgets;
             let is_custom_tab =
                 !self.onboarding_active && self.active_tab == StudioTab::CustomSkins;
             let is_wallpaper_tab =
                 !self.onboarding_active && self.active_tab == StudioTab::Wallpaper;
-            let (st_x0, st_x1) = if self.onboarding_active {
-                (404.0, 648.0)
+            let status_pill_bounds = if self.onboarding_active {
+                Some((404.0, 648.0))
             } else if is_widgets_gallery {
-                (204.0, 318.0)
+                None
             } else if is_custom_tab {
-                (204.0, 420.0)
+                Some((298.0, 420.0))
             } else if is_wallpaper_tab {
-                (204.0, 408.0)
+                Some((298.0, 408.0))
             } else {
-                (204.0, 538.0)
+                Some((298.0, 538.0))
             };
 
+            if let Some((st_x0, st_x1)) = status_pill_bounds {
             let status_rr = rrect(st_x0, 15.0, st_x1, 45.0, 15.0, u);
             rt.FillRoundedRectangle(&status_rr, &r.card_bg);
             rt.DrawRoundedRectangle(&status_rr, &r.card_border, 1.0 * u, None);
@@ -14654,6 +16078,7 @@ impl SettingsController {
                 }
             };
             draw_txt(rt, &st_label, &r.tf_sub, rect_f(st_x0 + 25.0, 15.0, st_x1 - 10.0, 45.0, u), &r.cream);
+            }
 
             // Header-integrated master toggles (uniform switch style)
             if is_widgets_gallery {
@@ -14883,9 +16308,530 @@ impl SettingsController {
                 if self.store_rating_card_visible() {
                     self.render_store_rating_card(rt, r, u);
                 }
+                if self.global_search_open {
+                    self.render_global_search_overlay(rt, r, u);
+                }
+                if self.color_picker.is_some() {
+                    self.render_color_picker_overlay(rt, r, u);
+                }
             }
 
             rt.EndDraw(None, None).is_ok()
+        }
+    }
+
+    unsafe fn render_color_picker_overlay(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        r: &PaintResources,
+        u: f32,
+    ) {
+        let Some(ref cp) = self.color_picker else {
+            return;
+        };
+        let is_light = r.theme == StudioTheme::CleanLight;
+        if let Some(scrim) = solid(
+            rt,
+            if is_light {
+                rgb_u8(16, 20, 28, 0.42)
+            } else {
+                rgb_u8(6, 5, 4, 0.72)
+            },
+        ) {
+            rt.FillRectangle(&rect_f(0.0, 0.0, LOGICAL_W, LOGICAL_H, u), &scrim);
+        }
+
+        // Modal surface (170..590, 112..524)
+        let card = rrect(170.0, 112.0, 590.0, 524.0, 16.0, u);
+        if let Some(sh) = solid(rt, rgb_u8(0, 0, 0, if is_light { 0.22 } else { 0.50 })) {
+            let sh_rr = rrect(174.0, 118.0, 594.0, 530.0, 16.0, u);
+            rt.FillRoundedRectangle(&sh_rr, &sh);
+        }
+        if let Some(bg) = solid(
+            rt,
+            if is_light {
+                rgb_u8(248, 250, 254, 0.99)
+            } else {
+                rgb_u8(22, 20, 20, 0.98)
+            },
+        ) {
+            rt.FillRoundedRectangle(&card, &bg);
+        }
+        rt.DrawRoundedRectangle(&card, &r.sun_gold, 1.35 * u, None);
+
+        // Header
+        draw_txt(
+            rt,
+            "CUSTOM COLOR PICKER",
+            &r.tf_sec,
+            rect_f(192.0, 122.0, 542.0, 138.0, u),
+            &r.sun_gold,
+        );
+        draw_txt(
+            rt,
+            &cp.title,
+            &r.tf_sub,
+            rect_f(192.0, 138.0, 542.0, 156.0, u),
+            &r.warm_sub,
+        );
+        let cls_rr = rrect(554.0, 122.0, 580.0, 148.0, 8.0, u);
+        let cls_hov = self.hovered == HitZone::ColorPickerClose;
+        rt.FillRoundedRectangle(&cls_rr, if cls_hov { &r.card_hover } else { &r.card_active });
+        rt.DrawRoundedRectangle(
+            &cls_rr,
+            if cls_hov { &r.sun_gold } else { &r.card_border },
+            1.0 * u,
+            None,
+        );
+        draw_txt(rt, "✕", &r.tf_badge, cls_rr.rect, &r.cream);
+
+        // 2D Saturation / Value spectrum square (192..492, 166..336)
+        let sv_rc = rect_f(192.0, 166.0, 492.0, 336.0, u);
+        let sv_rr = rrect(192.0, 166.0, 492.0, 336.0, 10.0, u);
+        let pure_hue = hsv_to_rgb_u32(cp.hue, 1.0, 1.0);
+        let (hr, hg, hb) = u32_to_rgb(pure_hue);
+        rt.PushAxisAlignedClip(&sv_rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        if let Some(base_br) = solid(rt, rgb_u8(hr, hg, hb, 1.0)) {
+            rt.FillRoundedRectangle(&sv_rr, &base_br);
+        }
+        let rt_base: &ID2D1RenderTarget = rt;
+        if let Some(sat_grad) = crate::desktop_widgets::create_linear_grad(
+            rt_base,
+            (192.0 * u, 166.0 * u),
+            (492.0 * u, 166.0 * u),
+            &[
+                D2D1_GRADIENT_STOP { position: 0.0, color: rgb_u8(255, 255, 255, 1.0) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: rgb_u8(255, 255, 255, 0.0) },
+            ],
+        ) {
+            rt.FillRoundedRectangle(&sv_rr, &sat_grad);
+        }
+        if let Some(val_grad) = crate::desktop_widgets::create_linear_grad(
+            rt_base,
+            (192.0 * u, 166.0 * u),
+            (192.0 * u, 336.0 * u),
+            &[
+                D2D1_GRADIENT_STOP { position: 0.0, color: rgb_u8(0, 0, 0, 0.0) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: rgb_u8(0, 0, 0, 1.0) },
+            ],
+        ) {
+            rt.FillRoundedRectangle(&sv_rr, &val_grad);
+        }
+        rt.PopAxisAlignedClip();
+        rt.DrawRoundedRectangle(&sv_rr, &r.card_border, 1.1 * u, None);
+
+        // Dual-ring crosshair reticle inside SV square
+        let ret_x = (192.0 + cp.sat.clamp(0.0, 1.0) * 300.0) * u;
+        let ret_y = (166.0 + (1.0 - cp.val.clamp(0.0, 1.0)) * 170.0) * u;
+        if let Some(dark_ring) = solid(rt, rgb_u8(12, 12, 16, 0.92)) {
+            rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: ret_x, Y: ret_y },
+                    radiusX: 8.2 * u,
+                    radiusY: 8.2 * u,
+                },
+                &dark_ring,
+                2.2 * u,
+                None,
+            );
+        }
+        if let Some(light_ring) = solid(rt, rgb_u8(255, 255, 255, 0.98)) {
+            rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: ret_x, Y: ret_y },
+                    radiusX: 6.4 * u,
+                    radiusY: 6.4 * u,
+                },
+                &light_ring,
+                2.0 * u,
+                None,
+            );
+        }
+
+        // Vertical Rainbow Hue Strip (508..540, 166..336)
+        let hue_rr = rrect(508.0, 166.0, 540.0, 336.0, 10.0, u);
+        if let Some(hue_grad) = crate::desktop_widgets::create_linear_grad(
+            rt_base,
+            (524.0 * u, 166.0 * u),
+            (524.0 * u, 336.0 * u),
+            &[
+                D2D1_GRADIENT_STOP { position: 0.00, color: rgb_u8(255, 0, 0, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.17, color: rgb_u8(255, 255, 0, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.33, color: rgb_u8(0, 255, 0, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.50, color: rgb_u8(0, 255, 255, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.67, color: rgb_u8(0, 0, 255, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.83, color: rgb_u8(255, 0, 255, 1.0) },
+                D2D1_GRADIENT_STOP { position: 1.00, color: rgb_u8(255, 0, 0, 1.0) },
+            ],
+        ) {
+            rt.FillRoundedRectangle(&hue_rr, &hue_grad);
+        }
+        rt.DrawRoundedRectangle(&hue_rr, &r.card_border, 1.1 * u, None);
+        let hue_y = 166.0 + (cp.hue / 360.0).clamp(0.0, 1.0) * 170.0;
+        let thumb_rr = rrect(505.0, (hue_y - 5.0).clamp(165.0, 327.0), 543.0, (hue_y + 5.0).clamp(175.0, 337.0), 4.0, u);
+        if let Some(w_br) = solid(rt, rgb_u8(255, 255, 255, 0.96)) {
+            rt.FillRoundedRectangle(&thumb_rr, &w_br);
+        }
+        if let Some(d_br) = solid(rt, rgb_u8(16, 16, 22, 0.9)) {
+            rt.DrawRoundedRectangle(&thumb_rr, &d_br, 1.2 * u, None);
+        }
+
+        // Preview Row (352..388): Original Swatch | Live Swatch | Editable #RRGGBB | RGB readout
+        let cur_rgb = cp.current_rgb();
+        let orig_rgb = cp.original_rgb.unwrap_or(cur_rgb);
+        let (or, og, ob) = u32_to_rgb(orig_rgb);
+        let (cr, cg, cb) = u32_to_rgb(cur_rgb);
+        let orig_rr = rrect(192.0, 352.0, 242.0, 388.0, 8.0, u);
+        if let Some(obr) = solid(rt, rgb_u8(or, og, ob, 1.0)) {
+            rt.FillRoundedRectangle(&orig_rr, &obr);
+        }
+        rt.DrawRoundedRectangle(
+            &orig_rr,
+            if self.hovered == HitZone::ColorPickerOrigSwatch {
+                &r.sun_gold
+            } else {
+                &r.card_border
+            },
+            1.1 * u,
+            None,
+        );
+        let live_rr = rrect(246.0, 352.0, 296.0, 388.0, 8.0, u);
+        if let Some(cbr) = solid(rt, rgb_u8(cr, cg, cb, 1.0)) {
+            rt.FillRoundedRectangle(&live_rr, &cbr);
+        }
+        rt.DrawRoundedRectangle(&live_rr, &r.sun_gold, 1.3 * u, None);
+
+        let hex_rr = rrect(304.0, 352.0, 460.0, 388.0, 8.0, u);
+        let hex_hov = self.hovered == HitZone::ColorPickerHexField;
+        rt.FillRoundedRectangle(&hex_rr, if hex_hov || cp.hex_focused { &r.card_hover } else { &r.card_active });
+        rt.DrawRoundedRectangle(
+            &hex_rr,
+            if cp.hex_focused || hex_hov { &r.sun_gold } else { &r.card_border },
+            1.2 * u,
+            None,
+        );
+        let hex_lbl = if cp.hex_focused {
+            format!("#{}|", cp.hex_buf)
+        } else {
+            format!("#{:06X}", cur_rgb)
+        };
+        draw_txt(rt, &hex_lbl, &r.tf_btn, hex_rr.rect, &r.cream);
+        draw_txt(
+            rt,
+            &format!("R{} G{} B{}", cr, cg, cb),
+            &r.tf_sub,
+            rect_f(468.0, 352.0, 568.0, 388.0, u),
+            &r.warm_sub,
+        );
+
+        // 12 Quick Designer Swatches (y = 420)
+        for (idx, &sw) in STUDIO_COLOR_PICKER_SWATCHES.iter().enumerate() {
+            let cx = 205.0 + (idx as f32) * 31.8;
+            let cy = 420.0;
+            let sel = (cur_rgb & 0x00FF_FFFF) == sw;
+            let shov = self.hovered == HitZone::ColorPickerSwatch(idx);
+            let (sr, sg, sb) = u32_to_rgb(sw);
+            if let Some(sbr) = solid(rt, rgb_u8(sr, sg, sb, 1.0)) {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: cx * u, Y: cy * u },
+                        radiusX: (if sel || shov { 11.5 } else { 10.0 }) * u,
+                        radiusY: (if sel || shov { 11.5 } else { 10.0 }) * u,
+                    },
+                    &sbr,
+                );
+            }
+            if sel || shov {
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: cx * u, Y: cy * u },
+                        radiusX: 13.4 * u,
+                        radiusY: 13.4 * u,
+                    },
+                    if sel { &r.sun_gold } else { &r.cream },
+                    1.5 * u,
+                    None,
+                );
+            }
+        }
+
+        // Action Row (464..504): Cancel + Apply Color
+        let can_rr = rrect(192.0, 464.0, 320.0, 504.0, 10.0, u);
+        let can_hov = self.hovered == HitZone::ColorPickerCancel;
+        rt.FillRoundedRectangle(&can_rr, if can_hov { &r.card_hover } else { &r.card_active });
+        rt.DrawRoundedRectangle(&can_rr, if can_hov { &r.sun_gold } else { &r.card_border }, 1.1 * u, None);
+        draw_txt(rt, "Cancel", &r.tf_btn, can_rr.rect, &r.cream);
+
+        let app_rr = rrect(334.0, 464.0, 568.0, 504.0, 10.0, u);
+        let app_hov = self.hovered == HitZone::ColorPickerApply;
+        rt.FillRoundedRectangle(&app_rr, if app_hov { &r.cream } else { &r.sun_gold });
+        draw_txt(rt, "Apply Color", &r.tf_btn, app_rr.rect, &r.dark_ink);
+    }
+
+    unsafe fn render_global_search_overlay(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        r: &PaintResources,
+        u: f32,
+    ) {
+        let is_light = r.theme == StudioTheme::CleanLight;
+        if let Some(scrim) = solid(
+            rt,
+            if is_light {
+                rgb_u8(16, 20, 28, 0.36)
+            } else {
+                rgb_u8(6, 5, 4, 0.68)
+            },
+        ) {
+            rt.FillRectangle(&rect_f(0.0, 52.0, LOGICAL_W, LOGICAL_H, u), &scrim);
+        }
+
+        // Elevated shadow + crisp card body (70..690, 74..566)
+        if let Some(sh) = solid(rt, rgb_u8(0, 0, 0, if is_light { 0.20 } else { 0.56 })) {
+            rt.FillRoundedRectangle(&rrect(67.0, 78.0, 693.0, 572.0, 16.0, u), &sh);
+        }
+        let modal_rr = rrect(70.0, 74.0, 690.0, 566.0, 14.0, u);
+        if let Some(body) = solid(
+            rt,
+            match r.theme {
+                StudioTheme::WarmDark => rgb_u8(26, 21, 17, 0.99),
+                StudioTheme::SlateDark => rgb_u8(20, 26, 35, 0.99),
+                StudioTheme::CleanLight => rgb_u8(250, 249, 246, 0.99),
+                StudioTheme::Forest => rgb_u8(16, 26, 22, 0.99),
+            },
+        ) {
+            rt.FillRoundedRectangle(&modal_rr, &body);
+        } else {
+            rt.FillRoundedRectangle(&modal_rr, &r.card_bg);
+        }
+        rt.DrawRoundedRectangle(&modal_rr, &r.sun_gold, 1.35 * u, None);
+
+        // Modal title & shortcut hints
+        draw_txt(
+            rt,
+            "Search All Settings",
+            &r.tf_title,
+            rect_f(90.0, 84.0, 340.0, 114.0, u),
+            &r.cream,
+        );
+        draw_txt(
+            rt,
+            "Ctrl+F • Enter to jump • Esc to close",
+            &r.tf_sub,
+            rect_f(336.0, 86.0, 636.0, 114.0, u),
+            &r.muted_txt,
+        );
+
+        let close_hov = self.hovered == HitZone::CloseGlobalSearch;
+        let close_rr = rrect(644.0, 86.0, 676.0, 114.0, 8.0, u);
+        rt.FillRoundedRectangle(&close_rr, if close_hov { &r.coral } else { &r.card_hover });
+        let x_br = if close_hov { &r.dark_ink } else { &r.cream };
+        rt.DrawLine(
+            Vector2 { X: 655.0 * u, Y: 95.0 * u },
+            Vector2 { X: 665.0 * u, Y: 105.0 * u },
+            x_br,
+            1.65 * u,
+            r.round_cap.as_ref(),
+        );
+        rt.DrawLine(
+            Vector2 { X: 665.0 * u, Y: 95.0 * u },
+            Vector2 { X: 655.0 * u, Y: 105.0 * u },
+            x_br,
+            1.65 * u,
+            r.round_cap.as_ref(),
+        );
+
+        // Live search input bar (90..670, 122..158)
+        let inp_rr = rrect(90.0, 122.0, 670.0, 158.0, 9.0, u);
+        rt.FillRoundedRectangle(&inp_rr, &r.card_active);
+        rt.DrawRoundedRectangle(&inp_rr, &r.sun_gold, 1.35 * u, None);
+        rt.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: Vector2 { X: 109.0 * u, Y: 138.5 * u },
+                radiusX: 5.2 * u,
+                radiusY: 5.2 * u,
+            },
+            &r.sun_gold,
+            1.6 * u,
+            None,
+        );
+        rt.DrawLine(
+            Vector2 { X: 113.0 * u, Y: 142.5 * u },
+            Vector2 { X: 117.0 * u, Y: 146.5 * u },
+            &r.sun_gold,
+            1.7 * u,
+            r.round_cap.as_ref(),
+        );
+        if self.global_search_query.is_empty() {
+            draw_txt(
+                rt,
+                "Type any setting: magnification, 300%, clock, seconds, emoji, tray, fps, scale...",
+                &r.tf_sub,
+                rect_f(126.0, 122.0, 658.0, 158.0, u),
+                &r.muted_txt,
+            );
+        } else {
+            let shown = format!("{}|", self.global_search_query);
+            draw_txt(
+                rt,
+                &shown,
+                &r.tf_toggle,
+                rect_f(126.0, 122.0, 630.0, 158.0, u),
+                &r.cream,
+            );
+            let clr_hov = self.hovered == HitZone::ClearGlobalSearch;
+            let clr_rr = rrect(636.0, 126.0, 666.0, 154.0, 7.0, u);
+            rt.FillRoundedRectangle(&clr_rr, if clr_hov { &r.card_hover } else { &r.card_bg });
+            draw_txt(
+                rt,
+                "×",
+                &r.tf_btn,
+                clr_rr.rect,
+                if clr_hov { &r.sun_gold } else { &r.warm_sub },
+            );
+        }
+
+        // Results summary + pagination row (165..189)
+        let matches = filter_global_settings(&self.global_search_query);
+        let max_page = matches.len().saturating_sub(1) / GLOBAL_SEARCH_PAGE_SIZE;
+        let page = self.global_search_page.min(max_page);
+        let count_lbl = if self.global_search_query.trim().is_empty() {
+            format!("All {} Settings Across Every Tab", matches.len())
+        } else if matches.len() == 1 {
+            "1 Matching Setting".to_string()
+        } else {
+            format!("{} Matching Settings", matches.len())
+        };
+        draw_txt(
+            rt,
+            &count_lbl,
+            &r.tf_sec,
+            rect_f(90.0, 165.0, 540.0, 189.0, u),
+            &r.warm_sub,
+        );
+
+        if max_page > 0 {
+            let prev_hov = self.hovered == HitZone::GlobalSearchPrevPage;
+            let prev_rr = rrect(568.0, 165.0, 594.0, 189.0, 6.0, u);
+            rt.FillRoundedRectangle(&prev_rr, if prev_hov { &r.card_hover } else { &r.card_bg });
+            rt.DrawRoundedRectangle(
+                &prev_rr,
+                if prev_hov { &r.sun_gold } else { &r.card_border },
+                1.0 * u,
+                None,
+            );
+            draw_txt(
+                rt,
+                "<",
+                &r.tf_badge,
+                prev_rr.rect,
+                if page > 0 { &r.cream } else { &r.muted_txt },
+            );
+
+            let pg_lbl = format!("{}/{}", page + 1, max_page + 1);
+            draw_txt(
+                rt,
+                &pg_lbl,
+                &r.tf_badge,
+                rect_f(596.0, 165.0, 642.0, 189.0, u),
+                &r.warm_sub,
+            );
+
+            let next_hov = self.hovered == HitZone::GlobalSearchNextPage;
+            let next_rr = rrect(644.0, 165.0, 670.0, 189.0, 6.0, u);
+            rt.FillRoundedRectangle(&next_rr, if next_hov { &r.card_hover } else { &r.card_bg });
+            rt.DrawRoundedRectangle(
+                &next_rr,
+                if next_hov { &r.sun_gold } else { &r.card_border },
+                1.0 * u,
+                None,
+            );
+            draw_txt(
+                rt,
+                ">",
+                &r.tf_badge,
+                next_rr.rect,
+                if page < max_page { &r.cream } else { &r.muted_txt },
+            );
+        }
+
+        // Clickable result rows (7 rows max, y = 198..548)
+        if matches.is_empty() {
+            let empty_rr = rrect(90.0, 210.0, 670.0, 290.0, 10.0, u);
+            rt.FillRoundedRectangle(&empty_rr, &r.card_bg);
+            rt.DrawRoundedRectangle(&empty_rr, &r.card_border, 1.0 * u, None);
+            let msg = format!(
+                "No settings matched \"{}\" — try dock, 300%, clock, tray, wallpaper, widgets, or fps.",
+                self.global_search_query.trim()
+            );
+            draw_txt(
+                rt,
+                &msg,
+                &r.tf_sub,
+                rect_f(110.0, 224.0, 650.0, 276.0, u),
+                &r.warm_sub,
+            );
+        } else {
+            let start = page * GLOBAL_SEARCH_PAGE_SIZE;
+            let end = (start + GLOBAL_SEARCH_PAGE_SIZE).min(matches.len());
+            for (slot, &entry_idx) in matches[start..end].iter().enumerate() {
+                let entry = &STUDIO_SETTINGS_INDEX[entry_idx];
+                let y0 = 198.0 + (slot as f32) * 50.0;
+                let y1 = y0 + 45.0;
+                let row_rr = rrect(90.0, y0, 670.0, y1, 9.0, u);
+                let is_hov = self.hovered == HitZone::SelectGlobalSearchResult(entry_idx);
+                rt.FillRoundedRectangle(
+                    &row_rr,
+                    if is_hov { &r.card_hover } else { &r.card_bg },
+                );
+                rt.DrawRoundedRectangle(
+                    &row_rr,
+                    if is_hov { &r.sun_gold } else { &r.card_border },
+                    if is_hov { 1.2 * u } else { 1.0 * u },
+                    None,
+                );
+                draw_txt(
+                    rt,
+                    entry.title,
+                    &r.tf_toggle,
+                    rect_f(104.0, y0 + 3.0, 488.0, y0 + 23.0, u),
+                    if is_hov { &r.sun_gold } else { &r.cream },
+                );
+                draw_txt(
+                    rt,
+                    entry.subtitle,
+                    &r.tf_sub,
+                    rect_f(104.0, y0 + 22.0, 488.0, y1 - 2.0, u),
+                    &r.warm_sub,
+                );
+
+                // Section breadcrumb pill on the right
+                let badge_rr = rrect(496.0, y0 + 10.0, 642.0, y1 - 10.0, 7.0, u);
+                rt.FillRoundedRectangle(
+                    &badge_rr,
+                    if is_hov { &r.amber_dim } else { &r.card_active },
+                );
+                rt.DrawRoundedRectangle(
+                    &badge_rr,
+                    if is_hov { &r.sun_gold } else { &r.card_border },
+                    0.9 * u,
+                    None,
+                );
+                draw_txt(
+                    rt,
+                    entry.section,
+                    &r.tf_badge,
+                    badge_rr.rect,
+                    if is_hov { &r.sun_gold } else { &r.warm_sub },
+                );
+                draw_txt(
+                    rt,
+                    "→",
+                    &r.tf_btn,
+                    rect_f(644.0, y0 + 6.0, 666.0, y1 - 6.0, u),
+                    if is_hov { &r.sun_gold } else { &r.muted_txt },
+                );
+            }
         }
     }
 
@@ -15041,51 +16987,49 @@ impl SettingsController {
             }
         }
 
-        if self.custom_skin_cat != RainmeterCategory::Packs {
-            let list = custom_skins_for_cat(self.custom_skin_cat);
-            if list.len() > 4 {
-                let max_p = list.len().saturating_sub(1) / 4;
-                let page = self.custom_skin_page.min(max_p);
-                let prev_rr = rrect(542.0, 98.0, 566.0, 124.0, 6.0, u);
-                let prev_hov = self.hovered == HitZone::ScrollCustomSkinsPrev;
-                rt.FillRoundedRectangle(&prev_rr, if prev_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(
-                    &prev_rr,
-                    if prev_hov { &r.sun_gold } else { &r.card_border },
-                    1.0 * u,
-                    None,
-                );
-                draw_txt(
-                    rt,
-                    "‹",
-                    &r.tf_btn,
-                    prev_rr.rect,
-                    if page > 0 { &r.cream } else { &r.muted_txt },
-                );
-                draw_txt(
-                    rt,
-                    &format!("{}/{}", page + 1, max_p + 1),
-                    &r.tf_badge,
-                    rect_f(566.0, 98.0, 602.0, 124.0, u),
-                    &r.warm_sub,
-                );
-                let next_rr = rrect(602.0, 98.0, 626.0, 124.0, 6.0, u);
-                let next_hov = self.hovered == HitZone::ScrollCustomSkinsNext;
-                rt.FillRoundedRectangle(&next_rr, if next_hov { &r.card_hover } else { &r.card_bg });
-                rt.DrawRoundedRectangle(
-                    &next_rr,
-                    if next_hov { &r.sun_gold } else { &r.card_border },
-                    1.0 * u,
-                    None,
-                );
-                draw_txt(
-                    rt,
-                    "›",
-                    &r.tf_btn,
-                    next_rr.rect,
-                    if page < max_p { &r.cream } else { &r.muted_txt },
-                );
-            }
+        let total_items = custom_skin_item_count(self.custom_skin_cat);
+        if total_items > 4 {
+            let max_p = total_items.saturating_sub(1) / 4;
+            let page = self.custom_skin_page.min(max_p);
+            let prev_rr = rrect(542.0, 98.0, 566.0, 124.0, 6.0, u);
+            let prev_hov = self.hovered == HitZone::ScrollCustomSkinsPrev;
+            rt.FillRoundedRectangle(&prev_rr, if prev_hov { &r.card_hover } else { &r.card_bg });
+            rt.DrawRoundedRectangle(
+                &prev_rr,
+                if prev_hov { &r.sun_gold } else { &r.card_border },
+                1.0 * u,
+                None,
+            );
+            draw_txt(
+                rt,
+                "‹",
+                &r.tf_btn,
+                prev_rr.rect,
+                if page > 0 { &r.cream } else { &r.muted_txt },
+            );
+            draw_txt(
+                rt,
+                &format!("{}/{}", page + 1, max_p + 1),
+                &r.tf_badge,
+                rect_f(566.0, 98.0, 602.0, 124.0, u),
+                &r.warm_sub,
+            );
+            let next_rr = rrect(602.0, 98.0, 626.0, 124.0, 6.0, u);
+            let next_hov = self.hovered == HitZone::ScrollCustomSkinsNext;
+            rt.FillRoundedRectangle(&next_rr, if next_hov { &r.card_hover } else { &r.card_bg });
+            rt.DrawRoundedRectangle(
+                &next_rr,
+                if next_hov { &r.sun_gold } else { &r.card_border },
+                1.0 * u,
+                None,
+            );
+            draw_txt(
+                rt,
+                "›",
+                &r.tf_btn,
+                next_rr.rect,
+                if page < max_p { &r.cream } else { &r.muted_txt },
+            );
         }
 
         let any_on = cfg.any_custom_skin_enabled();
@@ -15111,7 +17055,9 @@ impl SettingsController {
 
         // 2x2 Scenic Wallpaper Preview Grid (134..476)
         if self.custom_skin_cat == RainmeterCategory::Packs {
-            for (i, &pack) in RainmeterPackId::ALL.iter().enumerate() {
+            let max_page = RainmeterPackId::ALL.len().saturating_sub(1) / 4;
+            let page = self.custom_skin_page.min(max_page);
+            for (i, &pack) in RainmeterPackId::ALL.iter().skip(page * 4).take(4).enumerate() {
                 let col = (i % 2) as f32;
                 let row = (i / 2) as f32;
                 let cx0 = 26.0 + col * 360.0;
@@ -15132,7 +17078,7 @@ impl SettingsController {
                     cx1 * u,
                     cy1 * u,
                     12.0 * u,
-                    i + 1,
+                    page * 4 + i + 1,
                 );
 
                 // Render the real frameless skins from this Pack composed on the scenic preview
@@ -15143,12 +17089,13 @@ impl SettingsController {
                     let (lw, lh) = s0.logical_size();
                     let fit = ((210.0 / lw).min(68.0 / lh)).clamp(0.18, 0.55) * u;
                     let def0 = RainmeterSkinConfig::default_for(s0);
+                    let sc0 = if all_enabled { &cfg.custom_skins[s0.idx()] } else { &def0 };
                     crate::rainmeter_skins::draw_rainmeter_skin(
                         rt_base,
                         dw,
                         self.custom_fonts.as_ref(),
                         s0,
-                        &def0,
+                        sc0,
                         (cx0 + 174.0) * u - (lw * fit) * 0.5,
                         (cy0 + 10.0) * u,
                         fit,
@@ -15159,12 +17106,13 @@ impl SettingsController {
                     let (lw, lh) = s1.logical_size();
                     let fit = ((148.0 / lw).min(42.0 / lh)).clamp(0.16, 0.42) * u;
                     let def1 = RainmeterSkinConfig::default_for(s1);
+                    let sc1 = if all_enabled { &cfg.custom_skins[s1.idx()] } else { &def1 };
                     crate::rainmeter_skins::draw_rainmeter_skin(
                         rt_base,
                         dw,
                         self.custom_fonts.as_ref(),
                         s1,
-                        &def1,
+                        sc1,
                         (cx0 + 14.0) * u,
                         (cy0 + 78.0) * u,
                         fit,
@@ -15175,12 +17123,13 @@ impl SettingsController {
                     let (lw, lh) = s2.logical_size();
                     let fit = ((156.0 / lw).min(42.0 / lh)).clamp(0.16, 0.42) * u;
                     let def2 = RainmeterSkinConfig::default_for(s2);
+                    let sc2 = if all_enabled { &cfg.custom_skins[s2.idx()] } else { &def2 };
                     crate::rainmeter_skins::draw_rainmeter_skin(
                         rt_base,
                         dw,
                         self.custom_fonts.as_ref(),
                         s2,
-                        &def2,
+                        sc2,
                         (cx0 + 182.0) * u,
                         (cy0 + 78.0) * u,
                         fit,
@@ -15439,9 +17388,37 @@ impl SettingsController {
         }
         let pk_rr = rrect(442.0, 542.0, 534.0, 568.0, 7.0, u);
         let pk_hov = self.hovered == HitZone::CustomSkinColorPick;
+        let is_custom_hex = !CUSTOM_SKIN_SWATCHES.contains(&(cur_rgb & 0x00FF_FFFF));
         rt.FillRoundedRectangle(&pk_rr, if pk_hov { &r.card_hover } else { &r.card_active });
-        rt.DrawRoundedRectangle(&pk_rr, if pk_hov { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-        draw_txt(rt, "Pick Color", &r.tf_badge, pk_rr.rect, &r.cream);
+        rt.DrawRoundedRectangle(
+            &pk_rr,
+            if pk_hov || is_custom_hex { &r.sun_gold } else { &r.card_border },
+            1.0 * u,
+            None,
+        );
+        let (cr_p, cg_p, cb_p) = u32_to_rgb(cur_rgb);
+        if let Some(dot_br) = solid(rt, rgb_u8(cr_p, cg_p, cb_p, 1.0)) {
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: 454.0 * u, Y: 555.0 * u },
+                    radiusX: 5.0 * u,
+                    radiusY: 5.0 * u,
+                },
+                &dot_br,
+            );
+        }
+        let pk_lbl = if is_custom_hex {
+            format!("#{:06X}", cur_rgb & 0x00FF_FFFF)
+        } else {
+            "Pick Color".to_string()
+        };
+        draw_txt(
+            rt,
+            &pk_lbl,
+            &r.tf_badge,
+            rect_f(461.0, 542.0, 531.0, 568.0, u),
+            if is_custom_hex || pk_hov { &r.sun_gold } else { &r.cream },
+        );
 
         let cr_rr = rrect(542.0, 542.0, 634.0, 568.0, 7.0, u);
         let cr_hov = self.hovered == HitZone::CustomSkinColorReset;
@@ -15832,30 +17809,40 @@ impl SettingsController {
                 draw_switch_r(rt, r, 650.0, 355.0, u, self.draft_cfg.game_mode_pause);
 
                 // Startup Switch Card
+                let portable_on = is_portable_mode();
+                let st_on = self.startup_on && !portable_on;
                 let st_rr = rrect(44.0, 420.0, 716.0, 494.0, 11.0, u);
                 let st_hov = self.hovered == HitZone::ToggleStartup;
                 rt.FillRoundedRectangle(&st_rr, if st_hov { &r.card_hover } else { &r.card_bg });
                 rt.DrawRoundedRectangle(
                     &st_rr,
-                    if self.startup_on { &r.sun_gold } else { &r.card_border },
+                    if st_on { &r.sun_gold } else { &r.card_border },
                     1.2 * u,
                     None,
                 );
                 draw_txt(
                     rt,
-                    "Start with Windows",
+                    if portable_on {
+                        "Start with Windows (Disabled in Portable Mode)"
+                    } else {
+                        "Start with Windows"
+                    },
                     &r.tf_title,
                     rect_f(62.0, 432.0, 620.0, 458.0, u),
-                    &r.cream,
+                    if portable_on { &r.warm_sub } else { &r.cream },
                 );
                 draw_txt(
                     rt,
-                    "Automatically launch AutumnDeck after signing in to Windows.",
+                    if portable_on {
+                        "Disabled in Portable Mode so zero Registry or Task Scheduler entries are created."
+                    } else {
+                        "Automatically launch AutumnDeck after signing in to Windows."
+                    },
                     &r.tf_sub,
                     rect_f(62.0, 458.0, 620.0, 484.0, u),
                     &r.warm_sub,
                 );
-                draw_switch_r(rt, r, 650.0, 445.0, u, self.startup_on);
+                draw_switch_r(rt, r, 650.0, 445.0, u, st_on);
             }
             _ => {
                 draw_txt(
@@ -16607,18 +18594,19 @@ impl SettingsController {
             TaskbarPage::Folders => {
                 draw_txt(rt, "TASKBAR THEMES", &r.tf_sec, rect_f(28.0, 93.0, 204.0, 109.0, u), &r.sun_gold);
                 let folders_sub = if self.tap_fallback_active && !cfg.mac_dock_enabled {
-                    "8 Folders • Safe Overlay"
+                    format!("{} Folders • Safe Overlay", TaskbarThemeFolder::CURATED.len())
                 } else {
-                    "8 Folders • 90 Themes"
+                    format!("{} Folders • {} Themes", TaskbarThemeFolder::CURATED.len(), TaskbarTheme::ALL.len())
                 };
                 draw_txt(
                     rt,
-                    folders_sub,
+                    &folders_sub,
                     &r.tf_sub,
                     rect_f(28.0, 108.0, 204.0, 126.0, u),
                     &r.warm_sub,
                 );
 
+                let tb_search_ph = format!("Search {} themes...", TaskbarTheme::ALL.len());
                 self.draw_inline_search_box(
                     rt,
                     r,
@@ -16629,7 +18617,7 @@ impl SettingsController {
                     124.0,
                     &self.tb_search_query,
                     self.tb_search_focused,
-                    "Search 90 themes...",
+                    &tb_search_ph,
                     HitZone::SearchTaskbarFocus,
                     HitZone::ClearSearchTaskbar,
                 );
@@ -16667,11 +18655,13 @@ impl SettingsController {
                 rt.DrawRoundedRectangle(&cust_rr, &r.sun_gold, 1.0 * u, None);
                 draw_txt(rt, "Customize →", &r.tf_btn, cust_rr.rect, if c_hov { &r.dark_ink } else { &r.cream });
 
-                // Balanced 2+3+3 Taskbar Theme Folders Grid (all 8 curated folders visible at once; All Themes in header)
+                // Balanced 3x3 Taskbar Theme Folders Grid (all 9 curated folders visible at once; All Themes in header)
                 for (i, &folder) in TaskbarThemeFolder::CURATED.iter().enumerate() {
                     let (title, sub_lbl, sample_th) = folder.card_meta();
                     let list = TaskbarTheme::in_folder(folder);
-                    let cnt_lbl = if list.len() == 1 {
+                    let cnt_lbl = if folder == TaskbarThemeFolder::ArtisanCollector {
+                        format!("{} NEW", list.len())
+                    } else if list.len() == 1 {
                         "1 Theme".to_string()
                     } else {
                         format!("{} Themes", list.len())
@@ -16758,6 +18748,7 @@ impl SettingsController {
                     &r.warm_sub,
                 );
 
+                let tb_search_ph = format!("Search {} themes...", TaskbarTheme::ALL.len());
                 self.draw_inline_search_box(
                     rt,
                     r,
@@ -16768,7 +18759,7 @@ impl SettingsController {
                     124.0,
                     &self.tb_search_query,
                     self.tb_search_focused,
-                    "Search 90 themes...",
+                    &tb_search_ph,
                     HitZone::SearchTaskbarFocus,
                     HitZone::ClearSearchTaskbar,
                 );
@@ -16937,7 +18928,7 @@ impl SettingsController {
                         );
                     }
 
-                    let bar_on = cfg.is_dock_bar_on();
+                    let tb_pill_on = cfg.is_dock_bar_on() && cfg.clean_top_bar_enabled;
                     draw_mini_toggle_pill(
                         rt,
                         r,
@@ -16947,7 +18938,7 @@ impl SettingsController {
                         626.0,
                         124.0,
                         "Top Bar",
-                        bar_on,
+                        tb_pill_on,
                         self.hovered == HitZone::ToggleDockBar,
                     );
 
@@ -17284,7 +19275,7 @@ impl SettingsController {
                                     || self.hovered == HitZone::Slider(SliderKind::MacDockIconSize),
                             );
 
-                            let t_mag = ((cfg.mac_dock_mag_pct as f32 - 100.0) / 150.0).clamp(0.0, 1.0);
+                            let t_mag = ((cfg.mac_dock_mag_pct as f32 - 100.0) / 300.0).clamp(0.0, 1.0);
                             draw_slider_row(
                                 rt,
                                 r,
@@ -26071,10 +28062,10 @@ impl SettingsController {
                     if all_hov { &r.dark_ink } else { &r.cream },
                 );
 
-                // Balanced 2+3+3 Tactile Suite Collection Folder Cards
+                // Balanced 3x3 Tactile Suite Collection Folder Cards (all 9 curated folders visible at once)
                 for (i, &cat) in SuiteCategory::CURATED_FOLDERS.iter().enumerate() {
                     let list = suites_in_category(cat);
-                    let cnt_lbl = if cat == SuiteCategory::Horology {
+                    let cnt_lbl = if cat == SuiteCategory::Artisan {
                         format!("{} NEW", list.len())
                     } else {
                         format!("{} Setups", list.len())
@@ -26493,27 +28484,45 @@ impl SettingsController {
             &r.muted_txt,
         );
 
+        let portable_on = is_portable_mode();
+        let msix_on = is_msix_packaged();
         draw_compact_toggle(
             rt,
             r,
             u,
             38.0,
             126.0,
-            375.0,
+            260.0,
             162.0,
-            "Start with Windows",
-            self.startup_on,
+            if portable_on {
+                "Start w/ Win (0-Reg)"
+            } else {
+                "Start with Windows"
+            },
+            self.startup_on && !portable_on,
             self.hovered == HitZone::ToggleStartup,
         );
         draw_compact_toggle(
             rt,
             r,
             u,
-            385.0,
+            269.0,
+            126.0,
+            491.0,
+            162.0,
+            "Start to Tray",
+            cfg.start_minimized,
+            self.hovered == HitZone::ToggleStartMinimized,
+        );
+        draw_compact_toggle(
+            rt,
+            r,
+            u,
+            500.0,
             126.0,
             722.0,
             162.0,
-            "Extend to 2nd Display",
+            "2nd Display",
             cfg.secondary_display_enabled,
             self.hovered == HitZone::ToggleSecondaryDisplay,
         );
@@ -26906,12 +28915,11 @@ impl SettingsController {
         let fb_rr = rrect(38.0, 502.0, 722.0, 528.0, 7.5, u);
         rt.FillRoundedRectangle(&fb_rr, &r.card_active);
         rt.DrawRoundedRectangle(&fb_rr, &r.card_border, 1.0 * u, None);
-        let portable_on = is_portable_mode();
         let default_status_txt = if portable_on {
             if tap_portable_fallback_reason().is_some() {
-                format!("Portable Mode ({}) • Non-NTFS TapCache", data_dir_sub)
+                format!("Portable ({}) • Non-NTFS Strict", data_dir_sub)
             } else {
-                format!("Portable Mode ({})", data_dir_sub)
+                format!("Portable Mode ({}) • 0-Reg", data_dir_sub)
             }
         } else {
             "Config: %APPDATA%\\AutumnDeck\\config.ini".to_string()
@@ -26924,7 +28932,41 @@ impl SettingsController {
                 if portable_on { &r.sage } else { &r.warm_sub },
             ),
         };
-        draw_txt(rt, fb_txt, &r.tf_sub, rect_f(50.0, 502.0, 712.0, 528.0, u), fb_br);
+        let status_right = if msix_on { 712.0 } else { 556.0 };
+        draw_txt(rt, fb_txt, &r.tf_sub, rect_f(50.0, 502.0, status_right, 528.0, u), fb_br);
+        if !msix_on {
+            let port_rr = rrect(564.0, 504.0, 716.0, 526.0, 6.0, u);
+            let port_hov = self.hovered == HitZone::BtnTogglePortable;
+            rt.FillRoundedRectangle(
+                &port_rr,
+                if port_hov {
+                    &r.card_hover
+                } else if portable_on {
+                    &r.card_active
+                } else {
+                    &r.amber_dim
+                },
+            );
+            rt.DrawRoundedRectangle(
+                &port_rr,
+                if portable_on {
+                    &r.sage
+                } else if port_hov {
+                    &r.sun_gold
+                } else {
+                    &r.card_border
+                },
+                1.0 * u,
+                None,
+            );
+            draw_txt(
+                rt,
+                if portable_on { "Portable: ON ✓" } else { "Enable Portable" },
+                &r.tf_badge,
+                port_rr.rect,
+                if portable_on { &r.sage } else { &r.sun_gold },
+            );
+        }
 
         draw_txt(
             rt,
@@ -28528,32 +30570,19 @@ fn is_mouse_over_interactive_preview_pos(
 }
 
 fn tb_folder_card_rect(i: usize) -> (f32, f32, f32, f32) {
-    if i < 2 {
-        let x0 = if i == 0 { 26.0 } else { 388.0 };
-        let y0 = 134.0;
-        (x0, y0, x0 + 346.0, y0 + 138.0)
-    } else {
-        let idx = i - 2;
-        let row = idx / 3;
-        let col = idx % 3;
-        let x0 = 26.0 + (col as f32) * 240.0;
-        let y0 = 279.0 + (row as f32) * 145.0;
-        (x0, y0, x0 + 228.0, y0 + 138.0)
-    }
+    let col = i % 3;
+    let row = i / 3;
+    let x0 = 26.0 + (col as f32) * 240.0;
+    let y0 = 134.0 + (row as f32) * 145.0;
+    (x0, y0, x0 + 228.0, y0 + 138.0)
 }
 
 fn suite_folder_card_rect(i: usize) -> (f32, f32, f32, f32) {
-    if i < 2 {
-        let x0 = if i == 0 { 26.0 } else { 388.0 };
-        (x0, 134.0, x0 + 346.0, 134.0 + 138.0)
-    } else {
-        let j = i - 2;
-        let col = j % 3;
-        let row = j / 3;
-        let x0 = 26.0 + (col as f32) * 240.0;
-        let y0 = 279.0 + (row as f32) * 145.0;
-        (x0, y0, x0 + 228.0, y0 + 138.0)
-    }
+    let col = i % 3;
+    let row = i / 3;
+    let x0 = 26.0 + (col as f32) * 240.0;
+    let y0 = 134.0 + (row as f32) * 145.0;
+    (x0, y0, x0 + 228.0, y0 + 138.0)
 }
 
 fn anim_fps_preset_rect(idx: usize) -> (f32, f32, f32, f32) {
@@ -28980,7 +31009,19 @@ unsafe fn draw_suite_mini_desktop(
                     }
                 }
             }
-            SuiteCategory::All | SuiteCategory::Realistic => {}
+            SuiteCategory::All | SuiteCategory::Realistic | SuiteCategory::Artisan => {
+                // Warm luxury studio radial aura & subtle architectural horizon sheen
+                if let Some(glow) = solid(rt, rgb_u8(ar, ag, ab, 0.16)) {
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 { X: (mx + mw * 0.5) * u, Y: (my + mh * 0.42) * u },
+                            radiusX: mw * 0.42 * u,
+                            radiusY: mh * 0.42 * u,
+                        },
+                        &glow,
+                    );
+                }
+            }
         }
     }
 
@@ -29553,10 +31594,11 @@ mod tests {
         assert_eq!(sc.active_tab, StudioTab::SuiteGallery);
         assert_eq!(sc.suite_gallery_page, SuiteGalleryPage::Folders);
 
-        // Verify top-level 8 curated folder-like cards (2+3+3) + "All Suites" button
+        // Verify top-level 9 curated folder-like cards (3x3) + "All Suites" button
         assert_eq!(sc.hit_test(650.0, 108.0), HitZone::OpenSuiteFolder(SuiteCategory::All));
-        assert_eq!(sc.hit_test(200.0, 200.0), HitZone::OpenSuiteFolder(SuiteCategory::Horology));
-        assert_eq!(sc.hit_test(520.0, 200.0), HitZone::OpenSuiteFolder(SuiteCategory::Realistic));
+        assert_eq!(sc.hit_test(140.0, 200.0), HitZone::OpenSuiteFolder(SuiteCategory::Artisan));
+        assert_eq!(sc.hit_test(380.0, 200.0), HitZone::OpenSuiteFolder(SuiteCategory::Horology));
+        assert_eq!(sc.hit_test(620.0, 200.0), HitZone::OpenSuiteFolder(SuiteCategory::Realistic));
         assert_eq!(sc.hit_test(140.0, 340.0), HitZone::OpenSuiteFolder(SuiteCategory::Atelier));
         assert_eq!(sc.hit_test(380.0, 340.0), HitZone::OpenSuiteFolder(SuiteCategory::Nature));
         assert_eq!(sc.hit_test(620.0, 340.0), HitZone::OpenSuiteFolder(SuiteCategory::CyberTech));
@@ -29570,7 +31612,7 @@ mod tests {
         sc.activate_zone(HitZone::OpenSuiteFolder(SuiteCategory::Horology), &mut cfg);
         assert_eq!(sc.suite_gallery_page, SuiteGalleryPage::Collection);
         let h_c0 = sc.hit_test(200.0, 200.0);
-        assert_eq!(h_c0, HitZone::ApplySuite(54));
+        assert_eq!(h_c0, HitZone::ApplySuite(60));
         let cmd_h = sc.activate_zone(h_c0, &mut cfg);
         assert!(matches!(cmd_h, SettingsCommand::SuiteApplied));
         assert_eq!(cfg.active_suite, "horo_royal_oak_atelier");
@@ -29589,7 +31631,7 @@ mod tests {
         sc.activate_zone(HitZone::OpenSuiteFolder(SuiteCategory::Nature), &mut cfg);
         assert_eq!(sc.suite_gallery_page, SuiteGalleryPage::Collection);
         let c0_hz = sc.hit_test(200.0, 200.0);
-        assert_eq!(c0_hz, HitZone::ApplySuite(0));
+        assert_eq!(c0_hz, HitZone::ApplySuite(6));
         let cmd0 = sc.activate_zone(c0_hz, &mut cfg);
         assert!(matches!(cmd0, SettingsCommand::SuiteApplied));
         assert_eq!(cfg.active_suite, "autumn_sanctuary");
@@ -29603,7 +31645,7 @@ mod tests {
         assert_eq!(sc.suite_gallery_page, SuiteGalleryPage::Folders);
         sc.activate_zone(HitZone::OpenSuiteFolder(SuiteCategory::Atelier), &mut cfg);
         let at_c0 = sc.hit_test(200.0, 200.0);
-        assert_eq!(at_c0, HitZone::ApplySuite(48));
+        assert_eq!(at_c0, HitZone::ApplySuite(54));
         sc.activate_zone(at_c0, &mut cfg);
         assert_eq!(cfg.active_suite, "kyoto_paper_studio");
         assert_eq!(cfg.wallpaper_path, r"C:\Users\demo\my_wallpaper.mp4");
@@ -29613,7 +31655,7 @@ mod tests {
         // Open Realistic folder & apply Calm Ocean Lagoon
         sc.activate_zone(HitZone::OpenSuiteFolder(SuiteCategory::Realistic), &mut cfg);
         let real_c0 = sc.hit_test(200.0, 200.0);
-        assert_eq!(real_c0, HitZone::ApplySuite(30));
+        assert_eq!(real_c0, HitZone::ApplySuite(36));
         sc.activate_zone(real_c0, &mut cfg);
         assert_eq!(cfg.active_suite, "real_crystal_water");
         assert_eq!(cfg.tb_theme, TaskbarTheme::RealisticWaterDock);
@@ -29624,7 +31666,7 @@ mod tests {
         // Open Cyber folder & apply Neo-Tokyo 2077
         sc.activate_zone(HitZone::OpenSuiteFolder(SuiteCategory::CyberTech), &mut cfg);
         let cyber_c0 = sc.hit_test(200.0, 200.0);
-        assert_eq!(cyber_c0, HitZone::ApplySuite(6));
+        assert_eq!(cyber_c0, HitZone::ApplySuite(12));
         sc.activate_zone(cyber_c0, &mut cfg);
         assert_eq!(cfg.active_suite, "neo_tokyo_2077");
         assert_eq!(cfg.wallpaper_path, r"C:\Users\demo\my_wallpaper.mp4");
@@ -29644,11 +31686,12 @@ mod tests {
         assert!(sc.render_d2d(&cfg));
         dump_dib_bmp(&sc.backbuf, &art_dir.join("suite_4_dark.bmp"));
 
-        // Render & verify Taskbar Folders (2+3+3 = 8 folders) + Realistic Themes (Pages 1..3)
+        // Render & verify Taskbar Folders (3x3 = 9 folders) + Realistic Themes (Pages 1..3)
         sc.active_tab = StudioTab::Taskbar;
         sc.taskbar_page = TaskbarPage::Folders;
-        assert_eq!(sc.hit_test(180.0, 200.0), HitZone::OpenTaskbarFolder(TaskbarThemeFolder::CleanMinimal));
-        assert_eq!(sc.hit_test(560.0, 200.0), HitZone::OpenTaskbarFolder(TaskbarThemeFolder::RealisticMaterials));
+        assert_eq!(sc.hit_test(140.0, 200.0), HitZone::OpenTaskbarFolder(TaskbarThemeFolder::ArtisanCollector));
+        assert_eq!(sc.hit_test(380.0, 200.0), HitZone::OpenTaskbarFolder(TaskbarThemeFolder::CleanMinimal));
+        assert_eq!(sc.hit_test(620.0, 200.0), HitZone::OpenTaskbarFolder(TaskbarThemeFolder::RealisticMaterials));
         assert_eq!(sc.hit_test(140.0, 340.0), HitZone::OpenTaskbarFolder(TaskbarThemeFolder::InteractiveDocks));
         assert_eq!(sc.hit_test(380.0, 340.0), HitZone::OpenTaskbarFolder(TaskbarThemeFolder::OsDocks));
         assert_eq!(sc.hit_test(620.0, 340.0), HitZone::OpenTaskbarFolder(TaskbarThemeFolder::KineticThemes));
@@ -31405,8 +33448,8 @@ mod tests {
         sc.ensure_graphics_init();
         assert!(sc.backbuf.ensure_size(760, 640));
         let mut cfg = AppConfig::default();
-        assert_eq!(cfg.anim_fps, 45, "Animation FPS defaults to 45 FPS");
-        assert!(!cfg.viz_eco_fps, "45 FPS default is above 24 FPS Eco");
+        assert_eq!(cfg.anim_fps, 60, "Animation FPS defaults to 60 FPS");
+        assert!(!cfg.viz_eco_fps, "60 FPS default is above 24 FPS Eco");
 
         // 1. Music Customize -> Layout & Elements exposes Eco Visualizer toggle for visualizer-capable styles
         cfg.music_style = MusicStyle::DynamicIslandCapsule;
@@ -31450,7 +33493,7 @@ mod tests {
         let cmd2 = sc.activate_zone(HitZone::ToggleVizEcoFps, &mut cfg);
         assert!(matches!(cmd2, SettingsCommand::WidgetsConfigUpdated));
         assert!(!cfg.viz_eco_fps);
-        assert_eq!(cfg.anim_fps, 45);
+        assert_eq!(cfg.anim_fps, 60);
         assert!(!sc.draft_cfg.viz_eco_fps);
     }
 
@@ -31601,6 +33644,11 @@ mod tests {
 
         // 2. Verify all App Settings controls hit-test accurately (Backup/Export/Import removed)
         assert_eq!(sc.hit_test(200.0, 154.0), HitZone::ToggleStartup);
+        assert_eq!(sc.hit_test(380.0, 144.0), HitZone::ToggleStartMinimized);
+        assert_eq!(sc.hit_test(610.0, 144.0), HitZone::ToggleSecondaryDisplay);
+        let orig_sm = cfg.start_minimized;
+        let _ = sc.activate_zone(HitZone::ToggleStartMinimized, &mut cfg);
+        assert_eq!(cfg.start_minimized, !orig_sm);
         assert_eq!(sc.hit_test(150.0, 202.0), HitZone::ToggleGameModePause);
         assert_eq!(sc.hit_test(380.0, 202.0), HitZone::ToggleWidgetsLock);
         assert_eq!(sc.hit_test(610.0, 202.0), HitZone::ToggleWidgets24h);
@@ -32698,6 +34746,73 @@ mod tests {
             "Dock shelf, divider, slot FX, indicator, and clock module with all element toggles OFF must draw 0 pixels"
         );
 
+        // 5. DockSlotCardStyle::MatchDockIcons renders non-blank themed split cards across compact & wide slots
+        let mut match_cfg = AppConfig::default();
+        match_cfg.w_tray.card_style = DockSlotCardStyle::MatchDockIcons;
+        match_cfg.w_clock.card_style = DockSlotCardStyle::MatchDockIcons;
+        for th in [
+            TaskbarTheme::BubblesDark,
+            TaskbarTheme::BubblesLight,
+            TaskbarTheme::SquircleFrosted,
+            TaskbarTheme::PrismRefractionDock,
+            TaskbarTheme::MatterTilesDark,
+            TaskbarTheme::QuartzShellDock,
+        ] {
+            match_cfg.tb_theme = th;
+            clear_buf(&dc_rt);
+            unsafe {
+                dc_rt.BeginDraw();
+                crate::dock_themes::draw_dock_slot_fx_styled(
+                    &dc_rt,
+                    Some(&d2d),
+                    &brush,
+                    D2D_RECT_F { left: 40.0, top: 20.0, right: 70.0, bottom: 60.0 },
+                    55.0,
+                    40.0,
+                    20.0,
+                    shelf_r,
+                    &match_cfg,
+                    crate::dock_themes::TaskbarWidgetId::SystemTray,
+                    None,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    0.0,
+                    0,
+                    1.0,
+                );
+                crate::dock_themes::draw_dock_slot_fx_styled(
+                    &dc_rt,
+                    Some(&d2d),
+                    &brush,
+                    D2D_RECT_F { left: 100.0, top: 20.0, right: 200.0, bottom: 58.0 },
+                    150.0,
+                    39.0,
+                    24.0,
+                    shelf_r,
+                    &match_cfg,
+                    crate::dock_themes::TaskbarWidgetId::Clock,
+                    None,
+                    true,
+                    true,
+                    false,
+                    false,
+                    false,
+                    0.5,
+                    1,
+                    1.0,
+                );
+                let _ = dc_rt.EndDraw(None, None);
+            }
+            assert!(
+                count_drawn_pixels(&buf) > 50,
+                "MatchDockIcons must render themed split cards cleanly for {:?}",
+                th
+            );
+        }
+
         sc.release_idle_resources();
         unsafe {
             CoUninitialize();
@@ -32724,7 +34839,7 @@ mod tests {
             TaskbarThemeFolder::CleanMinimal.label(),
             "Clean & Minimal (20)"
         );
-        assert_eq!(TaskbarThemeFolder::All.label(), "All Themes (90)");
+        assert_eq!(TaskbarThemeFolder::All.label(), "All Themes (96)");
 
         // 1. Apply a Suite with Deep-Space Telemetry (StarfieldWarpDock, Page 4/4 of Interactive Docks)
         let suite_idx = crate::suites::SUITES
@@ -32904,16 +35019,17 @@ mod tests {
         sc.active_tab = StudioTab::Taskbar;
         sc.taskbar_page = TaskbarPage::Folders;
 
-        // Verify all 8 curated folder cards hit-test cleanly in 2+3+3 layout
-        assert_eq!(sc.hit_test(180.0, 200.0), HitZone::OpenTaskbarFolder(TaskbarThemeFolder::CleanMinimal));
-        assert_eq!(sc.hit_test(560.0, 200.0), HitZone::OpenTaskbarFolder(TaskbarThemeFolder::RealisticMaterials));
+        // Verify all 9 curated folder cards hit-test cleanly in 3x3 layout
+        assert_eq!(sc.hit_test(140.0, 200.0), HitZone::OpenTaskbarFolder(TaskbarThemeFolder::ArtisanCollector));
+        assert_eq!(sc.hit_test(380.0, 200.0), HitZone::OpenTaskbarFolder(TaskbarThemeFolder::CleanMinimal));
+        assert_eq!(sc.hit_test(620.0, 200.0), HitZone::OpenTaskbarFolder(TaskbarThemeFolder::RealisticMaterials));
         assert_eq!(sc.hit_test(140.0, 340.0), HitZone::OpenTaskbarFolder(TaskbarThemeFolder::InteractiveDocks));
         assert_eq!(sc.hit_test(380.0, 340.0), HitZone::OpenTaskbarFolder(TaskbarThemeFolder::OsDocks));
         assert_eq!(sc.hit_test(620.0, 340.0), HitZone::OpenTaskbarFolder(TaskbarThemeFolder::KineticThemes));
         assert_eq!(sc.hit_test(140.0, 480.0), HitZone::OpenTaskbarFolder(TaskbarThemeFolder::InteractiveElements));
         assert_eq!(sc.hit_test(380.0, 480.0), HitZone::OpenTaskbarFolder(TaskbarThemeFolder::LiveThemes));
         assert_eq!(sc.hit_test(620.0, 480.0), HitZone::OpenTaskbarFolder(TaskbarThemeFolder::MusicThemes));
-        assert!(sc.render_d2d(&cfg), "8-folder Taskbar Studio grid must render cleanly");
+        assert!(sc.render_d2d(&cfg), "9-folder Taskbar Studio grid must render cleanly");
 
         let dump_dir = std::env::var("AUTUMN_CLEAN_DUMP_DIR").ok();
         if let Some(ref d) = dump_dir {
@@ -33990,6 +36106,12 @@ mod tests {
         assert_eq!(sc.hit_test(400.0, 436.0), HitZone::Slider(SliderKind::MacDockLabelFontSize));
         assert_eq!(sc.hit_test(512.0, 476.0), HitZone::SetDockLabelMode(DockRunningLabelMode::AllRunningApps));
 
+        // Drag Hover Magnification to ends -> full 100..=400% range (Issue #3)!
+        let _ = sc.update_slider_from_x(SliderKind::MacDockMagPct, 640.0, &mut cfg);
+        assert_eq!(cfg.mac_dock_mag_pct, 400);
+        let _ = sc.update_slider_from_x(SliderKind::MacDockMagPct, 232.0, &mut cfg);
+        assert_eq!(cfg.mac_dock_mag_pct, 100);
+
         // Drag Icon Size to ends -> full 24..=96 px range!
         let _ = sc.update_slider_from_x(SliderKind::MacDockIconSize, 640.0, &mut cfg);
         assert_eq!(cfg.mac_dock_icon_size, 96);
@@ -34077,10 +36199,10 @@ mod tests {
         assert_eq!(cfg.w_apps.card_opacity_pct, 100);
         assert!(!cfg.clean_top_bar_enabled);
 
-        // 3. Settings tab shows full-width config/portable status strip without Convert to Portable button
+        // 3. Settings tab shows config/portable status strip + desktop Portable Mode toggle pill
         sc.active_tab = StudioTab::Settings;
         assert_eq!(sc.hit_test(140.0, 515.0), HitZone::None);
-        assert_eq!(sc.hit_test(636.0, 515.0), HitZone::None);
+        assert_eq!(sc.hit_test(636.0, 515.0), HitZone::BtnTogglePortable);
         assert!(sc.render_d2d(&cfg), "Settings tab status strip must render cleanly");
 
         sc.release_idle_resources();
@@ -34271,6 +36393,25 @@ mod tests {
             assert!(rzp_cfg.w_tray.is_status_icons_any_on());
             rzp_sc.activate_zone(HitZone::TbWidgetProp4, &mut rzp_cfg);
             assert_ne!(rzp_cfg.w_tray.card_style, DockSlotCardStyle::InheritTheme);
+            assert!(!rzp_cfg.dock_tray_native_quick_settings);
+            rzp_sc.activate_zone(HitZone::TbWidgetProp5, &mut rzp_cfg);
+            assert!(rzp_cfg.dock_tray_native_quick_settings);
+            rzp_sc.activate_zone(HitZone::TbWidgetProp5, &mut rzp_cfg);
+            assert!(!rzp_cfg.dock_tray_native_quick_settings);
+
+            rzp_sc.tb_widget_tab = TaskbarWidgetTab::AppDock;
+            assert!(rzp_sc.render_d2d(&rzp_cfg));
+            assert_eq!(rzp_cfg.dock_thumb_delay_ms, 350);
+            rzp_sc.activate_zone(HitZone::TbWidgetProp4, &mut rzp_cfg);
+            assert_eq!(rzp_cfg.dock_thumb_delay_ms, 1000);
+            rzp_sc.activate_zone(HitZone::TbWidgetProp4, &mut rzp_cfg);
+            assert_eq!(rzp_cfg.dock_thumb_delay_ms, 2000);
+            rzp_sc.activate_zone(HitZone::TbWidgetProp4, &mut rzp_cfg);
+            assert_eq!(rzp_cfg.dock_thumb_delay_ms, 0);
+            rzp_sc.activate_zone(HitZone::TbWidgetProp4, &mut rzp_cfg);
+            assert_eq!(rzp_cfg.dock_thumb_delay_ms, 140);
+            rzp_sc.activate_zone(HitZone::TbWidgetProp4, &mut rzp_cfg);
+            assert_eq!(rzp_cfg.dock_thumb_delay_ms, 350);
 
             rzp_sc.tb_widget_tab = TaskbarWidgetTab::Clock;
             assert!(rzp_sc.render_d2d(&rzp_cfg));
@@ -34741,7 +36882,7 @@ mod tests {
             let preview_bands = [0.28, 0.56, 0.84, 0.94, 0.72, 0.62, 0.86, 0.96, 0.74, 0.52, 0.40, 0.24];
             sc.preview_ext_state.user_name = "Creator".to_string();
             if let Some(first) = sc.preview_ext_state.clip_items.first_mut() {
-                first.0 = "AutumnDeck Studio v2.1.5".to_string();
+                first.0 = "AutumnDeck Studio v1.7.0".to_string();
             }
             sc.preview_media.title = "Midnight Jazz Suite".to_string();
             sc.preview_media.artist = "Autumn Quartet".to_string();
@@ -35363,7 +37504,7 @@ mod tests {
             );
             let fp = crate::config::parse_config_ini(&fuzzed).expect("Fuzzed INI must never panic");
             assert!((24..=96).contains(&fp.mac_dock_icon_size));
-            assert!((100..=250).contains(&fp.mac_dock_mag_pct));
+            assert!((100..=300).contains(&fp.mac_dock_mag_pct));
             assert!(fp.w_shelf.icon_gap_px <= 24);
         }
 
@@ -35634,18 +37775,62 @@ mod tests {
                 }
             }
         }
-        // 8. Verify all 3 pages of upgraded Rainmeter skins + Packs render cleanly
+        // 8. Verify all pages of Rainmeter skins (28 total -> 7 pages) + Packs (8 -> 2 pages) render cleanly
+        let dump_dir = std::env::var("AUTUMN_DUMP_CUSTOM_FLAGSHIP_DIR").ok();
+        if let Some(ref d) = dump_dir {
+            let _ = std::fs::create_dir_all(d);
+        }
         sc.active_tab = StudioTab::CustomSkins;
         sc.custom_skin_cat = RainmeterCategory::All;
-        for page in 0..3 {
+        sc.tb_anim_phase = 1.65;
+        let all_pages = (RainmeterSkinId::COUNT + 3) / 4;
+        for page in 0..all_pages {
             sc.custom_skin_page = page;
             assert!(sc.render_d2d(&cfg), "Custom All Skins page {} must render cleanly", page);
+            if let Some(ref d) = dump_dir {
+                if page < 4 {
+                    dump_dib_bmp(
+                        &sc.backbuf,
+                        &std::path::PathBuf::from(d).join(format!("flagship_all_p{}.bmp", page + 1)),
+                    );
+                }
+            }
         }
-        // Verify VinylMinimal hit-test matches updated layout
-        assert_eq!(
-            crate::rainmeter_skins::hit_rainmeter_skin_button(RainmeterSkinId::VinylMinimal, 202.0, 95.0),
-            Some(1)
-        );
+        sc.custom_skin_cat = RainmeterCategory::Packs;
+        sc.custom_skin_page = 0;
+        let pack_pages = (RainmeterPackId::ALL.len() + 3) / 4;
+        assert_eq!(pack_pages, 3);
+        assert_eq!(sc.hit_test(614.0, 110.0), HitZone::ScrollCustomSkinsNext);
+        for page in 0..pack_pages {
+            sc.custom_skin_page = page;
+            assert!(sc.render_d2d(&cfg), "Custom Packs page {} must render cleanly", page);
+            if let Some(ref d) = dump_dir {
+                dump_dib_bmp(
+                    &sc.backbuf,
+                    &std::path::PathBuf::from(d).join(format!("flagship_packs_p{}.bmp", page + 1)),
+                );
+            }
+        }
+        let _ = sc.activate_zone(HitZone::ScrollCustomSkinsPrev, &mut cfg);
+        assert_eq!(sc.custom_skin_page, pack_pages - 2);
+        let _ = sc.activate_zone(HitZone::ScrollCustomSkinsNext, &mut cfg);
+        assert_eq!(sc.custom_skin_page, pack_pages - 1);
+        // Verify all 6 interactive music skins hit-test their Play/Pause button cleanly
+        for (skin_id, lx, ly) in [
+            (RainmeterSkinId::CleartextMusic, 52.0f32, 81.0f32),
+            (RainmeterSkinId::VinylMinimal, 202.0, 95.0),
+            (RainmeterSkinId::CassetteDeckRetro, 269.0, 132.0),
+            (RainmeterSkinId::GlassPrismPlayer, 187.0, 114.0),
+            (RainmeterSkinId::HiFiTurntable, 225.0, 119.0),
+            (RainmeterSkinId::NeonTapeRibbon, 364.0, 61.0),
+        ] {
+            assert_eq!(
+                crate::rainmeter_skins::hit_rainmeter_skin_button(skin_id, lx, ly),
+                Some(1),
+                "Music skin {:?} Play/Pause hitbox must match center ({}, {})",
+                skin_id, lx, ly
+            );
+        }
 
         sc.release_idle_resources();
         unsafe {
@@ -35815,5 +38000,246 @@ mod tests {
             pair.sc.cleanup();
             CoUninitialize();
         }
+    }
+
+    #[test]
+    fn global_settings_search_filters_renders_and_jumps_across_all_tabs() {
+        let mut cfg = AppConfig::default();
+        let mut sc = SettingsController::new(HINSTANCE::default());
+        sc.draft_cfg = cfg.clone();
+        sc.draft_initialized = true;
+
+        // 1. Header Search pill hits cleanly without colliding with TitleDrag (x=300) or Support/Gear buttons
+        assert_eq!(sc.hit_test(240.0, 29.0), HitZone::OpenGlobalSearch);
+        assert_eq!(sc.hit_test(300.0, 29.0), HitZone::TitleDrag);
+        assert_eq!(sc.hit_test(564.0, 29.0), HitZone::BtnHeaderRazorpay);
+
+        // 2. Multi-token queries across all major feature areas match accurately
+        let m_mag = filter_global_settings("magnification 300");
+        assert!(
+            !m_mag.is_empty()
+                && STUDIO_SETTINGS_INDEX[m_mag[0]].target
+                    == GlobalSettingTarget::TaskbarDockTab(DockCustomTab::SizeGlass)
+        );
+        let m_sec = filter_global_settings("seconds");
+        assert!(
+            m_sec.iter().any(|&i| STUDIO_SETTINGS_INDEX[i].target
+                == GlobalSettingTarget::TaskbarModule(TaskbarWidgetTab::Clock))
+        );
+        let m_emoji = filter_global_settings("emoji");
+        assert!(
+            !m_emoji.is_empty()
+                && STUDIO_SETTINGS_INDEX[m_emoji[0]].target
+                    == GlobalSettingTarget::TaskbarModule(TaskbarWidgetTab::SystemTray)
+        );
+        let m_hidden = filter_global_settings("hidden icons");
+        assert!(
+            !m_hidden.is_empty()
+                && STUDIO_SETTINGS_INDEX[m_hidden[0]].target
+                    == GlobalSettingTarget::TaskbarModule(TaskbarWidgetTab::SystemTray)
+        );
+        let m_fps = filter_global_settings("fps");
+        assert!(
+            m_fps.iter().any(|&i| STUDIO_SETTINGS_INDEX[i].target == GlobalSettingTarget::AppSettings)
+        );
+        let m_weather = filter_global_settings("weather");
+        assert!(
+            !m_weather.is_empty()
+                && STUDIO_SETTINGS_INDEX[m_weather[0]].target
+                    == GlobalSettingTarget::WidgetExt(ExtWidgetId::Weather)
+        );
+
+        // 3. Open modal, type query via WM_CHAR, render in Dark & Light themes, and jump to target tab/module
+        let fake_hwnd = HWND(1 as *mut std::ffi::c_void);
+        sc.hwnd = fake_hwnd;
+        let _ = sc.activate_zone(HitZone::OpenGlobalSearch, &mut cfg);
+        assert!(sc.global_search_open);
+        assert_eq!(sc.hit_test(20.0, 300.0), HitZone::CloseGlobalSearch);
+        for ch in "emoji".chars() {
+            let _ = sc.handle_message(fake_hwnd, WM_CHAR, WPARAM(ch as usize), LPARAM(0), &mut cfg, false);
+        }
+        assert_eq!(sc.global_search_query, "emoji");
+        let first_hit = sc.hit_test(300.0, 220.0);
+        assert!(matches!(first_hit, HitZone::SelectGlobalSearchResult(_)));
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            sc.u = 1.0;
+            sc.win_w = LOGICAL_W as i32;
+            sc.win_h = LOGICAL_H as i32;
+            sc.ensure_graphics_init();
+            assert!(sc.backbuf.ensure_size(sc.win_w, sc.win_h));
+            for &th in &[StudioTheme::WarmDark, StudioTheme::CleanLight] {
+                cfg.studio_theme = th;
+                sc.draft_cfg.studio_theme = th;
+                assert!(
+                    sc.render_d2d(&cfg),
+                    "Global Settings Search modal must render cleanly in {:?}",
+                    th
+                );
+            }
+            sc.release_idle_resources();
+            CoUninitialize();
+        }
+
+        // Clicking top result closes search and jumps straight to Taskbar -> Customize -> Modules -> SystemTray
+        let _ = sc.activate_zone(first_hit, &mut cfg);
+        assert!(!sc.global_search_open);
+        assert_eq!(sc.active_tab, StudioTab::Taskbar);
+        assert_eq!(sc.taskbar_page, TaskbarPage::Customize);
+        assert_eq!(sc.dock_custom_tab, DockCustomTab::Modules);
+        assert_eq!(sc.tb_widget_tab, TaskbarWidgetTab::SystemTray);
+
+        // Re-open, clear, search for Weather, press Enter -> jumps to Widgets -> CustomizeExt(Weather)
+        let _ = sc.activate_zone(HitZone::OpenGlobalSearch, &mut cfg);
+        let _ = sc.activate_zone(HitZone::ClearGlobalSearch, &mut cfg);
+        assert!(sc.global_search_query.is_empty());
+        for ch in "weather".chars() {
+            let _ = sc.handle_message(fake_hwnd, WM_CHAR, WPARAM(ch as usize), LPARAM(0), &mut cfg, false);
+        }
+        let _ = sc.handle_message(fake_hwnd, WM_KEYDOWN, WPARAM(VK_RETURN_CODE), LPARAM(0), &mut cfg, false);
+        assert!(!sc.global_search_open);
+        assert_eq!(sc.active_tab, StudioTab::DesktopWidgets);
+        assert_eq!(sc.widget_page, WidgetPage::CustomizeExt(ExtWidgetId::Weather));
+        sc.hwnd = HWND::default();
+    }
+
+    #[test]
+    fn custom_studio_color_picker_modal_updates_and_reverts_cleanly() {
+        let mut cfg = AppConfig::default();
+        let mut sc = SettingsController::new(HINSTANCE::default());
+        sc.draft_cfg = cfg.clone();
+        sc.draft_initialized = true;
+        let fake_hwnd = HWND(0x5678 as *mut c_void);
+        sc.hwnd = fake_hwnd;
+
+        // Open Custom tab and click Pick Color
+        let _ = sc.activate_zone(HitZone::TabCustomSkins, &mut cfg);
+        assert_eq!(sc.hit_test(488.0, 555.0), HitZone::CustomSkinColorPick);
+        let orig_rgb = cfg.custom_skins[sc.selected_custom_skin.idx()].color_rgb;
+        let _ = sc.activate_zone(HitZone::CustomSkinColorPick, &mut cfg);
+        assert!(sc.color_picker.is_some());
+
+        // Clicking a quick swatch updates color live
+        assert_eq!(sc.hit_test(205.0 + 31.8 * 7.0, 420.0), HitZone::ColorPickerSwatch(7));
+        let cmd_sw = sc.activate_zone(HitZone::ColorPickerSwatch(7), &mut cfg);
+        assert!(matches!(cmd_sw, SettingsCommand::WidgetsConfigUpdated));
+        assert_eq!(
+            cfg.custom_skins[sc.selected_custom_skin.idx()].color_rgb,
+            STUDIO_COLOR_PICKER_SWATCHES[7]
+        );
+
+        // Typing a custom 6-digit hex updates live
+        for ch in "E63946".chars() {
+            let _ = sc.handle_message(fake_hwnd, WM_CHAR, WPARAM(ch as usize), LPARAM(0), &mut cfg, false);
+        }
+        assert_eq!(cfg.custom_skins[sc.selected_custom_skin.idx()].color_rgb, 0xE63946);
+
+        // Verify Direct2D rendering of the HSV Color Picker overlay + new Artisan Collector folders/skins/themes
+        let dump_dir = std::env::var("AUTUMN_VISUAL_VERIFY_DIR").ok();
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            sc.u = 1.0;
+            sc.win_w = LOGICAL_W as i32;
+            sc.win_h = LOGICAL_H as i32;
+            sc.ensure_graphics_init();
+            assert!(sc.backbuf.ensure_size(sc.win_w, sc.win_h));
+            for &th in &[StudioTheme::WarmDark, StudioTheme::CleanLight] {
+                cfg.studio_theme = th;
+                sc.draft_cfg.studio_theme = th;
+                assert!(
+                    sc.render_d2d(&cfg),
+                    "Studio HSV Color Picker modal must render cleanly in {:?}",
+                    th
+                );
+                if th == StudioTheme::WarmDark {
+                    if let Some(ref d) = dump_dir {
+                        let p = std::path::PathBuf::from(d);
+                        let _ = std::fs::create_dir_all(&p);
+                        dump_dib_bmp(&sc.backbuf, &p.join("verify_color_picker_modal.bmp"));
+                    }
+                }
+            }
+            cfg.studio_theme = StudioTheme::WarmDark;
+            sc.draft_cfg.studio_theme = StudioTheme::WarmDark;
+            sc.release_idle_resources();
+            CoUninitialize();
+        }
+
+        // Apply commits color and closes modal
+        assert_eq!(sc.hit_test(450.0, 484.0), HitZone::ColorPickerApply);
+        let cmd_app = sc.activate_zone(HitZone::ColorPickerApply, &mut cfg);
+        assert!(matches!(cmd_app, SettingsCommand::WidgetsConfigUpdated));
+        assert!(sc.color_picker.is_none());
+        assert_eq!(cfg.custom_skins[sc.selected_custom_skin.idx()].color_rgb, 0xE63946);
+
+        // Re-open, change color, then Cancel -> restores previous color cleanly
+        let _ = sc.activate_zone(HitZone::CustomSkinColorPick, &mut cfg);
+        let _ = sc.activate_zone(HitZone::ColorPickerSwatch(2), &mut cfg);
+        assert_eq!(
+            cfg.custom_skins[sc.selected_custom_skin.idx()].color_rgb,
+            STUDIO_COLOR_PICKER_SWATCHES[2]
+        );
+        let _ = sc.activate_zone(HitZone::ColorPickerCancel, &mut cfg);
+        assert!(sc.color_picker.is_none());
+        assert_eq!(cfg.custom_skins[sc.selected_custom_skin.idx()].color_rgb, 0xE63946);
+        assert_ne!(orig_rgb, 0xE63946);
+
+        // Reset skin back to default and verify all Artisan Collector views render & optionally dump
+        let _ = sc.activate_zone(HitZone::ResetCustomSkin, &mut cfg);
+        if let Some(ref d) = dump_dir {
+            let p = std::path::PathBuf::from(d);
+            let _ = std::fs::create_dir_all(&p);
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                sc.u = 1.0;
+                sc.win_w = LOGICAL_W as i32;
+                sc.win_h = LOGICAL_H as i32;
+                sc.ensure_graphics_init();
+                assert!(sc.backbuf.ensure_size(sc.win_w, sc.win_h));
+
+                // Custom Skins Pages 1-3 (all 10 new Artisan skins) + Packs Page 1
+                sc.active_tab = StudioTab::CustomSkins;
+                sc.custom_skin_cat = RainmeterCategory::All;
+                for pg in 0..3usize {
+                    sc.custom_skin_page = pg;
+                    assert!(sc.render_d2d(&cfg));
+                    dump_dib_bmp(&sc.backbuf, &p.join(format!("verify_custom_skins_p{}.bmp", pg + 1)));
+                }
+                sc.custom_skin_cat = RainmeterCategory::Packs;
+                sc.custom_skin_page = 0;
+                assert!(sc.render_d2d(&cfg));
+                dump_dib_bmp(&sc.backbuf, &p.join("verify_custom_packs_p1.bmp"));
+
+                // Taskbar 3x3 Folders + Artisan Collector 6 Themes
+                sc.active_tab = StudioTab::Taskbar;
+                sc.taskbar_page = TaskbarPage::Folders;
+                assert!(sc.render_d2d(&cfg));
+                dump_dib_bmp(&sc.backbuf, &p.join("verify_tb_folders_3x3.bmp"));
+                let _ = sc.activate_zone(HitZone::OpenTaskbarFolder(TaskbarThemeFolder::ArtisanCollector), &mut cfg);
+                assert!(sc.render_d2d(&cfg));
+                dump_dib_bmp(&sc.backbuf, &p.join("verify_tb_artisan_6.bmp"));
+
+                // Suite Gallery 3x3 Folders + Artisan Collector 6 Suites
+                sc.active_tab = StudioTab::SuiteGallery;
+                sc.suite_gallery_page = SuiteGalleryPage::Folders;
+                assert!(sc.render_d2d(&cfg));
+                dump_dib_bmp(&sc.backbuf, &p.join("verify_suite_folders_3x3.bmp"));
+                let _ = sc.activate_zone(HitZone::OpenSuiteFolder(SuiteCategory::Artisan), &mut cfg);
+                assert!(sc.render_d2d(&cfg));
+                dump_dib_bmp(&sc.backbuf, &p.join("verify_suite_artisan_6.bmp"));
+
+                sc.release_idle_resources();
+                CoUninitialize();
+            }
+        }
+
+        // HSV roundtrip sanity
+        for &c in &[0xFF0000u32, 0x00FF00, 0x0000FF, 0xF5A642, 0xFFFFFF, 0x12151C] {
+            let (h, s, v) = rgb_u32_to_hsv(c);
+            let back = hsv_to_rgb_u32(h, s, v);
+            assert_eq!(back, c);
+        }
+        sc.hwnd = HWND::default();
     }
 }

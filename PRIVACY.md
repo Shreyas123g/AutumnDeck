@@ -25,10 +25,9 @@ All user configuration, themes, widget layouts, and preferences are stored local
 
 ---
 
-## 4. Code Signing
-Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
-- **Authors & Committers:** [@Shreyas123g](https://github.com/Shreyas123g)
-- **Reviewers & Approvers:** [@Shreyas123g](https://github.com/Shreyas123g)
+## 4. Distribution & Code Signing
+Standalone GitHub Release binaries are currently unsigned. The Microsoft Store edition is digitally signed by Microsoft.
+- **Maintainer & Committer:** [@Shreyas123g](https://github.com/Shreyas123g)
 
 ---
 

@@ -490,6 +490,7 @@ impl VizColorMode {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TaskbarThemeFolder {
+    ArtisanCollector,
     CleanMinimal,
     RealisticMaterials,
     InteractiveDocks,
@@ -503,7 +504,8 @@ pub enum TaskbarThemeFolder {
 
 impl TaskbarThemeFolder {
     #[allow(dead_code)]
-    pub const ALL: [TaskbarThemeFolder; 9] = [
+    pub const ALL: [TaskbarThemeFolder; 10] = [
+        TaskbarThemeFolder::ArtisanCollector,
         TaskbarThemeFolder::CleanMinimal,
         TaskbarThemeFolder::RealisticMaterials,
         TaskbarThemeFolder::InteractiveDocks,
@@ -515,7 +517,8 @@ impl TaskbarThemeFolder {
         TaskbarThemeFolder::All,
     ];
 
-    pub const CURATED: [TaskbarThemeFolder; 8] = [
+    pub const CURATED: [TaskbarThemeFolder; 9] = [
+        TaskbarThemeFolder::ArtisanCollector,
         TaskbarThemeFolder::CleanMinimal,
         TaskbarThemeFolder::RealisticMaterials,
         TaskbarThemeFolder::InteractiveDocks,
@@ -528,6 +531,7 @@ impl TaskbarThemeFolder {
 
     pub fn label(self) -> &'static str {
         match self {
+            TaskbarThemeFolder::ArtisanCollector => "Artisan Collector (6)",
             TaskbarThemeFolder::CleanMinimal => "Clean & Minimal (20)",
             TaskbarThemeFolder::RealisticMaterials => "Realistic Themes (18)",
             TaskbarThemeFolder::InteractiveDocks => "Interactive Docks (20)",
@@ -536,20 +540,25 @@ impl TaskbarThemeFolder {
             TaskbarThemeFolder::InteractiveElements => "Interactive Elements (6)",
             TaskbarThemeFolder::LiveThemes => "Live & Crystal (8)",
             TaskbarThemeFolder::MusicThemes => "Music Themes (6)",
-            TaskbarThemeFolder::All => "All Themes (90)",
+            TaskbarThemeFolder::All => "All Themes (96)",
         }
     }
 
     pub fn card_meta(self) -> (&'static str, &'static str, TaskbarTheme) {
         match self {
+            TaskbarThemeFolder::ArtisanCollector => (
+                "Artisan Collector",
+                "Tourbillon, Kyoto, Orbital & 24K",
+                TaskbarTheme::TourbillonNoirDock,
+            ),
             TaskbarThemeFolder::CleanMinimal => (
                 "Clean & Minimal",
-                "Animated OS26 Liquid Glass, Matter Tiles, Bubbles, One UI & DockLike",
+                "OS26 Glass, Matter & DockLike",
                 TaskbarTheme::Os26LiquidGlassLight,
             ),
             TaskbarThemeFolder::RealisticMaterials => (
                 "Realistic & Calm",
-                "Live Water, Zen Mist, Brushed Metal, Hi-Fi, Marble & Wood",
+                "Water, Metal, Hi-Fi & Wood",
                 TaskbarTheme::RealisticWaterDock,
             ),
             TaskbarThemeFolder::InteractiveDocks => (
@@ -691,10 +700,23 @@ pub enum TaskbarTheme {
     MirrorBeatPill,
     BassPulseSplit,
     VuPeakStudio,
+    // Folder 9: Artisan Collector (6 luxury flagship docks — 100% free)
+    TourbillonNoirDock,
+    KyotoHinokiDock,
+    OrbitalTelemetryDock,
+    PrismaticCrystalDock,
+    ObsidianGoldVaultDock,
+    AlabasterBrassDock,
 }
 
 impl TaskbarTheme {
-    pub const ALL: [TaskbarTheme; 90] = [
+    pub const ALL: [TaskbarTheme; 96] = [
+        TaskbarTheme::TourbillonNoirDock,
+        TaskbarTheme::KyotoHinokiDock,
+        TaskbarTheme::OrbitalTelemetryDock,
+        TaskbarTheme::PrismaticCrystalDock,
+        TaskbarTheme::ObsidianGoldVaultDock,
+        TaskbarTheme::AlabasterBrassDock,
         TaskbarTheme::Os26LiquidGlassLight,
         TaskbarTheme::Os26LiquidGlassDark,
         TaskbarTheme::MatterTilesLight,
@@ -831,7 +853,22 @@ impl TaskbarTheme {
         TaskbarTheme::SilkLinenCalmDock,
     ];
 
-    pub const VIRTUAL_DOCK_THEMES: [TaskbarTheme; 58] = [
+    pub const ARTISAN_COLLECTOR_FOLDER: [TaskbarTheme; 6] = [
+        TaskbarTheme::TourbillonNoirDock,
+        TaskbarTheme::KyotoHinokiDock,
+        TaskbarTheme::OrbitalTelemetryDock,
+        TaskbarTheme::PrismaticCrystalDock,
+        TaskbarTheme::ObsidianGoldVaultDock,
+        TaskbarTheme::AlabasterBrassDock,
+    ];
+
+    pub const VIRTUAL_DOCK_THEMES: [TaskbarTheme; 64] = [
+        TaskbarTheme::TourbillonNoirDock,
+        TaskbarTheme::KyotoHinokiDock,
+        TaskbarTheme::OrbitalTelemetryDock,
+        TaskbarTheme::PrismaticCrystalDock,
+        TaskbarTheme::ObsidianGoldVaultDock,
+        TaskbarTheme::AlabasterBrassDock,
         TaskbarTheme::Os26LiquidGlassLight,
         TaskbarTheme::Os26LiquidGlassDark,
         TaskbarTheme::MatterTilesLight,
@@ -964,6 +1001,7 @@ impl TaskbarTheme {
 
     pub fn in_folder(folder: TaskbarThemeFolder) -> &'static [TaskbarTheme] {
         match folder {
+            TaskbarThemeFolder::ArtisanCollector => &Self::ARTISAN_COLLECTOR_FOLDER,
             TaskbarThemeFolder::CleanMinimal => &Self::CLEAN_MINIMAL_FOLDER,
             TaskbarThemeFolder::RealisticMaterials => &Self::REALISTIC_FOLDER,
             TaskbarThemeFolder::InteractiveDocks => &Self::INTERACTIVE_DOCKS_FOLDER,
@@ -979,6 +1017,12 @@ impl TaskbarTheme {
     pub fn as_str(self) -> &'static str {
         match self {
             TaskbarTheme::Os26LiquidGlassLight => "wh_os26_liquid_glass_light",
+            TaskbarTheme::TourbillonNoirDock => "artisan_tourbillon_noir",
+            TaskbarTheme::KyotoHinokiDock => "artisan_kyoto_hinoki",
+            TaskbarTheme::OrbitalTelemetryDock => "artisan_orbital_telemetry",
+            TaskbarTheme::PrismaticCrystalDock => "artisan_prismatic_crystal",
+            TaskbarTheme::ObsidianGoldVaultDock => "artisan_obsidian_gold",
+            TaskbarTheme::AlabasterBrassDock => "artisan_alabaster_brass",
             TaskbarTheme::Os26LiquidGlassDark => "wh_os26_liquid_glass_dark",
             TaskbarTheme::MatterTilesLight => "wh_matter_tiles_light",
             TaskbarTheme::MatterTilesDark => "wh_matter_tiles_dark",
@@ -1187,6 +1231,12 @@ impl TaskbarTheme {
             "pure_clear_pulse" => TaskbarTheme::PureClearPulse,
             "mirror_beat_pill" => TaskbarTheme::MirrorBeatPill,
             "bass_pulse_split" => TaskbarTheme::BassPulseSplit,
+            "artisan_tourbillon_noir" | "tourbillon_noir" => TaskbarTheme::TourbillonNoirDock,
+            "artisan_kyoto_hinoki" | "kyoto_hinoki" => TaskbarTheme::KyotoHinokiDock,
+            "artisan_orbital_telemetry" | "orbital_telemetry" => TaskbarTheme::OrbitalTelemetryDock,
+            "artisan_prismatic_crystal" | "prismatic_crystal" => TaskbarTheme::PrismaticCrystalDock,
+            "artisan_obsidian_gold" | "obsidian_gold" => TaskbarTheme::ObsidianGoldVaultDock,
+            "artisan_alabaster_brass" | "alabaster_brass" => TaskbarTheme::AlabasterBrassDock,
             "vu_peak_studio" => TaskbarTheme::VuPeakStudio,
             _ => TaskbarTheme::AutumnCrystal,
         }
@@ -1299,6 +1349,12 @@ impl TaskbarTheme {
             TaskbarTheme::PureClearPulse => "Invisible Floating",
             TaskbarTheme::MirrorBeatPill => "Mirror Beat Capsule",
             TaskbarTheme::BassPulseSplit => "Bass Pulse Split",
+            TaskbarTheme::TourbillonNoirDock => "Tourbillon Noir",
+            TaskbarTheme::KyotoHinokiDock => "Kyoto Hinoki Atelier",
+            TaskbarTheme::OrbitalTelemetryDock => "Orbital Telemetry MK-II",
+            TaskbarTheme::PrismaticCrystalDock => "Prismatic Crystal",
+            TaskbarTheme::ObsidianGoldVaultDock => "Obsidian & 24K Gold",
+            TaskbarTheme::AlabasterBrassDock => "Alabaster & Brass",
             TaskbarTheme::VuPeakStudio => "Studio VU Peaks",
         }
     }
@@ -1325,6 +1381,12 @@ impl TaskbarTheme {
             TaskbarTheme::BorderlessGhost => "Zero Bar",
             TaskbarTheme::AerisGlassLight => "Aeris Light",
             TaskbarTheme::CleanSlateCards => "CleanSlate",
+            TaskbarTheme::TourbillonNoirDock => "Horology",
+            TaskbarTheme::KyotoHinokiDock => "Hinoki",
+            TaskbarTheme::OrbitalTelemetryDock => "Orbital",
+            TaskbarTheme::PrismaticCrystalDock => "Crystal",
+            TaskbarTheme::ObsidianGoldVaultDock => "24K Gold",
+            TaskbarTheme::AlabasterBrassDock => "Light Luxury",
             TaskbarTheme::BrushedTitaniumDock => "Brushed Ti",
             TaskbarTheme::VacuumTubeHiFiDock => "Hi-Fi Tube",
             TaskbarTheme::SwissHorologyDock => "Horology",
@@ -1459,6 +1521,24 @@ impl TaskbarTheme {
             }
             TaskbarTheme::CleanSlateCards => {
                 "Full-width deep glass bar with dark-frosted bordered app cards"
+            }
+            TaskbarTheme::TourbillonNoirDock => {
+                "Satin titanium & rose-gold skeleton bezel with amber jewel pins"
+            }
+            TaskbarTheme::KyotoHinokiDock => {
+                "Oiled dark walnut & hinoki rail with hairline brass inlay & washi tiles"
+            }
+            TaskbarTheme::OrbitalTelemetryDock => {
+                "Chamfered aerospace stealth deck with cyan corner brackets & horizon glow"
+            }
+            TaskbarTheme::PrismaticCrystalDock => {
+                "Faceted sapphire crystal glass with dispersion sheen & opal jewels"
+            }
+            TaskbarTheme::ObsidianGoldVaultDock => {
+                "Forged obsidian monolith framed in precision 24K champagne gold hairlines"
+            }
+            TaskbarTheme::AlabasterBrassDock => {
+                "Sculpted travertine alabaster pill with satin antique brass rails"
             }
             TaskbarTheme::BrushedTitaniumDock => {
                 "Anisotropic CNC-milled titanium plank with Torx bolts & bevels"
@@ -1610,7 +1690,8 @@ impl TaskbarTheme {
     }
 
     pub fn uses_virtual_dock(self) -> bool {
-        Self::CLEAN_MINIMAL_FOLDER.contains(&self)
+        Self::ARTISAN_COLLECTOR_FOLDER.contains(&self)
+            || Self::CLEAN_MINIMAL_FOLDER.contains(&self)
             || Self::INTERACTIVE_DOCKS_FOLDER.contains(&self)
             || Self::REALISTIC_FOLDER.contains(&self)
     }
@@ -1626,6 +1707,10 @@ impl TaskbarTheme {
         Self::CLEAN_MINIMAL_FOLDER.contains(&self)
     }
 
+    pub fn is_artisan_collector(self) -> bool {
+        Self::ARTISAN_COLLECTOR_FOLDER.contains(&self)
+    }
+
     #[allow(dead_code)]
     pub fn is_light_surface(self) -> bool {
         matches!(
@@ -1637,6 +1722,7 @@ impl TaskbarTheme {
                 | TaskbarTheme::DockLikeLight
                 | TaskbarTheme::BlobLight
                 | TaskbarTheme::AerisGlassLight
+                | TaskbarTheme::AlabasterBrassDock
         )
     }
 
@@ -1658,6 +1744,8 @@ impl TaskbarTheme {
                 | TaskbarTheme::BlobLight
                 | TaskbarTheme::AerisGlassLight
                 | TaskbarTheme::CleanSlateCards
+                | TaskbarTheme::TourbillonNoirDock
+                | TaskbarTheme::KyotoHinokiDock
         )
     }
 
@@ -1861,6 +1949,25 @@ impl TaskbarTheme {
                 156,
                 true,
                 TaskbarVizStyle::Off,
+                false,
+            ),
+            TaskbarTheme::TourbillonNoirDock
+            | TaskbarTheme::KyotoHinokiDock
+            | TaskbarTheme::ObsidianGoldVaultDock
+            | TaskbarTheme::AlabasterBrassDock => (
+                PillMode::SplitPills,
+                SurfaceMode::ClearTint,
+                228,
+                true,
+                TaskbarVizStyle::Off,
+                false,
+            ),
+            TaskbarTheme::OrbitalTelemetryDock | TaskbarTheme::PrismaticCrystalDock => (
+                PillMode::SplitPills,
+                SurfaceMode::Blur,
+                142,
+                true,
+                TaskbarVizStyle::AmbientGlow,
                 false,
             ),
             TaskbarTheme::BrushedTitaniumDock
@@ -4353,6 +4460,7 @@ pub struct AppConfig {
     pub wallpaper_volume_pct: u8,
     pub wallpaper_fps_cap: WallpaperFpsCap,
     pub game_mode_pause: bool,
+    pub start_minimized: bool,
     pub onboarding_done: bool,
     pub app_launch_count: u32,
     pub store_review_dismissed: bool,
@@ -4368,9 +4476,15 @@ pub struct AppConfig {
     pub mac_dock_edge: MacDockEdge,
     pub mac_dock_hide: MacDockHideMode,
     pub mac_dock_icon_size: u8,
-    pub mac_dock_mag_pct: u8,
+    pub mac_dock_mag_pct: u16,
     pub mac_dock_bounce: bool,
     pub mac_dock_dots: bool,
+    /// When `true`, clicking the Dock's System Tray status cluster opens Windows native Quick Settings (`Win+A`) directly
+    /// instead of AutumnDeck's custom Liquid Glass Quick Settings menu.
+    pub dock_tray_native_quick_settings: bool,
+    /// Hover dwell delay (milliseconds, `0..=5000`) before an active dock app reveals its live window thumbnail preview
+    /// over the tooltip. `0` = Thumbnails Off (Tooltip Only); default `2000` (2.0s).
+    pub dock_thumb_delay_ms: u16,
     /// Windows 11 taskbar alignment for Full Bar & Split Pills: `false` = Center, `true` = Left.
     pub mac_dock_align_left: bool,
     /// When `true` in Split Pills (`MultiIslandBar`), pins the System Tray + Clock pill flush to the
@@ -4720,13 +4834,118 @@ pub enum RainmeterSkinId {
     SonderWeather,
     MinimalQuote,
     CleanSysLine,
+    // Flagship Collection (appended strictly after 0..11 to preserve existing config.ini indices)
+    AstrolabeHorology,
+    FlipBoardSplit,
+    TokyoKanjiPoster,
+    CyberVisorHud,
+    CassetteDeckRetro,
+    GlassPrismPlayer,
+    HiFiTurntable,
+    NeonTapeRibbon,
+    SolarEclipseCorona,
+    AuroraSilkBorealis,
+    PrismMirrorEQ,
+    PolarRadarScope,
+    AtmosphericWeather,
+    TelemetryCockpit,
+    CalendarRibbonWeek,
+    SolarDaylightArc,
+    // Artisan Collector Collection (appended strictly after 0..27 to preserve config.ini indices)
+    TourbillonSkeleton,
+    VacuumTubeVuPlayer,
+    SapphireComplicationRings,
+    KyotoCalligraphyClock,
+    HinokiBrassWeatherFocus,
+    ArashiyamaVinylDeck,
+    OrbitalHorizonClock,
+    MissionVitalsStack,
+    OrbitalDriftSpectrum,
+    PrismaticAuroraRibbons,
 }
 
 impl RainmeterSkinId {
-    pub const COUNT: usize = 12;
+    pub const COUNT: usize = 38;
     pub const ALL: [RainmeterSkinId; Self::COUNT] = [
         Self::MondClock,
         Self::JaxEditorial,
+        Self::AestheticScript,
+        Self::SwissTypoBar,
+        Self::CleartextMusic,
+        Self::VinylMinimal,
+        Self::VisBubbleRing,
+        Self::LanoSpectrum,
+        Self::WaveRibbon,
+        Self::SonderWeather,
+        Self::MinimalQuote,
+        Self::CleanSysLine,
+        Self::AstrolabeHorology,
+        Self::FlipBoardSplit,
+        Self::TokyoKanjiPoster,
+        Self::CyberVisorHud,
+        Self::CassetteDeckRetro,
+        Self::GlassPrismPlayer,
+        Self::HiFiTurntable,
+        Self::NeonTapeRibbon,
+        Self::SolarEclipseCorona,
+        Self::AuroraSilkBorealis,
+        Self::PrismMirrorEQ,
+        Self::PolarRadarScope,
+        Self::AtmosphericWeather,
+        Self::TelemetryCockpit,
+        Self::CalendarRibbonWeek,
+        Self::SolarDaylightArc,
+        Self::TourbillonSkeleton,
+        Self::VacuumTubeVuPlayer,
+        Self::SapphireComplicationRings,
+        Self::KyotoCalligraphyClock,
+        Self::HinokiBrassWeatherFocus,
+        Self::ArashiyamaVinylDeck,
+        Self::OrbitalHorizonClock,
+        Self::MissionVitalsStack,
+        Self::OrbitalDriftSpectrum,
+        Self::PrismaticAuroraRibbons,
+    ];
+
+    /// Curated gallery presentation order: puts the brand-new Artisan Collector showcase skins
+    /// first across balanced 4-card pages, followed by the flagship and classic collections.
+    pub const GALLERY_ORDER: [RainmeterSkinId; Self::COUNT] = [
+        // Page 1: Artisan Collector — Tourbillon Noir & Kyoto Zen
+        Self::TourbillonSkeleton,
+        Self::VacuumTubeVuPlayer,
+        Self::SapphireComplicationRings,
+        Self::KyotoCalligraphyClock,
+        // Page 2: Artisan Collector — Kyoto Hinoki & Orbital Telemetry MK-II
+        Self::HinokiBrassWeatherFocus,
+        Self::ArashiyamaVinylDeck,
+        Self::OrbitalHorizonClock,
+        Self::MissionVitalsStack,
+        // Page 3: Artisan Collector Finale + Flagship Horology
+        Self::OrbitalDriftSpectrum,
+        Self::PrismaticAuroraRibbons,
+        Self::AstrolabeHorology,
+        Self::CassetteDeckRetro,
+        // Page 4: Flagship Highlights
+        Self::SolarEclipseCorona,
+        Self::AtmosphericWeather,
+        Self::TokyoKanjiPoster,
+        Self::HiFiTurntable,
+        // Page 5: Flagship Studio & Mechanical
+        Self::AuroraSilkBorealis,
+        Self::TelemetryCockpit,
+        Self::FlipBoardSplit,
+        Self::GlassPrismPlayer,
+        // Page 6: Flagship Prism, Solstice, Cyber & Synthwave
+        Self::PrismMirrorEQ,
+        Self::SolarDaylightArc,
+        Self::CyberVisorHud,
+        Self::NeonTapeRibbon,
+        // Page 7: Flagship Radar, Calendar & Classic Start
+        Self::PolarRadarScope,
+        Self::CalendarRibbonWeek,
+        Self::MondClock,
+        Self::JaxEditorial,
+        // Pages 8-10: Classic Rainmeter Collection
         Self::AestheticScript,
         Self::SwissTypoBar,
         Self::CleartextMusic,
@@ -4761,6 +4980,32 @@ impl RainmeterSkinId {
             Self::SonderWeather => "Sonder Weather",
             Self::MinimalQuote => "Origami Editorial",
             Self::CleanSysLine => "Circuitous Rings",
+            Self::AstrolabeHorology => "Celestial Astrolabe",
+            Self::FlipBoardSplit => "Fliqlo Split-Flap",
+            Self::TokyoKanjiPoster => "Tokyo Editorial",
+            Self::CyberVisorHud => "Cyber HUD Matrix",
+            Self::CassetteDeckRetro => "Retro Cassette",
+            Self::GlassPrismPlayer => "Lyric Prism",
+            Self::HiFiTurntable => "Hi-Fi Turntable",
+            Self::NeonTapeRibbon => "Synthwave Deck",
+            Self::SolarEclipseCorona => "Eclipse Corona",
+            Self::AuroraSilkBorealis => "Aurora Borealis",
+            Self::PrismMirrorEQ => "Prism Mirror EQ",
+            Self::PolarRadarScope => "Polar Radar",
+            Self::AtmosphericWeather => "Diorama Weather",
+            Self::TelemetryCockpit => "Avionics HUD",
+            Self::CalendarRibbonWeek => "Horizon Week",
+            Self::SolarDaylightArc => "Solstice Horizon",
+            Self::TourbillonSkeleton => "Tourbillon Skeleton",
+            Self::VacuumTubeVuPlayer => "Vacuum Tube Hi-Fi",
+            Self::SapphireComplicationRings => "Sapphire Complications",
+            Self::KyotoCalligraphyClock => "Kyoto Zen Serif",
+            Self::HinokiBrassWeatherFocus => "Hinoki Brass Dial",
+            Self::ArashiyamaVinylDeck => "Arashiyama Vinyl",
+            Self::OrbitalHorizonClock => "Orbital Azimuth",
+            Self::MissionVitalsStack => "Mission Telemetry",
+            Self::OrbitalDriftSpectrum => "Orbital Drift Deck",
+            Self::PrismaticAuroraRibbons => "Prismatic Ribbons",
         }
     }
 
@@ -4778,6 +5023,32 @@ impl RainmeterSkinId {
             Self::SonderWeather => "Layered sun-cloud & thin temp",
             Self::MinimalQuote => "Diagonal accent slash & serif motto",
             Self::CleanSysLine => "Frameless CPU • RAM • BAT arcs",
+            Self::AstrolabeHorology => "Brass orbital dial, ecliptic sun & ticks",
+            Self::FlipBoardSplit => "Mechanical split-flap tiles & metal hinge",
+            Self::TokyoKanjiPoster => "Vertical Kanji weekday & hanko seal",
+            Self::CyberVisorHud => "Tactical reticles, 60s bar & split digits",
+            Self::CassetteDeckRetro => "Crystal tape shell, spinning reels & VU",
+            Self::GlassPrismPlayer => "Ambient cover halo, waveform & glass",
+            Self::HiFiTurntable => "Strobe vinyl platter & pivoting tonearm",
+            Self::NeonTapeRibbon => "Neon horizon deck & mirrored EQ bars",
+            Self::SolarEclipseCorona => "Blazing solar flares & bass halo ring",
+            Self::AuroraSilkBorealis => "4-layer northern lights silk curtains",
+            Self::PrismMirrorEQ => "36-band LED prism blocks & reflection",
+            Self::PolarRadarScope => "Sweeping phosphor beam & polar wave",
+            Self::AtmosphericWeather => "Sculpted live sky art & giant temp",
+            Self::TelemetryCockpit => "Needle gauges & live system waveform",
+            Self::CalendarRibbonWeek => "Rolling 7-day strip & illuminated today",
+            Self::SolarDaylightArc => "Live sun/moon daylight arc & greeting",
+            Self::TourbillonSkeleton => "Rose-gold bezel, exposed gears & moonphase",
+            Self::VacuumTubeVuPlayer => "Twin glowing tubes, dual VU needles & amp",
+            Self::SapphireComplicationRings => "Triple sapphire Weather, CPU & RAM dials",
+            Self::KyotoCalligraphyClock => "Hand-drawn ink circles, serif & hanko seal",
+            Self::HinokiBrassWeatherFocus => "Washi-brass sun weather + analog focus dial",
+            Self::ArashiyamaVinylDeck => "Walnut frame, spinning LP & terracotta EQ",
+            Self::OrbitalHorizonClock => "360° aerospace azimuth dial & mission clock",
+            Self::MissionVitalsStack => "Vertical aerospace CPU, RAM, Power & Solar",
+            Self::OrbitalDriftSpectrum => "Aerospace player bar + 40-band horizon EQ",
+            Self::PrismaticAuroraRibbons => "Faceted crystal wave ribbons & beat sparks",
         }
     }
 
@@ -4786,14 +5057,41 @@ impl RainmeterSkinId {
             Self::MondClock
             | Self::JaxEditorial
             | Self::AestheticScript
-            | Self::SwissTypoBar => RainmeterCategory::DateClock,
-            Self::CleartextMusic | Self::VinylMinimal => RainmeterCategory::Music,
-            Self::VisBubbleRing | Self::LanoSpectrum | Self::WaveRibbon => {
-                RainmeterCategory::Visualizer
-            }
-            Self::SonderWeather | Self::MinimalQuote | Self::CleanSysLine => {
-                RainmeterCategory::WeatherInfo
-            }
+            | Self::SwissTypoBar
+            | Self::AstrolabeHorology
+            | Self::FlipBoardSplit
+            | Self::TokyoKanjiPoster
+            | Self::CyberVisorHud
+            | Self::TourbillonSkeleton
+            | Self::KyotoCalligraphyClock
+            | Self::OrbitalHorizonClock => RainmeterCategory::DateClock,
+            Self::CleartextMusic
+            | Self::VinylMinimal
+            | Self::CassetteDeckRetro
+            | Self::GlassPrismPlayer
+            | Self::HiFiTurntable
+            | Self::NeonTapeRibbon
+            | Self::VacuumTubeVuPlayer
+            | Self::ArashiyamaVinylDeck
+            | Self::OrbitalDriftSpectrum => RainmeterCategory::Music,
+            Self::VisBubbleRing
+            | Self::LanoSpectrum
+            | Self::WaveRibbon
+            | Self::SolarEclipseCorona
+            | Self::AuroraSilkBorealis
+            | Self::PrismMirrorEQ
+            | Self::PolarRadarScope
+            | Self::PrismaticAuroraRibbons => RainmeterCategory::Visualizer,
+            Self::SonderWeather
+            | Self::MinimalQuote
+            | Self::CleanSysLine
+            | Self::AtmosphericWeather
+            | Self::TelemetryCockpit
+            | Self::CalendarRibbonWeek
+            | Self::SolarDaylightArc
+            | Self::SapphireComplicationRings
+            | Self::HinokiBrassWeatherFocus
+            | Self::MissionVitalsStack => RainmeterCategory::WeatherInfo,
         }
     }
 
@@ -4811,6 +5109,32 @@ impl RainmeterSkinId {
             Self::SonderWeather => (948, 82),
             Self::MinimalQuote => (380, 348),
             Self::CleanSysLine => (868, 558),
+            Self::AstrolabeHorology => (485, 195),
+            Self::FlipBoardSplit => (425, 110),
+            Self::TokyoKanjiPoster => (92, 92),
+            Self::CyberVisorHud => (400, 86),
+            Self::CassetteDeckRetro => (64, 510),
+            Self::GlassPrismPlayer => (64, 536),
+            Self::HiFiTurntable => (64, 514),
+            Self::NeonTapeRibbon => (64, 548),
+            Self::SolarEclipseCorona => (500, 214),
+            Self::AuroraSilkBorealis => (520, 528),
+            Self::PrismMirrorEQ => (360, 534),
+            Self::PolarRadarScope => (508, 224),
+            Self::AtmosphericWeather => (892, 76),
+            Self::TelemetryCockpit => (800, 536),
+            Self::CalendarRibbonWeek => (395, 72),
+            Self::SolarDaylightArc => (836, 520),
+            Self::TourbillonSkeleton => (430, 86),
+            Self::VacuumTubeVuPlayer => (52, 408),
+            Self::SapphireComplicationRings => (816, 78),
+            Self::KyotoCalligraphyClock => (180, 74),
+            Self::HinokiBrassWeatherFocus => (154, 338),
+            Self::ArashiyamaVinylDeck => (746, 412),
+            Self::OrbitalHorizonClock => (56, 74),
+            Self::MissionVitalsStack => (1002, 68),
+            Self::OrbitalDriftSpectrum => (420, 480),
+            Self::PrismaticAuroraRibbons => (370, 504),
         }
     }
 
@@ -4828,19 +5152,96 @@ impl RainmeterSkinId {
             Self::SonderWeather => (268.0, 126.0),
             Self::MinimalQuote => (520.0, 100.0),
             Self::CleanSysLine => (348.0, 108.0),
+            Self::AstrolabeHorology => (310.0, 310.0),
+            Self::FlipBoardSplit => (430.0, 170.0),
+            Self::TokyoKanjiPoster => (330.0, 260.0),
+            Self::CyberVisorHud => (480.0, 154.0),
+            Self::CassetteDeckRetro => (404.0, 162.0),
+            Self::GlassPrismPlayer => (410.0, 134.0),
+            Self::HiFiTurntable => (390.0, 154.0),
+            Self::NeonTapeRibbon => (420.0, 122.0),
+            Self::SolarEclipseCorona => (280.0, 280.0),
+            Self::AuroraSilkBorealis => (560.0, 142.0),
+            Self::PrismMirrorEQ => (560.0, 140.0),
+            Self::PolarRadarScope => (264.0, 264.0),
+            Self::AtmosphericWeather => (330.0, 152.0),
+            Self::TelemetryCockpit => (420.0, 136.0),
+            Self::CalendarRibbonWeek => (490.0, 116.0),
+            Self::SolarDaylightArc => (390.0, 146.0),
+            Self::TourbillonSkeleton => (320.0, 320.0),
+            Self::VacuumTubeVuPlayer => (320.0, 236.0),
+            Self::SapphireComplicationRings => (410.0, 152.0),
+            Self::KyotoCalligraphyClock => (380.0, 220.0),
+            Self::HinokiBrassWeatherFocus => (380.0, 188.0),
+            Self::ArashiyamaVinylDeck => (390.0, 184.0),
+            Self::OrbitalHorizonClock => (300.0, 300.0),
+            Self::MissionVitalsStack => (228.0, 364.0),
+            Self::OrbitalDriftSpectrum => (460.0, 146.0),
+            Self::PrismaticAuroraRibbons => (540.0, 148.0),
         }
     }
 
     pub fn is_audio_reactive(self) -> bool {
         matches!(
             self,
-            Self::VisBubbleRing | Self::LanoSpectrum | Self::WaveRibbon | Self::VinylMinimal
+            Self::VisBubbleRing
+                | Self::LanoSpectrum
+                | Self::WaveRibbon
+                | Self::VinylMinimal
+                | Self::CassetteDeckRetro
+                | Self::GlassPrismPlayer
+                | Self::HiFiTurntable
+                | Self::NeonTapeRibbon
+                | Self::SolarEclipseCorona
+                | Self::AuroraSilkBorealis
+                | Self::PrismMirrorEQ
+                | Self::PolarRadarScope
+                | Self::VacuumTubeVuPlayer
+                | Self::ArashiyamaVinylDeck
+                | Self::OrbitalDriftSpectrum
+                | Self::PrismaticAuroraRibbons
+        )
+    }
+
+    pub fn uses_media(self) -> bool {
+        self.category() == RainmeterCategory::Music
+    }
+
+    pub fn uses_cover_art(self) -> bool {
+        matches!(
+            self,
+            Self::VinylMinimal
+                | Self::CassetteDeckRetro
+                | Self::GlassPrismPlayer
+                | Self::HiFiTurntable
+                | Self::NeonTapeRibbon
+                | Self::VacuumTubeVuPlayer
+                | Self::ArashiyamaVinylDeck
+                | Self::OrbitalDriftSpectrum
+        )
+    }
+
+    pub fn uses_system_telemetry(self) -> bool {
+        matches!(
+            self,
+            Self::CleanSysLine
+                | Self::TelemetryCockpit
+                | Self::SolarDaylightArc
+                | Self::SapphireComplicationRings
+                | Self::MissionVitalsStack
         )
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RainmeterPackId {
+    TourbillonNoirPack,
+    KyotoHinokiPack,
+    OrbitalTelemetryPack,
+    TokyoEditorialPack,
+    AnalogHiFiPack,
+    CyberFlightPack,
+    SolarEclipsePack,
     MondMinimal,
     EditorialStudio,
     ZenCalligraphy,
@@ -4848,7 +5249,14 @@ pub enum RainmeterPackId {
 }
 
 impl RainmeterPackId {
-    pub const ALL: [RainmeterPackId; 4] = [
+    pub const ALL: [RainmeterPackId; 11] = [
+        Self::TourbillonNoirPack,
+        Self::KyotoHinokiPack,
+        Self::OrbitalTelemetryPack,
+        Self::TokyoEditorialPack,
+        Self::AnalogHiFiPack,
+        Self::CyberFlightPack,
+        Self::SolarEclipsePack,
         Self::MondMinimal,
         Self::EditorialStudio,
         Self::ZenCalligraphy,
@@ -4857,6 +5265,13 @@ impl RainmeterPackId {
 
     pub fn title(self) -> &'static str {
         match self {
+            Self::TourbillonNoirPack => "Tourbillon Noir",
+            Self::KyotoHinokiPack => "Kyoto Hinoki Atelier",
+            Self::OrbitalTelemetryPack => "Orbital Telemetry MK-II",
+            Self::TokyoEditorialPack => "Tokyo Studio",
+            Self::AnalogHiFiPack => "Analog Hi-Fi",
+            Self::CyberFlightPack => "Cyber Cockpit",
+            Self::SolarEclipsePack => "Solar Eclipse",
             Self::MondMinimal => "Mond Minimal",
             Self::EditorialStudio => "Jax Editorial",
             Self::ZenCalligraphy => "Sonder Zen",
@@ -4866,6 +5281,13 @@ impl RainmeterPackId {
 
     pub fn subtitle(self) -> &'static str {
         match self {
+            Self::TourbillonNoirPack => "Tourbillon Skeleton + Tube Hi-Fi + Sapphire Rings",
+            Self::KyotoHinokiPack => "Kyoto Zen Serif + Hinoki Brass + Arashiyama Vinyl",
+            Self::OrbitalTelemetryPack => "Orbital Azimuth + Mission Telemetry + Drift EQ",
+            Self::TokyoEditorialPack => "Tokyo Kanji + Lyric Prism + Diorama Weather",
+            Self::AnalogHiFiPack => "Fliqlo Split-Flap + Turntable + Aurora",
+            Self::CyberFlightPack => "Cyber HUD + Retro Cassette + Avionics HUD",
+            Self::SolarEclipsePack => "Horizon Week + Eclipse Corona + Solstice Arc",
             Self::MondMinimal => "Mond Clock + Cleartext + Lano Bars",
             Self::EditorialStudio => "Jax Clock + Floating Vinyl + System Line",
             Self::ZenCalligraphy => "Script Clock + Sonder Weather + Ocean Wave",
@@ -4875,6 +5297,41 @@ impl RainmeterPackId {
 
     pub fn skins(self) -> &'static [RainmeterSkinId] {
         match self {
+            Self::TourbillonNoirPack => &[
+                RainmeterSkinId::TourbillonSkeleton,
+                RainmeterSkinId::VacuumTubeVuPlayer,
+                RainmeterSkinId::SapphireComplicationRings,
+            ],
+            Self::KyotoHinokiPack => &[
+                RainmeterSkinId::KyotoCalligraphyClock,
+                RainmeterSkinId::HinokiBrassWeatherFocus,
+                RainmeterSkinId::ArashiyamaVinylDeck,
+            ],
+            Self::OrbitalTelemetryPack => &[
+                RainmeterSkinId::OrbitalHorizonClock,
+                RainmeterSkinId::MissionVitalsStack,
+                RainmeterSkinId::OrbitalDriftSpectrum,
+            ],
+            Self::TokyoEditorialPack => &[
+                RainmeterSkinId::TokyoKanjiPoster,
+                RainmeterSkinId::GlassPrismPlayer,
+                RainmeterSkinId::AtmosphericWeather,
+            ],
+            Self::AnalogHiFiPack => &[
+                RainmeterSkinId::FlipBoardSplit,
+                RainmeterSkinId::HiFiTurntable,
+                RainmeterSkinId::AuroraSilkBorealis,
+            ],
+            Self::CyberFlightPack => &[
+                RainmeterSkinId::CyberVisorHud,
+                RainmeterSkinId::CassetteDeckRetro,
+                RainmeterSkinId::TelemetryCockpit,
+            ],
+            Self::SolarEclipsePack => &[
+                RainmeterSkinId::CalendarRibbonWeek,
+                RainmeterSkinId::SolarEclipseCorona,
+                RainmeterSkinId::SolarDaylightArc,
+            ],
             Self::MondMinimal => &[
                 RainmeterSkinId::MondClock,
                 RainmeterSkinId::CleartextMusic,
@@ -4925,13 +5382,46 @@ impl RainmeterSkinConfig {
             RainmeterSkinId::SonderWeather => 0xFFD166,
             RainmeterSkinId::MinimalQuote => 0xE6C79C,
             RainmeterSkinId::CleanSysLine => 0x62E6A6,
+            RainmeterSkinId::AstrolabeHorology => 0xF2C97D,
+            RainmeterSkinId::FlipBoardSplit => 0xFF9F5A,
+            RainmeterSkinId::TokyoKanjiPoster => 0xE84855,
+            RainmeterSkinId::CyberVisorHud => 0x00F0FF,
+            RainmeterSkinId::CassetteDeckRetro => 0xFF7A45,
+            RainmeterSkinId::GlassPrismPlayer => 0x7CE8FF,
+            RainmeterSkinId::HiFiTurntable => 0xF5B959,
+            RainmeterSkinId::NeonTapeRibbon => 0xFF4FD8,
+            RainmeterSkinId::SolarEclipseCorona => 0xFF9E44,
+            RainmeterSkinId::AuroraSilkBorealis => 0x4CF2C8,
+            RainmeterSkinId::PrismMirrorEQ => 0x72C6FF,
+            RainmeterSkinId::PolarRadarScope => 0x3EF29B,
+            RainmeterSkinId::AtmosphericWeather => 0xFFD269,
+            RainmeterSkinId::TelemetryCockpit => 0x5AE8C8,
+            RainmeterSkinId::CalendarRibbonWeek => 0xF4B860,
+            RainmeterSkinId::SolarDaylightArc => 0xFFAE52,
+            RainmeterSkinId::TourbillonSkeleton => 0xD8A77A,
+            RainmeterSkinId::VacuumTubeVuPlayer => 0xFFAE42,
+            RainmeterSkinId::SapphireComplicationRings => 0xD9B57C,
+            RainmeterSkinId::KyotoCalligraphyClock => 0xC84B31,
+            RainmeterSkinId::HinokiBrassWeatherFocus => 0xC68B59,
+            RainmeterSkinId::ArashiyamaVinylDeck => 0xC4775A,
+            RainmeterSkinId::OrbitalHorizonClock => 0x56DCFF,
+            RainmeterSkinId::MissionVitalsStack => 0x52D8FF,
+            RainmeterSkinId::OrbitalDriftSpectrum => 0x5EE0FF,
+            RainmeterSkinId::PrismaticAuroraRibbons => 0x8CE8FF,
+        };
+        let color_rgb = match id {
+            RainmeterSkinId::HinokiBrassWeatherFocus | RainmeterSkinId::ArashiyamaVinylDeck => {
+                0x24201C
+            }
+            RainmeterSkinId::KyotoCalligraphyClock => 0xF7F1E3,
+            _ => 0xFFFFFF,
         };
         Self {
             enabled: false,
             pos: id.default_pos(),
             scale_pct: 100,
             opacity_pct: 96,
-            color_rgb: 0xFFFFFF,
+            color_rgb,
             accent_rgb,
             use_shadow: true,
         }
@@ -5207,10 +5697,17 @@ pub enum DockArtLayer {
     LiquidGlassRefract,
     CleanFrost,
     LuminosityBloom,
+    // 3 Artisan Collector Luxury Art Layers
+    TourbillonNoir,
+    KyotoHinokiRail,
+    OrbitalTelemetryDeck,
 }
 
 impl DockArtLayer {
-    pub const ALL: [DockArtLayer; 40] = [
+    pub const ALL: [DockArtLayer; 43] = [
+        DockArtLayer::TourbillonNoir,
+        DockArtLayer::KyotoHinokiRail,
+        DockArtLayer::OrbitalTelemetryDeck,
         DockArtLayer::LiquidGlassRefract,
         DockArtLayer::CleanFrost,
         DockArtLayer::LuminosityBloom,
@@ -5322,6 +5819,9 @@ impl DockArtLayer {
             DockArtLayer::LiquidGlassRefract => "liquid_glass_refract",
             DockArtLayer::CleanFrost => "clean_frost",
             DockArtLayer::LuminosityBloom => "luminosity_bloom",
+            DockArtLayer::TourbillonNoir => "tourbillon_noir",
+            DockArtLayer::KyotoHinokiRail => "kyoto_hinoki_rail",
+            DockArtLayer::OrbitalTelemetryDeck => "orbital_telemetry_deck",
         }
     }
 
@@ -5367,6 +5867,9 @@ impl DockArtLayer {
             DockArtLayer::LiquidGlassRefract => "Liquid Glass",
             DockArtLayer::CleanFrost => "Clean Frost",
             DockArtLayer::LuminosityBloom => "Luminosity Glow",
+            DockArtLayer::TourbillonNoir => "Tourbillon Filigree",
+            DockArtLayer::KyotoHinokiRail => "Kyoto Hinoki Inlay",
+            DockArtLayer::OrbitalTelemetryDeck => "Orbital Stealth HUD",
         }
     }
 
@@ -5412,6 +5915,9 @@ impl DockArtLayer {
             "liquid_glass_refract" | "liquid_glass" => Some(DockArtLayer::LiquidGlassRefract),
             "clean_frost" => Some(DockArtLayer::CleanFrost),
             "luminosity_bloom" | "luminosity" => Some(DockArtLayer::LuminosityBloom),
+            "tourbillon_noir" | "tourbillon" => Some(DockArtLayer::TourbillonNoir),
+            "kyoto_hinoki_rail" | "kyoto_hinoki" => Some(DockArtLayer::KyotoHinokiRail),
+            "orbital_telemetry_deck" | "orbital_hud" => Some(DockArtLayer::OrbitalTelemetryDeck),
             _ => None,
         }
     }
@@ -5420,6 +5926,7 @@ impl DockArtLayer {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DockSlotCardStyle {
     InheritTheme,
+    MatchDockIcons,
     GlassPill,
     ChamferOctagon,
     FloatingOrb,
@@ -5428,8 +5935,9 @@ pub enum DockSlotCardStyle {
 }
 
 impl DockSlotCardStyle {
-    pub const ALL: [DockSlotCardStyle; 6] = [
+    pub const ALL: [DockSlotCardStyle; 7] = [
         DockSlotCardStyle::InheritTheme,
+        DockSlotCardStyle::MatchDockIcons,
         DockSlotCardStyle::GlassPill,
         DockSlotCardStyle::ChamferOctagon,
         DockSlotCardStyle::FloatingOrb,
@@ -5440,6 +5948,7 @@ impl DockSlotCardStyle {
     pub fn as_str(self) -> &'static str {
         match self {
             DockSlotCardStyle::InheritTheme => "inherit",
+            DockSlotCardStyle::MatchDockIcons => "dock_match",
             DockSlotCardStyle::GlassPill => "glass_pill",
             DockSlotCardStyle::ChamferOctagon => "chamfer_oct",
             DockSlotCardStyle::FloatingOrb => "floating_orb",
@@ -5451,6 +5960,7 @@ impl DockSlotCardStyle {
     pub fn label(self) -> &'static str {
         match self {
             DockSlotCardStyle::InheritTheme => "Theme Default",
+            DockSlotCardStyle::MatchDockIcons => "Match Dock Icons",
             DockSlotCardStyle::GlassPill => "Glass Pill",
             DockSlotCardStyle::ChamferOctagon => "Chamfer Octagon",
             DockSlotCardStyle::FloatingOrb => "Floating Orb",
@@ -5461,6 +5971,9 @@ impl DockSlotCardStyle {
 
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "dock_match" | "match_dock" | "dock_icons" | "split_match" => {
+                DockSlotCardStyle::MatchDockIcons
+            }
             "glass_pill" | "pill" => DockSlotCardStyle::GlassPill,
             "chamfer_oct" | "chamfer" => DockSlotCardStyle::ChamferOctagon,
             "floating_orb" | "orb" => DockSlotCardStyle::FloatingOrb,
@@ -6515,6 +7028,7 @@ impl Default for AppConfig {
             wallpaper_volume_pct: 0,
             wallpaper_fps_cap: WallpaperFpsCap::Fps60,
             game_mode_pause: true,
+            start_minimized: true,
             onboarding_done: false,
             app_launch_count: 0,
             store_review_dismissed: false,
@@ -6531,6 +7045,8 @@ impl Default for AppConfig {
             mac_dock_mag_pct: 155,
             mac_dock_bounce: true,
             mac_dock_dots: true,
+            dock_tray_native_quick_settings: false,
+            dock_thumb_delay_ms: 350,
             mac_dock_align_left: false,
             mac_dock_split_tray_right: false,
             dock_sync_win_pins: true,
@@ -6574,7 +7090,8 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    pub const DEFAULT_ANIM_FPS: u32 = 45;
+    pub const DEFAULT_ANIM_FPS: u32 = 60;
+    pub const MIN_DOCK_FPS: u32 = 60;
 
     pub fn clamp_anim_fps(fps: u32) -> u32 {
         fps.clamp(15, 120)
@@ -6589,6 +7106,12 @@ impl AppConfig {
     /// Active animation frame interval (ms) derived from `self.anim_fps`.
     pub fn anim_frame_ms(&self) -> u32 {
         Self::anim_frame_ms_for(self.anim_fps)
+    }
+
+    /// Unconditional dock animation FPS: always at least 60 FPS (default 60, up to 90/120 if
+    /// selected), never throttled by `PerformanceMode`, battery/power saver, or external app focus.
+    pub fn dock_anim_fps(&self) -> u32 {
+        Self::clamp_anim_fps(self.anim_fps).max(Self::MIN_DOCK_FPS)
     }
 
     /// True when the Virtual Dock Bar mode is ON (pure macOS-style bottom dock + Top Bar option unlocked).
@@ -6632,7 +7155,9 @@ impl AppConfig {
     }
 
     pub fn apply_custom_skin_pack(&mut self, pack: RainmeterPackId) {
-        self.widgets_enabled = true;
+        // Custom Skin Packs are full desktop layouts rendered independently of standard widgets;
+        // turning standard widgets off ensures zero overlap between a Pack and prior suite widgets.
+        self.widgets_enabled = false;
         for (i, skin) in self.custom_skins.iter_mut().enumerate() {
             let id = RainmeterSkinId::ALL[i];
             skin.enabled = pack.skins().contains(&id);
@@ -6720,6 +7245,8 @@ impl AppConfig {
         self.mac_dock_mag_pct = 155;
         self.mac_dock_bounce = true;
         self.mac_dock_dots = true;
+        self.dock_tray_native_quick_settings = false;
+        self.dock_thumb_delay_ms = 350;
         self.mac_dock_align_left = false;
         self.mac_dock_split_tray_right = false;
         self.tb_hover_react = true;
@@ -7246,6 +7773,11 @@ impl AppConfig {
             | TaskbarTheme::BubblesDark
             | TaskbarTheme::BubblesLight
             | TaskbarTheme::LiquidGlassClear => 24,
+            TaskbarTheme::TourbillonNoirDock
+            | TaskbarTheme::KyotoHinokiDock
+            | TaskbarTheme::OrbitalTelemetryDock
+            | TaskbarTheme::ObsidianGoldVaultDock => 10,
+            TaskbarTheme::PrismaticCrystalDock | TaskbarTheme::AlabasterBrassDock => 18,
             TaskbarTheme::BrushedTitaniumDock
             | TaskbarTheme::VacuumTubeHiFiDock
             | TaskbarTheme::VintageCassetteDock
@@ -7283,8 +7815,8 @@ impl AppConfig {
         let was_dock = self.mac_dock_enabled;
         let now_dock = theme.uses_virtual_dock();
         self.mac_dock_enabled = now_dock;
-        self.dock_bar_enabled = theme.is_clean_minimal();
-        self.clean_top_bar_enabled = theme.is_clean_minimal();
+        self.dock_bar_enabled = theme.is_clean_minimal() || theme.is_artisan_collector();
+        self.clean_top_bar_enabled = theme.is_clean_minimal() || theme.is_artisan_collector();
         if self.is_clean_top_bar_active() {
             self.set_clean_top_bar_edge(self.clean_top_bar_edge);
         }
@@ -7719,14 +8251,18 @@ pub fn portable_cli_flag() -> bool {
 
 /// Pure testable resolver for AutumnDeck's active data root.
 /// Returns `(data_dir, is_portable)`. Portable mode activates automatically when
-/// `--portable` is passed OR `<exe_dir>\portable.txt` exists beside the executable.
+/// `--portable` is passed, `<exe_dir>\portable.txt` exists beside the executable,
+/// or `<exe_dir>\Data\config.ini` is already present (matching AutumnWatchdog).
 pub fn resolve_app_data_dir(
     exe_dir: Option<&Path>,
     cli_portable: bool,
     appdata_env: Option<&Path>,
 ) -> (PathBuf, bool) {
     if let Some(dir) = exe_dir {
-        if cli_portable || dir.join("portable.txt").is_file() {
+        if cli_portable
+            || dir.join("portable.txt").is_file()
+            || dir.join("Data").join("config.ini").is_file()
+        {
             return (dir.join("Data"), true);
         }
     }
@@ -7734,6 +8270,131 @@ pub fn resolve_app_data_dir(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     (base.join("AutumnDeck"), false)
+}
+
+fn rewrite_data_path_prefix(raw: &str, from_dir: &Path, to_dir: &Path) -> String {
+    let src_str = from_dir.to_string_lossy();
+    let dst_str = to_dir.to_string_lossy();
+    if src_str.is_empty()
+        || dst_str.is_empty()
+        || src_str.eq_ignore_ascii_case(&dst_str)
+    {
+        return raw.to_string();
+    }
+    let low_raw = raw.to_ascii_lowercase();
+    let low_src = src_str.to_ascii_lowercase();
+    if low_raw.starts_with(&low_src) {
+        let tail = &raw[src_str.len()..];
+        if tail.is_empty() || tail.starts_with('\\') || tail.starts_with('/') {
+            return format!("{}{}", dst_str, tail);
+        }
+    }
+    raw.to_string()
+}
+
+fn migrate_data_tree(src_dir: &Path, dst_dir: &Path, cfg: &AppConfig) -> Result<(), String> {
+    fs::create_dir_all(dst_dir)
+        .map_err(|e| format!("Cannot create data folder {}: {}", dst_dir.display(), e))?;
+    if !src_dir
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&dst_dir.to_string_lossy())
+        && src_dir.exists()
+    {
+        for sub in ["Themes", "wallpapers", "Diagnostics"] {
+            let s = src_dir.join(sub);
+            if s.is_dir() {
+                copy_dir_recursive_if_missing(&s, &dst_dir.join(sub));
+            }
+        }
+        for fname in ["pill_cache.ini", "config.ini.bak"] {
+            let s = src_dir.join(fname);
+            let d = dst_dir.join(fname);
+            if s.is_file() && !d.exists() {
+                let _ = fs::copy(&s, &d);
+            }
+        }
+    }
+    let mut updated_cfg = cfg.clone();
+    updated_cfg.wallpaper_path =
+        rewrite_data_path_prefix(&updated_cfg.wallpaper_path, src_dir, dst_dir);
+    let ini = serialize_config_ini(&updated_cfg);
+    let dst_ini = dst_dir.join("config.ini");
+    write_atomic_synced(&dst_ini, &ini)
+        .map_err(|e| format!("Failed writing config.ini in {}: {}", dst_dir.display(), e))?;
+    let _ = write_atomic_synced(&dst_dir.join("config.ini.bak"), &ini);
+    Ok(())
+}
+
+/// Switches `exe_dir` into strict Portable Mode: creates `portable.txt`, copies active
+/// settings/themes/wallpapers/diagnostics from `src_data_dir` into `<exe_dir>\Data\`,
+/// and keeps everything self-contained beside the executable.
+pub fn enable_portable_mode_in(
+    exe_dir: &Path,
+    src_data_dir: &Path,
+    cfg: &AppConfig,
+) -> Result<PathBuf, String> {
+    let dst_data_dir = exe_dir.join("Data");
+    fs::create_dir_all(&dst_data_dir)
+        .map_err(|e| format!("Cannot create portable Data folder: {}", e))?;
+    let marker = exe_dir.join("portable.txt");
+    let marker_body = "AutumnDeck Portable Mode\r\nKeep this file beside AutumnDeck.exe to store all settings, themes, wallpapers, backups, and diagnostics inside .\\Data\\ with zero Windows Registry entries.\r\n";
+    fs::write(&marker, marker_body)
+        .map_err(|e| format!("Cannot write portable.txt (folder may be read-only): {}", e))?;
+    migrate_data_tree(src_data_dir, &dst_data_dir, cfg)?;
+    Ok(dst_data_dir)
+}
+
+/// Switches `exe_dir` back from Portable Mode to `dst_data_dir` (`%APPDATA%\AutumnDeck`),
+/// migrating Data files over and removing `portable.txt` (archiving `.\Data\config.ini`
+/// so auto-detection stays off without losing any backup).
+pub fn disable_portable_mode_in(
+    exe_dir: &Path,
+    dst_data_dir: &Path,
+    cfg: &AppConfig,
+) -> Result<PathBuf, String> {
+    let portable_data = exe_dir.join("Data");
+    migrate_data_tree(&portable_data, dst_data_dir, cfg)?;
+    let marker = exe_dir.join("portable.txt");
+    if marker.exists() {
+        fs::remove_file(&marker)
+            .map_err(|e| format!("Cannot remove portable.txt (folder may be read-only): {}", e))?;
+    }
+    let portable_ini = portable_data.join("config.ini");
+    if portable_ini.exists() {
+        let bak_ini = portable_data.join("config.portable.bak");
+        let _ = fs::remove_file(&bak_ini);
+        let _ = fs::rename(&portable_ini, &bak_ini);
+    }
+    let _ = fs::remove_file(portable_data.join("autumn_deck_status.txt"));
+    Ok(dst_data_dir.to_path_buf())
+}
+
+pub fn set_portable_mode_enabled(enable: bool, cfg: &AppConfig) -> Result<PathBuf, String> {
+    if is_msix_packaged() {
+        return Err(
+            "Microsoft Store builds manage data inside the store package sandbox.".to_string(),
+        );
+    }
+    if !enable && portable_cli_flag() {
+        return Err(
+            "Started with --portable CLI flag; remove --portable to switch to AppData.".to_string(),
+        );
+    }
+    let exe = self_exe_path();
+    let Some(exe_dir) = exe.parent() else {
+        return Err("Unable to determine AutumnDeck executable directory.".to_string());
+    };
+    let appdata_base = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let roaming_dir = appdata_base.join("AutumnDeck");
+    if enable {
+        let dst = enable_portable_mode_in(exe_dir, &roaming_dir, cfg)?;
+        disable_startup_sync();
+        Ok(dst)
+    } else {
+        disable_portable_mode_in(exe_dir, &roaming_dir, cfg)
+    }
 }
 
 pub fn is_portable_mode() -> bool {
@@ -8428,7 +9089,11 @@ pub fn pick_dock_icon_file(owner: HWND) -> Option<PathBuf> {
 }
 
 /// Opens the native Windows RGB Color Picker dialog and returns `0xRRGGBB` if confirmed.
+#[allow(dead_code)]
 pub fn pick_custom_rgb_color(owner: HWND, initial_rgb: u32) -> Option<u32> {
+    unsafe {
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+    }
     let init_r = (initial_rgb >> 16) & 0xFF;
     let init_g = (initial_rgb >> 8) & 0xFF;
     let init_b = initial_rgb & 0xFF;
@@ -8533,9 +9198,10 @@ pub fn current_package_family_name() -> Option<String> {
 /// MSIX packages MUST launch via `explorer.exe shell:AppsFolder\<PackageFamilyName>!AutumnDeck`
 /// rather than a raw `C:\Program Files\WindowsApps\...` path (which Windows blocks with a
 /// permission dialog at login and breaks across Store updates).
-fn build_startup_launch_spec(
+fn build_startup_launch_spec_with_minimized(
     exe_path: &Path,
     pfn: Option<&str>,
+    start_minimized: bool,
 ) -> (String, String, Option<String>, Option<String>) {
     let exe_str = exe_path.to_string_lossy().into_owned();
     let is_winapps = exe_str.to_ascii_lowercase().contains(r"\windowsapps\");
@@ -8554,7 +9220,24 @@ fn build_startup_launch_spec(
         return (run_val, "explorer.exe".to_string(), Some(aumid_arg), None);
     }
     let work_dir = exe_path.parent().map(|p| p.to_string_lossy().into_owned());
-    (format!("\"{}\"", exe_str), exe_str, None, work_dir)
+    if start_minimized {
+        (
+            format!("\"{}\" --minimized", exe_str),
+            exe_str,
+            Some("--minimized".to_string()),
+            work_dir,
+        )
+    } else {
+        (format!("\"{}\"", exe_str), exe_str, None, work_dir)
+    }
+}
+
+#[allow(dead_code)]
+fn build_startup_launch_spec(
+    exe_path: &Path,
+    pfn: Option<&str>,
+) -> (String, String, Option<String>, Option<String>) {
+    build_startup_launch_spec_with_minimized(exe_path, pfn, false)
 }
 
 /// Returns `true` when AutumnDeck is running with a Microsoft Store / MSIX package identity.
@@ -8969,6 +9652,7 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                 "wallpaper_volume_pct" => if let Ok(v) = val.parse::<u8>() { cfg.wallpaper_volume_pct = v.min(100); },
                 "wallpaper_fps_cap" => cfg.wallpaper_fps_cap = WallpaperFpsCap::from_str(val),
                 "game_mode_pause" => cfg.game_mode_pause = parse_bool(val),
+                "start_minimized" => cfg.start_minimized = parse_bool(val),
                 "onboarding_done" => {
                     cfg.onboarding_done = parse_bool(val);
                     saw_onboarding = true;
@@ -8979,9 +9663,11 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                 "mac_dock_edge" => cfg.mac_dock_edge = MacDockEdge::from_str(val),
                 "mac_dock_hide" => cfg.mac_dock_hide = MacDockHideMode::from_str(val),
                 "mac_dock_icon_size" => if let Ok(v) = val.parse::<u8>() { cfg.mac_dock_icon_size = v.clamp(24, 96); },
-                "mac_dock_mag_pct" => if let Ok(v) = val.parse::<u16>() { cfg.mac_dock_mag_pct = v.clamp(100, 250) as u8; },
+                "mac_dock_mag_pct" => if let Ok(v) = val.parse::<u16>() { cfg.mac_dock_mag_pct = v.clamp(100, 400); },
                 "mac_dock_bounce" => cfg.mac_dock_bounce = parse_bool(val),
                 "mac_dock_dots" => cfg.mac_dock_dots = parse_bool(val),
+                "dock_tray_native_quick_settings" => cfg.dock_tray_native_quick_settings = parse_bool(val),
+                "dock_thumb_delay_ms" => if let Ok(v) = val.parse::<u16>() { cfg.dock_thumb_delay_ms = v.min(5000); },
                 "mac_dock_align_left" => cfg.mac_dock_align_left = parse_bool(val),
                 "mac_dock_split_tray_right" => cfg.mac_dock_split_tray_right = parse_bool(val),
                 "tb_custom_bg" => cfg.tb_custom_bg_rgb = parse_hex_rgb(val),
@@ -9716,6 +10402,7 @@ pub fn serialize_config_ini(cfg: &AppConfig) -> String {
     out.push_str(&format!("wallpaper_volume_pct={}\n", cfg.wallpaper_volume_pct));
     out.push_str(&format!("wallpaper_fps_cap={}\n", cfg.wallpaper_fps_cap.as_str()));
     out.push_str(&format!("game_mode_pause={}\n", b(cfg.game_mode_pause)));
+    out.push_str(&format!("start_minimized={}\n", b(cfg.start_minimized)));
     out.push_str(&format!("onboarding_done={}\n", b(cfg.onboarding_done)));
     out.push_str(&format!("app_launch_count={}\n", cfg.app_launch_count));
     out.push_str(&format!(
@@ -9755,6 +10442,8 @@ pub fn serialize_config_ini(cfg: &AppConfig) -> String {
     out.push_str(&format!("mac_dock_mag_pct={}\n", cfg.mac_dock_mag_pct));
     out.push_str(&format!("mac_dock_bounce={}\n", b(cfg.mac_dock_bounce)));
     out.push_str(&format!("mac_dock_dots={}\n", b(cfg.mac_dock_dots)));
+    out.push_str(&format!("dock_tray_native_quick_settings={}\n", b(cfg.dock_tray_native_quick_settings)));
+    out.push_str(&format!("dock_thumb_delay_ms={}\n", cfg.dock_thumb_delay_ms.min(5000)));
     out.push_str(&format!("mac_dock_align_left={}\n", b(cfg.mac_dock_align_left)));
     out.push_str(&format!("mac_dock_split_tray_right={}\n", b(cfg.mac_dock_split_tray_right)));
     out.push_str(&format!("dock_bar_enabled={}\n", b(cfg.dock_bar_enabled)));
@@ -10117,14 +10806,14 @@ fn write_run_key(run_val: &str) {
     }
 }
 
-fn register_logon_task(exe_path: &Path) -> bool {
+fn register_logon_task(exe_path: &Path, start_minimized: bool) -> bool {
     let pfn = if is_msix_packaged() {
         current_package_family_name()
     } else {
         None
     };
     let (_run_val, cmd_str, args_opt, work_dir_opt) =
-        build_startup_launch_spec(exe_path, pfn.as_deref());
+        build_startup_launch_spec_with_minimized(exe_path, pfn.as_deref(), start_minimized);
     let user = std::env::var("USERNAME").unwrap_or_default();
     let domain = std::env::var("USERDOMAIN").unwrap_or_default();
     let user_id = if !domain.is_empty() && !user.is_empty() {
@@ -10230,15 +10919,33 @@ fn delete_logon_task() {
         .status();
 }
 
+/// Pure guard deciding whether startup registration/cleanup may modify Windows Registry.
+/// In Portable Mode, enabling Windows startup is disallowed so zero Registry Run keys or
+/// Task Scheduler entries are created; disabling/cleanup remains allowed.
+pub fn can_modify_registry_startup(portable: bool, enable: bool) -> bool {
+    !portable || !enable
+}
+
 pub fn is_startup_enabled() -> bool {
+    if is_portable_mode() {
+        return false;
+    }
     has_run_key()
 }
 
 pub fn is_logon_task_enabled() -> bool {
+    if is_portable_mode() {
+        return false;
+    }
     has_logon_task()
 }
 
-pub fn set_startup_enabled(enable: bool) {
+pub fn set_startup_enabled_for_cfg(enable: bool, start_minimized: bool) -> Result<(), String> {
+    if !can_modify_registry_startup(is_portable_mode(), enable) {
+        return Err(
+            "Start with Windows is disabled in Portable Mode (zero Registry entries).".to_string(),
+        );
+    }
     if enable {
         let exe = self_exe_path();
         let pfn = if is_msix_packaged() {
@@ -10246,10 +10953,11 @@ pub fn set_startup_enabled(enable: bool) {
         } else {
             None
         };
-        let (run_val, _, _, _) = build_startup_launch_spec(&exe, pfn.as_deref());
+        let (run_val, _, _, _) =
+            build_startup_launch_spec_with_minimized(&exe, pfn.as_deref(), start_minimized);
         write_run_key(&run_val);
         std::thread::spawn(move || {
-            let _ = register_logon_task(&exe);
+            let _ = register_logon_task(&exe, start_minimized);
         });
     } else {
         delete_run_key();
@@ -10257,6 +10965,32 @@ pub fn set_startup_enabled(enable: bool) {
             delete_logon_task();
         });
     }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub fn set_startup_enabled_checked(enable: bool) -> Result<(), String> {
+    set_startup_enabled_for_cfg(enable, true)
+}
+
+#[allow(dead_code)]
+pub fn set_startup_enabled(enable: bool) {
+    let _ = set_startup_enabled_checked(enable);
+}
+
+/// Refreshes active Windows startup Run key & Scheduled Task arguments when `start_minimized` flips.
+pub fn sync_startup_minimized_arg(start_minimized: bool) {
+    if is_portable_mode() || is_msix_packaged() || !has_run_key() {
+        return;
+    }
+    let exe = self_exe_path();
+    let (run_val, _, _, _) = build_startup_launch_spec_with_minimized(&exe, None, start_minimized);
+    write_run_key(&run_val);
+    std::thread::spawn(move || {
+        if has_logon_task() {
+            let _ = register_logon_task(&exe, start_minimized);
+        }
+    });
 }
 
 /// Synchronously removes both HKCU Run key and the Windows Logon Scheduled Task.
@@ -10267,22 +11001,30 @@ pub fn disable_startup_sync() {
 }
 
 /// Automatically upgrades legacy HKCU\...\Run autostart to a zero-delay Windows Logon Scheduled Task,
-/// and repairs any raw `\WindowsApps\` Run entry into a safe `explorer.exe shell:AppsFolder\...` call.
-pub fn upgrade_startup_to_fast_logon() {
+/// repairs any raw `\WindowsApps\` Run entry into a safe `explorer.exe shell:AppsFolder\...` call,
+/// and keeps desktop `--minimized` arguments synced with `start_minimized`.
+pub fn upgrade_startup_to_fast_logon(start_minimized: bool) {
+    if is_portable_mode() {
+        return;
+    }
     if let Some(cur_run) = read_run_key_string() {
         let exe = self_exe_path();
         let stale_winapps = cur_run.to_ascii_lowercase().contains(r"\windowsapps\");
-        if stale_winapps {
-            let pfn = if is_msix_packaged() {
-                current_package_family_name()
-            } else {
-                None
-            };
-            let (run_val, _, _, _) = build_startup_launch_spec(&exe, pfn.as_deref());
+        let msix = is_msix_packaged();
+        let pfn = if msix {
+            current_package_family_name()
+        } else {
+            None
+        };
+        let run_has_min = cur_run.to_ascii_lowercase().contains("--minimized");
+        let needs_min_sync = !msix && pfn.is_none() && (run_has_min != start_minimized);
+        if stale_winapps || needs_min_sync {
+            let (run_val, _, _, _) =
+                build_startup_launch_spec_with_minimized(&exe, pfn.as_deref(), start_minimized);
             write_run_key(&run_val);
-            let _ = register_logon_task(&exe);
+            let _ = register_logon_task(&exe, start_minimized);
         } else if !has_logon_task() {
-            let _ = register_logon_task(&exe);
+            let _ = register_logon_task(&exe, start_minimized);
         }
     }
 }
@@ -10744,13 +11486,14 @@ ext_elem_0_4=0,0,100,0,0x778899,100,1
     }
 
     #[test]
-    fn anim_fps_defaults_45_cadence_and_ini_roundtrip() {
+    fn anim_fps_defaults_60_cadence_and_ini_roundtrip() {
         let mut cfg = AppConfig::default();
-        assert_eq!(cfg.anim_fps, 45, "Animation FPS must default to 45 FPS");
-        assert!(!cfg.viz_eco_fps, "45 FPS default is above Eco 24 FPS threshold");
-        assert_eq!(cfg.anim_frame_ms(), 22);
-        assert_eq!(cfg.viz_audio_frame_ms(), 22);
-        assert_eq!(cfg.viz_island_frame_ms(), 22);
+        assert_eq!(cfg.anim_fps, 60, "Animation FPS must default to 60 FPS");
+        assert_eq!(cfg.dock_anim_fps(), 60, "Dock FPS must default to 60 FPS");
+        assert!(!cfg.viz_eco_fps, "60 FPS default is above Eco 24 FPS threshold");
+        assert_eq!(cfg.anim_frame_ms(), 16);
+        assert_eq!(cfg.viz_audio_frame_ms(), 16);
+        assert_eq!(cfg.viz_island_frame_ms(), 16);
 
         // Verify max(8, 1000 / anim_fps) formula across all presets
         assert_eq!(AppConfig::anim_frame_ms_for(24), 41);
@@ -10763,25 +11506,30 @@ ext_elem_0_4=0,0,100,0,0x778899,100,1
         cfg.set_anim_fps(24);
         assert!(cfg.viz_eco_fps);
         assert_eq!(cfg.anim_frame_ms(), 41);
+        assert_eq!(cfg.dock_anim_fps(), 60, "Dock must stay at >= 60 FPS even at 24 FPS global cap");
         let ini_24 = serialize_config_ini(&cfg);
         assert!(ini_24.contains("[General]\nanim_fps=24\n"));
         let parsed_24 = parse_config_body(&ini_24, true).0;
         assert_eq!(parsed_24.anim_fps, 24);
+        assert_eq!(parsed_24.dock_anim_fps(), 60);
         assert!(parsed_24.viz_eco_fps);
 
         cfg.set_anim_fps(120);
         assert!(!cfg.viz_eco_fps);
         assert_eq!(cfg.anim_frame_ms(), 8);
+        assert_eq!(cfg.dock_anim_fps(), 120);
         let ini_120 = serialize_config_ini(&cfg);
         assert!(ini_120.contains("[General]\nanim_fps=120\n"));
         let parsed_120 = parse_config_body(&ini_120, true).0;
         assert_eq!(parsed_120.anim_fps, 120);
+        assert_eq!(parsed_120.dock_anim_fps(), 120);
         assert!(!parsed_120.viz_eco_fps);
 
-        // Legacy config without anim_fps migrates cleanly to 45 FPS default
+        // Legacy config without anim_fps migrates cleanly to 60 FPS default
         let legacy = "[AutumnStudioV5]\nviz_eco_fps=1\n";
         let parsed_legacy = parse_config_body(legacy, true).0;
-        assert_eq!(parsed_legacy.anim_fps, 45);
+        assert_eq!(parsed_legacy.anim_fps, 60);
+        assert_eq!(parsed_legacy.dock_anim_fps(), 60);
         assert!(!parsed_legacy.viz_eco_fps);
     }
 
@@ -10962,11 +11710,13 @@ ext_elem_0_4=0,0,100,0,0x778899,100,1
     #[test]
     fn clean_minimal_20_themes_roundtrip_virtual_dock_and_presets() {
         assert_eq!(TaskbarTheme::CLEAN_MINIMAL_FOLDER.len(), 20);
-        assert_eq!(TaskbarTheme::VIRTUAL_DOCK_THEMES.len(), 58);
-        assert_eq!(TaskbarTheme::ALL.len(), 90);
-        assert_eq!(TaskbarThemeFolder::CURATED.len(), 8);
+        assert_eq!(TaskbarTheme::ARTISAN_COLLECTOR_FOLDER.len(), 6);
+        assert_eq!(TaskbarTheme::VIRTUAL_DOCK_THEMES.len(), 64);
+        assert_eq!(TaskbarTheme::ALL.len(), 96);
+        assert_eq!(TaskbarThemeFolder::CURATED.len(), 9);
+        assert_eq!(TaskbarThemeFolder::ArtisanCollector.label(), "Artisan Collector (6)");
         assert_eq!(TaskbarThemeFolder::CleanMinimal.label(), "Clean & Minimal (20)");
-        assert_eq!(TaskbarThemeFolder::All.label(), "All Themes (90)");
+        assert_eq!(TaskbarThemeFolder::All.label(), "All Themes (96)");
 
         let mut seen_keys = std::collections::HashSet::new();
         for &th in &TaskbarTheme::CLEAN_MINIMAL_FOLDER {
@@ -11187,7 +11937,7 @@ ext_elem_0_4=0,0,100,0,0x778899,100,1
         cfg.studio_scale_pct = 115;
         cfg.studio_font_scale_pct = 110;
         cfg.w_tray.card_style = DockSlotCardStyle::FlatTile;
-        cfg.w_clock.card_style = DockSlotCardStyle::GlassPill;
+        cfg.w_clock.card_style = DockSlotCardStyle::MatchDockIcons;
         cfg.w_tray.set_status_icons_on(false);
         assert!(!cfg.w_tray.is_status_icons_any_on());
         assert!(!cfg.w_tray.is_all_elements_off(), "Emoji/Input enabled must keep tray active");
@@ -11202,13 +11952,14 @@ ext_elem_0_4=0,0,100,0,0x778899,100,1
         assert_eq!(parsed.studio_scale_pct, 115);
         assert_eq!(parsed.studio_font_scale_pct, 110);
         assert_eq!(parsed.w_tray.card_style, DockSlotCardStyle::FlatTile);
-        assert_eq!(parsed.w_clock.card_style, DockSlotCardStyle::GlassPill);
+        assert_eq!(parsed.w_clock.card_style, DockSlotCardStyle::MatchDockIcons);
+        assert_eq!(DockSlotCardStyle::from_str("dock_match"), DockSlotCardStyle::MatchDockIcons);
         assert!(!parsed.w_tray.is_status_icons_any_on());
 
         // MSIX / WindowsApps startup registration MUST use explorer.exe shell:AppsFolder\<PFN>!AutumnDeck
         // instead of raw C:\Program Files\WindowsApps\... paths (which throw permission popups!).
         let winapps_exe = Path::new(
-            r"C:\Program Files\WindowsApps\AutumnDeck.AutumnDeck_2.1.5.0_x64__gd1qqzaw1wjw0\AutumnDeck.exe",
+            r"C:\Program Files\WindowsApps\AutumnDeck.AutumnDeck_1.7.0.0_x64__gd1qqzaw1wjw0\AutumnDeck.exe",
         );
         let (run_v, cmd_v, args_v, wd_v) =
             build_startup_launch_spec(winapps_exe, Some("AutumnDeck.AutumnDeck_gd1qqzaw1wjw0"));
@@ -11229,29 +11980,117 @@ ext_elem_0_4=0,0,100,0,0x778899,100,1
         assert_eq!(n_cmd, r"C:\Program Files\AutumnDeck\AutumnDeck.exe");
         assert!(n_args.is_none());
         assert_eq!(n_wd.as_deref(), Some(r"C:\Program Files\AutumnDeck"));
+
+        // With start_minimized=true, desktop startup spec includes --minimized in Run & Task Scheduler
+        let (m_run, m_cmd, m_args, _) =
+            build_startup_launch_spec_with_minimized(normal_exe, None, true);
+        assert_eq!(m_run, r#""C:\Program Files\AutumnDeck\AutumnDeck.exe" --minimized"#);
+        assert_eq!(m_cmd, r"C:\Program Files\AutumnDeck\AutumnDeck.exe");
+        assert_eq!(m_args.as_deref(), Some("--minimized"));
+
+        let mut sm_cfg = AppConfig::default();
+        assert!(sm_cfg.start_minimized, "start_minimized must default ON for silent boot");
+        sm_cfg.start_minimized = false;
+        let sm_ini = serialize_config_ini(&sm_cfg);
+        assert!(!parse_config_ini(&sm_ini).unwrap().start_minimized);
     }
 
     #[test]
     fn widgets_monitor_idx_mag_250_and_spacer_pin_ini_roundtrip() {
         let mut cfg = AppConfig::default();
+        assert!(!cfg.dock_tray_native_quick_settings);
+        assert_eq!(cfg.dock_thumb_delay_ms, 350);
         cfg.widgets_monitor_idx = 2;
-        cfg.mac_dock_mag_pct = 250;
+        cfg.mac_dock_mag_pct = 400;
+        cfg.dock_tray_native_quick_settings = true;
+        cfg.dock_thumb_delay_ms = 3000;
         cfg.mac_dock_pinned.push(make_dock_spacer_pin());
 
         let ini = serialize_config_ini(&cfg);
         assert!(ini.contains("widgets_monitor_idx=2"));
+        assert!(ini.contains("dock_tray_native_quick_settings=1"));
+        assert!(ini.contains("dock_thumb_delay_ms=3000"));
         let parsed = parse_config_ini(&ini).expect("parsed ini");
         assert_eq!(parsed.widgets_monitor_idx, 2);
-        assert_eq!(parsed.mac_dock_mag_pct, 250);
+        assert_eq!(parsed.mac_dock_mag_pct, 400);
+        assert!(parsed.dock_tray_native_quick_settings);
+        assert_eq!(parsed.dock_thumb_delay_ms, 3000);
         assert!(parsed.mac_dock_pinned.iter().any(is_dock_spacer_pin));
 
         // Alias + clamp check
         let alias_ini = ini
             .replace("widgets_monitor_idx=2", "dt_monitor_idx=12")
-            .replace("mac_dock_mag_pct=250", "mac_dock_mag_pct=999");
+            .replace("mac_dock_mag_pct=400", "mac_dock_mag_pct=999")
+            .replace("dock_thumb_delay_ms=3000", "dock_thumb_delay_ms=9999");
         let parsed_clamped = parse_config_ini(&alias_ini).expect("parsed alias ini");
         assert_eq!(parsed_clamped.widgets_monitor_idx, 8);
-        assert_eq!(parsed_clamped.mac_dock_mag_pct, 250);
+        assert_eq!(parsed_clamped.mac_dock_mag_pct, 400);
+        assert_eq!(parsed_clamped.dock_thumb_delay_ms, 5000);
+    }
+
+    #[test]
+    fn strict_portable_data_ini_detection_toggle_and_registry_guard() {
+        assert!(!can_modify_registry_startup(true, true));
+        assert!(can_modify_registry_startup(true, false));
+        assert!(can_modify_registry_startup(false, true));
+        assert!(can_modify_registry_startup(false, false));
+
+        let base = std::env::temp_dir().join(format!(
+            "autumn_strict_portable_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let exe_dir = base.join("AppBin");
+        let roaming = base.join("Roaming").join("AutumnDeck");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(roaming.join("Themes").join("Custom")).unwrap();
+        fs::create_dir_all(roaming.join("wallpapers")).unwrap();
+        fs::write(roaming.join("Themes").join("Custom").join("t.ini"), "ok=1\n").unwrap();
+        fs::write(roaming.join("wallpapers").join("w.mp4"), b"wp").unwrap();
+        fs::write(roaming.join("pill_cache.ini"), "cached\n").unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.wallpaper_path = roaming
+            .join("wallpapers")
+            .join("w.mp4")
+            .to_string_lossy()
+            .into_owned();
+
+        // Enable portable mode -> creates portable.txt & migrates data + rewrites wallpaper path
+        let p_data = enable_portable_mode_in(&exe_dir, &roaming, &cfg)
+            .expect("enable_portable_mode_in must succeed");
+        assert_eq!(p_data, exe_dir.join("Data"));
+        assert!(exe_dir.join("portable.txt").is_file());
+        assert!(p_data.join("Themes").join("Custom").join("t.ini").is_file());
+        assert!(p_data.join("wallpapers").join("w.mp4").is_file());
+        assert!(p_data.join("pill_cache.ini").is_file());
+        let p_raw = fs::read_to_string(p_data.join("config.ini")).unwrap();
+        let p_parsed = parse_config_ini(&p_raw).unwrap();
+        assert_eq!(
+            PathBuf::from(&p_parsed.wallpaper_path),
+            p_data.join("wallpapers").join("w.mp4")
+        );
+
+        // Even if portable.txt is deleted, existing .\Data\config.ini keeps Portable Mode active
+        fs::remove_file(exe_dir.join("portable.txt")).unwrap();
+        let (det_dir, det_port) =
+            resolve_app_data_dir(Some(&exe_dir), false, Some(base.join("Roaming").as_path()));
+        assert!(det_port);
+        assert_eq!(det_dir, p_data);
+
+        // Disabling portable mode migrates back to Roaming and archives .\Data\config.ini
+        let std_dir = disable_portable_mode_in(&exe_dir, &roaming, &p_parsed)
+            .expect("disable_portable_mode_in must succeed");
+        assert_eq!(std_dir, roaming);
+        assert!(!exe_dir.join("portable.txt").exists());
+        assert!(!p_data.join("config.ini").exists());
+        assert!(p_data.join("config.portable.bak").is_file());
+        let (after_dir, after_port) =
+            resolve_app_data_dir(Some(&exe_dir), false, Some(base.join("Roaming").as_path()));
+        assert!(!after_port);
+        assert_eq!(after_dir, roaming);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
 

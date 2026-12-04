@@ -45,9 +45,9 @@
 
 ---
 
-## Theme Previews (90 Taskbar & Dock Themes)
+## Theme Previews (96 Taskbar & Dock Themes)
 
-Browse and filter all **90 themes** instantly in-app using the built-in **Live Theme Search** bar in Taskbar Studio, Desktop Widgets, and Suite Gallery.
+Browse and filter all **96 themes** across **9 folders** instantly in-app using the built-in **Live Theme Search** bar in Taskbar Studio, Desktop Widgets, and Suite Gallery.
 
 <p align="center">
   <img src="assets/screenshots/themes-clean-minimal.png" alt="AutumnDeck Clean & Minimal Docks — All 20 Themes" width="100%" /><br/>
@@ -88,19 +88,19 @@ Search across all **19 Desktop Widgets** and filter every widget's **Clock (40)*
 ---
 
 ## Features
-- **Native Windows 11 Taskbar Styler:** Blur, Acrylic, Clear, Split Pill, Unified Pill, and **Autumn Crystal** via lightweight XAML TAP composition, with **custom Main Pill & Right Tray background color pickers** and automatic Light/Dark mode system-tray contrast protection.
-- **Interactive & PBR Realistic Docks:** 90 curated themes with **Live Theme Search**, including **20 Clean & Minimal** macOS Liquid Glass / Windhawk themes (Paired Top Menu Bar with Control Center & Calendar Popovers, Desktop-Only mode, Smart Titlebar Dodge, Pure Bottom Dock), **24–96 px Dock Icon Scaling**, **auto-trimmed crisp shell icons**, **custom per-item dock icons** (`Right-Click → Change Icon...`), **Frame Padding / Icon Spacing / Edge Offset sliders**, **per-module custom background, tile, right-tray & font colors** with auto-contrast protection, **32 pinned apps** with drag-and-drop pinning & reorder, locale-independent **Show Hidden Icons (`^`)**, and 12 baked PBR surface materials.
-- **Modular Desktop Widgets + Pen & Canvas 2.0:**
-  - **Live Widget & Theme Search** across all 19 Desktop Widgets and every widget's Clock (40), Music (39), and Extended (35) theme galleries
-  - Clock & Script Date
-  - Dynamic Island Capsule Music Player & Turntable with Live Visualizer
+- **Native Windows 11 Taskbar Styler:** Blur, Acrylic, Clear, Split Pill, Unified Pill, and **Autumn Crystal** via lightweight XAML TAP composition, with an in-app **HSV Color Picker** and automatic Light/Dark mode system-tray contrast protection.
+- **Interactive & PBR Realistic Docks:** **96 curated themes** across **9 folders** (including **Artisan Collector**: *Tourbillon Noir*, *Kyoto Hinoki Atelier*, *Orbital Telemetry MK-II*, *Prismatic Crystal*, *Obsidian & 24K Gold*, and *Alabaster & Brass*, plus **20 Clean & Minimal** macOS Liquid Glass themes), **Live Theme Search**, Paired Top Menu Bar with built-in interactive **Quick Settings, Wi-Fi, Bluetooth, Mobile Hotspot, Volume & Calendar Popovers**, **24–96 px Dock Icon Scaling**, custom per-item dock icons (`Right-Click → Change Icon...`), Frame Padding / Icon Spacing / Edge Offset sliders, **32 pinned apps**, locale-independent **Show Hidden Icons (`^`)**, and 12 baked PBR surface materials.
+- **Modular Desktop Widgets, Custom Skins & Pen & Canvas 2.0:**
+  - **Live Widget & Theme Search** across all 19 Desktop Widgets, **38 Custom Frameless Skins** (with **11 1-click Skin Packs**), and every widget's Clock (40), Music (39), and Extended (35) theme galleries
+  - Clock & Script Date, Tourbillon Skeleton & Kyoto Calligraphy Clocks
+  - Dynamic Island Capsule Music Player, 12AX7 Vacuum Tube Hi-Fi & Vinyl Decks with Live Visualizer
   - Celestial Sun-Dial Weather Dashboard (7-day Open-Meteo + auto IP geolocation)
-  - Telemetry Ring-Pill Vitals HUD
+  - Telemetry Ring-Pill Vitals, Sapphire Complication Rings & Mission Telemetry HUD
   - Control Center, Notes & To-Do, Pomodoro, Quick Apps & Extended Utility Suite (19 widgets total)
   - **10 Photorealistic Haute Horlogerie Themes** across all 19 widgets with distinct physical silhouettes, machined bezels, dial textures, and per-part material overrides
-  - Full per-element Move, Scale, Rotate, Font Picker, **Reset Style vs Discard**, and Live Chameleon wallpaper color matching
+  - Full per-element Move, Scale, Rotate, Font Picker, **in-Studio Color Picker**, **Reset Style vs Discard**, and Live Chameleon wallpaper color matching
 - **Live Wallpaper Engine & Performance Mode:** Hardware-accelerated DXGI Flip-Model SwapChain (triple-buffered with non-low-latency B-frame lookahead, **Auto / 60 / 30 FPS** cap, and async Chameleon GPU readback) for `.mp4`/`.mkv`/`.webm` video loops and `.png`/`.jpg`/`.webp` static wallpapers, background non-blocking telemetry worker, offscreen widget caching, and **Performance Mode (`Smooth` / `Balanced Auto-Eco` / `Eco`)**.
-- **72 Curated Suites & True Portable Mode:** 8 curated Suite Gallery folders (including **18 Photorealistic Horology** flagship setups) with live Suite Search, 1-click switching, **Export / Import Setup (`.autumn`)**, and **True Portable Mode** (`portable.txt` / `--portable` storing everything inside `.\Data\`) under App Settings (`⚙`).
+- **78 Curated Suites & True Portable Mode:** **9 curated Suite Gallery folders** (including **Artisan Collector** and **18 Photorealistic Horology** flagship setups) with live Suite Search, 1-click switching, **Export / Import Setup (`.autumn`)**, and **True Portable Mode** (`portable.txt` / `--portable` storing everything inside `.\Data\`) under App Settings (`⚙`).
 
 ---
 
@@ -120,20 +120,19 @@ Search across all **19 Desktop Widgets** and filter every widget's **Clock (40)*
 
 ---
 
-### Option 2: Standalone Releases (Portable ZIP & Setup Installer)
+### Option 2: Standalone Releases (Unsigned — Portable ZIP & Setup Installer)
 > [!NOTE]
-> Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
-> Official digitally signed store edition is also available via **[Option 1: Microsoft Store](https://apps.microsoft.com/detail/9P6NTH74WSMD)**.
+> Standalone GitHub builds are **unsigned**, so Windows SmartScreen may show an *"Unknown publisher"* prompt on first run (click **More info → Run anyway**). If you prefer an officially signed build with zero SmartScreen warnings, use **[Option 1: Microsoft Store](https://apps.microsoft.com/detail/9P6NTH74WSMD)**.
 
 1. Download from **[GitHub Releases](https://github.com/Shreyas123g/AutumnDeck/releases)**:
-   - **Portable Edition:** `AutumnDeck-2.1.5-Portable.zip` (extract anywhere and run `AutumnDeck.exe` — includes `portable.txt` to store settings inside `.\Data\`).
-   - **Installer:** `AutumnDeck-Setup-2.1.5.exe`
-   - **MSIX Package:** `AutumnDeck_2.1.5.0_x64.msix`
+   - **Portable Edition (Unsigned):** `AutumnDeck-1.7.0-Portable.zip` (extract anywhere and run `AutumnDeck.exe` — includes `portable.txt` to store settings inside `.\Data\`).
+   - **Installer (Unsigned):** `AutumnDeck-Setup-1.7.0.exe`
+   - **MSIX Package (Unsigned):** `AutumnDeck_1.7.0.0_x64.msix`
 2. Right-click the **AutumnDeck** tray icon (or press `Ctrl + Alt + T`) to open **AutumnDeck Studio**.
 3. Open **`⚙` App Settings** in the top-right header to toggle **Launch at Windows Login** or **Export / Import Setup**.
 
-#### Code Signing & Security
-Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org). All binaries are compiled transparently from open-source Rust code with zero telemetry and zero third-party bundled software. Full privacy details: [PRIVACY.md](PRIVACY.md).
+#### Security & Transparency
+Standalone GitHub releases are **unsigned**; the Microsoft Store edition is digitally signed by Microsoft. All binaries are compiled transparently from open-source Rust code with zero telemetry and zero third-party bundled software. Full privacy details: [PRIVACY.md](PRIVACY.md).
 
 ---
 

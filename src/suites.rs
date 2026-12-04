@@ -14,6 +14,7 @@ use crate::widgets_phase2::music_logical_size;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SuiteCategory {
     All,
+    Artisan,
     Horology,
     Realistic,
     Atelier,
@@ -25,8 +26,9 @@ pub enum SuiteCategory {
 }
 
 impl SuiteCategory {
-    /// The 8 curated folder cards displayed on the Suite Gallery top-level folder shelf (2 + 3 + 3).
-    pub const CURATED_FOLDERS: [SuiteCategory; 8] = [
+    /// The 9 curated folder cards displayed on the Suite Gallery top-level folder shelf (3 x 3).
+    pub const CURATED_FOLDERS: [SuiteCategory; 9] = [
+        SuiteCategory::Artisan,
         SuiteCategory::Horology,
         SuiteCategory::Realistic,
         SuiteCategory::Atelier,
@@ -40,6 +42,7 @@ impl SuiteCategory {
     pub fn folder_title(self) -> &'static str {
         match self {
             SuiteCategory::All => "All Desktop Suites",
+            SuiteCategory::Artisan => "Artisan Collector",
             SuiteCategory::Horology => "Photorealistic Horology",
             SuiteCategory::Realistic => "Realistic Materials & Water",
             SuiteCategory::Atelier => "Creative & Atelier",
@@ -54,8 +57,9 @@ impl SuiteCategory {
     pub fn folder_subtitle(self) -> &'static str {
         match self {
             SuiteCategory::All => "Browse every desktop setup across all collections",
-            SuiteCategory::Horology => "Swiss watchmaking, panda chronos, tourbillon, porcelain & walnut",
-            SuiteCategory::Realistic => "Photorealistic water, CNC titanium, walnut, leather & rain",
+            SuiteCategory::Artisan => "Tourbillon, Kyoto, Orbital & 24K",
+            SuiteCategory::Horology => "Swiss watchmaking, chronos & walnut",
+            SuiteCategory::Realistic => "Water, CNC titanium, walnut & rain",
             SuiteCategory::Atelier => "Paper-flip, blueprint, vinyl & observatory",
             SuiteCategory::Nature => "Autumn, sakura rail, aurora & canopy",
             SuiteCategory::CyberTech => "Mission control, CRT rail & cockpit",
@@ -67,6 +71,11 @@ impl SuiteCategory {
 
     pub fn folder_sample_ids(self) -> &'static [&'static str] {
         match self {
+            SuiteCategory::Artisan => &[
+                "artisan_tourbillon_noir",
+                "artisan_kyoto_hinoki",
+                "artisan_orbital_mk2",
+            ],
             SuiteCategory::Horology => &[
                 "horo_royal_oak_atelier",
                 "horo_breguet_maison",
@@ -87,13 +96,14 @@ impl SuiteCategory {
             SuiteCategory::Minimal => &["slate_monochrome", "dynamic_chameleon", "cupertino_aqua"],
             SuiteCategory::Retro => &["synthwave_1984", "art_deco_gilded", "lofi_bedroom"],
             SuiteCategory::Dark => &["obsidian_ember", "cosmic_eclipse", "biolum_trench"],
-            SuiteCategory::All => &["horo_royal_oak_atelier", "real_crystal_water", "kyoto_paper_studio"],
+            SuiteCategory::All => &["artisan_tourbillon_noir", "horo_royal_oak_atelier", "real_crystal_water"],
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             SuiteCategory::All => "all",
+            SuiteCategory::Artisan => "artisan",
             SuiteCategory::Horology => "horology",
             SuiteCategory::Realistic => "realistic",
             SuiteCategory::Atelier => "atelier",
@@ -212,10 +222,12 @@ pub fn find_suite_by_id(id: &str) -> Option<&'static SuitePreset> {
 
 fn suite_theme_dirs() -> Vec<PathBuf> {
     let mut dirs = vec![app_data_dir().join("Themes").join("Suite_Themes")];
-    if let Some(exe_dir) = self_exe_path().parent() {
-        let p = exe_dir.join("Themes").join("Suite_Themes");
-        if !dirs.iter().any(|d| d == &p) {
-            dirs.push(p);
+    if !crate::config::is_portable_mode() {
+        if let Some(exe_dir) = self_exe_path().parent() {
+            let p = exe_dir.join("Themes").join("Suite_Themes");
+            if !dirs.iter().any(|d| d == &p) {
+                dirs.push(p);
+            }
         }
     }
     dirs
@@ -607,6 +619,11 @@ pub fn apply_suite_to_config(suite: &SuitePreset, cfg: &mut AppConfig) {
     // Strictly preserve user's chosen wallpaper & video engine settings!
     cfg.active_suite = suite.id.to_string();
     cfg.widgets_enabled = true;
+    // Always clear previously enabled Custom Rainmeter skins before applying a suite so switching
+    // away from a Custom-Pack suite (or manual Custom skins) NEVER leaves old skins overlapping!
+    for sk in &mut cfg.custom_skins {
+        sk.enabled = false;
+    }
     clear_all_canvas_overrides(cfg);
 
     // 1. Taskbar & Virtual Dock architecture
@@ -790,6 +807,22 @@ pub fn apply_suite_to_config(suite: &SuitePreset, cfg: &mut AppConfig) {
         cfg.pill_mode = PillMode::SplitPills;
         cfg.surface_mode = SurfaceMode::ClearTint;
     }
+
+    // Activate matching handcrafted Custom Skin Pack for Artisan Collector signature suites
+    if let Some(pack) = suite_custom_skin_pack(suite.id) {
+        cfg.apply_custom_skin_pack(pack);
+        cfg.widgets_enabled = false;
+    }
+}
+
+pub fn suite_custom_skin_pack(suite_id: &str) -> Option<crate::config::RainmeterPackId> {
+    use crate::config::RainmeterPackId;
+    match suite_id {
+        "artisan_tourbillon_noir" => Some(RainmeterPackId::TourbillonNoirPack),
+        "artisan_kyoto_hinoki" => Some(RainmeterPackId::KyotoHinokiPack),
+        "artisan_orbital_mk2" => Some(RainmeterPackId::OrbitalTelemetryPack),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -880,7 +913,451 @@ pub fn suite_widget_preview_boxes(suite: &SuitePreset) -> Vec<(i32, i32, f32, f3
         .collect()
 }
 
-pub const SUITES: [SuitePreset; 72] = [
+pub const SUITES: [SuitePreset; 78] = [
+    // =========================================================================
+    // CATEGORY 0: ARTISAN COLLECTOR (6 Luxury Flagship Setups — 100% Free)
+    // =========================================================================
+    SuitePreset {
+        id: "artisan_tourbillon_noir",
+        name: "Tourbillon Noir",
+        category: SuiteCategory::Artisan,
+        layout_tag: "Horology Pack",
+        tagline: "Skeleton tourbillon, twin vacuum-tube VU deck, sapphire dials & titanium rail",
+        accent_rgb: 0xD8A77A,
+        secondary_rgb: 0x4272C6,
+        rim_rgb: 0xE6C29F,
+        text_rgb: 0xF8F2EA,
+        muted_rgb: 0xBCB0A2,
+        bg_rgb: 0x16171B,
+        glass_alpha: 132,
+        rim_alpha: 196,
+        match_wallpaper: false,
+        plasma_fx: TaskbarVizStyle::Off,
+        tb_theme: TaskbarTheme::TourbillonNoirDock,
+        tb_mode: TaskbarMode::AlwaysVisible,
+        dock_edge: MacDockEdge::Bottom,
+        dock_hide: MacDockHideMode::AlwaysVisible,
+        hud_wing: HudWingMode::InheritTheme,
+        hud_content: HudTelemetryContent::TitleAndMediaTrack,
+        dock_clock: DockClockEngine::SingleLinePill,
+        tray_audio: TrayAudioMeterStyle::RadialArc,
+        tray_battery: TrayBatteryMeterStyle::RadialRingGauge,
+        tray_net: TrayNetMeterStyle::SignalBars,
+        dock_card: DockSlotCardStyle::GlassPill,
+        dock_indicator: Some(DockIndicatorStyle::CircleDot),
+        brand_glow: false,
+        show_dt: true,
+        dt_pos: (44, 34),
+        clock_style: ClockStyle::HoroRoyalOak,
+        dt_align: ClockAlign::Left,
+        use_24h: true,
+        dt_seconds: true,
+        dt_plate: true,
+        dt_spine: true,
+        dt_orb: true,
+        dt_fonts: ("Cormorant Garamond", "Segoe UI", "Cormorant Garamond", "Segoe UI"),
+        show_music: true,
+        music_pos: (812, 576),
+        music_style: MusicStyle::HoroRoyalOakDeck,
+        music_plate: true,
+        music_font_title: "Segoe UI",
+        music_font_artist: "Segoe UI",
+        show_apps: false,
+        apps_pos: (44, 224),
+        apps_cols: 4,
+        apps_shape: 9,
+        apps_plate: true,
+        apps_labels: true,
+        show_vitals: true,
+        vitals_pos: (44, 616),
+        vitals_style: 10,
+        vitals_buttons: true,
+        vitals_plate: true,
+        show_cc: false,
+        cc_pos: (848, 220),
+        cc_tile_style: 9,
+        cc_plate: true,
+        ext_specs: &[
+            SuiteExtSpec {
+                id: ExtWidgetId::Weather,
+                x: 864,
+                y: 34,
+                theme: ExtWidgetTheme::HoroRoyalOak,
+                font_style: ExtFontStyle::EditorialSerif,
+                scale_pct: 100,
+                compact: false,
+            },
+        ],
+    },
+    SuitePreset {
+        id: "artisan_kyoto_hinoki",
+        name: "Kyoto Hinoki Atelier",
+        category: SuiteCategory::Artisan,
+        layout_tag: "Zen Pack",
+        tagline: "Washi calligraphy clock, brass weather dial, Arashiyama vinyl & walnut dock",
+        accent_rgb: 0xCEA46C,
+        secondary_rgb: 0xC84B31,
+        rim_rgb: 0xD8B47A,
+        text_rgb: 0xFAF4EA,
+        muted_rgb: 0xD6C4AC,
+        bg_rgb: 0x3E2A1C,
+        glass_alpha: 148,
+        rim_alpha: 186,
+        match_wallpaper: false,
+        plasma_fx: TaskbarVizStyle::Off,
+        tb_theme: TaskbarTheme::KyotoHinokiDock,
+        tb_mode: TaskbarMode::AlwaysVisible,
+        dock_edge: MacDockEdge::Bottom,
+        dock_hide: MacDockHideMode::AlwaysVisible,
+        hud_wing: HudWingMode::InheritTheme,
+        hud_content: HudTelemetryContent::TitleAndMediaTrack,
+        dock_clock: DockClockEngine::SingleLinePill,
+        tray_audio: TrayAudioMeterStyle::RadialArc,
+        tray_battery: TrayBatteryMeterStyle::RadialRingGauge,
+        tray_net: TrayNetMeterStyle::SignalBars,
+        dock_card: DockSlotCardStyle::GlassPill,
+        dock_indicator: Some(DockIndicatorStyle::CircleDot),
+        brand_glow: false,
+        show_dt: true,
+        dt_pos: (44, 34),
+        clock_style: ClockStyle::HoroBreguetPorcelain,
+        dt_align: ClockAlign::Left,
+        use_24h: true,
+        dt_seconds: false,
+        dt_plate: true,
+        dt_spine: true,
+        dt_orb: true,
+        dt_fonts: ("Cormorant Garamond", "Georgia", "Cormorant Garamond", "Segoe UI"),
+        show_music: true,
+        music_pos: (812, 576),
+        music_style: MusicStyle::HoroBreguetDeck,
+        music_plate: true,
+        music_font_title: "Georgia",
+        music_font_artist: "Segoe UI",
+        show_apps: false,
+        apps_pos: (44, 224),
+        apps_cols: 4,
+        apps_shape: 9,
+        apps_plate: true,
+        apps_labels: true,
+        show_vitals: false,
+        vitals_pos: (44, 616),
+        vitals_style: 10,
+        vitals_buttons: true,
+        vitals_plate: true,
+        show_cc: false,
+        cc_pos: (848, 220),
+        cc_tile_style: 9,
+        cc_plate: true,
+        ext_specs: &[
+            SuiteExtSpec {
+                id: ExtWidgetId::Weather,
+                x: 864,
+                y: 34,
+                theme: ExtWidgetTheme::HoroBreguetPorcelain,
+                font_style: ExtFontStyle::EditorialSerif,
+                scale_pct: 100,
+                compact: false,
+            },
+        ],
+    },
+    SuitePreset {
+        id: "artisan_orbital_mk2",
+        name: "Orbital Telemetry MK-II",
+        category: SuiteCategory::Artisan,
+        layout_tag: "Aerospace Pack",
+        tagline: "360° azimuth clock, mission vitals stack, 40-bar drift EQ & stealth HUD dock",
+        accent_rgb: 0x56DCFF,
+        secondary_rgb: 0x7C6BFF,
+        rim_rgb: 0x60D6FC,
+        text_rgb: 0xEEF8FF,
+        muted_rgb: 0x9ABCD6,
+        bg_rgb: 0x0B111C,
+        glass_alpha: 120,
+        rim_alpha: 204,
+        match_wallpaper: false,
+        plasma_fx: TaskbarVizStyle::AmbientGlow,
+        tb_theme: TaskbarTheme::OrbitalTelemetryDock,
+        tb_mode: TaskbarMode::AlwaysVisible,
+        dock_edge: MacDockEdge::Bottom,
+        dock_hide: MacDockHideMode::AlwaysVisible,
+        hud_wing: HudWingMode::InheritTheme,
+        hud_content: HudTelemetryContent::TitleAndMediaTrack,
+        dock_clock: DockClockEngine::SingleLinePill,
+        tray_audio: TrayAudioMeterStyle::RadialArc,
+        tray_battery: TrayBatteryMeterStyle::RadialRingGauge,
+        tray_net: TrayNetMeterStyle::SignalBars,
+        dock_card: DockSlotCardStyle::GlassPill,
+        dock_indicator: Some(DockIndicatorStyle::PillBar),
+        brand_glow: true,
+        show_dt: true,
+        dt_pos: (44, 34),
+        clock_style: ClockStyle::HoroIwcTitanium,
+        dt_align: ClockAlign::Left,
+        use_24h: true,
+        dt_seconds: true,
+        dt_plate: true,
+        dt_spine: true,
+        dt_orb: true,
+        dt_fonts: ("Cascadia Mono", "Bahnschrift", "Cascadia Mono", "Bahnschrift"),
+        show_music: true,
+        music_pos: (812, 576),
+        music_style: MusicStyle::HoroIwcTitaniumDeck,
+        music_plate: true,
+        music_font_title: "Cascadia Mono",
+        music_font_artist: "Bahnschrift",
+        show_apps: false,
+        apps_pos: (44, 224),
+        apps_cols: 4,
+        apps_shape: 9,
+        apps_plate: true,
+        apps_labels: true,
+        show_vitals: true,
+        vitals_pos: (44, 616),
+        vitals_style: 10,
+        vitals_buttons: true,
+        vitals_plate: true,
+        show_cc: false,
+        cc_pos: (848, 220),
+        cc_tile_style: 9,
+        cc_plate: true,
+        ext_specs: &[
+            SuiteExtSpec {
+                id: ExtWidgetId::Drives,
+                x: 998,
+                y: 34,
+                theme: ExtWidgetTheme::HoroIwcTitanium,
+                font_style: ExtFontStyle::CyberMono,
+                scale_pct: 100,
+                compact: false,
+            },
+        ],
+    },
+    SuitePreset {
+        id: "artisan_prismatic_crystal",
+        name: "Prismatic Crystal Atelier",
+        category: SuiteCategory::Artisan,
+        layout_tag: "Crystal Glass",
+        tagline: "Faceted sapphire dispersion dock, luminous glass clock & orbital weather",
+        accent_rgb: 0x84E8FF,
+        secondary_rgb: 0xE8A4FF,
+        rim_rgb: 0xD6F2FF,
+        text_rgb: 0xF6FAFF,
+        muted_rgb: 0xBCCEE4,
+        bg_rgb: 0x1A2842,
+        glass_alpha: 112,
+        rim_alpha: 212,
+        match_wallpaper: false,
+        plasma_fx: TaskbarVizStyle::AmbientGlow,
+        tb_theme: TaskbarTheme::PrismaticCrystalDock,
+        tb_mode: TaskbarMode::AlwaysVisible,
+        dock_edge: MacDockEdge::Bottom,
+        dock_hide: MacDockHideMode::AlwaysVisible,
+        hud_wing: HudWingMode::InheritTheme,
+        hud_content: HudTelemetryContent::TitleAndMediaTrack,
+        dock_clock: DockClockEngine::SingleLinePill,
+        tray_audio: TrayAudioMeterStyle::RadialArc,
+        tray_battery: TrayBatteryMeterStyle::RadialRingGauge,
+        tray_net: TrayNetMeterStyle::SignalBars,
+        dock_card: DockSlotCardStyle::GlassPill,
+        dock_indicator: Some(DockIndicatorStyle::Diamond),
+        brand_glow: true,
+        show_dt: true,
+        dt_pos: (44, 34),
+        clock_style: ClockStyle::HoroRoyalOak,
+        dt_align: ClockAlign::Left,
+        use_24h: true,
+        dt_seconds: false,
+        dt_plate: true,
+        dt_spine: true,
+        dt_orb: true,
+        dt_fonts: ("Segoe UI Variable Display", "Segoe UI", "Segoe UI Variable Display", "Segoe UI"),
+        show_music: true,
+        music_pos: (812, 576),
+        music_style: MusicStyle::DynamicIslandCapsule,
+        music_plate: true,
+        music_font_title: "Segoe UI",
+        music_font_artist: "Segoe UI",
+        show_apps: false,
+        apps_pos: (44, 224),
+        apps_cols: 4,
+        apps_shape: 9,
+        apps_plate: true,
+        apps_labels: true,
+        show_vitals: true,
+        vitals_pos: (44, 616),
+        vitals_style: 4,
+        vitals_buttons: true,
+        vitals_plate: true,
+        show_cc: false,
+        cc_pos: (848, 220),
+        cc_tile_style: 9,
+        cc_plate: true,
+        ext_specs: &[
+            SuiteExtSpec {
+                id: ExtWidgetId::Weather,
+                x: 864,
+                y: 34,
+                theme: ExtWidgetTheme::CelestialSunDial,
+                font_style: ExtFontStyle::DefaultSans,
+                scale_pct: 100,
+                compact: false,
+            },
+        ],
+    },
+    SuitePreset {
+        id: "artisan_obsidian_gold",
+        name: "Obsidian & 24K Vault",
+        category: SuiteCategory::Artisan,
+        layout_tag: "24K Monolith",
+        tagline: "Forged obsidian 24K gold chamfer dock, gilded timepiece & hi-fi console",
+        accent_rgb: 0xF2C96B,
+        secondary_rgb: 0xA67A2C,
+        rim_rgb: 0xECC266,
+        text_rgb: 0xFCF6E8,
+        muted_rgb: 0xC4B69A,
+        bg_rgb: 0x101014,
+        glass_alpha: 146,
+        rim_alpha: 204,
+        match_wallpaper: false,
+        plasma_fx: TaskbarVizStyle::Off,
+        tb_theme: TaskbarTheme::ObsidianGoldVaultDock,
+        tb_mode: TaskbarMode::AlwaysVisible,
+        dock_edge: MacDockEdge::Bottom,
+        dock_hide: MacDockHideMode::AlwaysVisible,
+        hud_wing: HudWingMode::InheritTheme,
+        hud_content: HudTelemetryContent::TitleAndMediaTrack,
+        dock_clock: DockClockEngine::SingleLinePill,
+        tray_audio: TrayAudioMeterStyle::RadialArc,
+        tray_battery: TrayBatteryMeterStyle::RadialRingGauge,
+        tray_net: TrayNetMeterStyle::SignalBars,
+        dock_card: DockSlotCardStyle::GlassPill,
+        dock_indicator: Some(DockIndicatorStyle::PillBar),
+        brand_glow: false,
+        show_dt: true,
+        dt_pos: (44, 34),
+        clock_style: ClockStyle::HoroRoyalOak,
+        dt_align: ClockAlign::Left,
+        use_24h: true,
+        dt_seconds: true,
+        dt_plate: true,
+        dt_spine: true,
+        dt_orb: true,
+        dt_fonts: ("Cormorant Garamond", "Georgia", "Cormorant Garamond", "Segoe UI"),
+        show_music: true,
+        music_pos: (812, 576),
+        music_style: MusicStyle::HoroRoyalOakDeck,
+        music_plate: true,
+        music_font_title: "Georgia",
+        music_font_artist: "Segoe UI",
+        show_apps: false,
+        apps_pos: (44, 224),
+        apps_cols: 4,
+        apps_shape: 9,
+        apps_plate: true,
+        apps_labels: true,
+        show_vitals: true,
+        vitals_pos: (44, 616),
+        vitals_style: 10,
+        vitals_buttons: true,
+        vitals_plate: true,
+        show_cc: false,
+        cc_pos: (848, 220),
+        cc_tile_style: 9,
+        cc_plate: true,
+        ext_specs: &[
+            SuiteExtSpec {
+                id: ExtWidgetId::Calendar,
+                x: 950,
+                y: 34,
+                theme: ExtWidgetTheme::HoroRoyalOak,
+                font_style: ExtFontStyle::EditorialSerif,
+                scale_pct: 100,
+                compact: false,
+            },
+        ],
+    },
+    SuitePreset {
+        id: "artisan_alabaster_brass",
+        name: "Alabaster & Brass Salon",
+        category: SuiteCategory::Artisan,
+        layout_tag: "Light Luxury",
+        tagline: "Daylight travertine alabaster dock with satin brass trim & enamel horology",
+        accent_rgb: 0xB88D4D,
+        secondary_rgb: 0x84602E,
+        rim_rgb: 0xC49E60,
+        text_rgb: 0x201C18,
+        muted_rgb: 0x685E52,
+        bg_rgb: 0xF3EEE5,
+        glass_alpha: 162,
+        rim_alpha: 186,
+        match_wallpaper: false,
+        plasma_fx: TaskbarVizStyle::Off,
+        tb_theme: TaskbarTheme::AlabasterBrassDock,
+        tb_mode: TaskbarMode::AlwaysVisible,
+        dock_edge: MacDockEdge::Bottom,
+        dock_hide: MacDockHideMode::AlwaysVisible,
+        hud_wing: HudWingMode::InheritTheme,
+        hud_content: HudTelemetryContent::TitleAndMediaTrack,
+        dock_clock: DockClockEngine::SingleLinePill,
+        tray_audio: TrayAudioMeterStyle::RadialArc,
+        tray_battery: TrayBatteryMeterStyle::RadialRingGauge,
+        tray_net: TrayNetMeterStyle::SignalBars,
+        dock_card: DockSlotCardStyle::GlassPill,
+        dock_indicator: Some(DockIndicatorStyle::PillBar),
+        brand_glow: false,
+        show_dt: true,
+        dt_pos: (44, 34),
+        clock_style: ClockStyle::HoroBreguetPorcelain,
+        dt_align: ClockAlign::Left,
+        use_24h: false,
+        dt_seconds: false,
+        dt_plate: true,
+        dt_spine: true,
+        dt_orb: true,
+        dt_fonts: ("Cormorant Garamond", "Georgia", "Cormorant Garamond", "Segoe UI"),
+        show_music: true,
+        music_pos: (812, 576),
+        music_style: MusicStyle::HoroBreguetDeck,
+        music_plate: true,
+        music_font_title: "Georgia",
+        music_font_artist: "Segoe UI",
+        show_apps: false,
+        apps_pos: (44, 224),
+        apps_cols: 4,
+        apps_shape: 9,
+        apps_plate: true,
+        apps_labels: true,
+        show_vitals: false,
+        vitals_pos: (44, 616),
+        vitals_style: 10,
+        vitals_buttons: true,
+        vitals_plate: true,
+        show_cc: false,
+        cc_pos: (848, 220),
+        cc_tile_style: 9,
+        cc_plate: true,
+        ext_specs: &[
+            SuiteExtSpec {
+                id: ExtWidgetId::Weather,
+                x: 864,
+                y: 34,
+                theme: ExtWidgetTheme::HoroBreguetPorcelain,
+                font_style: ExtFontStyle::EditorialSerif,
+                scale_pct: 100,
+                compact: false,
+            },
+            SuiteExtSpec {
+                id: ExtWidgetId::Notes,
+                x: 44,
+                y: 500,
+                theme: ExtWidgetTheme::HoroBreguetPorcelain,
+                font_style: ExtFontStyle::EditorialSerif,
+                scale_pct: 100,
+                compact: false,
+            },
+        ],
+    },
     // =========================================================================
     // CATEGORY 1: NATURE & SEASONAL (6 Setups)
     // =========================================================================
@@ -6976,9 +7453,10 @@ mod tests {
 
     #[test]
     fn verify_all_30_suites_counts_and_uniqueness() {
-        assert_eq!(SUITES.len(), 72);
+        assert_eq!(SUITES.len(), 78);
         let mut ids = HashSet::new();
         let mut names = HashSet::new();
+        assert_eq!(suites_in_category(SuiteCategory::Artisan).len(), 6);
         assert_eq!(suites_in_category(SuiteCategory::Horology).len(), 18);
         assert_eq!(suites_in_category(SuiteCategory::Realistic).len(), 18);
         for cat in [
@@ -7203,6 +7681,79 @@ mod tests {
                 c.ext_widgets[ExtWidgetId::Weather.idx()].theme,
                 ExtWidgetTheme::CelestialSunDial
             );
+        }
+    }
+
+    #[test]
+    fn suite_switch_clears_custom_skins_and_packs_have_zero_overlap() {
+        use crate::config::{RainmeterPackId, RainmeterSkinId};
+        let mut cfg = AppConfig::default();
+
+        // 1. Applying an Artisan Custom-Pack suite enables ONLY its 3 custom skins and hides standard widgets
+        let tourb = find_suite_by_id("artisan_tourbillon_noir").unwrap();
+        apply_suite_to_config(tourb, &mut cfg);
+        assert!(!cfg.widgets_enabled, "Custom-Pack suite must turn off standard widgets to prevent overlap");
+        assert!(cfg.custom_skins[RainmeterSkinId::TourbillonSkeleton.idx()].enabled);
+        assert!(cfg.custom_skins[RainmeterSkinId::VacuumTubeVuPlayer.idx()].enabled);
+        assert!(cfg.custom_skins[RainmeterSkinId::SapphireComplicationRings.idx()].enabled);
+        assert_eq!(cfg.custom_skins.iter().filter(|s| s.enabled).count(), 3);
+
+        // 2. Switching to ANY standard-widget suite MUST disable all custom skins so nothing overlaps!
+        let alabaster = find_suite_by_id("artisan_alabaster_brass").unwrap();
+        apply_suite_to_config(alabaster, &mut cfg);
+        assert!(cfg.widgets_enabled, "Standard-widget suite must enable widgets");
+        assert!(
+            !cfg.any_custom_skin_enabled(),
+            "Switching from a Custom-Pack suite to a normal suite must turn off all custom skins"
+        );
+
+        // 3. Even if user manually toggled a Custom Skin ON, switching suites clears it cleanly
+        cfg.custom_skins[RainmeterSkinId::MondClock.idx()].enabled = true;
+        let sanctuary = find_suite_by_id("autumn_sanctuary").unwrap();
+        apply_suite_to_config(sanctuary, &mut cfg);
+        assert!(cfg.widgets_enabled);
+        assert!(!cfg.any_custom_skin_enabled());
+
+        // 4. Applying a Custom Skin Pack directly turns off standard widgets & enables ONLY that pack
+        cfg.apply_custom_skin_pack(RainmeterPackId::OrbitalTelemetryPack);
+        assert!(!cfg.widgets_enabled);
+        assert_eq!(cfg.custom_skins.iter().filter(|s| s.enabled).count(), 3);
+
+        // 5. All 3 Artisan Custom Skin Packs must have zero pairwise overlap and clear bottom dock
+        for pack in [
+            RainmeterPackId::TourbillonNoirPack,
+            RainmeterPackId::KyotoHinokiPack,
+            RainmeterPackId::OrbitalTelemetryPack,
+        ] {
+            let skins = pack.skins();
+            let boxes: Vec<(f32, f32, f32, f32)> = skins
+                .iter()
+                .map(|id| {
+                    let (x, y) = id.default_pos();
+                    let (w, h) = id.logical_size();
+                    (x as f32, y as f32, w, h)
+                })
+                .collect();
+            for (idx, &(x, y, w, h)) in boxes.iter().enumerate() {
+                assert!(
+                    x >= 16.0 && y >= 24.0 && x + w <= 1268.0 && y + h <= 660.0,
+                    "Pack {:?} skin #{} ({},{},{}x{}) out of safe canvas bounds",
+                    pack, idx, x, y, w, h
+                );
+            }
+            for i in 0..boxes.len() {
+                for j in (i + 1)..boxes.len() {
+                    let (ax, ay, aw, ah) = boxes[i];
+                    let (bx, by, bw, bh) = boxes[j];
+                    let ox = ax < bx + bw + 8.0 && bx < ax + aw + 8.0;
+                    let oy = ay < by + bh + 8.0 && by < ay + ah + 8.0;
+                    assert!(
+                        !(ox && oy),
+                        "Pack {:?} skins #{} and #{} overlap: {:?} vs {:?}",
+                        pack, i, j, boxes[i], boxes[j]
+                    );
+                }
+            }
         }
     }
 }

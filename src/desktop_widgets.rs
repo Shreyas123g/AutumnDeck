@@ -12868,6 +12868,7 @@ pub struct DesktopWidgets {
     cover_cache: CoverBitmapCache,
     fg_bmp_cache: WidgetFgBmpCache,
     media_engine: SystemMediaEngine,
+    dock_cc_active: bool,
 
     hover_zone: WidgetHitZone,
     u: f32,
@@ -13167,6 +13168,7 @@ impl DesktopWidgets {
             cover_cache: CoverBitmapCache::new(),
             fg_bmp_cache: WidgetFgBmpCache::default(),
             media_engine,
+            dock_cc_active: false,
             hover_zone: WidgetHitZone::None,
             u: init_vp.u,
             viewport: init_vp,
@@ -13348,8 +13350,16 @@ impl DesktopWidgets {
 
     #[inline]
     fn any_music_custom_skin_enabled(&self) -> bool {
-        self.cfg.custom_skins[crate::config::RainmeterSkinId::CleartextMusic.idx()].enabled
-            || self.cfg.custom_skins[crate::config::RainmeterSkinId::VinylMinimal.idx()].enabled
+        crate::config::RainmeterSkinId::ALL
+            .iter()
+            .any(|&id| id.uses_media() && self.cfg.custom_skins[id.idx()].enabled)
+    }
+
+    #[inline]
+    fn any_cover_custom_skin_enabled(&self) -> bool {
+        crate::config::RainmeterSkinId::ALL
+            .iter()
+            .any(|&id| id.uses_cover_art() && self.cfg.custom_skins[id.idx()].enabled)
     }
 
     #[inline]
@@ -13395,7 +13405,9 @@ impl DesktopWidgets {
     fn telemetry_needed(&self) -> bool {
         (self.cfg.widgets_enabled
             && (self.cfg.show_vitals || self.cfg.ext_widgets[ExtWidgetId::Gpu.idx()].enabled))
-            || self.cfg.custom_skins[crate::config::RainmeterSkinId::CleanSysLine.idx()].enabled
+            || crate::config::RainmeterSkinId::ALL
+                .iter()
+                .any(|&id| id.uses_system_telemetry() && self.cfg.custom_skins[id.idx()].enabled)
     }
 
     fn ensure_pdh_started(&mut self) {
@@ -13636,13 +13648,34 @@ impl DesktopWidgets {
         self.covered_by_maximized && self.covered_trimmed
     }
 
+    #[inline]
+    fn effective_cc_active(&self) -> bool {
+        self.dock_cc_active || (!self.covered_by_maximized && self.cfg.widgets_enabled && self.cfg.show_cc)
+    }
+
+    #[inline]
+    fn effective_audio_outputs_active(&self) -> bool {
+        self.dock_cc_active
+            || (self.cfg.widgets_enabled
+                && self.cfg.ext_widgets[ExtWidgetId::AudioSwitcher.idx()].enabled)
+    }
+
+    pub fn set_dock_cc_active(&mut self, active: bool) {
+        if self.dock_cc_active != active {
+            self.dock_cc_active = active;
+            self.media_engine.set_cc_active(self.effective_cc_active());
+            self.media_engine
+                .set_audio_outputs_active(self.effective_audio_outputs_active());
+        }
+    }
+
     pub fn set_covered_by_maximized(&mut self, covered: bool) {
         if covered {
             if !self.covered_by_maximized {
                 self.covered_by_maximized = true;
                 self.covered_since = Some(Instant::now());
                 self.covered_trimmed = false;
-                self.media_engine.set_cc_active(false);
+                self.media_engine.set_cc_active(self.effective_cc_active());
             } else if !self.covered_trimmed
                 && self
                     .covered_since
@@ -13680,8 +13713,7 @@ impl DesktopWidgets {
         self.covered_by_maximized = false;
         self.covered_since = None;
         self.covered_trimmed = false;
-        self.media_engine
-            .set_cc_active(self.cfg.widgets_enabled && self.cfg.show_cc);
+        self.media_engine.set_cc_active(self.effective_cc_active());
         if self.visible && !self.hwnd.0.is_null() {
             self.last_fx_tick = Instant::now();
             self.viz_dirty = true;
@@ -14705,11 +14737,9 @@ impl DesktopWidgets {
                 }
             }
         }
+        self.media_engine.set_cc_active(self.effective_cc_active());
         self.media_engine
-            .set_cc_active(!self.covered_by_maximized && cfg.widgets_enabled && cfg.show_cc);
-        self.media_engine.set_audio_outputs_active(
-            cfg.widgets_enabled && cfg.ext_widgets[ExtWidgetId::AudioSwitcher.idx()].enabled,
-        );
+            .set_audio_outputs_active(self.effective_audio_outputs_active());
         self.media_engine.set_anim_fps(cfg.anim_fps);
         if self.telemetry_needed() && !self.covered_by_maximized {
             self.ensure_pdh_started();
@@ -15251,7 +15281,7 @@ impl DesktopWidgets {
             });
         let (weather_city, weather_temp_c, weather_cond) = self.ext_state.local_weather_summary();
         let need_cover = (self.cfg.widgets_enabled && self.cfg.show_music)
-            || self.cfg.custom_skins[crate::config::RainmeterSkinId::VinylMinimal.idx()].enabled;
+            || self.any_cover_custom_skin_enabled();
 
         unsafe {
             if self.cfg.widgets_enabled {
@@ -15910,7 +15940,7 @@ impl DesktopWidgets {
             let u = vp.u;
 
             let need_sec_cover = (self.cfg.widgets_enabled && self.cfg.show_music)
-                || self.cfg.custom_skins[crate::config::RainmeterSkinId::VinylMinimal.idx()].enabled;
+                || self.any_cover_custom_skin_enabled();
             let (sec_w_city, sec_w_temp, sec_w_cond) = self.ext_state.local_weather_summary();
             let sec_use_24h = self.cfg.w_clock.use_24h.unwrap_or(self.cfg.widgets_24h);
             unsafe {

@@ -63,8 +63,9 @@ You can also toggle Portable Mode inside AutumnDeck Studio -> Settings (desktop 
 "@
     Set-Content -Path (Join-Path $stageDir "portable.txt") -Value $portableMarker -Encoding UTF8
 
+    $appVersion = "2.2.1"
     $readme = @"
-AutumnDeck v1.7.0 (True Portable Edition)
+AutumnDeck v$appVersion (True Portable Edition)
 =========================================
 
 Requirements:
@@ -74,7 +75,7 @@ Requirements:
 Quick Start:
 1. Extract all files in this folder together (keep AutumnDeck.exe, AutumnXamlTap.dll,
    and portable.txt in the same directory).
-2. Right-click AutumnDeck-1.7.0-Portable.zip -> Properties -> check 'Unblock' before extracting.
+2. Right-click AutumnDeck-$appVersion-Portable.zip -> Properties -> check 'Unblock' before extracting.
 3. Double-click AutumnDeck.exe.
    - True Portable Mode is active by default via portable.txt (or .\Data\config.ini): all config,
      backups, themes, wallpapers, TapCache, and diagnostics stay inside .\Data\ beside AutumnDeck.exe,
@@ -92,18 +93,34 @@ Helpful Commands:
 "@
     Set-Content -Path (Join-Path $stageDir "README.txt") -Value $readme -Encoding UTF8
 
-    $zipPath = Join-Path $distDir "AutumnDeck-1.7.0-Portable.zip"
+    $zipPath = Join-Path $distDir "AutumnDeck-$appVersion-Portable.zip"
     if (Test-Path $zipPath) {
         Remove-Item $zipPath -Force
     }
     Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
     Remove-Item $stageDir -Recurse -Force
 
-    $setupExe = Join-Path $distDir "AutumnDeck-Setup-1.7.0.exe"
+    $setupExe = Join-Path $distDir "AutumnDeck-Setup-$appVersion.exe"
+    $setupHash = (Get-FileHash -Path $setupExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    $portableHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $latestManifest = [ordered]@{
+        version         = $appVersion
+        tag             = "v$appVersion"
+        setup_url       = "https://github.com/Shreyas123g/AutumnDeck/releases/download/v$appVersion/AutumnDeck-Setup-$appVersion.exe"
+        setup_sha256    = $setupHash
+        portable_url    = "https://github.com/Shreyas123g/AutumnDeck/releases/download/v$appVersion/AutumnDeck-$appVersion-Portable.zip"
+        portable_sha256 = $portableHash
+        release_url     = "https://github.com/Shreyas123g/AutumnDeck/releases/tag/v$appVersion"
+        notes           = "Custom Music & Ambient Soundscape Mixer (MP3/WAV/M4A/FLAC), Independent Multi-Monitor Scenes & Docks, Smart Day/Night & Focus-App Eco Rules, Sharp Mouse-React Live Wallpapers, and Custom Frameless Skins"
+    }
+    $latestJsonPath = Join-Path $distDir "latest.json"
+    ($latestManifest | ConvertTo-Json -Depth 3) | Set-Content -Path $latestJsonPath -Encoding UTF8
+
     Write-Host ""
     Write-Host "PACKAGE_OK"
-    Write-Host "  Installer: $setupExe ($((Get-Item $setupExe).Length) bytes)"
-    Write-Host "  Portable:  $zipPath ($((Get-Item $zipPath).Length) bytes)"
+    Write-Host "  Installer: $setupExe ($((Get-Item $setupExe).Length) bytes, sha256=$setupHash)"
+    Write-Host "  Portable:  $zipPath ($((Get-Item $zipPath).Length) bytes, sha256=$portableHash)"
+    Write-Host "  Manifest:  $latestJsonPath"
 } finally {
     Pop-Location
 }

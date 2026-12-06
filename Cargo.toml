@@ -1,6 +1,6 @@
 [package]
 name = "autumn_deck"
-version = "1.7.0"
+version = "2.2.1"
 edition = "2021"
 
 [[bin]]
@@ -12,18 +12,22 @@ name = "AutumnWatchdog"
 path = "src/watchdog.rs"
 
 [dependencies]
+windows-collections = "0.3.2"
 windows-core = "0.62.2"
+windows-future = "0.3.2"
 windows-numerics = "0.3.1"
 
 [dependencies.windows]
 version = "0.62.2"
 features = [
+    "ApplicationModel",
     "Devices_Radios",
     "Foundation",
     "Foundation_Collections",
     "Media_Control",
     "Networking_Connectivity",
     "Networking_NetworkOperators",
+    "Services_Store",
     "Storage_Streams",
     "Win32_Devices_Bluetooth",
     "Win32_Devices_DeviceAndDriverInstallation",

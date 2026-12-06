@@ -7440,13 +7440,9 @@ fn spawn_auto_weather_fetch(
 fn fetch_auto_location_weather() -> Option<WeatherSnap> {
     let today_dow = local_day_of_week_sun0();
 
-    // 1. Primary: IP Geolocation -> Open-Meteo (fast, reliable, 5-day forecast + WMO codes)
+    // 1. Primary: HTTPS IP Geolocation -> Open-Meteo (fast, reliable, 7-day forecast + WMO codes)
     let geo = winhttp_get_text("ipwho.is", "/", true, 3500)
-        .and_then(|body| parse_ip_geo_json(&body))
-        .or_else(|| {
-            winhttp_get_text("ip-api.com", "/json/?fields=status,city,lat,lon", false, 3500)
-                .and_then(|body| parse_ip_geo_json(&body))
-        });
+        .and_then(|body| parse_ip_geo_json(&body));
 
     if let Some((city, lat, lon)) = geo {
         let path = format!(

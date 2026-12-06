@@ -10,14 +10,16 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
-    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_RECT_F,
+    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_ALTERNATE, D2D1_GRADIENT_STOP,
+    D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1Brush, ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
     ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINE_JOIN_ROUND,
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE,
+    D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteFontCollection, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_LIGHT,
@@ -30,6 +32,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 use crate::config::{RainmeterSkinConfig, RainmeterSkinId};
 use crate::desktop_widgets::{create_linear_grad, make_resolved_tf, rgba_u8, LocalTimeInfo};
 
+use super::artisan_pbr;
 use super::{
     col_rgb, draw_arc_segments, draw_shadowed_text, draw_transport_icons, fill_polygon,
     format_clock_hm, lerp_rgb, rainmeter_media_button_rects, sample_band, solid,
@@ -117,7 +120,12 @@ unsafe fn draw_cover_rounded(
     }
 }
 
-unsafe fn draw_gear_wheel(
+/// Draws a photorealistic openworked 3D involute-toothed Swiss watch gear wheel using
+/// `D2D1_FILL_MODE_ALTERNATE` so the spaces between the sculpted spokes remain genuinely
+/// transparent, revealing gears turning underneath, complete with cast shadow, brushed
+/// metallic gradient, anglage bevel rim, inner pinion, and optional ruby jewel chaton.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_3d_horology_gear(
     rt: &ID2D1RenderTarget,
     cx: f32,
     cy: f32,
@@ -125,54 +133,510 @@ unsafe fn draw_gear_wheel(
     teeth: usize,
     spokes: usize,
     angle: f32,
-    br: &ID2D1Brush,
-    rim_w: f32,
+    is_gold: bool,
+    accent_rgb: u32,
+    alpha: f32,
     s: f32,
+    with_ruby: bool,
 ) {
-    if radius < 4.0 * s {
+    if radius < 5.0 * s || teeth < 6 {
         return;
     }
-    rt.DrawEllipse(
-        &D2D1_ELLIPSE {
-            point: Vector2 { X: cx, Y: cy },
-            radiusX: radius,
-            radiusY: radius,
-        },
-        br,
-        rim_w,
-        None,
-    );
-    rt.DrawEllipse(
-        &D2D1_ELLIPSE {
-            point: Vector2 { X: cx, Y: cy },
-            radiusX: radius * 0.28,
-            radiusY: radius * 0.28,
-        },
-        br,
-        rim_w * 0.85,
-        None,
-    );
+    let Ok(factory) = rt.GetFactory() else { return };
+    let Ok(geo) = factory.CreatePathGeometry() else { return };
+    let Ok(sink) = geo.Open() else { return };
+    sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+
+    // 1. Outer closed involute-toothed profile
+    let tooth_h = (radius * 0.145).clamp(2.2 * s, 5.2 * s);
+    let r_root = radius;
+    let r_tip = radius + tooth_h;
+    let step = TAU / teeth as f32;
     for i in 0..teeth {
-        let a = angle + (i as f32 / teeth as f32) * TAU;
-        let r0 = radius + rim_w * 0.3;
-        let r1 = radius + 3.2 * s;
-        rt.DrawLine(
-            Vector2 { X: cx + a.cos() * r0, Y: cy + a.sin() * r0 },
-            Vector2 { X: cx + a.cos() * r1, Y: cy + a.sin() * r1 },
-            br,
-            (1.65 * s).max(1.0),
+        let a0 = angle + i as f32 * step;
+        let a1 = a0 + step * 0.18;
+        let a2 = a0 + step * 0.34;
+        let a3 = a0 + step * 0.56;
+        let a4 = a0 + step * 0.72;
+        let p0 = Vector2 { X: cx + a0.cos() * r_root, Y: cy + a0.sin() * r_root };
+        let p1 = Vector2 { X: cx + a1.cos() * r_root, Y: cy + a1.sin() * r_root };
+        let p2 = Vector2 { X: cx + a2.cos() * r_tip, Y: cy + a2.sin() * r_tip };
+        let p3 = Vector2 { X: cx + a3.cos() * r_tip, Y: cy + a3.sin() * r_tip };
+        let p4 = Vector2 { X: cx + a4.cos() * r_root, Y: cy + a4.sin() * r_root };
+        if i == 0 {
+            sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_FILLED);
+        } else {
+            sink.AddLine(p0);
+        }
+        sink.AddLine(p1);
+        sink.AddLine(p2);
+        sink.AddLine(p3);
+        sink.AddLine(p4);
+    }
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+
+    // 2. Openworked cutouts between sculpted tapered spokes
+    let r_rim_in = radius * 0.77;
+    let r_hub_out = radius * 0.33;
+    if spokes >= 3 && r_rim_in > r_hub_out + 2.5 * s {
+        let sp_step = TAU / spokes as f32;
+        let half_spoke_out = (2.1 * s / r_rim_in).clamp(0.06, 0.22);
+        let half_spoke_in = (2.8 * s / r_hub_out).clamp(0.14, 0.36);
+        for k in 0..spokes {
+            let base = angle + k as f32 * sp_step;
+            let a_in0 = base + half_spoke_in;
+            let a_in1 = base + sp_step - half_spoke_in;
+            let a_out0 = base + half_spoke_out;
+            let a_out1 = base + sp_step - half_spoke_out;
+            if a_in1 <= a_in0 + 0.05 || a_out1 <= a_out0 + 0.05 {
+                continue;
+            }
+            let segs = 5usize;
+            let p_start = Vector2 { X: cx + a_out0.cos() * r_rim_in, Y: cy + a_out0.sin() * r_rim_in };
+            sink.BeginFigure(p_start, D2D1_FIGURE_BEGIN_FILLED);
+            for j in 1..=segs {
+                let a = a_out0 + (a_out1 - a_out0) * (j as f32 / segs as f32);
+                sink.AddLine(Vector2 { X: cx + a.cos() * r_rim_in, Y: cy + a.sin() * r_rim_in });
+            }
+            for j in 0..=segs {
+                let a = a_in1 - (a_in1 - a_in0) * (j as f32 / segs as f32);
+                sink.AddLine(Vector2 { X: cx + a.cos() * r_hub_out, Y: cy + a.sin() * r_hub_out });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        }
+    }
+    if sink.Close().is_err() {
+        return;
+    }
+
+    // Cast shadow onto movement cavity / gears beneath
+    let mut prev_xf = Matrix3x2::default();
+    rt.GetTransform(&mut prev_xf);
+    if let Some(sh_br) = solid(rt, rgba_u8(4, 5, 8, alpha * 0.56)) {
+        let mut sh_xf = prev_xf;
+        sh_xf.M31 += 1.6 * s;
+        sh_xf.M32 += 2.6 * s;
+        rt.SetTransform(&sh_xf);
+        rt.FillGeometry(&geo, &sh_br, None);
+        rt.SetTransform(&prev_xf);
+    }
+
+    // Directional brushed 18K gold or rhodium-steel metallic fill
+    let stops = if is_gold {
+        [
+            D2D1_GRADIENT_STOP { position: 0.0, color: lerp_rgb(accent_rgb, 0xFFF2BC, 0.65, alpha) },
+            D2D1_GRADIENT_STOP { position: 0.34, color: lerp_rgb(accent_rgb, 0xE2B656, 0.72, alpha) },
+            D2D1_GRADIENT_STOP { position: 0.68, color: lerp_rgb(accent_rgb, 0x7A531C, 0.72, alpha) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: lerp_rgb(accent_rgb, 0xECC674, 0.58, alpha) },
+        ]
+    } else {
+        [
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(240, 244, 250, alpha) },
+            D2D1_GRADIENT_STOP { position: 0.36, color: rgba_u8(178, 185, 196, alpha) },
+            D2D1_GRADIENT_STOP { position: 0.72, color: rgba_u8(84, 90, 102, alpha) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(204, 210, 220, alpha) },
+        ]
+    };
+    if let Some(g_br) = create_linear_grad(
+        rt,
+        (cx - r_tip, cy - r_tip),
+        (cx + r_tip, cy + r_tip),
+        &stops,
+    ) {
+        rt.FillGeometry(&geo, &g_br, None);
+    }
+
+    // Crisp outer contour bevel & inner recessed rim highlight
+    let edge_col = if is_gold {
+        rgba_u8(78, 52, 18, alpha * 0.72)
+    } else {
+        rgba_u8(34, 38, 46, alpha * 0.76)
+    };
+    if let Some(eb) = solid(rt, edge_col) {
+        rt.DrawGeometry(&geo, &eb, (0.85 * s).max(0.6), None);
+    }
+    if let Some(hi) = solid(
+        rt,
+        if is_gold {
+            rgba_u8(255, 246, 212, alpha * 0.42)
+        } else {
+            rgba_u8(248, 252, 255, alpha * 0.44)
+        },
+    ) {
+        rt.DrawEllipse(
+            &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: radius * 0.88, radiusY: radius * 0.88 },
+            &hi,
+            (0.95 * s).max(0.6),
             None,
         );
     }
-    for k in 0..spokes {
-        let a = angle + (k as f32 / spokes as f32) * TAU;
+
+    // Machined center steel pinion hub
+    if let Some(hub_g) = create_radial_grad(
+        rt,
+        (cx, cy),
+        (-radius * 0.08, -radius * 0.08),
+        r_hub_out * 0.78,
+        r_hub_out * 0.78,
+        &[
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(232, 236, 242, alpha) },
+            D2D1_GRADIENT_STOP { position: 0.65, color: rgba_u8(118, 124, 134, alpha) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(46, 50, 58, alpha) },
+        ],
+    ) {
+        rt.FillEllipse(
+            &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r_hub_out * 0.72, radiusY: r_hub_out * 0.72 },
+            &hub_g,
+        );
+    }
+
+    if with_ruby {
+        draw_3d_ruby_jewel(rt, cx, cy, (radius * 0.17).clamp(3.6 * s, 6.2 * s), accent_rgb, alpha, s);
+    } else if let Some(pin) = solid(rt, rgba_u8(36, 40, 48, alpha)) {
+        rt.FillEllipse(
+            &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: (radius * 0.09).max(1.6 * s), radiusY: (radius * 0.09).max(1.6 * s) },
+            &pin,
+        );
+    }
+}
+
+/// Draws a faceted crimson synthetic ruby bearing mounted in a beveled 18K gold chaton ring.
+unsafe fn draw_3d_ruby_jewel(
+    rt: &ID2D1RenderTarget,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    accent_rgb: u32,
+    alpha: f32,
+    s: f32,
+) {
+    // 18K Gold chaton bezel ring
+    if let Some(ch_g) = create_linear_grad(
+        rt,
+        (cx - r * 1.35, cy - r * 1.35),
+        (cx + r * 1.35, cy + r * 1.35),
+        &[
+            D2D1_GRADIENT_STOP { position: 0.0, color: lerp_rgb(accent_rgb, 0xFFF2C4, 0.72, alpha) },
+            D2D1_GRADIENT_STOP { position: 0.55, color: lerp_rgb(accent_rgb, 0xC9963E, 0.75, alpha) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(90, 56, 20, alpha) },
+        ],
+    ) {
+        rt.FillEllipse(
+            &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r * 1.38, radiusY: r * 1.38 },
+            &ch_g,
+        );
+    }
+    // Deep faceted pigeon-blood ruby interior
+    if let Some(rb_g) = create_radial_grad(
+        rt,
+        (cx, cy),
+        (-r * 0.25, -r * 0.28),
+        r,
+        r,
+        &[
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(255, 96, 148, alpha) },
+            D2D1_GRADIENT_STOP { position: 0.48, color: rgba_u8(204, 24, 78, alpha) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(94, 8, 34, alpha) },
+        ],
+    ) {
+        rt.FillEllipse(
+            &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r, radiusY: r },
+            &rb_g,
+        );
+    }
+    // Center brass pivot arbor + specular jewel glint
+    if let Some(piv) = solid(rt, rgba_u8(236, 212, 168, alpha * 0.92)) {
+        rt.FillEllipse(
+            &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r * 0.30, radiusY: r * 0.30 },
+            &piv,
+        );
+    }
+    if let Some(gl) = solid(rt, rgba_u8(255, 240, 248, alpha * 0.92)) {
+        rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: Vector2 { X: cx - r * 0.34, Y: cy - r * 0.36 },
+                radiusX: (r * 0.24).max(0.8 * s),
+                radiusY: (r * 0.20).max(0.7 * s),
+            },
+            &gl,
+        );
+    }
+}
+
+/// Draws a photorealistic heat-blued steel slotted watch movement screw in a counterbore recess.
+unsafe fn draw_3d_blued_screw(
+    rt: &ID2D1RenderTarget,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    slot_angle: f32,
+    alpha: f32,
+    s: f32,
+) {
+    if let Some(cb) = solid(rt, rgba_u8(8, 10, 16, alpha * 0.85)) {
+        rt.FillEllipse(
+            &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r * 1.24, radiusY: r * 1.24 },
+            &cb,
+        );
+    }
+    if let Some(bg) = create_radial_grad(
+        rt,
+        (cx, cy),
+        (-r * 0.32, -r * 0.34),
+        r,
+        r,
+        &[
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(126, 182, 255, alpha) },
+            D2D1_GRADIENT_STOP { position: 0.45, color: rgba_u8(48, 102, 206, alpha) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(14, 34, 86, alpha) },
+        ],
+    ) {
+        rt.FillEllipse(
+            &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r, radiusY: r },
+            &bg,
+        );
+    }
+    // Crisp dark machined screw slot
+    let (ca, sa) = (slot_angle.cos(), slot_angle.sin());
+    if let Some(sl) = solid(rt, rgba_u8(8, 18, 44, alpha * 0.92)) {
         rt.DrawLine(
-            Vector2 { X: cx + a.cos() * (radius * 0.28), Y: cy + a.sin() * (radius * 0.28) },
-            Vector2 { X: cx + a.cos() * (radius * 0.94), Y: cy + a.sin() * (radius * 0.94) },
-            br,
-            (rim_w * 0.72).max(0.9),
+            Vector2 { X: cx - ca * r * 0.88, Y: cy - sa * r * 0.88 },
+            Vector2 { X: cx + ca * r * 0.88, Y: cy + sa * r * 0.88 },
+            &sl,
+            (r * 0.30).max(0.85 * s),
             None,
         );
+    }
+    if let Some(hi) = solid(rt, rgba_u8(224, 240, 255, alpha * 0.72)) {
+        rt.DrawLine(
+            Vector2 { X: cx - ca * r * 0.80 - sa * 0.65 * s, Y: cy - sa * r * 0.80 + ca * 0.65 * s },
+            Vector2 { X: cx + ca * r * 0.80 - sa * 0.65 * s, Y: cy + sa * r * 0.80 + ca * 0.65 * s },
+            &hi,
+            (0.65 * s).max(0.5),
+            None,
+        );
+    }
+}
+
+/// Draws a faceted 3D heat-blued steel applied baton marker on the brushed champagne chapter ring.
+unsafe fn draw_3d_blued_baton(
+    rt: &ID2D1RenderTarget,
+    cx: f32,
+    cy: f32,
+    ang: f32,
+    r0: f32,
+    r1: f32,
+    half_w: f32,
+    lateral_off: f32,
+    alpha: f32,
+    s: f32,
+) {
+    let (ca, sa) = (ang.cos(), ang.sin());
+    let (px, py) = (-sa, ca);
+    let ox_l = px * lateral_off;
+    let oy_l = py * lateral_off;
+    let p_in_l = Vector2 { X: cx + ox_l + ca * r0 + px * half_w, Y: cy + oy_l + sa * r0 + py * half_w };
+    let p_in_c = Vector2 { X: cx + ox_l + ca * r0, Y: cy + oy_l + sa * r0 };
+    let p_in_r = Vector2 { X: cx + ox_l + ca * r0 - px * half_w, Y: cy + oy_l + sa * r0 - py * half_w };
+    let p_out_l = Vector2 { X: cx + ox_l + ca * r1 + px * half_w, Y: cy + oy_l + sa * r1 + py * half_w };
+    let p_out_c = Vector2 { X: cx + ox_l + ca * r1, Y: cy + oy_l + sa * r1 };
+    let p_out_r = Vector2 { X: cx + ox_l + ca * r1 - px * half_w, Y: cy + oy_l + sa * r1 - py * half_w };
+
+    if let Some(sh) = solid(rt, rgba_u8(20, 14, 10, alpha * 0.44)) {
+        let sh_pts = [p_in_l, p_out_l, p_out_r, p_in_r]
+            .map(|p| Vector2 { X: p.X + 0.9 * s, Y: p.Y + 1.4 * s });
+        fill_polygon(rt, &sh_pts, &sh);
+    }
+    if let Some(hi_b) = solid(rt, rgba_u8(98, 154, 242, alpha)) {
+        fill_polygon(rt, &[p_in_l, p_out_l, p_out_c, p_in_c], &hi_b);
+    }
+    if let Some(lo_b) = solid(rt, rgba_u8(24, 54, 128, alpha)) {
+        fill_polygon(rt, &[p_in_c, p_out_c, p_out_r, p_in_r], &lo_b);
+    }
+    if let Some(rim) = solid(rt, rgba_u8(186, 218, 255, alpha * 0.55)) {
+        rt.DrawLine(p_in_c, p_out_c, &rim, (0.65 * s).max(0.5), None);
+    }
+}
+
+/// Draws a two-faceted 3D heat-blued Swiss Dauphine / Sword watch hand with elevated cast shadow.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_3d_blued_hand(
+    rt: &ID2D1RenderTarget,
+    cx: f32,
+    cy: f32,
+    ang: f32,
+    len: f32,
+    tail: f32,
+    hw: f32,
+    alpha: f32,
+    s: f32,
+    use_shadow: bool,
+) {
+    let (ca, sa) = (ang.cos(), ang.sin());
+    let (px, py) = (-sa * hw, ca * hw);
+    let shoulder = len * 0.19;
+    let p_tail = Vector2 { X: cx - ca * tail, Y: cy - sa * tail };
+    let p_left = Vector2 { X: cx + ca * shoulder + px, Y: cy + sa * shoulder + py };
+    let p_tip = Vector2 { X: cx + ca * len, Y: cy + sa * len };
+    let p_right = Vector2 { X: cx + ca * shoulder - px, Y: cy + sa * shoulder - py };
+
+    if use_shadow {
+        if let Some(sh) = solid(rt, rgba_u8(4, 6, 12, alpha * 0.52)) {
+            let sh_pts = [p_tail, p_left, p_tip, p_right]
+                .map(|p| Vector2 { X: p.X + 2.2 * s, Y: p.Y + 3.8 * s });
+            fill_polygon(rt, &sh_pts, &sh);
+        }
+    }
+    // Left bright reflective cobalt-blue facet
+    if let Some(lf) = create_linear_grad(
+        rt,
+        (p_tail.X, p_tail.Y),
+        (p_tip.X, p_tip.Y),
+        &[
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(74, 134, 232, alpha) },
+            D2D1_GRADIENT_STOP { position: 0.45, color: rgba_u8(136, 186, 255, alpha) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(62, 118, 224, alpha) },
+        ],
+    ) {
+        fill_polygon(rt, &[p_tail, p_left, p_tip], &lf);
+    }
+    // Right deep royal-blued-steel shadow facet
+    if let Some(rf) = create_linear_grad(
+        rt,
+        (p_tail.X, p_tail.Y),
+        (p_tip.X, p_tip.Y),
+        &[
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(20, 44, 108, alpha) },
+            D2D1_GRADIENT_STOP { position: 0.55, color: rgba_u8(36, 78, 174, alpha) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(16, 36, 92, alpha) },
+        ],
+    ) {
+        fill_polygon(rt, &[p_tail, p_tip, p_right], &rf);
+    }
+    // Crisp specular ridge spine down the middle of the Dauphine hand
+    if let Some(sp) = solid(rt, rgba_u8(212, 234, 255, alpha * 0.72)) {
+        rt.DrawLine(p_tail, p_tip, &sp, (0.75 * s).max(0.55), None);
+    }
+}
+
+/// Draws a slender, gracefully curved Swiss skeleton bridge rib with rounded eyelets, cast shadow,
+/// brushed metallic gradient, and razor-crisp hand-beveled (`anglage`) specular edge.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_curved_skeleton_rib(
+    rt: &ID2D1RenderTarget,
+    p0: Vector2,
+    c1: Vector2,
+    c2: Vector2,
+    p3: Vector2,
+    width: f32,
+    is_gold: bool,
+    accent_rgb: u32,
+    alpha: f32,
+    s: f32,
+    round_stroke: Option<&ID2D1StrokeStyle>,
+) {
+    let Ok(factory) = rt.GetFactory() else { return };
+    let Ok(geo) = factory.CreatePathGeometry() else { return };
+    let Ok(sink) = geo.Open() else { return };
+    sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+        point1: c1,
+        point2: c2,
+        point3: p3,
+    });
+    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+    if sink.Close().is_err() {
+        return;
+    }
+
+    let min_x = p0.X.min(p3.X).min(c1.X).min(c2.X);
+    let min_y = p0.Y.min(p3.Y).min(c1.Y).min(c2.Y);
+    let max_x = p0.X.max(p3.X).max(c1.X).max(c2.X);
+    let max_y = p0.Y.max(p3.Y).max(c1.Y).max(c2.Y);
+
+    // 1. Cast shadow falling onto gears below
+    let mut prev_xf = Matrix3x2::default();
+    rt.GetTransform(&mut prev_xf);
+    if let Some(sh) = solid(rt, rgba_u8(4, 5, 10, alpha * 0.62)) {
+        let mut sh_xf = prev_xf;
+        sh_xf.M31 += 1.6 * s;
+        sh_xf.M32 += 2.8 * s;
+        rt.SetTransform(&sh_xf);
+        rt.DrawGeometry(&geo, &sh, width + 1.4 * s, round_stroke);
+        rt.SetTransform(&prev_xf);
+    }
+
+    // 2. Outer dark beveled chamfer contour (anglage outer wall)
+    let dark_edge = if is_gold {
+        rgba_u8(62, 40, 16, alpha * 0.92)
+    } else {
+        rgba_u8(36, 40, 48, alpha * 0.92)
+    };
+    if let Some(de) = solid(rt, dark_edge) {
+        rt.DrawGeometry(&geo, &de, width + 1.6 * s, round_stroke);
+    }
+
+    // 3. Bright polished anglage specular highlight border
+    let hi_edge = if is_gold {
+        rgba_u8(255, 240, 200, alpha * 0.82)
+    } else {
+        rgba_u8(244, 248, 255, alpha * 0.85)
+    };
+    if let Some(he) = solid(rt, hi_edge) {
+        rt.DrawGeometry(&geo, &he, width + 0.5 * s, round_stroke);
+    }
+
+    // 4. Inner brushed satin metallic bridge body
+    let stops = if is_gold {
+        [
+            D2D1_GRADIENT_STOP { position: 0.0, color: lerp_rgb(accent_rgb, 0xFCE3A8, 0.52, alpha) },
+            D2D1_GRADIENT_STOP { position: 0.48, color: lerp_rgb(accent_rgb, 0xC6954C, 0.62, alpha) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: lerp_rgb(accent_rgb, 0x6E4820, 0.70, alpha) },
+        ]
+    } else {
+        [
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(226, 232, 240, alpha) },
+            D2D1_GRADIENT_STOP { position: 0.52, color: rgba_u8(138, 145, 158, alpha) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(66, 72, 84, alpha) },
+        ]
+    };
+    if let Some(br) = create_linear_grad(rt, (min_x, min_y), (max_x, max_y), &stops) {
+        rt.DrawGeometry(&geo, &br, (width - 1.4 * s).max(1.2 * s), round_stroke);
+    }
+}
+
+/// Draws a circular machined watch bridge boss (eyelet) beneath a screw or ruby jewel.
+unsafe fn draw_bridge_eyelet_boss(
+    rt: &ID2D1RenderTarget,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    is_gold: bool,
+    accent_rgb: u32,
+    alpha: f32,
+    s: f32,
+) {
+    if let Some(sh) = solid(rt, rgba_u8(4, 5, 10, alpha * 0.55)) {
+        rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx + 1.2 * s, Y: cy + 2.2 * s }, radiusX: r + 0.8 * s, radiusY: r + 0.8 * s }, &sh);
+    }
+    let stops = if is_gold {
+        [
+            D2D1_GRADIENT_STOP { position: 0.0, color: lerp_rgb(accent_rgb, 0xFFF0C6, 0.60, alpha) },
+            D2D1_GRADIENT_STOP { position: 0.55, color: lerp_rgb(accent_rgb, 0xBE8E48, 0.65, alpha) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(78, 52, 24, alpha) },
+        ]
+    } else {
+        [
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(236, 240, 248, alpha) },
+            D2D1_GRADIENT_STOP { position: 0.55, color: rgba_u8(138, 146, 158, alpha) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(54, 60, 70, alpha) },
+        ]
+    };
+    if let Some(g) = create_linear_grad(rt, (cx - r, cy - r), (cx + r, cy + r), &stops) {
+        rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r, radiusY: r }, &g);
+    }
+    if let Some(hi) = solid(rt, rgba_u8(255, 250, 240, alpha * 0.62)) {
+        rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r, radiusY: r }, &hi, (0.85 * s).max(0.6), None);
     }
 }
 
@@ -280,490 +744,685 @@ pub(super) unsafe fn draw_artisan_skin(
 
     match id {
         // =====================================================================
-        // 1. TOURBILLON SKELETON — Rose-gold bezel, exposed gears & moonphase
+        // 1. TOURBILLON SKELETON — Photorealistic 3D Rose-Gold Bezel, Openworked
+        //    Interlocking 18K Gold/Rhodium Gear Train, Tourbillon Balance & Moonphase
         // =====================================================================
         RainmeterSkinId::TourbillonSkeleton => {
             let cx = ox + w * 0.5;
             let cy = oy + h * 0.5;
-            let r_case = 148.0 * s;
-            let r_chapter = 122.0 * s;
-            let r_cavity = 100.0 * s;
+            let r_cavity = 113.2 * s;
+            let r_chapter_in = 114.8 * s;
+            let r_chapter_out = 127.6 * s;
 
-            // Grounded drop shadow
-            if let Some(sh) = sh_ref {
-                rt.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: Vector2 { X: cx, Y: cy + 5.5 * s },
-                        radiusX: r_case * 1.01,
-                        radiusY: r_case * 1.01,
-                    },
-                    sh,
-                );
-            }
-
-            // Brushed rose-gold / champagne outer watch case gradient
-            if let Some(case_g) = create_linear_grad(
-                rt,
-                (cx - r_case, cy - r_case),
-                (cx + r_case, cy + r_case),
-                &[
-                    D2D1_GRADIENT_STOP { position: 0.0, color: lerp_rgb(cfg.accent_rgb, 0xFFF3E2, 0.48, alpha) },
-                    D2D1_GRADIENT_STOP { position: 0.42, color: col_rgb(cfg.accent_rgb, alpha) },
-                    D2D1_GRADIENT_STOP { position: 0.78, color: lerp_rgb(cfg.accent_rgb, 0x3D2618, 0.52, alpha) },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: lerp_rgb(cfg.accent_rgb, 0xF5DCC0, 0.28, alpha) },
-                ],
-            ) {
-                rt.FillEllipse(
-                    &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r_case, radiusY: r_case },
-                    &case_g,
+            // 1. Per-pixel 3D PBR baked multi-stepped rose-gold case, satin champagne chapter ring
+            //    & recessed Côtes de Genève obsidian movement floor (cached per accent_rgb)
+            if let Some(base_bmp) = artisan_pbr::get_tourbillon_base_bitmap(rt, cfg.accent_rgb) {
+                let dst = D2D_RECT_F { left: ox, top: oy, right: ox + w, bottom: oy + h };
+                rt.DrawBitmap(
+                    &base_bmp,
+                    Some(&dst),
+                    alpha,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
                 );
             }
 
-            // Stepped inner satin rose-gold chapter ring
-            if let Some(ch_g) = create_radial_grad(
-                rt,
-                (cx, cy),
-                (-24.0 * s, -24.0 * s),
-                r_case - 8.0 * s,
-                r_case - 8.0 * s,
-                &[
-                    D2D1_GRADIENT_STOP { position: 0.72, color: lerp_rgb(cfg.accent_rgb, 0x2B1E17, 0.45, alpha) },
-                    D2D1_GRADIENT_STOP { position: 0.86, color: lerp_rgb(cfg.accent_rgb, 0xF8E6D2, 0.38, alpha) },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: lerp_rgb(cfg.accent_rgb, 0x4E3424, 0.40, alpha) },
-                ],
-            ) {
-                rt.FillEllipse(
-                    &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r_case - 8.0 * s, radiusY: r_case - 8.0 * s },
-                    &ch_g,
-                );
-            }
-
-            // Deep obsidian skeleton movement cavity
-            if let Some(cav_g) = create_radial_grad(
-                rt,
-                (cx, cy),
-                (0.0, -14.0 * s),
-                r_cavity,
-                r_cavity,
-                &[
-                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(28, 28, 34, alpha * 0.98) },
-                    D2D1_GRADIENT_STOP { position: 0.78, color: rgba_u8(14, 15, 20, alpha * 0.98) },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(8, 8, 12, alpha) },
-                ],
-            ) {
-                rt.FillEllipse(
-                    &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r_cavity, radiusY: r_cavity },
-                    &cav_g,
-                );
-            }
-
-            // Exposed interlocking brass & rhodium gear train (animated!)
-            let g_phase = live.anim_phase * 0.45;
-            if let Some(rhodium) = solid(rt, rgba_u8(178, 186, 198, alpha * 0.78)) {
-                draw_gear_wheel(rt, cx + 44.0 * s, cy - 12.0 * s, 32.0 * s, 16, 5, -g_phase * 0.9, &rhodium, 2.2 * s, s);
-                draw_gear_wheel(rt, cx - 44.0 * s, cy + 8.0 * s, 28.0 * s, 14, 4, g_phase * 1.15, &rhodium, 2.0 * s, s);
-            }
-            if let Some(gold_g) = solid(rt, lerp_rgb(cfg.accent_rgb, 0xF5D27A, 0.55, alpha * 0.92)) {
-                draw_gear_wheel(rt, cx, cy - 34.0 * s, 34.0 * s, 18, 5, g_phase * 0.65, &gold_g, 2.4 * s, s);
-                draw_gear_wheel(rt, cx + 24.0 * s, cy + 28.0 * s, 22.0 * s, 12, 4, -g_phase * 1.4, &gold_g, 1.8 * s, s);
-                draw_gear_wheel(rt, cx - 26.0 * s, cy - 18.0 * s, 24.0 * s, 14, 5, g_phase * 1.1, &gold_g, 1.9 * s, s);
-            }
-            // Skeleton bridges & blued movement screws + ruby jewels
-            if let Some(bridge_br) = solid(rt, rgba_u8(192, 196, 206, alpha * 0.65)) {
-                rt.DrawLine(
-                    Vector2 { X: cx - 76.0 * s, Y: cy - 28.0 * s },
-                    Vector2 { X: cx + 76.0 * s, Y: cy - 28.0 * s },
-                    &bridge_br,
-                    3.0 * s,
-                    round_stroke.as_ref(),
-                );
-                rt.DrawLine(
-                    Vector2 { X: cx - 64.0 * s, Y: cy + 16.0 * s },
-                    Vector2 { X: cx + 64.0 * s, Y: cy + 16.0 * s },
-                    &bridge_br,
-                    2.6 * s,
-                    round_stroke.as_ref(),
-                );
-            }
-            if let Some(ruby) = solid(rt, rgba_u8(204, 34, 88, alpha)) {
-                for (rx, ry, rad) in [
-                    (cx, cy - 34.0 * s, 4.2 * s),
-                    (cx - 44.0 * s, cy + 8.0 * s, 3.4 * s),
-                    (cx + 44.0 * s, cy - 12.0 * s, 3.2 * s),
-                ] {
-                    rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: rx, Y: ry }, radiusX: rad, radiusY: rad }, &ruby);
-                }
-            }
-            if let Some(b_screw) = solid(rt, rgba_u8(54, 108, 212, alpha)) {
-                for (bx, by) in [
-                    (cx - 46.0 * s, cy - 62.0 * s),
-                    (cx + 46.0 * s, cy - 62.0 * s),
-                    (cx - 64.0 * s, cy + 44.0 * s),
-                    (cx + 64.0 * s, cy + 44.0 * s),
-                ] {
-                    rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: bx, Y: by }, radiusX: 3.4 * s, radiusY: 3.4 * s }, &b_screw);
+            // 2. Clipped recessed movement cavity: dense interlocking 3D openworked gear train,
+            //    oscillating 9-o'clock balance wheel, chamfered skeleton bridges, rubies & moonphase
+            let mut pushed_cavity_layer = false;
+            if let Ok(factory) = rt.GetFactory() {
+                if let Ok(cav_geo) = factory.CreateEllipseGeometry(&D2D1_ELLIPSE {
+                    point: Vector2 { X: cx, Y: cy },
+                    radiusX: r_cavity,
+                    radiusY: r_cavity,
+                }) {
+                    if let Ok(layer) = rt.CreateLayer(None) {
+                        let params = D2D1_LAYER_PARAMETERS {
+                            contentBounds: D2D_RECT_F {
+                                left: cx - r_cavity - 2.0 * s,
+                                top: cy - r_cavity - 2.0 * s,
+                                right: cx + r_cavity + 2.0 * s,
+                                bottom: cy + r_cavity + 2.0 * s,
+                            },
+                            geometricMask: std::mem::ManuallyDrop::new(Some(cav_geo.into())),
+                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            maskTransform: Matrix3x2::identity(),
+                            opacity: 1.0,
+                            opacityBrush: std::mem::ManuallyDrop::new(None),
+                            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                        };
+                        rt.PushLayer(&params, &layer);
+                        pushed_cavity_layer = true;
+                        let mut p_drop = params;
+                        std::mem::ManuallyDrop::drop(&mut p_drop.geometricMask);
+                        std::mem::ManuallyDrop::drop(&mut p_drop.opacityBrush);
+                    }
                 }
             }
 
-            // 6-o'clock Midnight Blue Starry Moonphase Sub-dial
+            let g_phase = live.anim_phase * 0.42;
+
+            // Layer A — Deep background interlocking sub-train gears
+            draw_3d_horology_gear(rt, cx - 50.0 * s, cy - 34.0 * s, 32.0 * s, 20, 5, g_phase * 0.85, false, cfg.accent_rgb, alpha * 0.88, s, false);
+            draw_3d_horology_gear(rt, cx + 48.0 * s, cy + 28.0 * s, 30.0 * s, 18, 5, -g_phase * 1.05, false, cfg.accent_rgb, alpha * 0.90, s, false);
+            draw_3d_horology_gear(rt, cx - 44.0 * s, cy + 44.0 * s, 26.0 * s, 16, 5, g_phase * 1.18, true, cfg.accent_rgb, alpha * 0.84, s, false);
+
+            // Layer B — Primary 18K brushed gold & rhodium main gear train
+            draw_3d_horology_gear(rt, cx + 2.0 * s, cy - 36.0 * s, 42.0 * s, 26, 5, g_phase * 0.52, true, cfg.accent_rgb, alpha, s, true);
+            draw_3d_horology_gear(rt, cx + 52.0 * s, cy - 10.0 * s, 35.0 * s, 22, 5, -g_phase * 0.78, true, cfg.accent_rgb, alpha, s, true);
+            draw_3d_horology_gear(rt, cx - 46.0 * s, cy - 18.0 * s, 28.0 * s, 18, 5, -g_phase * 0.96, true, cfg.accent_rgb, alpha * 0.96, s, false);
+            draw_3d_horology_gear(rt, cx + 24.0 * s, cy + 12.0 * s, 24.0 * s, 16, 5, g_phase * 1.25, false, cfg.accent_rgb, alpha, s, false);
+            draw_3d_horology_gear(rt, cx - 10.0 * s, cy + 2.0 * s, 26.0 * s, 18, 5, -g_phase * 1.08, true, cfg.accent_rgb, alpha * 0.98, s, false);
+
+            // Layer C — 9-o'clock Live Oscillating Silver-Steel Tourbillon Balance Wheel & Hairspring
+            let bcx = cx - 50.0 * s;
+            let bcy = cy + 12.0 * s;
+            let br_bal = 31.0 * s;
+            let bal_osc = (live.anim_phase * 4.6).sin() * 0.62;
+            // Recessed dark escapement well
+            if let Some(well) = solid(rt, rgba_u8(8, 10, 14, alpha * 0.66)) {
+                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: bcx, Y: bcy }, radiusX: br_bal + 3.0 * s, radiusY: br_bal + 3.0 * s }, &well);
+            }
+            // Oscillating balance rim with golden timing poise screws
+            if let Some(bal_g) = create_linear_grad(
+                rt,
+                (bcx - br_bal, bcy - br_bal),
+                (bcx + br_bal, bcy + br_bal),
+                &[
+                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(244, 248, 255, alpha) },
+                    D2D1_GRADIENT_STOP { position: 0.5, color: rgba_u8(152, 160, 174, alpha) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(216, 224, 236, alpha) },
+                ],
+            ) {
+                rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: bcx, Y: bcy }, radiusX: br_bal, radiusY: br_bal }, &bal_g, 3.6 * s, None);
+                for k in 0..3usize {
+                    let a = bal_osc + (k as f32 / 3.0) * TAU;
+                    rt.DrawLine(
+                        Vector2 { X: bcx + a.cos() * 5.0 * s, Y: bcy + a.sin() * 5.0 * s },
+                        Vector2 { X: bcx + a.cos() * (br_bal - 1.5 * s), Y: bcy + a.sin() * (br_bal - 1.5 * s) },
+                        &bal_g,
+                        2.3 * s,
+                        round_stroke.as_ref(),
+                    );
+                }
+            }
+            if let Some(poise) = solid(rt, lerp_rgb(cfg.accent_rgb, 0xFFE69A, 0.72, alpha)) {
+                for p in 0..12usize {
+                    let a = bal_osc + (p as f32 / 12.0) * TAU;
+                    let px_p = bcx + a.cos() * (br_bal + 2.4 * s);
+                    let py_p = bcy + a.sin() * (br_bal + 2.4 * s);
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: px_p, Y: py_p }, radiusX: 1.65 * s, radiusY: 1.65 * s }, &poise);
+                }
+            }
+            // Coiled heat-blued spiral hairspring inside balance wheel
+            if let Some(hs_br) = solid(rt, rgba_u8(94, 152, 245, alpha * 0.85)) {
+                let mut prev_pt: Option<Vector2> = None;
+                let turns = 3.2f32;
+                let steps = 48usize;
+                for st in 0..=steps {
+                    let frac = st as f32 / steps as f32;
+                    let a = bal_osc * 0.5 + frac * turns * TAU;
+                    let rr = (4.5 + frac * 15.5) * s;
+                    let cur = Vector2 { X: bcx + a.cos() * rr, Y: bcy + a.sin() * rr };
+                    if let Some(p0) = prev_pt {
+                        rt.DrawLine(p0, cur, &hs_br, (0.85 * s).max(0.6), None);
+                    }
+                    prev_pt = Some(cur);
+                }
+            }
+            draw_3d_ruby_jewel(rt, bcx, bcy, 4.6 * s, cfg.accent_rgb, alpha, s);
+
+            // Layer D — Graceful Organic Curved Haute Horlogerie Skeleton Bridges & Eyelets
+            let rs_ref = round_stroke.as_ref();
+            // Upper sweeping twin-arch rose-gold barrel bridge (10:00 -> 12:00 -> 2:00)
+            draw_curved_skeleton_rib(
+                rt,
+                Vector2 { X: cx - 76.0 * s, Y: cy - 58.0 * s },
+                Vector2 { X: cx - 36.0 * s, Y: cy - 94.0 * s },
+                Vector2 { X: cx + 36.0 * s, Y: cy - 94.0 * s },
+                Vector2 { X: cx + 76.0 * s, Y: cy - 58.0 * s },
+                7.6 * s,
+                true,
+                cfg.accent_rgb,
+                alpha,
+                s,
+                rs_ref,
+            );
+            // Graceful Y-arabesque gold rib from 12:00 arch down into central jewel & cannon pinion
+            draw_curved_skeleton_rib(
+                rt,
+                Vector2 { X: cx - 22.0 * s, Y: cy - 78.0 * s },
+                Vector2 { X: cx - 10.0 * s, Y: cy - 52.0 * s },
+                Vector2 { X: cx - 4.0 * s, Y: cy - 34.0 * s },
+                Vector2 { X: cx, Y: cy - 4.0 * s },
+                5.4 * s,
+                true,
+                cfg.accent_rgb,
+                alpha,
+                s,
+                rs_ref,
+            );
+            draw_curved_skeleton_rib(
+                rt,
+                Vector2 { X: cx + 22.0 * s, Y: cy - 78.0 * s },
+                Vector2 { X: cx + 10.0 * s, Y: cy - 52.0 * s },
+                Vector2 { X: cx + 4.0 * s, Y: cy - 34.0 * s },
+                Vector2 { X: cx, Y: cy - 4.0 * s },
+                5.4 * s,
+                true,
+                cfg.accent_rgb,
+                alpha,
+                s,
+                rs_ref,
+            );
+            // Left slender curved rhodium tourbillon balance-cock bridge (8:30 -> 9:00 balance jewel)
+            draw_curved_skeleton_rib(
+                rt,
+                Vector2 { X: cx - 96.0 * s, Y: cy - 12.0 * s },
+                Vector2 { X: cx - 80.0 * s, Y: cy - 28.0 * s },
+                Vector2 { X: cx - 64.0 * s, Y: cy - 8.0 * s },
+                Vector2 { X: bcx, Y: bcy },
+                6.2 * s,
+                false,
+                cfg.accent_rgb,
+                alpha,
+                s,
+                rs_ref,
+            );
+            // Right curved rhodium escapement & gear-train C-bridge (2:00 -> 4:30)
+            draw_curved_skeleton_rib(
+                rt,
+                Vector2 { X: cx + 76.0 * s, Y: cy - 44.0 * s },
+                Vector2 { X: cx + 100.0 * s, Y: cy - 4.0 * s },
+                Vector2 { X: cx + 92.0 * s, Y: cy + 42.0 * s },
+                Vector2 { X: cx + 56.0 * s, Y: cy + 68.0 * s },
+                7.2 * s,
+                false,
+                cfg.accent_rgb,
+                alpha,
+                s,
+                rs_ref,
+            );
+            draw_curved_skeleton_rib(
+                rt,
+                Vector2 { X: cx + 84.0 * s, Y: cy - 10.0 * s },
+                Vector2 { X: cx + 68.0 * s, Y: cy - 12.0 * s },
+                Vector2 { X: cx + 60.0 * s, Y: cy - 10.0 * s },
+                Vector2 { X: cx + 52.0 * s, Y: cy - 10.0 * s },
+                5.6 * s,
+                false,
+                cfg.accent_rgb,
+                alpha,
+                s,
+                rs_ref,
+            );
+            // Lower left curved gold bridge arm cradling 7:30 -> moonphase
+            draw_curved_skeleton_rib(
+                rt,
+                Vector2 { X: cx - 84.0 * s, Y: cy + 36.0 * s },
+                Vector2 { X: cx - 68.0 * s, Y: cy + 64.0 * s },
+                Vector2 { X: cx - 44.0 * s, Y: cy + 72.0 * s },
+                Vector2 { X: cx - 28.0 * s, Y: cy + 66.0 * s },
+                6.2 * s,
+                true,
+                cfg.accent_rgb,
+                alpha,
+                s,
+                rs_ref,
+            );
+
+            // Machined circular eyelet bosses + jewel chatons + 8 heat-blued slotted screws
+            draw_bridge_eyelet_boss(rt, cx, cy - 36.0 * s, 9.2 * s, true, cfg.accent_rgb, alpha, s);
+            draw_bridge_eyelet_boss(rt, bcx, bcy, 7.6 * s, false, cfg.accent_rgb, alpha, s);
+            draw_bridge_eyelet_boss(rt, cx + 52.0 * s, cy - 10.0 * s, 7.4 * s, false, cfg.accent_rgb, alpha, s);
+            draw_3d_ruby_jewel(rt, cx, cy - 36.0 * s, 5.2 * s, cfg.accent_rgb, alpha, s);
+            draw_3d_ruby_jewel(rt, bcx, bcy, 4.4 * s, cfg.accent_rgb, alpha, s);
+            draw_3d_ruby_jewel(rt, cx + 52.0 * s, cy - 10.0 * s, 4.2 * s, cfg.accent_rgb, alpha, s);
+
+            for &(bx, by, sang, gold_boss) in &[
+                (cx - 64.0 * s, cy - 64.0 * s, 0.55f32, true),
+                (cx + 64.0 * s, cy - 64.0 * s, -0.45, true),
+                (cx - 90.0 * s, cy - 14.0 * s, 1.15, false),
+                (cx + 88.0 * s, cy - 12.0 * s, -0.82, false),
+                (cx - 72.0 * s, cy + 54.0 * s, 0.35, true),
+                (cx + 62.0 * s, cy + 62.0 * s, -0.62, false),
+                (cx - 24.0 * s, cy - 80.0 * s, 0.85, true),
+                (cx + 24.0 * s, cy - 80.0 * s, -0.25, true),
+            ] {
+                draw_bridge_eyelet_boss(rt, bx, by, 7.2 * s, gold_boss, cfg.accent_rgb, alpha, s);
+                draw_3d_blued_screw(rt, bx, by, 4.6 * s, sang, alpha, s);
+            }
+
+            // Layer E — 6-o'clock Haute Horlogerie Stepped Rose-Gold Lapis Moonphase Sub-Dial
             let mcx = cx;
-            let mcy = cy + 52.0 * s;
-            let mr = 34.0 * s;
+            let mcy = cy + 53.0 * s;
+            let mr = 36.5 * s;
+            // Cast shadow beneath moonphase bezel
+            if let Some(msh) = solid(rt, rgba_u8(4, 6, 12, alpha * 0.62)) {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE { point: Vector2 { X: mcx + 1.2 * s, Y: mcy + 2.8 * s }, radiusX: mr + 5.0 * s, radiusY: mr + 5.0 * s },
+                    &msh,
+                );
+            }
+            // Stepped 3D rose-gold sub-bezel frame
+            if let Some(mb_g) = create_linear_grad(
+                rt,
+                (mcx - mr - 4.0 * s, mcy - mr - 4.0 * s),
+                (mcx + mr + 4.0 * s, mcy + mr + 4.0 * s),
+                &[
+                    D2D1_GRADIENT_STOP { position: 0.0, color: lerp_rgb(cfg.accent_rgb, 0xFFF3DE, 0.62, alpha) },
+                    D2D1_GRADIENT_STOP { position: 0.42, color: col_rgb(cfg.accent_rgb, alpha) },
+                    D2D1_GRADIENT_STOP { position: 0.78, color: lerp_rgb(cfg.accent_rgb, 0x4A2E1E, 0.62, alpha) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: lerp_rgb(cfg.accent_rgb, 0xF5DCC0, 0.42, alpha) },
+                ],
+            ) {
+                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: mcx, Y: mcy }, radiusX: mr + 4.2 * s, radiusY: mr + 4.2 * s }, &mb_g);
+            }
+            if let Some(m_in_sh) = solid(rt, rgba_u8(26, 16, 12, alpha * 0.85)) {
+                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: mcx, Y: mcy }, radiusX: mr + 0.8 * s, radiusY: mr + 0.8 * s }, &m_in_sh);
+            }
+            // Velvety deep lapis-lazuli starry enamel disc
             if let Some(mp_bg) = create_radial_grad(
                 rt,
                 (mcx, mcy),
-                (0.0, -6.0 * s),
+                (-6.0 * s, -8.0 * s),
                 mr,
                 mr,
                 &[
-                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(30, 56, 108, alpha) },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(12, 22, 48, alpha) },
+                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(42, 82, 162, alpha) },
+                    D2D1_GRADIENT_STOP { position: 0.68, color: rgba_u8(20, 42, 96, alpha) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(10, 20, 50, alpha) },
                 ],
             ) {
-                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: mcx, Y: mcy }, radiusX: mr, radiusY: mr }, &mp_bg);
+                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: mcx, Y: mcy }, radiusX: mr - 0.5 * s, radiusY: mr - 0.5 * s }, &mp_bg);
             }
-            // Gilded crescent moon & starry dots inside moonphase
-            if let Some(moon_br) = solid(rt, lerp_rgb(cfg.accent_rgb, 0xFFE39B, 0.65, alpha)) {
-                rt.FillEllipse(
-                    &D2D1_ELLIPSE { point: Vector2 { X: mcx - 9.0 * s, Y: mcy - 10.0 * s }, radiusX: 7.5 * s, radiusY: 7.5 * s },
-                    &moon_br,
-                );
-                rt.FillEllipse(
-                    &D2D1_ELLIPSE { point: Vector2 { X: mcx + 6.0 * s, Y: mcy + 10.0 * s }, radiusX: 9.0 * s, radiusY: 9.0 * s },
-                    &moon_br,
-                );
-                if let Some(cut) = solid(rt, rgba_u8(16, 30, 62, alpha)) {
-                    rt.FillEllipse(
-                        &D2D1_ELLIPSE { point: Vector2 { X: mcx + 10.5 * s, Y: mcy + 8.0 * s }, radiusX: 7.8 * s, radiusY: 7.8 * s },
-                        &cut,
-                    );
+            // 3D golden full moon (upper-left) + sculpted golden crescent moon (lower) + twinkling stars
+            let lunar_rot = if live.is_preview {
+                0.0
+            } else {
+                let m_num = match t.month_name {
+                    "January" => 1,
+                    "February" => 2,
+                    "March" => 3,
+                    "April" => 4,
+                    "May" => 5,
+                    "June" => 6,
+                    "July" => 7,
+                    "August" => 8,
+                    "September" => 9,
+                    "October" => 10,
+                    "November" => 11,
+                    _ => 12,
+                };
+                (crate::horology_pbr::lunar_phase_0_to_1(t.year, m_num, t.day) - 0.5) * 0.45
+            };
+            let fm_x = mcx - 9.5 * s + lunar_rot * 8.0 * s;
+            let fm_y = mcy - 13.0 * s;
+            if let Some(fm_g) = create_radial_grad(
+                rt,
+                (fm_x, fm_y),
+                (-3.0 * s, -3.5 * s),
+                9.5 * s,
+                9.5 * s,
+                &[
+                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(255, 248, 204, alpha) },
+                    D2D1_GRADIENT_STOP { position: 0.52, color: lerp_rgb(cfg.accent_rgb, 0xF2C65E, 0.75, alpha) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(138, 92, 32, alpha) },
+                ],
+            ) {
+                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: fm_x, Y: fm_y }, radiusX: 9.0 * s, radiusY: 9.0 * s }, &fm_g);
+            }
+            // Sculpted golden crescent moon (lower center-right)
+            let cm_x = mcx + 4.5 * s;
+            let cm_y = mcy + 13.5 * s;
+            if let Some(cm_g) = create_linear_grad(
+                rt,
+                (cm_x - 10.0 * s, cm_y - 10.0 * s),
+                (cm_x + 10.0 * s, cm_y + 10.0 * s),
+                &[
+                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(255, 244, 188, alpha) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: lerp_rgb(cfg.accent_rgb, 0xCC9436, 0.72, alpha) },
+                ],
+            ) {
+                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cm_x, Y: cm_y }, radiusX: 10.6 * s, radiusY: 10.6 * s }, &cm_g);
+            }
+            if let Some(cut) = solid(rt, rgba_u8(15, 31, 74, alpha)) {
+                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cm_x + 4.6 * s, Y: cm_y - 2.6 * s }, radiusX: 9.0 * s, radiusY: 9.0 * s }, &cut);
+            }
+            // Sculpted subtle midnight-lapis cloud contour tucked low on left & right sides
+            // (never obscuring the golden full moon or golden crescent moon!)
+            if let Some(cloud_bg) = solid(rt, rgba_u8(14, 30, 72, alpha * 0.86)) {
+                if let Some(cloud_rim) = solid(rt, lerp_rgb(cfg.accent_rgb, 0xF5D998, 0.65, alpha * 0.55)) {
+                    for &(clx, cly, clr) in &[
+                        (mcx - 28.5 * s, mcy + 21.0 * s, 14.5 * s),
+                        (mcx + 29.5 * s, mcy + 22.0 * s, 14.0 * s),
+                    ] {
+                        if let Ok(factory) = rt.GetFactory() {
+                            if let Ok(m_clip) = factory.CreateEllipseGeometry(&D2D1_ELLIPSE {
+                                point: Vector2 { X: mcx, Y: mcy },
+                                radiusX: mr - 0.6 * s,
+                                radiusY: mr - 0.6 * s,
+                            }) {
+                                if let Ok(mlay) = rt.CreateLayer(None) {
+                                    let mp = D2D1_LAYER_PARAMETERS {
+                                        contentBounds: D2D_RECT_F { left: mcx - mr, top: mcy - mr, right: mcx + mr, bottom: mcy + mr },
+                                        geometricMask: std::mem::ManuallyDrop::new(Some(m_clip.into())),
+                                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                        maskTransform: Matrix3x2::identity(),
+                                        opacity: 1.0,
+                                        opacityBrush: std::mem::ManuallyDrop::new(None),
+                                        layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                                    };
+                                    rt.PushLayer(&mp, &mlay);
+                                    rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: clx, Y: cly }, radiusX: clr, radiusY: clr }, &cloud_bg);
+                                    rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: clx, Y: cly }, radiusX: clr, radiusY: clr }, &cloud_rim, 0.85 * s, None);
+                                    rt.PopLayer();
+                                    let mut mp_drop = mp;
+                                    std::mem::ManuallyDrop::drop(&mut mp_drop.geometricMask);
+                                    std::mem::ManuallyDrop::drop(&mut mp_drop.opacityBrush);
+                                }
+                            }
+                        }
+                    }
                 }
-                for (sx, sy) in [
-                    (mcx + 12.0 * s, mcy - 12.0 * s),
-                    (mcx - 16.0 * s, mcy + 6.0 * s),
-                    (mcx + 2.0 * s, mcy - 4.0 * s),
-                    (mcx - 6.0 * s, mcy + 16.0 * s),
+            }
+            // Crisp twinkling gold stars & 4-point sparkles
+            if let Some(star_br) = solid(rt, rgba_u8(255, 236, 174, alpha * 0.95)) {
+                for &(sx, sy, sr) in &[
+                    (mcx + 13.0 * s, mcy - 13.0 * s, 1.5 * s),
+                    (mcx + 21.0 * s, mcy - 4.0 * s, 1.2 * s),
+                    (mcx - 20.0 * s, mcy - 3.0 * s, 1.3 * s),
+                    (mcx + 2.0 * s, mcy - 3.0 * s, 1.4 * s),
+                    (mcx - 10.0 * s, mcy + 4.0 * s, 1.1 * s),
+                    (mcx + 12.0 * s, mcy + 5.0 * s, 1.0 * s),
+                    (mcx - 2.0 * s, mcy - 22.0 * s, 1.2 * s),
+                    (mcx - 16.0 * s, mcy + 18.0 * s, 1.0 * s),
                 ] {
-                    rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: sx, Y: sy }, radiusX: 1.2 * s, radiusY: 1.2 * s }, &moon_br);
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: sx, Y: sy }, radiusX: sr, radiusY: sr }, &star_br);
                 }
             }
-            rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: mcx, Y: mcy }, radiusX: mr, radiusY: mr }, accent, 2.4 * s, None);
+            // Crisp golden specular ring around moonphase aperture
+            if let Some(mrim) = solid(rt, lerp_rgb(cfg.accent_rgb, 0xFFF2D4, 0.55, alpha * 0.78)) {
+                rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: mcx, Y: mcy }, radiusX: mr + 3.6 * s, radiusY: mr + 3.6 * s }, &mrim, 1.1 * s, None);
+            }
 
-            // 60 chapter ticks + blued-steel baton 5-minute indices (double baton at 12)
-            let blue_steel = solid(rt, rgba_u8(48, 96, 194, alpha));
-            let tick_dark = solid(rt, rgba_u8(46, 34, 28, alpha * 0.72));
+            if pushed_cavity_layer {
+                rt.PopLayer();
+            }
+
+            // 3. Precision 60-minute railroad track + sculpted 3D faceted blued-steel applied batons
+            let tick_dark = solid(rt, rgba_u8(54, 38, 28, alpha * 0.74));
             for i in 0..60usize {
                 let ang = (i as f32 / 60.0) * TAU - FRAC_PI_2;
                 let is_hr = i % 5 == 0;
-                let r0 = if is_hr { r_chapter - 10.0 * s } else { r_chapter - 3.5 * s };
-                let r1 = r_chapter + 5.5 * s;
                 if i == 0 {
-                    // Double blued-steel baton at 12 o'clock
-                    if let Some(ref bs) = blue_steel {
-                        for dx in [-2.6 * s, 2.6 * s] {
-                            rt.DrawLine(
-                                Vector2 { X: cx + dx, Y: cy - r1 },
-                                Vector2 { X: cx + dx, Y: cy - r0 },
-                                bs,
-                                2.4 * s,
-                                round_stroke.as_ref(),
-                            );
-                        }
-                    }
+                    // Iconic double blued-steel baton at 12 o'clock
+                    draw_3d_blued_baton(rt, cx, cy, ang, r_chapter_in + 0.5 * s, r_chapter_out, 1.65 * s, -2.8 * s, alpha, s);
+                    draw_3d_blued_baton(rt, cx, cy, ang, r_chapter_in + 0.5 * s, r_chapter_out, 1.65 * s, 2.8 * s, alpha, s);
                 } else if is_hr {
-                    if let Some(ref bs) = blue_steel {
-                        rt.DrawLine(
-                            Vector2 { X: cx + ang.cos() * r0, Y: cy + ang.sin() * r0 },
-                            Vector2 { X: cx + ang.cos() * r1, Y: cy + ang.sin() * r1 },
-                            bs,
-                            2.8 * s,
-                            round_stroke.as_ref(),
-                        );
-                    }
+                    let r_in = if i == 30 { r_chapter_in + 5.0 * s } else { r_chapter_in + 0.5 * s };
+                    draw_3d_blued_baton(rt, cx, cy, ang, r_in, r_chapter_out, 1.85 * s, 0.0, alpha, s);
                 } else if let Some(ref td) = tick_dark {
+                    let r0 = r_chapter_out - 6.0 * s;
+                    let r1 = r_chapter_out - 0.5 * s;
                     rt.DrawLine(
                         Vector2 { X: cx + ang.cos() * r0, Y: cy + ang.sin() * r0 },
                         Vector2 { X: cx + ang.cos() * r1, Y: cy + ang.sin() * r1 },
                         td,
-                        0.95 * s,
+                        (0.95 * s).max(0.65),
                         None,
                     );
                 }
             }
 
-            // Sculpted blued-steel dauphine watch hands
-            let sec_f = t.second as f32 + if live.is_preview { (live.anim_phase * 2.0) % 60.0 } else { 0.0 };
-            let hr_ang = (((t.hour % 12) as f32 + t.minute as f32 / 60.0) / 12.0) * TAU - FRAC_PI_2;
-            let min_ang = ((t.minute as f32 + (t.second as f32) / 60.0) / 60.0) * TAU - FRAC_PI_2;
+            // 4. Sculpted 3D two-faceted heat-blued Dauphine watch hands + sweeping mechanical seconds hand
+            let subsec_live = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_millis() as f32 / 1000.0)
+                .unwrap_or(0.0);
+            let sec_f = if live.is_preview {
+                t.second as f32 + (live.anim_phase * 2.0) % 60.0
+            } else {
+                t.second as f32 + subsec_live
+            };
+            let hr_ang = if live.is_preview {
+                // Iconic horology 10:10 gallery framing during Studio preview
+                ((10.0 + 10.0 / 60.0) / 12.0) * TAU - FRAC_PI_2
+            } else {
+                (((t.hour % 12) as f32 + t.minute as f32 / 60.0) / 12.0) * TAU - FRAC_PI_2
+            };
+            let min_ang = if live.is_preview {
+                (10.0 / 60.0) * TAU - FRAC_PI_2
+            } else {
+                ((t.minute as f32 + sec_f / 60.0) / 60.0) * TAU - FRAC_PI_2
+            };
             let sec_ang = ((sec_f % 60.0) / 60.0) * TAU - FRAC_PI_2;
-            let hand_br = solid(rt, rgba_u8(54, 108, 214, alpha));
-            if let Some(ref hb) = hand_br {
-                let draw_hand = |ang: f32, len: f32, tail: f32, hw: f32| {
-                    let (ca, sa) = (ang.cos(), ang.sin());
-                    let (px, py) = (-sa * hw, ca * hw);
-                    let pts = [
-                        Vector2 { X: cx - ca * tail, Y: cy - sa * tail },
-                        Vector2 { X: cx + px + ca * (len * 0.18), Y: cy + py + sa * (len * 0.18) },
-                        Vector2 { X: cx + ca * len, Y: cy + sa * len },
-                        Vector2 { X: cx - px + ca * (len * 0.18), Y: cy - py + sa * (len * 0.18) },
-                    ];
-                    if let Some(sh) = sh_ref {
-                        let sh_pts = pts.map(|p| Vector2 { X: p.X, Y: p.Y + 2.5 * s });
-                        fill_polygon(rt, &sh_pts, sh);
-                    }
-                    fill_polygon(rt, &pts, hb);
-                };
-                draw_hand(hr_ang, 66.0 * s, 16.0 * s, 5.4 * s);
-                draw_hand(min_ang, 102.0 * s, 20.0 * s, 4.0 * s);
+
+            draw_3d_blued_hand(rt, cx, cy, hr_ang, 74.0 * s, 18.0 * s, 7.2 * s, alpha, s, cfg.use_shadow);
+            draw_3d_blued_hand(rt, cx, cy, min_ang, 112.0 * s, 22.0 * s, 5.4 * s, alpha, s, cfg.use_shadow);
+
+            // Refined rose-gold sweeping seconds needle staying cleanly inside the chapter track
+            if let Some(sec_sh) = solid(rt, rgba_u8(4, 6, 12, alpha * 0.35)) {
+                rt.DrawLine(
+                    Vector2 { X: cx - sec_ang.cos() * 20.0 * s + 1.5 * s, Y: cy - sec_ang.sin() * 20.0 * s + 2.6 * s },
+                    Vector2 { X: cx + sec_ang.cos() * 98.0 * s + 1.5 * s, Y: cy + sec_ang.sin() * 98.0 * s + 2.6 * s },
+                    &sec_sh,
+                    1.2 * s,
+                    round_stroke.as_ref(),
+                );
             }
-            // Sweeping rose-gold seconds needle + center pinion
             rt.DrawLine(
-                Vector2 { X: cx - sec_ang.cos() * 22.0 * s, Y: cy - sec_ang.sin() * 22.0 * s },
-                Vector2 { X: cx + sec_ang.cos() * 112.0 * s, Y: cy + sec_ang.sin() * 112.0 * s },
+                Vector2 { X: cx - sec_ang.cos() * 20.0 * s, Y: cy - sec_ang.sin() * 20.0 * s },
+                Vector2 { X: cx + sec_ang.cos() * 98.0 * s, Y: cy + sec_ang.sin() * 98.0 * s },
                 accent,
-                1.4 * s,
+                1.15 * s,
                 round_stroke.as_ref(),
             );
-            rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 7.2 * s, radiusY: 7.2 * s }, accent);
-            rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 3.0 * s, radiusY: 3.0 * s }, ink);
+            // 3D blued-steel & rose-gold center hand boss with specular catchlight
+            if let Some(cap_b) = create_radial_grad(
+                rt,
+                (cx, cy),
+                (-3.0 * s, -3.0 * s),
+                9.2 * s,
+                9.2 * s,
+                &[
+                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(136, 186, 255, alpha) },
+                    D2D1_GRADIENT_STOP { position: 0.55, color: rgba_u8(42, 88, 188, alpha) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(16, 36, 92, alpha) },
+                ],
+            ) {
+                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 8.8 * s, radiusY: 8.8 * s }, &cap_b);
+            }
+            if let Some(cap_g) = create_radial_grad(
+                rt,
+                (cx, cy),
+                (-1.5 * s, -1.5 * s),
+                4.6 * s,
+                4.6 * s,
+                &[
+                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(255, 248, 224, alpha) },
+                    D2D1_GRADIENT_STOP { position: 0.6, color: col_rgb(cfg.accent_rgb, alpha) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(88, 56, 32, alpha) },
+                ],
+            ) {
+                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 4.5 * s, radiusY: 4.5 * s }, &cap_g);
+            }
 
-            // Subtle curved sapphire crystal upper reflection
+            // 5. Domed sapphire crystal crescent glare along upper-left bevel + gentle diagonal sheen
             if let Some(gl) = create_linear_grad(
                 rt,
-                (cx - r_cavity * 0.7, cy - r_cavity * 0.9),
-                (cx + r_cavity * 0.4, cy + r_cavity * 0.2),
+                (cx - 110.0 * s, cy - 125.0 * s),
+                (cx + 52.0 * s, cy + 36.0 * s),
                 &[
-                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(255, 255, 255, alpha * 0.18) },
-                    D2D1_GRADIENT_STOP { position: 0.45, color: rgba_u8(255, 255, 255, 0.0) },
+                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(255, 252, 248, alpha * 0.22) },
+                    D2D1_GRADIENT_STOP { position: 0.36, color: rgba_u8(240, 248, 255, alpha * 0.06) },
+                    D2D1_GRADIENT_STOP { position: 0.58, color: rgba_u8(255, 255, 255, 0.0) },
                 ],
             ) {
                 rt.FillEllipse(
-                    &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r_case - 7.0 * s, radiusY: r_case - 7.0 * s },
+                    &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 132.0 * s, radiusY: 132.0 * s },
                     &gl,
                 );
+            }
+            if let Some(arc_gl) = solid(rt, rgba_u8(255, 250, 244, alpha * 0.34)) {
+                draw_arc_segments(rt, cx, cy, 129.5 * s, -PI * 0.86, PI * 0.34, 24, &arc_gl, 2.2 * s);
             }
         }
 
         // =====================================================================
-        // 2. VACUUM TUBE HI-FI — Twin glowing tubes, dual VU meters & amp deck
+        // 2. VACUUM TUBE HI-FI — Photorealistic 3D Ray-Shaded 12AX7 Tubes,
+        //    Brushed Titanium Amp Deck, Dual Backlit VU Meters & Media Controls
         // =====================================================================
         RainmeterSkinId::VacuumTubeVuPlayer => {
             let amp_top = oy + 76.0 * s;
-            let amp_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: ox + 8.0 * s,
-                    top: amp_top,
-                    right: ox + w - 8.0 * s,
-                    bottom: oy + h - 8.0 * s,
-                },
-                radiusX: 11.0 * s,
-                radiusY: 11.0 * s,
-            };
 
-            // Rear matte transformer housing behind the twin vacuum tubes
-            let xf_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: ox + 58.0 * s,
-                    top: oy + 12.0 * s,
-                    right: ox + w - 58.0 * s,
-                    bottom: amp_top + 10.0 * s,
-                },
-                radiusX: 6.0 * s,
-                radiusY: 6.0 * s,
-            };
-            if let Some(xf_g) = create_linear_grad(
-                rt,
-                (xf_rr.rect.left, xf_rr.rect.top),
-                (xf_rr.rect.left, xf_rr.rect.bottom),
-                &[
-                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(50, 52, 56, alpha) },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(22, 23, 26, alpha) },
-                ],
-            ) {
-                rt.FillRoundedRectangle(&xf_rr, &xf_g);
+            // 1. Per-pixel 3D PBR baked amp chassis, transformer, glass tubes, chrome bolts,
+            //    isolation feet, orange deck bounce & backlit VU housings (cached per accent_rgb)
+            if let Some(amp_bmp) = artisan_pbr::get_vacuum_tube_chassis_bitmap(rt, cfg.accent_rgb) {
+                let dst = D2D_RECT_F { left: ox, top: oy, right: ox + w, bottom: oy + h };
+                rt.DrawBitmap(
+                    &amp_bmp,
+                    Some(&dst),
+                    alpha,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
             }
 
-            // Twin glowing 12AX7 glass vacuum tubes (audio-reactive tungsten glow!)
+            // 2. Live audio-reactive incandescent tungsten filament pulse + top-deck orange bounce
             let bass = sample_band(live.bands, 0.16, live.anim_phase, live.is_preview);
             let treble = sample_band(live.bands, 0.68, live.anim_phase, live.is_preview);
-            let glow_boost = 0.85 + bass * 0.25;
             for (ti, tx) in [ox + 92.0 * s, ox + w - 92.0 * s].into_iter().enumerate() {
-                let ty0 = oy + 18.0 * s;
-                let ty1 = amp_top + 6.0 * s;
-                let tw = 24.0 * s;
-                let pulse = if ti == 0 { glow_boost } else { 0.85 + treble * 0.25 };
-
-                // Warm radial amber tube bloom halo
-                if let Some(halo) = create_radial_grad(
+                let lvl = if ti == 0 { bass } else { treble };
+                let pulse = (0.35 + lvl * 0.65).clamp(0.25, 1.0);
+                // Pulsing filament core glow inside lower glass bulb
+                if let Some(fil_g) = create_radial_grad(
                     rt,
-                    (tx, ty1 - 14.0 * s),
+                    (tx, oy + 63.0 * s),
                     (0.0, 0.0),
-                    42.0 * s,
-                    38.0 * s,
+                    24.0 * s,
+                    20.0 * s,
                     &[
-                        D2D1_GRADIENT_STOP { position: 0.0, color: col_rgb(cfg.accent_rgb, (alpha * 0.52 * pulse).min(1.0)) },
-                        D2D1_GRADIENT_STOP { position: 0.55, color: col_rgb(cfg.accent_rgb, alpha * 0.16) },
+                        D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(255, 244, 198, alpha * 0.44 * pulse) },
+                        D2D1_GRADIENT_STOP { position: 0.45, color: col_rgb(cfg.accent_rgb, alpha * 0.32 * pulse) },
                         D2D1_GRADIENT_STOP { position: 1.0, color: col_rgb(cfg.accent_rgb, 0.0) },
                     ],
                 ) {
                     rt.FillEllipse(
-                        &D2D1_ELLIPSE { point: Vector2 { X: tx, Y: ty1 - 14.0 * s }, radiusX: 42.0 * s, radiusY: 38.0 * s },
-                        &halo,
+                        &D2D1_ELLIPSE { point: Vector2 { X: tx, Y: oy + 63.0 * s }, radiusX: 24.0 * s, radiusY: 20.0 * s },
+                        &fil_g,
                     );
                 }
-                // Glass envelope
-                let tube_rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F { left: tx - tw, top: ty0, right: tx + tw, bottom: ty1 },
-                    radiusX: tw,
-                    radiusY: 16.0 * s,
-                };
-                if let Some(tg) = create_linear_grad(
+                // Warm orange audio-reactive reflection pooling on the brushed aluminum top deck
+                if let Some(deck_g) = create_radial_grad(
                     rt,
-                    (tx - tw, ty0),
-                    (tx + tw, ty0),
+                    (tx, amp_top + 4.0 * s),
+                    (0.0, 0.0),
+                    34.0 * s,
+                    8.5 * s,
                     &[
-                        D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(215, 224, 238, alpha * 0.28) },
-                        D2D1_GRADIENT_STOP { position: 0.32, color: rgba_u8(46, 36, 28, alpha * 0.72) },
-                        D2D1_GRADIENT_STOP { position: 0.82, color: rgba_u8(255, 232, 200, alpha * 0.22) },
-                        D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(245, 248, 255, alpha * 0.36) },
+                        D2D1_GRADIENT_STOP { position: 0.0, color: col_rgb(cfg.accent_rgb, alpha * 0.34 * pulse) },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: col_rgb(cfg.accent_rgb, 0.0) },
                     ],
                 ) {
-                    rt.FillRoundedRectangle(&tube_rr, &tg);
-                }
-                // Internal metal anode plates + bright incandescent orange filament
-                if let Some(plate) = solid(rt, rgba_u8(96, 98, 106, alpha * 0.72)) {
-                    rt.FillRectangle(
-                        &D2D_RECT_F { left: tx - 11.0 * s, top: ty0 + 16.0 * s, right: tx + 11.0 * s, bottom: ty1 - 12.0 * s },
-                        &plate,
-                    );
-                }
-                if let Some(fil) = solid(rt, lerp_rgb(cfg.accent_rgb, 0xFFF3C4, 0.55, alpha)) {
                     rt.FillEllipse(
-                        &D2D1_ELLIPSE { point: Vector2 { X: tx, Y: ty1 - 14.0 * s }, radiusX: 11.0 * s, radiusY: 7.0 * s },
-                        &fil,
+                        &D2D1_ELLIPSE { point: Vector2 { X: tx, Y: amp_top + 4.0 * s }, radiusX: 34.0 * s, radiusY: 8.5 * s },
+                        &deck_g,
                     );
-                    rt.DrawLine(
-                        Vector2 { X: tx - 4.0 * s, Y: ty0 + 18.0 * s },
-                        Vector2 { X: tx - 4.0 * s, Y: ty1 - 12.0 * s },
-                        &fil,
-                        1.5 * s,
-                        None,
-                    );
-                    rt.DrawLine(
-                        Vector2 { X: tx + 4.0 * s, Y: ty0 + 18.0 * s },
-                        Vector2 { X: tx + 4.0 * s, Y: ty1 - 12.0 * s },
-                        &fil,
-                        1.5 * s,
-                        None,
-                    );
-                }
-                if let Some(rim) = solid(rt, rgba_u8(230, 236, 248, alpha * 0.44)) {
-                    rt.DrawRoundedRectangle(&tube_rr, &rim, 1.1 * s, None);
                 }
             }
 
-            // Brushed gunmetal amplifier chassis
-            if let Some(sh) = sh_ref {
-                rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: amp_rr.rect.left,
-                            top: amp_rr.rect.top + 4.5 * s,
-                            right: amp_rr.rect.right,
-                            bottom: amp_rr.rect.bottom + 4.5 * s,
-                        },
-                        radiusX: 11.0 * s,
-                        radiusY: 11.0 * s,
-                    },
-                    sh,
-                );
-            }
-            if let Some(ch_g) = create_linear_grad(
-                rt,
-                (amp_rr.rect.left, amp_rr.rect.top),
-                (amp_rr.rect.left, amp_rr.rect.bottom),
-                &[
-                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(54, 56, 62, alpha * 0.98) },
-                    D2D1_GRADIENT_STOP { position: 0.14, color: rgba_u8(30, 31, 35, alpha * 0.98) },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(16, 17, 20, alpha * 0.99) },
-                ],
-            ) {
-                rt.FillRoundedRectangle(&amp_rr, &ch_g);
-            }
-            if let Some(rim) = solid(rt, rgba_u8(178, 184, 196, alpha * 0.42)) {
-                rt.DrawRoundedRectangle(&amp_rr, &rim, 1.2 * s, None);
-            }
-            // 4 machined corner hex screws
-            if let Some(sc_br) = solid(rt, rgba_u8(162, 168, 178, alpha * 0.78)) {
-                for (sx, sy) in [
-                    (amp_rr.rect.left + 11.0 * s, amp_rr.rect.top + 11.0 * s),
-                    (amp_rr.rect.right - 11.0 * s, amp_rr.rect.top + 11.0 * s),
-                    (amp_rr.rect.left + 11.0 * s, amp_rr.rect.bottom - 11.0 * s),
-                    (amp_rr.rect.right - 11.0 * s, amp_rr.rect.bottom - 11.0 * s),
-                ] {
-                    rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: sx, Y: sy }, radiusX: 3.4 * s, radiusY: 3.4 * s }, &sc_br);
-                }
-            }
-
-            // Dual backlit warm-cream analog VU meters
-            let vu_w = 116.0 * s;
+            // 3. Dual precision vintage analog VU meters with graduated dB arcs & shadowed needles
+            let vu_w = 114.0 * s;
             let vu_h = 46.0 * s;
-            let vu_y = amp_top + 16.0 * s;
-            for (vi, vx) in [ox + 34.0 * s, ox + w - 34.0 * s - vu_w].into_iter().enumerate() {
-                let vr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F { left: vx, top: vu_y, right: vx + vu_w, bottom: vu_y + vu_h },
-                    radiusX: 4.5 * s,
-                    radiusY: 4.5 * s,
-                };
-                if let Some(vg) = create_linear_grad(
-                    rt,
-                    (vx, vu_y),
-                    (vx, vu_y + vu_h),
-                    &[
-                        D2D1_GRADIENT_STOP { position: 0.0, color: lerp_rgb(cfg.accent_rgb, 0xFFF3D4, 0.72, alpha) },
-                        D2D1_GRADIENT_STOP { position: 1.0, color: lerp_rgb(cfg.accent_rgb, 0xE2BA78, 0.45, alpha) },
-                    ],
-                ) {
-                    rt.FillRoundedRectangle(&vr, &vg);
-                }
+            let vu_y = amp_top + 18.0 * s;
+            let tf_vu = make_resolved_tf(
+                dw,
+                custom_fonts,
+                &serif_fams,
+                9.5 * s,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+            let tf_db = make_resolved_tf(
+                dw,
+                custom_fonts,
+                &sans_fams,
+                5.8 * s,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+            for (vi, vx) in [ox + 32.0 * s, ox + w - 32.0 * s - vu_w].into_iter().enumerate() {
+                let vr = D2D_RECT_F { left: vx, top: vu_y, right: vx + vu_w, bottom: vu_y + vu_h };
                 let piv_x = vx + vu_w * 0.5;
-                let piv_y = vu_y + vu_h + 10.0 * s;
-                let arc_r = 46.0 * s;
-                if let Some(scale_br) = solid(rt, rgba_u8(42, 34, 24, alpha * 0.8)) {
-                    draw_arc_segments(rt, piv_x, piv_y, arc_r, -PI * 0.76, PI * 0.36, 20, &scale_br, 1.2 * s);
+                let piv_y = vu_y + vu_h + 11.0 * s;
+                let arc_r = 44.5 * s;
+
+                rt.PushAxisAlignedClip(&vr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                // Main espresso dB scale arc (-20 .. 0) & crimson overload arc (0 .. +3)
+                if let Some(scale_br) = solid(rt, rgba_u8(40, 28, 18, alpha * 0.86)) {
+                    draw_arc_segments(rt, piv_x, piv_y, arc_r, -PI * 0.77, PI * 0.37, 22, &scale_br, 1.15 * s);
+                    draw_arc_segments(rt, piv_x, piv_y, arc_r - 3.0 * s, -PI * 0.77, PI * 0.37, 22, &scale_br, 0.55 * s);
+                    // 13 fine radial dB graduation ticks
+                    for tk in 0..=12usize {
+                        let frac = tk as f32 / 12.0;
+                        let a = -PI * 0.77 + frac * (PI * 0.54);
+                        let maj = tk % 3 == 0;
+                        let r0 = arc_r - 0.5 * s;
+                        let r1 = arc_r + if maj { 4.2 * s } else { 2.4 * s };
+                        if frac < 0.69 {
+                            rt.DrawLine(
+                                Vector2 { X: piv_x + a.cos() * r0, Y: piv_y + a.sin() * r0 },
+                                Vector2 { X: piv_x + a.cos() * r1, Y: piv_y + a.sin() * r1 },
+                                &scale_br,
+                                if maj { 1.1 * s } else { 0.7 * s },
+                                None,
+                            );
+                        }
+                    }
                 }
-                if let Some(red_br) = solid(rt, rgba_u8(198, 42, 38, alpha * 0.9)) {
-                    draw_arc_segments(rt, piv_x, piv_y, arc_r, -PI * 0.40, PI * 0.16, 12, &red_br, 1.7 * s);
+                if let Some(red_br) = solid(rt, rgba_u8(194, 38, 34, alpha * 0.94)) {
+                    draw_arc_segments(rt, piv_x, piv_y, arc_r, -PI * 0.40, PI * 0.17, 12, &red_br, 2.0 * s);
+                    for tk in 9..=12usize {
+                        let frac = tk as f32 / 12.0;
+                        let a = -PI * 0.77 + frac * (PI * 0.54);
+                        rt.DrawLine(
+                            Vector2 { X: piv_x + a.cos() * (arc_r - 0.5 * s), Y: piv_y + a.sin() * (arc_r - 0.5 * s) },
+                            Vector2 { X: piv_x + a.cos() * (arc_r + 3.8 * s), Y: piv_y + a.sin() * (arc_r + 3.8 * s) },
+                            &red_br,
+                            1.05 * s,
+                            None,
+                        );
+                    }
                 }
-                // Live sweeping VU needle
-                let lvl = if vi == 0 { bass } else { treble };
-                let n_ang = -PI * 0.74 + lvl.clamp(0.05, 0.96) * (PI * 0.48);
-                rt.PushAxisAlignedClip(&vr.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                if let Some(nd_br) = solid(rt, rgba_u8(28, 22, 18, alpha)) {
-                    rt.DrawLine(
-                        Vector2 { X: piv_x, Y: piv_y },
-                        Vector2 { X: piv_x + n_ang.cos() * (arc_r + 3.0 * s), Y: piv_y + n_ang.sin() * (arc_r + 3.0 * s) },
-                        &nd_br,
-                        1.45 * s,
-                        round_stroke.as_ref(),
-                    );
+                if let Some(ref tfd) = tf_db {
+                    if let Some(dk) = solid(rt, rgba_u8(46, 34, 22, alpha * 0.82)) {
+                        for &(lbl, frac) in &[("-20", 0.04f32), ("-7", 0.34), ("0", 0.67), ("+3", 0.95)] {
+                            let a = -PI * 0.77 + frac * (PI * 0.54);
+                            let lx_d = piv_x + a.cos() * (arc_r - 7.8 * s);
+                            let ly_d = piv_y + a.sin() * (arc_r - 7.8 * s);
+                            draw_shadowed_text(
+                                rt,
+                                lbl,
+                                tfd,
+                                D2D_RECT_F { left: lx_d - 12.0 * s, top: ly_d - 5.0 * s, right: lx_d + 12.0 * s, bottom: ly_d + 5.0 * s },
+                                &dk,
+                                None,
+                                s,
+                                false,
+                            );
+                        }
+                    }
                 }
-                rt.PopAxisAlignedClip();
-                if let Some(tf_vu) = make_resolved_tf(
-                    dw,
-                    custom_fonts,
-                    &sans_fams,
-                    9.5 * s,
-                    DWRITE_FONT_WEIGHT_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                ) {
-                    if let Some(dk) = solid(rt, rgba_u8(38, 30, 22, alpha * 0.88)) {
+                if let Some(ref tfv) = tf_vu {
+                    if let Some(dk) = solid(rt, rgba_u8(36, 26, 18, alpha * 0.88)) {
                         draw_shadowed_text(
                             rt,
                             "VU",
-                            &tf_vu,
-                            D2D_RECT_F { left: vx, top: vu_y + 27.0 * s, right: vx + vu_w, bottom: vu_y + 44.0 * s },
+                            tfv,
+                            D2D_RECT_F { left: vx, top: vu_y + 21.5 * s, right: vx + vu_w, bottom: vu_y + 34.5 * s },
                             &dk,
                             None,
                             s,
@@ -771,9 +1430,38 @@ pub(super) unsafe fn draw_artisan_skin(
                         );
                     }
                 }
+
+                // Live ballistic VU needle with soft cast shadow onto cream dial face
+                let lvl = if vi == 0 { bass } else { treble };
+                let n_ang = -PI * 0.74 + lvl.clamp(0.08, 0.95) * (PI * 0.48);
+                let tip_x = piv_x + n_ang.cos() * (arc_r + 4.5 * s);
+                let tip_y = piv_y + n_ang.sin() * (arc_r + 4.5 * s);
+                if let Some(nsh) = solid(rt, rgba_u8(44, 26, 10, alpha * 0.34)) {
+                    rt.DrawLine(
+                        Vector2 { X: piv_x + 2.0 * s, Y: piv_y + 1.5 * s },
+                        Vector2 { X: tip_x + 2.0 * s, Y: tip_y + 1.5 * s },
+                        &nsh,
+                        1.7 * s,
+                        round_stroke.as_ref(),
+                    );
+                }
+                if let Some(nd_br) = solid(rt, rgba_u8(24, 18, 14, alpha)) {
+                    rt.DrawLine(
+                        Vector2 { X: piv_x, Y: piv_y },
+                        Vector2 { X: tip_x, Y: tip_y },
+                        &nd_br,
+                        1.45 * s,
+                        round_stroke.as_ref(),
+                    );
+                }
+                // Dark pivot cap at bottom-center of meter
+                if let Some(cap) = solid(rt, rgba_u8(26, 24, 24, alpha)) {
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: piv_x, Y: vu_y + vu_h + 2.0 * s }, radiusX: 9.0 * s, radiusY: 6.5 * s }, &cap);
+                }
+                rt.PopAxisAlignedClip();
             }
 
-            // Bottom Media Strip: Album Art + Track Title + Artist + Interactive Controls
+            // 4. Bottom Media Deck: Recessed Album Art + Crisp Title/Artist + Audiophile Controls
             let cov_rc = D2D_RECT_F {
                 left: ox + 26.0 * s,
                 top: amp_top + 74.0 * s,
@@ -781,25 +1469,50 @@ pub(super) unsafe fn draw_artisan_skin(
                 bottom: amp_top + 138.0 * s,
             };
             if let Some(bmp) = live.cover_bmp {
-                draw_cover_rounded(rt, bmp, cov_rc, 6.0 * s, alpha);
-            } else if let Some(cg) = create_linear_grad(
-                rt,
-                (cov_rc.left, cov_rc.top),
-                (cov_rc.right, cov_rc.bottom),
-                &[
-                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(48, 42, 34, alpha) },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: col_rgb(cfg.accent_rgb, alpha * 0.55) },
-                ],
-            ) {
-                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cov_rc, radiusX: 6.0 * s, radiusY: 6.0 * s }, &cg);
+                draw_cover_rounded(rt, bmp, cov_rc, 5.5 * s, alpha);
+            } else {
+                // Moody golden-horizon twilight cover placeholder ("Nocturne in Gold")
+                if let Some(cg) = create_linear_grad(
+                    rt,
+                    (cov_rc.left, cov_rc.top),
+                    (cov_rc.left, cov_rc.bottom),
+                    &[
+                        D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(28, 30, 34, alpha) },
+                        D2D1_GRADIENT_STOP { position: 0.56, color: rgba_u8(74, 62, 42, alpha) },
+                        D2D1_GRADIENT_STOP { position: 0.72, color: lerp_rgb(cfg.accent_rgb, 0xFFE8B0, 0.52, alpha) },
+                        D2D1_GRADIENT_STOP { position: 0.78, color: rgba_u8(28, 22, 16, alpha) },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(12, 11, 12, alpha) },
+                    ],
+                ) {
+                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cov_rc, radiusX: 5.5 * s, radiusY: 5.5 * s }, &cg);
+                }
+                // Warm reflected sun streak on water inside album art
+                if let Some(sun) = create_radial_grad(
+                    rt,
+                    (cov_rc.left + 32.0 * s, cov_rc.top + 45.0 * s),
+                    (0.0, 0.0),
+                    24.0 * s,
+                    12.0 * s,
+                    &[
+                        D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(255, 246, 206, alpha * 0.85) },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(255, 188, 92, 0.0) },
+                    ],
+                ) {
+                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cov_rc, radiusX: 5.5 * s, radiusY: 5.5 * s }, &sun);
+                }
+            }
+            if let Some(cov_rim) = solid(rt, rgba_u8(255, 255, 255, alpha * 0.14)) {
+                rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cov_rc, radiusX: 5.5 * s, radiusY: 5.5 * s }, &cov_rim, 0.9 * s, None);
             }
 
-            let title = if live.media.title.is_empty() {
+            let is_placeholder_title = live.media.title.is_empty()
+                || (live.is_preview && live.media.title.eq_ignore_ascii_case("Autumn Sanctuary"));
+            let title = if is_placeholder_title {
                 "Nocturne in Gold"
             } else {
                 live.media.title.as_str()
             };
-            let artist = if live.media.artist.is_empty() {
+            let artist = if is_placeholder_title || live.media.artist.is_empty() {
                 "Midnight Ensemble"
             } else {
                 live.media.artist.as_str()
@@ -808,7 +1521,7 @@ pub(super) unsafe fn draw_artisan_skin(
                 dw,
                 custom_fonts,
                 &sans_fams,
-                14.0 * s,
+                14.5 * s,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -839,7 +1552,7 @@ pub(super) unsafe fn draw_artisan_skin(
                     rt,
                     artist,
                     &tf_a,
-                    D2D_RECT_F { left: ox + 102.0 * s, top: amp_top + 94.0 * s, right: ox + w - 22.0 * s, bottom: amp_top + 112.0 * s },
+                    D2D_RECT_F { left: ox + 102.0 * s, top: amp_top + 95.0 * s, right: ox + w - 22.0 * s, bottom: amp_top + 113.0 * s },
                     ink_soft,
                     sh_ref,
                     s,
@@ -847,109 +1560,122 @@ pub(super) unsafe fn draw_artisan_skin(
                 );
             }
             if let Some(rects) = rainmeter_media_button_rects(RainmeterSkinId::VacuumTubeVuPlayer) {
-                draw_transport_icons(rt, rects, ox, oy, s, live.media.is_playing, live.hover_btn, ink, accent, sh_ref);
+                draw_transport_icons(rt, rects, ox, oy, s, live.media.is_playing || live.is_preview, live.hover_btn, ink, accent, sh_ref);
+                // Subtle audiophile Shuffle & Repeat decorative flanking glyphs
+                let cy_btn = oy + 204.0 * s;
+                if let Some(sub_ic) = solid(rt, rgba_u8(186, 192, 202, alpha * 0.56)) {
+                    let shx = ox + 105.0 * s;
+                    rt.DrawLine(Vector2 { X: shx - 4.0 * s, Y: cy_btn - 2.6 * s }, Vector2 { X: shx + 4.0 * s, Y: cy_btn + 2.6 * s }, &sub_ic, 1.15 * s, round_stroke.as_ref());
+                    rt.DrawLine(Vector2 { X: shx - 4.0 * s, Y: cy_btn + 2.6 * s }, Vector2 { X: shx + 4.0 * s, Y: cy_btn - 2.6 * s }, &sub_ic, 1.15 * s, round_stroke.as_ref());
+                    let rpx = ox + 244.0 * s;
+                    rt.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: rpx - 4.5 * s, top: cy_btn - 3.0 * s, right: rpx + 4.5 * s, bottom: cy_btn + 3.0 * s },
+                            radiusX: 2.2 * s,
+                            radiusY: 2.2 * s,
+                        },
+                        &sub_ic,
+                        1.1 * s,
+                        None,
+                    );
+                }
             }
         }
 
         // =====================================================================
-        // 3. SAPPHIRE COMPLICATIONS — Triple dark-sapphire Weather / CPU / RAM dials
+        // 3. SAPPHIRE COMPLICATIONS — Triple Anisotropic Brushed-Titanium Watch
+        //    Dials with Sunburst Obsidian Face, 60 Ticks & Champagne Gold Arcs
         // =====================================================================
         RainmeterSkinId::SapphireComplicationRings => {
             let r_dial = 56.0 * s;
+            let r_bmp = r_dial / 0.895; // aligns baked r_outer=0.895 exactly to r_dial with soft shadow margin
             let cy = oy + 64.0 * s;
             let temp_str = format!("{:.0}°C", live.weather_temp_c);
-            let cpu_str = format!("{:.0}%", live.cpu_pct.clamp(0.0, 100.0));
-            let ram_str = format!("{:.0}%", live.ram_pct.clamp(0.0, 100.0));
+            let cpu_pct = if live.is_preview && live.cpu_pct < 1.0 { 14.0 } else { live.cpu_pct.clamp(0.0, 100.0) };
+            let ram_pct = if live.is_preview && live.ram_pct < 1.0 { 38.0 } else { live.ram_pct.clamp(0.0, 100.0) };
+            let cpu_str = format!("{:.0}%", cpu_pct);
+            let ram_str = format!("{:.0}%", ram_pct);
             let dials: [(&str, &str, &str, f32, bool); 3] = [
                 ("Weather", "", &temp_str, ((live.weather_temp_c + 10.0) / 50.0).clamp(0.15, 0.95), true),
-                ("System", "CPU", &cpu_str, (live.cpu_pct / 100.0).clamp(0.05, 1.0), false),
-                ("Memory", "RAM", &ram_str, (live.ram_pct / 100.0).clamp(0.05, 1.0), false),
+                ("System", "CPU", &cpu_str, (cpu_pct / 100.0).clamp(0.06, 1.0), false),
+                ("Memory", "RAM", &ram_str, (ram_pct / 100.0).clamp(0.06, 1.0), false),
             ];
+            let dial_bmp = artisan_pbr::get_sapphire_dial_bitmap(rt, cfg.accent_rgb);
+
             for (i, &(caption, top_lbl, val_str, frac, is_sun)) in dials.iter().enumerate() {
                 let cx = ox + 66.0 * s + (i as f32) * 138.0 * s;
-                if let Some(sh) = sh_ref {
-                    rt.FillEllipse(
-                        &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy + 4.0 * s }, radiusX: r_dial + 2.0 * s, radiusY: r_dial + 2.0 * s },
-                        sh,
-                    );
-                }
-                // Sapphire dark ceramic dial body
-                if let Some(bg) = create_radial_grad(
-                    rt,
-                    (cx, cy),
-                    (-14.0 * s, -16.0 * s),
-                    r_dial,
-                    r_dial,
-                    &[
-                        D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(54, 58, 66, alpha * 0.96) },
-                        D2D1_GRADIENT_STOP { position: 0.76, color: rgba_u8(20, 22, 26, alpha * 0.98) },
-                        D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(10, 11, 14, alpha) },
-                    ],
-                ) {
-                    rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r_dial, radiusY: r_dial }, &bg);
-                }
-                // Polished titanium outer bezel rim
-                if let Some(bz) = create_linear_grad(
-                    rt,
-                    (cx - r_dial, cy - r_dial),
-                    (cx + r_dial, cy + r_dial),
-                    &[
-                        D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(226, 232, 240, alpha * 0.85) },
-                        D2D1_GRADIENT_STOP { position: 0.5, color: rgba_u8(94, 98, 108, alpha * 0.72) },
-                        D2D1_GRADIENT_STOP { position: 1.0, color: col_rgb(cfg.accent_rgb, alpha * 0.85) },
-                    ],
-                ) {
-                    rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r_dial, radiusY: r_dial }, &bz, 2.2 * s, None);
-                }
-                // 36 crisp bezel micro-ticks
-                for tk in 0..36usize {
-                    let a = (tk as f32 / 36.0) * TAU - FRAC_PI_2;
-                    let maj = tk % 3 == 0;
-                    let r0 = r_dial - if maj { 8.5 * s } else { 5.0 * s };
-                    let r1 = r_dial - 2.2 * s;
-                    rt.DrawLine(
-                        Vector2 { X: cx + a.cos() * r0, Y: cy + a.sin() * r0 },
-                        Vector2 { X: cx + a.cos() * r1, Y: cy + a.sin() * r1 },
-                        if maj { accent } else { ink_dim },
-                        if maj { 1.3 * s } else { 0.75 * s },
+
+                // 1. Per-pixel 3D PBR baked brushed-titanium stepped bezel, sunburst obsidian face,
+                //    60 crisp graduation ticks & domed sapphire crystal glare
+                if let Some(ref bmp) = dial_bmp {
+                    let dst = D2D_RECT_F {
+                        left: cx - r_bmp,
+                        top: cy - r_bmp,
+                        right: cx + r_bmp,
+                        bottom: cy + r_bmp,
+                    };
+                    rt.DrawBitmap(
+                        bmp,
+                        Some(&dst),
+                        alpha,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                         None,
                     );
                 }
-                // Champagne gold progress arc inside CPU / RAM dials
+
+                // 2. Dynamic dial complication content (Champagne gold arc on CPU/RAM, crisp sun on Weather)
                 if !is_sun {
-                    draw_arc_segments(
+                    let arc_r = r_dial - 9.2 * s;
+                    // Subtle recessed dark circular progress track
+                    if let Some(trk) = solid(rt, rgba_u8(12, 14, 18, alpha * 0.48)) {
+                        rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: arc_r, radiusY: arc_r }, &trk, 3.8 * s, None);
+                    }
+                    // Soft warm champagne glow behind active progress sweep
+                    if let Some(glow) = solid(rt, col_rgb(cfg.accent_rgb, alpha * 0.22)) {
+                        draw_arc_segments(rt, cx, cy, arc_r, -FRAC_PI_2, frac * TAU, 36, &glow, 6.2 * s);
+                    }
+                    // Machined brushed champagne-gold progress arc
+                    if let Some(arc_g) = create_linear_grad(
                         rt,
-                        cx,
-                        cy,
-                        r_dial - 13.5 * s,
-                        -FRAC_PI_2,
-                        frac * TAU,
-                        32,
-                        accent,
-                        3.4 * s,
-                    );
+                        (cx - arc_r, cy - arc_r),
+                        (cx + arc_r, cy + arc_r),
+                        &[
+                            D2D1_GRADIENT_STOP { position: 0.0, color: lerp_rgb(cfg.accent_rgb, 0xFFF2D6, 0.56, alpha) },
+                            D2D1_GRADIENT_STOP { position: 0.55, color: col_rgb(cfg.accent_rgb, alpha) },
+                            D2D1_GRADIENT_STOP { position: 1.0, color: lerp_rgb(cfg.accent_rgb, 0x7A5C36, 0.48, alpha) },
+                        ],
+                    ) {
+                        draw_arc_segments(rt, cx, cy, arc_r, -FRAC_PI_2, frac * TAU, 36, &arc_g, 3.6 * s);
+                    }
+                    // Crisp inner highlight ridge along progress arc
+                    if let Some(hi) = solid(rt, rgba_u8(255, 246, 224, alpha * 0.48)) {
+                        draw_arc_segments(rt, cx, cy, arc_r - 1.0 * s, -FRAC_PI_2, frac * TAU, 36, &hi, 0.8 * s);
+                    }
                 } else {
-                    // Minimalist solar line-art emblem in Weather dial
-                    let sy = cy - 16.0 * s;
-                    rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: sy }, radiusX: 6.5 * s, radiusY: 6.5 * s }, accent, 1.5 * s, None);
-                    for ray in 0..8usize {
-                        let ra = (ray as f32 / 8.0) * TAU;
-                        rt.DrawLine(
-                            Vector2 { X: cx + ra.cos() * 9.5 * s, Y: sy + ra.sin() * 9.5 * s },
-                            Vector2 { X: cx + ra.cos() * 13.5 * s, Y: sy + ra.sin() * 13.5 * s },
-                            accent,
-                            1.25 * s,
-                            round_stroke.as_ref(),
-                        );
+                    // Ultra-clean Swiss minimalist solar line-art emblem in Weather dial
+                    let sy = cy - 17.5 * s;
+                    if let Some(sun_br) = solid(rt, lerp_rgb(cfg.color_rgb, 0xF5EBD8, 0.35, alpha * 0.94)) {
+                        rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: sy }, radiusX: 6.2 * s, radiusY: 6.2 * s }, &sun_br, 1.35 * s, None);
+                        for ray in 0..8usize {
+                            let ra = (ray as f32 / 8.0) * TAU;
+                            rt.DrawLine(
+                                Vector2 { X: cx + ra.cos() * 9.0 * s, Y: sy + ra.sin() * 9.0 * s },
+                                Vector2 { X: cx + ra.cos() * 13.0 * s, Y: sy + ra.sin() * 13.0 * s },
+                                &sun_br,
+                                1.15 * s,
+                                round_stroke.as_ref(),
+                            );
+                        }
                     }
                 }
+
                 if !top_lbl.is_empty() {
                     if let Some(tf_tl) = make_resolved_tf(
                         dw,
                         custom_fonts,
                         &light_fams,
                         11.5 * s,
-                        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                        DWRITE_FONT_WEIGHT_NORMAL,
                         DWRITE_TEXT_ALIGNMENT_CENTER,
                         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                     ) {
@@ -969,7 +1695,7 @@ pub(super) unsafe fn draw_artisan_skin(
                     dw,
                     custom_fonts,
                     &sans_fams,
-                    20.0 * s,
+                    21.5 * s,
                     DWRITE_FONT_WEIGHT_LIGHT,
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -978,7 +1704,12 @@ pub(super) unsafe fn draw_artisan_skin(
                         rt,
                         val_str,
                         &tf_val,
-                        D2D_RECT_F { left: cx - 40.0 * s, top: cy - 4.0 * s, right: cx + 40.0 * s, bottom: cy + 24.0 * s },
+                        D2D_RECT_F {
+                            left: cx - 42.0 * s,
+                            top: if is_sun { cy - 1.0 * s } else { cy - 4.0 * s },
+                            right: cx + 42.0 * s,
+                            bottom: if is_sun { cy + 27.0 * s } else { cy + 24.0 * s },
+                        },
                         ink,
                         sh_ref,
                         s,
@@ -998,7 +1729,7 @@ pub(super) unsafe fn draw_artisan_skin(
                         rt,
                         caption,
                         &tf_cap,
-                        D2D_RECT_F { left: cx - 52.0 * s, top: cy + r_dial + 6.0 * s, right: cx + 52.0 * s, bottom: cy + r_dial + 24.0 * s },
+                        D2D_RECT_F { left: cx - 52.0 * s, top: cy + r_dial + 6.5 * s, right: cx + 52.0 * s, bottom: cy + r_dial + 24.5 * s },
                         ink_soft,
                         sh_ref,
                         s,
@@ -1526,7 +2257,15 @@ pub(super) unsafe fn draw_artisan_skin(
             // Outer cyan ring + animated sweeping seconds arc + amber telemetry accent
             rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r_ring, radiusY: r_ring }, accent, 1.55 * s, None);
             rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r_inner, radiusY: r_inner }, ink_dim, 0.9 * s, None);
-            let sec_f = (t.second as f32 + if live.is_preview { (live.anim_phase * 2.5) % 60.0 } else { 0.0 }) / 60.0;
+            let subsec_live = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_millis() as f32 / 1000.0)
+                .unwrap_or(0.0);
+            let sec_f = (if live.is_preview {
+                (t.second as f32 + (live.anim_phase * 2.5) % 60.0) % 60.0
+            } else {
+                t.second as f32 + subsec_live
+            }) / 60.0;
             if let Some(amb) = solid(rt, rgba_u8(255, 178, 76, alpha * 0.88)) {
                 draw_arc_segments(rt, cx, cy, r_inner + 4.0 * s, -FRAC_PI_2, (sec_f.max(0.06)) * TAU, 36, &amb, 2.2 * s);
             }

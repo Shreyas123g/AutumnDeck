@@ -11,8 +11,18 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 #[path = "rainmeter_skins_flagship.rs"]
 mod flagship;
+#[path = "rainmeter_skins_artisan_pbr.rs"]
+mod artisan_pbr;
 #[path = "rainmeter_skins_artisan.rs"]
 mod artisan;
+
+pub fn evict_artisan_rt(rt: &ID2D1RenderTarget) {
+    artisan_pbr::evict_rt(rt);
+}
+
+pub fn evict_artisan_all() {
+    artisan_pbr::evict_all();
+}
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -323,7 +333,7 @@ pub fn rainmeter_media_button_rects(id: RainmeterSkinId) -> Option<[(f32, f32, f
     }
 }
 
-/// Hit-tests clickable transport controls (`0 = Prev, 1 = Play/Pause, 2 = Next`) in skin-local DIPs.
+/// Hit-tests clickable buttons inside `(0..lw, 0..lh)` in skin-local DIPs (media controls on players).
 pub fn hit_rainmeter_skin_button(id: RainmeterSkinId, lx: f32, ly: f32) -> Option<u8> {
     let rects = rainmeter_media_button_rects(id)?;
     for (idx, &(x0, y0, x1, y1)) in rects.iter().enumerate() {
@@ -2605,7 +2615,7 @@ pub unsafe fn draw_rainmeter_skin(
             );
         }
 
-        // Artisan Collector Collection (10 luxury handcrafted skins)
+        // Artisan Collector Collection (10 luxury handcrafted skins + 3 Pro Live Data Skins)
         RainmeterSkinId::TourbillonSkeleton
         | RainmeterSkinId::VacuumTubeVuPlayer
         | RainmeterSkinId::SapphireComplicationRings

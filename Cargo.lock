@@ -4,10 +4,12 @@ version = 4
 
 [[package]]
 name = "autumn_deck"
-version = "1.7.0"
+version = "2.2.1"
 dependencies = [
  "windows",
+ "windows-collections",
  "windows-core",
+ "windows-future",
  "windows-numerics",
 ]
 

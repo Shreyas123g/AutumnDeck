@@ -9,15 +9,25 @@ mod glass_menu;
 mod horology_pbr;
 mod horology_widgets;
 mod liquid_backdrop;
+mod live_wallpaper_atlases;
+mod live_wallpaper_bakers_hd;
+mod live_wallpaper_geo_earth;
+mod live_wallpaper_shaders;
+mod live_wallpaper_shaders_ext;
+mod live_wallpaper_shaders_ext2;
+mod live_wallpaper_stellarium;
 mod mac_dock;
 mod rainmeter_skins;
 mod realistic_pbr;
 mod settings_ui;
+mod smart_rules;
+mod soundscapes;
 mod suites;
 mod system_media;
 mod taskbar_hide;
 mod taskbar_styler;
 mod theme;
+mod updater;
 mod video_wallpaper;
 mod widgets_extra;
 mod widgets_phase2;
@@ -111,6 +121,7 @@ const WM_APP_OPEN_ONBOARDING: u32 = WM_APP + 30;
 const WM_APP_DOCK_ICON_READY: u32 = WM_APP + 31;
 const WM_APP_WP_STATE_CHANGED: u32 = WM_APP + 32;
 const WM_APP_DUPLICATE_LAUNCH: u32 = WM_APP + 35;
+const WM_APP_UPDATE_STATE: u32 = WM_APP + 36;
 const WM_APP_TRAY_OVERFLOW_FALLBACK: u32 = mac_dock::WM_APP_TRAY_OVERFLOW_FALLBACK;
 const WM_APP_TRAY_OVERFLOW_DONE: u32 = mac_dock::WM_APP_TRAY_OVERFLOW_DONE;
 
@@ -130,6 +141,7 @@ const TIMER_BOOT_WP: usize = 113;
 const TIMER_DOCK_SYNC_DEBOUNCE: usize = 114;
 const TIMER_CONFIG_SAVE_DEBOUNCE: usize = 115;
 const TIMER_DISPLAY_SETTLE: usize = 116;
+const TIMER_AUTO_UPDATE: usize = 117;
 
 static DOCK_SYNC_QUEUED: AtomicBool = AtomicBool::new(false);
 static EVAL_SCHED_QUEUED: AtomicBool = AtomicBool::new(false);
@@ -183,6 +195,9 @@ struct AppState {
     settings: SettingsController,
     widgets: desktop_widgets::DesktopWidgets,
     wallpaper: video_wallpaper::VideoWallpaperEngine,
+    updater: updater::UpdateManager,
+    soundscape: soundscapes::SoundscapeEngine,
+    last_smart_decision: smart_rules::SmartRuleDecision,
     tray_icon: HICON,
     taskbar_created_msg: u32,
     peek_leave_ticks: u8,
@@ -794,7 +809,16 @@ fn main() {
     let styler = TaskbarStyler::new(hinst, hidden_hwnd, WM_APP_PILLS_READY, WM_APP_TAP_READY);
     let mut mac_dock = MacDockEngine::new(hinst);
     mac_dock.set_notify_target(hidden_hwnd, WM_APP_DOCK_ICON_READY);
-    let settings = SettingsController::new(hinst);
+    let mut settings = SettingsController::new(hinst);
+    let updater = updater::UpdateManager::new(hidden_hwnd, WM_APP_UPDATE_STATE);
+    settings.set_update_snapshot(updater.snapshot());
+    let soundscape = soundscapes::SoundscapeEngine::new();
+    let initial_smart_decision = smart_rules::evaluate_smart_rules(
+        smart_rules::current_local_hour(),
+        None,
+        &config,
+    );
+    settings.sync_smart_rule_decision(initial_smart_decision);
     let widgets = desktop_widgets::DesktopWidgets::new(
         hinst,
         hidden_hwnd,
@@ -824,6 +848,9 @@ fn main() {
         settings,
         widgets,
         wallpaper,
+        updater,
+        soundscape,
+        last_smart_decision: initial_smart_decision,
         tray_icon,
         taskbar_created_msg,
         peek_leave_ticks: 0,
@@ -1697,6 +1724,7 @@ unsafe extern "system" fn global_wnd_proc(
                 std::thread::spawn(move || {
                     config::upgrade_startup_to_fast_logon(sm_arg);
                     config::ensure_theme_folders_on_disk();
+                    updater::cleanup_post_update_artifacts();
                 });
                 state.widgets.attach();
                 state.widgets.apply_config(&state.config);
@@ -1724,6 +1752,10 @@ unsafe extern "system" fn global_wnd_proc(
                 let _ = SetTimer(Some(state.hidden_hwnd), TIMER_PILL_SYNC, 5000, None);
                 let _ = SetTimer(Some(state.hidden_hwnd), TIMER_WIDGETS_TICK, 400, None);
                 let _ = SetTimer(Some(state.hidden_hwnd), TIMER_BOOT_SETTLE, 450, None);
+                if state.config.auto_check_updates {
+                    let _ = SetTimer(Some(state.hidden_hwnd), TIMER_AUTO_UPDATE, 12_000, None);
+                }
+                sync_soundscape(state);
                 update_viz_timer(state);
                 update_dock_timer(state);
                 write_status_snapshot("READY", state);
@@ -1826,6 +1858,7 @@ unsafe extern "system" fn global_wnd_proc(
         }
         WM_APP_MEDIA_REDRAW => {
             state.widgets.on_media_update();
+            sync_soundscape(state);
             if state.config.mac_dock_enabled {
                 sync_dock_snapshots(state);
                 update_dock_timer(state);
@@ -1938,6 +1971,30 @@ unsafe extern "system" fn global_wnd_proc(
                 }
                 sync_studio_live(state);
                 write_status_snapshot("WALLPAPER", state);
+                update_viz_timer(state);
+            }
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_STATE => {
+            if !state.shutting_down {
+                let snap = state.updater.snapshot();
+                if let Some(epoch) = state.updater.take_checked_epoch_update() {
+                    state.config.last_update_check_epoch = epoch;
+                    schedule_config_save(state);
+                }
+                state.settings.set_update_snapshot(snap.clone());
+                diagnostics::record_event(
+                    "UPDATE",
+                    &format!(
+                        "channel={} stage={:?} status={}",
+                        snap.channel.channel_id(),
+                        snap.stage,
+                        snap.status_text
+                    ),
+                );
+                if state.updater.take_quit_requested() {
+                    shutdown_app(state);
+                }
             }
             LRESULT(0)
         }
@@ -2198,8 +2255,10 @@ unsafe extern "system" fn global_wnd_proc(
                                     state.widgets.rebind_desktop_host();
                                 }
                                 write_status_snapshot("WALLPAPER", state);
+                                update_viz_timer(state);
                             }
                         }
+                        tick_smart_rules_and_soundscape(state);
                     }
                     state.widgets.tick();
                     if state.config.mac_dock_enabled {
@@ -2283,14 +2342,25 @@ unsafe extern "system" fn global_wnd_proc(
                     if !state.shutting_down && state.config.wallpaper_enabled {
                         state.wallpaper.attach();
                         let has_max = has_maximized_or_fullscreen_window();
+                        let decision = smart_rules::evaluate_smart_rules(
+                            smart_rules::current_local_hour(),
+                            smart_rules::foreground_process_exe_name().as_deref(),
+                            &state.config,
+                        );
+                        state.last_smart_decision = decision;
+                        state.settings.sync_smart_rule_decision(decision);
+                        let eff_wp_cfg =
+                            smart_rules::apply_runtime_smart_rules(&state.config, decision);
                         state
                             .wallpaper
-                            .apply_config_for_boot(&state.config, has_max);
+                            .apply_config_for_boot(&eff_wp_cfg, has_max);
+                        sync_soundscape(state);
                         if state.wallpaper.is_visible_on_desktop() {
                             state.widgets.rebind_desktop_host();
                         }
                         sync_studio_live(state);
                         write_status_snapshot("WALLPAPER", state);
+                        update_viz_timer(state);
                     }
                 }
                 TIMER_VIZ_TICK => {
@@ -2318,10 +2388,15 @@ unsafe extern "system" fn global_wnd_proc(
                         && state.config.mac_dock_hide != MacDockHideMode::StealthHide
                         && state.config.w_tray.audio_style
                             == config::TrayAudioMeterStyle::LiveVuEqualizer;
+                    let wp_shader_audio = state.config.wallpaper_enabled
+                        && state.config.wallpaper_theme.is_shader()
+                        && state.config.wallpaper_audio_react
+                        && state.wallpaper.is_active();
                     let bands = if tb_needs_audio
                         || tb_ambient_on
                         || tb_active_decay
-                        || (audio_on && (state.settings.is_visible() || dock_vu_active))
+                        || (audio_on
+                            && (state.settings.is_visible() || dock_vu_active || wp_shader_audio))
                     {
                         state.widgets.bands()
                     } else {
@@ -2335,6 +2410,11 @@ unsafe extern "system" fn global_wnd_proc(
                             .mac_dock
                             .sync_audio_bands(if audio_on { &bands } else { &[0.0; 12] });
                         update_dock_timer(state);
+                    }
+                    if wp_shader_audio {
+                        state
+                            .wallpaper
+                            .sync_audio_bands(if audio_on { &bands } else { &[0.0; 12] });
                     }
                     if state.settings.is_visible() {
                         state.settings.sync_audio_bands_only(if audio_on { bands } else { [0.0; 12] });
@@ -2393,6 +2473,17 @@ unsafe extern "system" fn global_wnd_proc(
                     if state.config_dirty {
                         state.config_dirty = false;
                         save_config_async(&state.config);
+                    }
+                }
+                TIMER_AUTO_UPDATE => {
+                    let _ = KillTimer(Some(state.hidden_hwnd), TIMER_AUTO_UPDATE);
+                    let now = config::unix_epoch_secs();
+                    if updater::should_run_auto_check(
+                        state.config.auto_check_updates,
+                        state.config.last_update_check_epoch,
+                        now,
+                    ) {
+                        state.updater.start_check(state.settings.hwnd(), true);
                     }
                 }
                 _ => {}
@@ -2923,13 +3014,14 @@ fn handle_settings_command(state: &mut AppState, cmd: SettingsCommand, prev_pill
             state
                 .wallpaper
                 .set_chameleon_sampling(state.config.any_match_wallpaper());
-            state.wallpaper.apply_config_ex(&state.config, true);
+            apply_wallpaper_with_smart_rules(state, true);
             if state.config.wallpaper_enabled {
                 let has_max = has_maximized_or_fullscreen_window();
                 state.wallpaper.update_pause_for_cover(
                     (has_max && state.config.wallpaper_pause_maximized) || state.game_mode_active,
                 );
             }
+            update_viz_timer(state);
             let wp_media_changed = prev_wp_enabled != state.wallpaper.is_enabled()
                 || !prev_wp_path.eq_ignore_ascii_case(&state.config.wallpaper_path);
             if wp_media_changed {
@@ -2977,10 +3069,14 @@ fn handle_settings_command(state: &mut AppState, cmd: SettingsCommand, prev_pill
             }
             sync_studio_live(state);
         }
+        SettingsCommand::ResetWallpaperSim => {
+            state.wallpaper.reset_live_shader_sim();
+        }
         SettingsCommand::MacDockUpdated => {
             sync_clock_24h_if_changed(state);
             schedule_config_save(state);
             evaluate_mode_and_apply(state, true);
+            state.mac_dock.refresh_open_popover_for_config(&state.config);
             state.widgets.apply_config(&state.config);
             sync_studio_live(state);
             write_status_snapshot("MAC_DOCK", state);
@@ -3117,17 +3213,27 @@ fn handle_settings_command(state: &mut AppState, cmd: SettingsCommand, prev_pill
                 .set_include_secondary(state.config.secondary_display_enabled);
             state.styler.invalidate_cache();
             evaluate_mode_and_apply(state, true);
-            state.wallpaper.apply_config(&state.config);
+            apply_wallpaper_with_smart_rules(state, false);
+            if state.config.mac_dock_enabled {
+                state.mac_dock.mark_dirty_paint();
+                state.mac_dock.tick(&state.config);
+                update_dock_timer(state);
+            }
             state.widgets.apply_config(&state.config);
             refresh_widget_cover_state(state);
             sync_studio_live(state);
             diagnostics::record_event(
                 "DISPLAY",
-                if state.config.secondary_display_enabled {
-                    "secondary_enabled"
-                } else {
-                    "secondary_disabled"
-                },
+                &format!(
+                    "secondary={} sec_scene={} sec_dock={}",
+                    state.config.secondary_display_enabled,
+                    state.config.secondary_wallpaper_theme.as_str(),
+                    state
+                        .config
+                        .secondary_dock_edge
+                        .map(|e| e.as_str())
+                        .unwrap_or("inherit"),
+                ),
             );
             write_status_snapshot("SECONDARY_DISPLAY", state);
         }
@@ -3140,6 +3246,45 @@ fn handle_settings_command(state: &mut AppState, cmd: SettingsCommand, prev_pill
                     state.config.studio_theme.as_str(),
                     state.config.studio_scale_pct,
                     state.config.studio_font_scale_pct
+                ),
+            );
+        }
+        SettingsCommand::AutoUpdatePrefUpdated => {
+            schedule_config_save(state);
+            diagnostics::record_event(
+                "UPDATE",
+                &format!("auto_check={}", state.config.auto_check_updates),
+            );
+        }
+        SettingsCommand::TriggerUpdateAction => {
+            state.updater.trigger_primary_action(state.settings.hwnd());
+        }
+        SettingsCommand::SoundscapeUpdated => {
+            schedule_config_save(state);
+            sync_soundscape(state);
+            diagnostics::record_event(
+                "SOUNDSCAPE",
+                &format!(
+                    "track={} vol={} pause_media={}",
+                    state.config.soundscape_track.as_str(),
+                    state.config.soundscape_volume_pct,
+                    state.config.soundscape_pause_on_media
+                ),
+            );
+        }
+        SettingsCommand::SmartRulesUpdated => {
+            schedule_config_save(state);
+            apply_wallpaper_with_smart_rules(state, false);
+            diagnostics::record_event(
+                "SMART_RULES",
+                &format!(
+                    "enabled={} day={}@{:02}h night={}@{:02}h focus_eco={}",
+                    state.config.smart_rules_enabled,
+                    state.config.smart_day_theme.as_str(),
+                    state.config.smart_day_start_hour,
+                    state.config.smart_night_theme.as_str(),
+                    state.config.smart_night_start_hour,
+                    state.config.smart_focus_eco_apps
                 ),
             );
         }
@@ -3442,9 +3587,14 @@ fn update_viz_timer(state: &mut AppState) {
         && state.config.w_tray.audio_style == config::TrayAudioMeterStyle::LiveVuEqualizer;
     let tb_fx_on = state.config.tb_show_fx
         && state.config.tb_viz_style != config::TaskbarVizStyle::Off;
+    let wp_shader_audio = state.config.wallpaper_enabled
+        && state.config.wallpaper_theme.is_shader()
+        && state.config.wallpaper_audio_react
+        && state.wallpaper.is_active();
     let viz_needed = (!state.game_mode_active
         && ((tb_visible && tb_fx_on)
             || dock_vu_enabled
+            || wp_shader_audio
             || state.widgets.wants_wasapi_loopback()))
         || settings_vis;
     let eff_fps = state
@@ -3458,8 +3608,13 @@ fn update_viz_timer(state: &mut AppState) {
         && state.config.tb_ambient_anim
         && state.config.tb_viz_style.is_ambient_live();
     let audio_on = state.widgets.is_audio_active();
+    let wp_audio_on = wp_shader_audio && audio_on;
+    if !wp_audio_on && state.wallpaper.is_active() {
+        state.wallpaper.sync_audio_bands(&[0.0; 12]);
+    }
     let tb_audio = (tb_visible && audio_on && tb_fx_on)
-        || (dock_vu_enabled && audio_on);
+        || (dock_vu_enabled && audio_on)
+        || wp_audio_on;
     let tb_decay = tb_visible
         && tb_fx_on
         && (state.styler.is_viz_hover_active()
@@ -3498,6 +3653,63 @@ fn update_viz_timer(state: &mut AppState) {
             }
         }
     }
+}
+
+fn sync_soundscape(state: &mut AppState) {
+    let eff_theme = if state.config.smart_rules_enabled {
+        state
+            .last_smart_decision
+            .theme_override
+            .unwrap_or(state.config.wallpaper_theme)
+    } else {
+        state.config.wallpaper_theme
+    };
+    let media_playing = state.widgets.media_snapshot().is_playing;
+    let suppressed = state.shutting_down
+        || state.game_mode_active
+        || (state.config.soundscape_pause_on_media && media_playing);
+    state.soundscape.update_with_custom(
+        state.config.soundscape_track,
+        eff_theme,
+        &state.config.soundscape_custom_path,
+        state.config.soundscape_volume_pct,
+        suppressed,
+    );
+}
+
+fn apply_wallpaper_with_smart_rules(state: &mut AppState, force_static_refresh: bool) {
+    let decision = smart_rules::evaluate_smart_rules(
+        smart_rules::current_local_hour(),
+        smart_rules::foreground_process_exe_name().as_deref(),
+        &state.config,
+    );
+    state.last_smart_decision = decision;
+    state.settings.sync_smart_rule_decision(decision);
+    let eff = smart_rules::apply_runtime_smart_rules(&state.config, decision);
+    state.wallpaper.apply_config_ex(&eff, force_static_refresh);
+    sync_soundscape(state);
+}
+
+fn tick_smart_rules_and_soundscape(state: &mut AppState) {
+    let fg_exe = if state.config.smart_rules_enabled && state.config.smart_focus_eco_apps {
+        smart_rules::foreground_process_exe_name()
+    } else {
+        None
+    };
+    let decision = smart_rules::evaluate_smart_rules(
+        smart_rules::current_local_hour(),
+        fg_exe.as_deref(),
+        &state.config,
+    );
+    if decision != state.last_smart_decision {
+        state.last_smart_decision = decision;
+        state.settings.sync_smart_rule_decision(decision);
+        if state.config.wallpaper_enabled {
+            let eff = smart_rules::apply_runtime_smart_rules(&state.config, decision);
+            state.wallpaper.apply_config(&eff);
+        }
+    }
+    sync_soundscape(state);
 }
 
 fn sync_studio_live(state: &mut AppState) {
@@ -3548,6 +3760,7 @@ fn evaluate_mode_and_apply(state: &mut AppState, force_style: bool) {
     if prev_wp != state.wallpaper.is_active() {
         sync_studio_live(state);
         write_status_snapshot("WALLPAPER", state);
+        update_viz_timer(state);
     }
 
     if state.config.mac_dock_enabled {
@@ -3919,8 +4132,11 @@ fn show_tray_menu(state: &mut AppState) {
             }
             IDM_TRAY_VIDEO_WALLPAPER => {
                 state.config.wallpaper_enabled = !state.config.wallpaper_enabled;
-                if state.config.wallpaper_enabled && state.config.wallpaper_path.is_empty() {
-                    state.config.wallpaper_path = config::detect_default_wallpaper();
+                if state.config.wallpaper_enabled
+                    && state.config.wallpaper_theme == config::LiveWallpaperTheme::None
+                    && state.config.wallpaper_path.is_empty()
+                {
+                    state.config.wallpaper_theme = config::LiveWallpaperTheme::AutumnShrinePond;
                 }
                 handle_settings_command(state, SettingsCommand::WallpaperConfigUpdated, prev_pill);
                 state.settings.sync_from_config(&state.config);
@@ -3981,6 +4197,7 @@ fn fast_os_session_shutdown(state: &mut AppState) {
     }
     state.shutting_down = true;
     state.os_session_ending = true;
+    state.soundscape.stop();
     set_dock_hi_res_timer(state, false);
     if state.config_dirty {
         state.config_dirty = false;
@@ -4017,6 +4234,7 @@ fn restore_on_exit(state: &mut AppState) {
         return;
     }
     state.shutting_down = true;
+    state.soundscape.stop();
     set_dock_hi_res_timer(state, false);
     if state.config_dirty {
         state.config_dirty = false;
@@ -4370,6 +4588,11 @@ mod tests {
         assert_eq!(
             compute_viz_timer_ms(120, false, false, false, false, false, false, true, false, false, false, true),
             16
+        );
+        // Live Wallpaper Audio React alone (with taskbar & dock VU both off) drives active_ms (60/45 FPS)
+        assert_eq!(
+            compute_viz_timer_ms(45, false, false, true, false, false, false, false, false, false, false, false),
+            22
         );
     }
 

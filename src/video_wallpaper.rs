@@ -134,8 +134,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{
-    cache_wallpaper_locally, is_static_image_wallpaper_path, to_wide, AppConfig, WallpaperFpsCap,
+    cache_wallpaper_locally, is_static_image_wallpaper_path, to_wide, AppConfig,
+    LiveWallpaperTheme, WallpaperFpsCap,
 };
+use crate::live_wallpaper_shaders::{LiveShaderRenderer, LiveShaderStepConfig};
 
 const WM_WP_EVENT: u32 = 0x8000 + 301;
 const WM_WP_STATIC_READY: u32 = 0x8000 + 302;
@@ -501,6 +503,35 @@ pub fn pick_video_file(owner: HWND) -> Option<String> {
          All Files (*.*)\0*.*\0",
     );
     let title = to_wide("Select Video or Image Wallpaper");
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
+    if ok {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    None
+}
+
+pub fn pick_audio_file(owner: HWND) -> Option<String> {
+    let mut buf = vec![0u16; 520];
+    let filter = to_wide(
+        "Audio & Music Files (*.mp3;*.wav;*.m4a;*.aac;*.flac;*.wma)\0\
+         *.mp3;*.wav;*.m4a;*.aac;*.flac;*.wma\0\
+         All Files (*.*)\0*.*\0",
+    );
+    let title = to_wide("Select Custom Ambient Music or Song (MP3 / WAV / M4A / FLAC)");
     let mut ofn = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
@@ -1150,7 +1181,8 @@ impl SecWallpaperPane {
 pub(crate) fn swap_dims_for(screen_w: i32, screen_h: i32) -> (u32, u32) {
     let w = screen_w.max(2) as f32;
     let h = screen_h.max(2) as f32;
-    let scale = (1920.0f32 / w.max(h)).min(1.0);
+    // Native 1:1 physical pixel resolution up to 8K UHD (7680x4320) for razor-sharp 4K/8K wallpapers
+    let scale = (7680.0f32 / w.max(h)).min(1.0);
     let sw = (((w * scale).round() as u32).max(2)) & !1;
     let sh = (((h * scale).round() as u32).max(2)) & !1;
     (sw.max(2), sh.max(2))
@@ -1365,6 +1397,17 @@ pub struct VideoWallpaperEngine {
     backdrop_paint_count: u32,
     cached_crop: Option<(i32, i32, MFVideoNormalizedRect)>,
     end_poll_ticks: u8,
+    shader_renderer: Option<LiveShaderRenderer>,
+    secondary_shader_renderer: Option<LiveShaderRenderer>,
+    active_theme: LiveWallpaperTheme,
+    secondary_active_theme: LiveWallpaperTheme,
+    theme_variant: u8,
+    theme_speed_pct: u8,
+    mouse_react: bool,
+    audio_react: bool,
+    audio_bands: [f32; 4],
+    last_shader_tick: Option<Instant>,
+    shader_err: bool,
 }
 
 static mut GLOBAL_WP_PTR: *mut VideoWallpaperEngine = std::ptr::null_mut();
@@ -1453,15 +1496,55 @@ impl VideoWallpaperEngine {
             backdrop_paint_count: 0,
             cached_crop: None,
             end_poll_ticks: 0,
+            shader_renderer: None,
+            secondary_shader_renderer: None,
+            active_theme: LiveWallpaperTheme::None,
+            secondary_active_theme: LiveWallpaperTheme::None,
+            theme_variant: 0,
+            theme_speed_pct: 100,
+            mouse_react: true,
+            audio_react: true,
+            audio_bands: [0.0; 4],
+            last_shader_tick: None,
+            shader_err: false,
         }
     }
 
     pub fn decode_mode(&self) -> VideoDecodeMode {
-        if self.static_mode || !self.enabled {
+        if self.static_mode || self.active_theme.is_shader() || !self.enabled {
             VideoDecodeMode::Unknown
         } else {
             self.decode_mode
         }
+    }
+
+    pub fn sync_audio_bands(&mut self, bands: &[f32; 12]) {
+        let bass = (bands[0] + bands[1] + bands[2]) / 3.0;
+        let mid = (bands[3] + bands[4] + bands[5] + bands[6]) / 4.0;
+        let treble = (bands[7] + bands[8] + bands[9] + bands[10] + bands[11]) / 5.0;
+        let energy = bands.iter().copied().sum::<f32>() / 12.0;
+        self.audio_bands = [
+            bass.clamp(0.0, 1.5),
+            mid.clamp(0.0, 1.5),
+            treble.clamp(0.0, 1.5),
+            energy.clamp(0.0, 1.5),
+        ];
+    }
+
+    pub fn reset_live_shader_sim(&mut self) {
+        if !self.active_theme.is_shader() {
+            return;
+        }
+        if let Some(ref dev) = self.d3d_device {
+            if let Some(ref mut sr) = self.shader_renderer {
+                sr.reset_simulation(dev);
+            }
+            if let Some(ref mut sec_sr) = self.secondary_shader_renderer {
+                sec_sr.reset_simulation(dev);
+            }
+        }
+        self.last_shader_tick = Some(Instant::now());
+        self.pump_frame(true);
     }
 
     pub fn adapter_name(&self) -> &str {
@@ -1539,6 +1622,13 @@ impl VideoWallpaperEngine {
         // Drain any already-finished GPU staging readback first without stalling, then enqueue
         // a fresh non-blocking copy so the UI thread never blocks on GPU->CPU Map().
         let drained = self.poll_async_palette_readback();
+        if self.active_theme.is_shader() {
+            if self.has_presented_frame {
+                let _ = self.enqueue_async_shader_palette_sample(false);
+                self.last_palette_sample = Some(Instant::now());
+            }
+            return drained;
+        }
         if let Some(eng) = self.engine.clone() {
             if self.has_presented_frame {
                 let _ = self.enqueue_async_palette_sample(&eng, false);
@@ -1679,16 +1769,22 @@ impl VideoWallpaperEngine {
         &self.active_path
     }
 
-    /// True only while actively decoding & presenting animated video frames.
+    /// True only while actively decoding & presenting animated video or GPU shader frames.
     pub fn is_active(&self) -> bool {
-        self.enabled && !self.static_mode && self.engine.is_some() && !self.paused_by_cover
+        self.enabled
+            && !self.paused_by_cover
+            && ((self.active_theme.is_shader() && self.shader_renderer.is_some())
+                || (!self.static_mode && self.engine.is_some()))
     }
 
-    /// True whenever a wallpaper surface (live video, held paused frame, or presented static image)
+    /// True whenever a wallpaper surface (live video, live shader, held paused frame, or static image)
     /// is hosted on the desktop behind `SHELLDLL_DefView`.
     pub fn is_visible_on_desktop(&self) -> bool {
         if !self.enabled || self.hwnd.0.is_null() {
             return false;
+        }
+        if self.active_theme.is_shader() {
+            return self.has_presented_frame || self.swap_chain_has_frame;
         }
         if self.static_mode {
             return self.static_load_state == StaticLoadState::Ready
@@ -1705,6 +1801,16 @@ impl VideoWallpaperEngine {
     pub fn status_text(&self) -> &'static str {
         if !self.enabled {
             "Engine Disabled"
+        } else if self.active_theme.is_shader() {
+            if self.shader_err {
+                "Shader Init Failed — Check GPU"
+            } else if self.paused_by_cover {
+                "Paused — Holding Frame (0% GPU)"
+            } else if self.shader_renderer.is_some() {
+                "Active • D3D11 GPU Physics"
+            } else {
+                "Compiling GPU Physics Shader..."
+            }
         } else if self.active_path.is_empty() || !Path::new(&self.active_path).exists() {
             "No Wallpaper File Found"
         } else if self.static_mode {
@@ -1766,10 +1872,14 @@ impl VideoWallpaperEngine {
     /// Applies wallpaper configuration. When `force_static_refresh` is true (e.g., user explicitly
     /// clicked Apply), re-verifies or re-presents the static image even if the path did not change.
     pub fn apply_config_ex(&mut self, cfg: &AppConfig, force_static_refresh: bool) {
-        let want_enabled = cfg.wallpaper_enabled
-            && !cfg.wallpaper_path.is_empty()
-            && Path::new(&cfg.wallpaper_path).exists();
+        let want_shader = cfg.wallpaper_enabled && cfg.wallpaper_theme.is_shader();
+        let want_enabled = want_shader
+            || (cfg.wallpaper_enabled
+                && !cfg.wallpaper_path.is_empty()
+                && Path::new(&cfg.wallpaper_path).exists());
         let path_changed = !self.active_path.eq_ignore_ascii_case(&cfg.wallpaper_path);
+        let theme_changed = self.active_theme != cfg.wallpaper_theme;
+        let variant_changed = self.theme_variant != cfg.wallpaper_theme_variant.min(1);
         let was_enabled = self.enabled;
         let prev_pause_max = self.pause_when_covered;
         let sec_changed = self.secondary_enabled != cfg.secondary_display_enabled;
@@ -1779,6 +1889,10 @@ impl VideoWallpaperEngine {
         self.volume_pct = cfg.wallpaper_volume_pct;
         self.pause_when_covered = cfg.wallpaper_pause_maximized;
         self.trim_on_pause = cfg.wallpaper_trim_memory;
+        self.theme_variant = cfg.wallpaper_theme_variant.min(1);
+        self.theme_speed_pct = cfg.wallpaper_theme_speed_pct.clamp(25, 200);
+        self.mouse_react = cfg.wallpaper_mouse_react;
+        self.audio_react = cfg.wallpaper_audio_react;
         let prev_fps_cap = self.fps_cap;
         self.fps_cap = cfg.wallpaper_fps_cap;
         if prev_fps_cap != self.fps_cap {
@@ -1786,11 +1900,69 @@ impl VideoWallpaperEngine {
         }
         self.sync_pacer_cadence();
 
+        let want_sec_theme = resolve_secondary_shader_theme(
+            cfg.secondary_display_enabled,
+            cfg.wallpaper_theme,
+            cfg.secondary_wallpaper_theme,
+        );
+        let sec_theme_changed =
+            self.secondary_active_theme != want_sec_theme.unwrap_or(LiveWallpaperTheme::None);
+
         if !want_enabled {
             self.pending_resume_sec = 0.0;
+            self.active_theme = LiveWallpaperTheme::None;
+            self.secondary_active_theme = LiveWallpaperTheme::None;
+            self.shader_renderer = None;
+            self.secondary_shader_renderer = None;
+            self.shader_err = false;
             self.stop_player();
             self.active_path = cfg.wallpaper_path.clone();
             return;
+        }
+
+        if want_shader {
+            let need_init = theme_changed
+                || !was_enabled
+                || self.static_mode
+                || self.shader_renderer.is_none()
+                || self.shader_err;
+            self.active_path = cfg.wallpaper_path.clone();
+            if need_init {
+                self.start_shader_theme(cfg);
+            } else {
+                if sec_changed {
+                    self.ensure_window();
+                }
+                self.sync_secondary_shader_renderer(cfg);
+                if cfg.wallpaper_theme.uses_custom_photo_backdrop() && path_changed {
+                    self.sync_shader_custom_backdrop(&cfg.wallpaper_path);
+                }
+                if prev_pause_max && !self.pause_when_covered && self.paused_by_cover {
+                    self.update_pause_for_cover(false);
+                }
+                if variant_changed
+                    || path_changed
+                    || sec_theme_changed
+                    || sec_changed
+                    || force_static_refresh
+                {
+                    self.sample_dirty = true;
+                    self.pump_frame(true);
+                }
+            }
+            return;
+        }
+
+        if self.active_theme.is_shader()
+            || self.shader_renderer.is_some()
+            || self.secondary_shader_renderer.is_some()
+        {
+            self.active_theme = LiveWallpaperTheme::None;
+            self.secondary_active_theme = LiveWallpaperTheme::None;
+            self.shader_renderer = None;
+            self.secondary_shader_renderer = None;
+            self.shader_err = false;
+            self.set_frame_timer(false);
         }
 
         let want_static = is_static_image_wallpaper_path(&cfg.wallpaper_path);
@@ -1862,6 +2034,13 @@ impl VideoWallpaperEngine {
     ///   poster frame on `backdrop_hwnd` while deferring heavyweight MediaFoundation/D3D11 decode
     ///   allocation until the desktop is uncovered — zero blanking AND low boot RAM!
     pub fn apply_config_for_boot(&mut self, cfg: &AppConfig, covered_by_maximized: bool) {
+        if cfg.wallpaper_enabled && cfg.wallpaper_theme.is_shader() {
+            self.apply_config(cfg);
+            if covered_by_maximized && cfg.wallpaper_pause_maximized {
+                self.update_pause_for_cover(true);
+            }
+            return;
+        }
         let want_enabled =
             cfg.wallpaper_enabled && !cfg.wallpaper_path.is_empty() && Path::new(&cfg.wallpaper_path).exists();
         if want_enabled
@@ -2324,6 +2503,13 @@ impl VideoWallpaperEngine {
     /// Re-attaches and re-presents after Windows Explorer (`TaskbarCreated`) restarts `Progman`.
     pub fn on_explorer_restarted(&mut self) {
         if !self.enabled {
+            return;
+        }
+        if self.active_theme.is_shader() {
+            self.place_behind_icons();
+            if self.shader_renderer.is_some() && !self.paused_by_cover {
+                self.pump_frame(true);
+            }
             return;
         }
         if self.static_mode {
@@ -2881,6 +3067,7 @@ impl VideoWallpaperEngine {
             // If a static image created a non-VIDEO_SUPPORT device earlier and we are now starting
             // live video playback, recreate the device with VIDEO_SUPPORT so DXVA hardware decode works.
             let need_video_upgrade = !self.static_mode
+                && !self.active_theme.is_shader()
                 && self.d3d_device.is_some()
                 && !self.device_has_video_support
                 && self.decode_mode == VideoDecodeMode::Unknown;
@@ -2890,6 +3077,9 @@ impl VideoWallpaperEngine {
                 .is_some_and(|dev| dev.GetDeviceRemovedReason().is_err());
             if device_lost || need_video_upgrade {
                 self.drop_swap_chain();
+                self.shader_renderer = None;
+                self.secondary_shader_renderer = None;
+                self.secondary_active_theme = LiveWallpaperTheme::None;
                 self.dxgi_mgr = None;
                 self.clear_sample_textures();
                 self.d3d_device = None;
@@ -3741,6 +3931,9 @@ impl VideoWallpaperEngine {
         self.native_video_size = (0, 0);
         self.end_poll_ticks = 0;
         self.drop_swap_chain();
+        self.shader_renderer = None;
+        self.secondary_shader_renderer = None;
+        self.secondary_active_theme = LiveWallpaperTheme::None;
         self.dxgi_mgr = None;
         self.trim_gpu_memory();
         self.d3d_device = None;
@@ -3849,6 +4042,31 @@ impl VideoWallpaperEngine {
     /// occluded Flip-Model present so photos applied while covered snap into view immediately.
     pub fn update_pause_for_cover(&mut self, should_pause: bool) {
         if !self.enabled {
+            return;
+        }
+        if self.active_theme.is_shader() {
+            if should_pause && !self.paused_by_cover {
+                if !self.has_presented_frame
+                    && self
+                        .player_started_at
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+                {
+                    self.pending_cover_pause = true;
+                    return;
+                }
+                self.pending_cover_pause = false;
+                self.paused_by_cover = true;
+                self.pause_started_at = Some(Instant::now());
+                self.set_frame_timer(false);
+                self.trim_gpu_memory();
+            } else if !should_pause && self.paused_by_cover {
+                self.pending_cover_pause = false;
+                self.paused_by_cover = false;
+                self.pause_started_at = None;
+                self.last_shader_tick = Some(Instant::now());
+                self.set_frame_timer(true);
+                self.pump_frame(true);
+            }
             return;
         }
         if self.static_mode {
@@ -4036,10 +4254,336 @@ impl VideoWallpaperEngine {
         MFVideoNormalizedRect { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0 }
     }
 
+    fn start_shader_theme(&mut self, cfg: &AppConfig) {
+        self.release_video_decoder_only();
+        self.static_load_gen = self.static_load_gen.wrapping_add(1);
+        self.static_load_state = StaticLoadState::Idle;
+        self.pending_static_frame = None;
+        self.static_needs_represent = false;
+        self.set_static_retry_timer(false);
+        self.backdrop_dib = None;
+        self.static_mode = false;
+        self.paused_by_cover = false;
+        self.pause_trimmed = false;
+        self.pending_cover_pause = false;
+        self.pause_started_at = None;
+        self.has_presented_frame = false;
+        self.swap_chain_has_frame = false;
+        self.active_theme = cfg.wallpaper_theme;
+        self.shader_err = false;
+        self.sample_dirty = true;
+        self.initial_settle_done = false;
+        self.player_started_at = Some(Instant::now());
+        self.last_shader_tick = Some(Instant::now());
+        self.monitor_hz = query_primary_monitor_refresh_hz();
+        self.sync_pacer_cadence();
+
+        self.ensure_window();
+        if !self.ensure_d3d_device_and_swap_chain() {
+            self.shader_err = true;
+            return;
+        }
+        let Some(dev) = self.d3d_device.clone() else {
+            self.shader_err = true;
+            return;
+        };
+        if self.shader_renderer.is_none() {
+            match LiveShaderRenderer::new(&dev) {
+                Ok(sr) => self.shader_renderer = Some(sr),
+                Err(_) => {
+                    self.shader_err = true;
+                    return;
+                }
+            }
+        }
+        if let Some(ref mut sr) = self.shader_renderer {
+            if sr.ensure_theme(&dev, cfg.wallpaper_theme, self.theme_variant).is_err() {
+                self.shader_err = true;
+                return;
+            }
+        }
+        if cfg.wallpaper_theme.uses_custom_photo_backdrop() {
+            self.sync_shader_custom_backdrop(&cfg.wallpaper_path);
+        } else if let Some(ref mut sr) = self.shader_renderer {
+            sr.clear_custom_backdrop();
+        }
+        self.sync_secondary_shader_renderer(cfg);
+        self.place_behind_icons();
+        self.pump_shader_frame(true);
+        self.set_frame_timer(true);
+    }
+
+    fn sync_secondary_shader_renderer(&mut self, cfg: &AppConfig) {
+        let want_sec = resolve_secondary_shader_theme(
+            self.secondary_enabled && !self.sec_panes.is_empty(),
+            self.active_theme,
+            cfg.secondary_wallpaper_theme,
+        );
+        let Some(sec_theme) = want_sec else {
+            self.secondary_shader_renderer = None;
+            self.secondary_active_theme = LiveWallpaperTheme::None;
+            return;
+        };
+        let Some(dev) = self.d3d_device.clone() else {
+            self.secondary_shader_renderer = None;
+            self.secondary_active_theme = LiveWallpaperTheme::None;
+            return;
+        };
+        let created = if self.secondary_shader_renderer.is_none() {
+            match LiveShaderRenderer::new(&dev) {
+                Ok(sr) => {
+                    self.secondary_shader_renderer = Some(sr);
+                    true
+                }
+                Err(_) => {
+                    self.secondary_active_theme = LiveWallpaperTheme::None;
+                    return;
+                }
+            }
+        } else {
+            false
+        };
+        if created || self.secondary_active_theme != sec_theme {
+            if let Some(ref mut sec_sr) = self.secondary_shader_renderer {
+                if sec_sr.ensure_theme(&dev, sec_theme, self.theme_variant).is_err() {
+                    self.secondary_shader_renderer = None;
+                    self.secondary_active_theme = LiveWallpaperTheme::None;
+                    return;
+                }
+            }
+            self.secondary_active_theme = sec_theme;
+        }
+    }
+
+    fn sync_shader_custom_backdrop(&mut self, path: &str) {
+        let (sw, sh) = self.swap_dims();
+        let (Some(dev), Some(ref mut sr)) = (self.d3d_device.clone(), &mut self.shader_renderer) else {
+            return;
+        };
+        if is_static_image_wallpaper_path(path) && Path::new(path).is_file() {
+            if sr.custom_backdrop_path().eq_ignore_ascii_case(path) {
+                return;
+            }
+            if let Some((bgra, w, h)) = load_static_image_bgra(path, sw.min(1920), sh.min(1200)) {
+                sr.set_custom_backdrop_bgra(&dev, path, &bgra, w, h);
+                return;
+            }
+        }
+        sr.clear_custom_backdrop();
+    }
+
+    fn enqueue_async_shader_palette_sample(&mut self, smooth: bool) -> bool {
+        const SW: u32 = 64;
+        const SH: u32 = 36;
+        if !self.ensure_sample_textures(SW, SH) {
+            return false;
+        }
+        let Some(slot) = self.palette_slots.acquire_write_slot() else {
+            return false;
+        };
+        let (Some(dev), Some(rt_tex), Some(st_tex), Some(ref mut sr)) = (
+            self.d3d_device.clone(),
+            self.sample_rt_tex.clone(),
+            self.sample_st_tex[slot].clone(),
+            &mut self.shader_renderer,
+        ) else {
+            return false;
+        };
+        if sr.render_display_only(&dev, &rt_tex, SW, SH).is_err() {
+            return false;
+        }
+        unsafe {
+            let Ok(ctx) = dev.GetImmediateContext() else {
+                return false;
+            };
+            let (Ok(rt_res), Ok(st_res)) = (
+                rt_tex.cast::<ID3D11Resource>(),
+                st_tex.cast::<ID3D11Resource>(),
+            ) else {
+                return false;
+            };
+            ctx.CopyResource(&st_res, &rt_res);
+        }
+        self.palette_slots.mark_submitted(slot, smooth);
+        true
+    }
+
+    fn pump_shader_frame(&mut self, force_current: bool) {
+        if self.chameleon_enabled && self.palette_slots.any_in_flight() {
+            if self.poll_async_palette_readback()
+                && !self.notify_hwnd.0.is_null()
+                && self.notify_msg != 0
+            {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(self.notify_hwnd),
+                        self.notify_msg,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+
+        if !force_current {
+            let min_us = compute_min_present_interval_us(self.fps_cap);
+            if min_us > 0 {
+                if let Some(last) = self.last_presented_at {
+                    if (last.elapsed().as_micros() as u64) < min_us {
+                        return;
+                    }
+                }
+            }
+        }
+
+        let now = Instant::now();
+        let dt = self
+            .last_shader_tick
+            .map(|t| now.duration_since(t).as_secs_f32())
+            .unwrap_or(1.0 / 60.0)
+            .clamp(0.004, 0.05);
+        self.last_shader_tick = Some(now);
+
+        let (sw, sh) = self.swap_dims();
+        let step_cfg = LiveShaderStepConfig {
+            theme: self.active_theme,
+            variant: self.theme_variant,
+            speed_pct: self.theme_speed_pct,
+            mouse_react: self.mouse_react,
+            audio_react: self.audio_react,
+            audio_bands: self.audio_bands,
+        };
+        let waitable_h = self.frame_latency_waitable;
+        let mon_rect = self.screen_rect;
+        let mouse_react = self.mouse_react;
+
+        let sec_active_theme = self.secondary_active_theme;
+
+        let presented = {
+            let (Some(dev), Some(sc), Some(ref mut sr)) = (
+                self.d3d_device.clone(),
+                self.swap_chain.clone(),
+                &mut self.shader_renderer,
+            ) else {
+                return;
+            };
+            let sec_sr_opt = &mut self.secondary_shader_renderer;
+            sr.poll_desktop_input(mon_rect, dt, mouse_react);
+            let Ok(back_buf) = (unsafe { sc.GetBuffer::<ID3D11Texture2D>(0) }) else {
+                return;
+            };
+            if sr
+                .step_and_render(&dev, &back_buf, sw, sh, dt, step_cfg)
+                .is_err()
+            {
+                return;
+            }
+            if !waitable_h.0.is_null() {
+                let wait_ms = if force_current { 16 } else { 4 };
+                if unsafe { WaitForSingleObject(waitable_h, wait_ms) } != WAIT_OBJECT_0 {
+                    return;
+                }
+            }
+            let primary_ok = unsafe { sc.Present(0, DXGI_PRESENT(0)).is_ok() };
+            if primary_ok && !self.sec_panes.is_empty() {
+                let sec_step_cfg = LiveShaderStepConfig {
+                    theme: sec_active_theme,
+                    ..step_cfg
+                };
+                for pane in &mut self.sec_panes {
+                    if pane.video_hwnd.0.is_null()
+                        || unsafe { !IsWindow(Some(pane.video_hwnd)).as_bool() }
+                    {
+                        continue;
+                    }
+                    let (pw, ph) = pane.swap_dims();
+                    if pane.swap_chain.is_none() {
+                        if let Some((ssc, fl, bc, _)) = Self::create_swap_chain_on_hwnd(
+                            &dev,
+                            pane.video_hwnd,
+                            pw,
+                            ph,
+                            false,
+                            false,
+                        ) {
+                            pane.swap_chain_flags = fl;
+                            pane.swap_chain_buffers = bc;
+                            pane.swap_chain = Some(ssc);
+                        }
+                    }
+                    if let Some(ref sec_sc) = pane.swap_chain {
+                        if let Ok(sec_bb) = unsafe { sec_sc.GetBuffer::<ID3D11Texture2D>(0) } {
+                            let rendered = if let (true, Some(ref mut sec_sr)) =
+                                (sec_active_theme.is_shader(), sec_sr_opt.as_mut())
+                            {
+                                sec_sr.poll_desktop_input(pane.mon_rect, dt, mouse_react);
+                                sec_sr
+                                    .step_and_render(&dev, &sec_bb, pw, ph, dt, sec_step_cfg)
+                                    .is_ok()
+                            } else {
+                                sr.render_display_only(&dev, &sec_bb, pw, ph).is_ok()
+                            };
+                            if rendered {
+                                let _ = unsafe { sec_sc.Present(0, DXGI_PRESENT(0)) };
+                                pane.swap_chain_has_frame = true;
+                                pane.has_presented_frame = true;
+                                unsafe {
+                                    if !IsWindowVisible(pane.video_hwnd).as_bool() {
+                                        let _ = ShowWindow(pane.video_hwnd, SW_SHOW);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            primary_ok
+        };
+
+        if presented {
+            self.last_presented_at = Some(Instant::now());
+            self.swap_chain_has_frame = true;
+            if !self.has_presented_frame {
+                self.has_presented_frame = true;
+                self.place_behind_icons();
+                unsafe {
+                    if !self.video_hwnd.0.is_null() {
+                        let _ = ShowWindow(self.video_hwnd, SW_SHOW);
+                    }
+                }
+            }
+            if self.pending_cover_pause && !self.paused_by_cover {
+                self.pending_cover_pause = false;
+                self.update_pause_for_cover(true);
+                return;
+            }
+            if self.chameleon_enabled {
+                let do_initial = self.sample_dirty;
+                let do_periodic = !do_initial
+                    && self
+                        .last_palette_sample
+                        .map(|t| now.duration_since(t) >= Duration::from_millis(2400))
+                        .unwrap_or(true);
+                if do_initial || do_periodic {
+                    if self.enqueue_async_shader_palette_sample(!do_initial) {
+                        self.sample_dirty = false;
+                        self.initial_settle_done = true;
+                        self.last_palette_sample = Some(now);
+                    }
+                }
+            }
+            self.frame_count = self.frame_count.wrapping_add(1);
+        }
+    }
+
     /// Presents a newly decoded GPU frame cleanly. When `OnVideoStreamTick` indicates
     /// no new frame is ready (including during loop seek/rewind), skips `Present`
     /// so the previous front-buffer frame stays visible with 0ms black flash.
     fn pump_frame(&mut self, force_current: bool) {
+        if self.active_theme.is_shader() {
+            self.pump_shader_frame(force_current);
+            return;
+        }
         if self.is_in_mf_call() {
             return;
         }
@@ -4514,6 +5058,9 @@ impl VideoWallpaperEngine {
         }
         self.stop_player_only();
         self.drop_swap_chain();
+        self.shader_renderer = None;
+        self.secondary_shader_renderer = None;
+        self.secondary_active_theme = LiveWallpaperTheme::None;
         self.dxgi_mgr = None;
         self.trim_gpu_memory();
         self.d3d_device = None;
@@ -4772,6 +5319,20 @@ unsafe extern "system" fn wp_surface_wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
         0x0010 => LRESULT(0),
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Resolves whether secondary displays should allocate an independent 3D shader renderer
+/// or mirror Display 1 (`None` = mirror Display 1 at zero extra GPU simulation cost).
+pub fn resolve_secondary_shader_theme(
+    secondary_enabled: bool,
+    primary_theme: LiveWallpaperTheme,
+    secondary_theme: LiveWallpaperTheme,
+) -> Option<LiveWallpaperTheme> {
+    if secondary_enabled && secondary_theme.is_shader() && secondary_theme != primary_theme {
+        Some(secondary_theme)
+    } else {
+        None
     }
 }
 
@@ -5146,5 +5707,45 @@ mod tests {
 
     fn sw_check(w: i32) -> i32 {
         w
+    }
+
+    #[test]
+    fn secondary_shader_theme_resolution_mirrors_or_splits_cleanly() {
+        // Mirror when secondary_theme is None
+        assert_eq!(
+            resolve_secondary_shader_theme(
+                true,
+                LiveWallpaperTheme::MidnightKonbiniWindow,
+                LiveWallpaperTheme::None
+            ),
+            None
+        );
+        // Mirror when secondary_display_enabled is false
+        assert_eq!(
+            resolve_secondary_shader_theme(
+                false,
+                LiveWallpaperTheme::MidnightKonbiniWindow,
+                LiveWallpaperTheme::LiveNightEarthGlobe
+            ),
+            None
+        );
+        // Mirror when secondary matches primary (avoid double GPU work)
+        assert_eq!(
+            resolve_secondary_shader_theme(
+                true,
+                LiveWallpaperTheme::LiveNightEarthGlobe,
+                LiveWallpaperTheme::LiveNightEarthGlobe
+            ),
+            None
+        );
+        // Independent 3D world when distinct shader selected and secondary display enabled
+        assert_eq!(
+            resolve_secondary_shader_theme(
+                true,
+                LiveWallpaperTheme::MidnightKonbiniWindow,
+                LiveWallpaperTheme::LiveNightEarthGlobe
+            ),
+            Some(LiveWallpaperTheme::LiveNightEarthGlobe)
+        );
     }
 }

@@ -125,11 +125,11 @@ Search across all **19 Desktop Widgets** and filter every widget's **Clock (40)*
 > Standalone GitHub builds are **unsigned**, so Windows SmartScreen may show an *"Unknown publisher"* prompt on first run (click **More info → Run anyway**). If you prefer an officially signed build with zero SmartScreen warnings, use **[Option 1: Microsoft Store](https://apps.microsoft.com/detail/9P6NTH74WSMD)**.
 
 1. Download from **[GitHub Releases](https://github.com/Shreyas123g/AutumnDeck/releases)**:
-   - **Portable Edition (Unsigned):** `AutumnDeck-1.7.0-Portable.zip` (extract anywhere and run `AutumnDeck.exe` — includes `portable.txt` to store settings inside `.\Data\`).
-   - **Installer (Unsigned):** `AutumnDeck-Setup-1.7.0.exe`
-   - **MSIX Package (Unsigned):** `AutumnDeck_1.7.0.0_x64.msix`
+   - **Portable Edition (Unsigned):** `AutumnDeck-2.2.0-Portable.zip` (extract anywhere and run `AutumnDeck.exe` — includes `portable.txt` to store settings inside `.\Data\`, and updates Portable → Portable in-app).
+   - **Installer (Unsigned):** `AutumnDeck-Setup-2.2.0.exe` (updates Setup `.exe` → Setup `.exe` in-app).
+   - **MSIX Package (Unsigned):** `AutumnDeck_2.2.0.0_x64.msix`
 2. Right-click the **AutumnDeck** tray icon (or press `Ctrl + Alt + T`) to open **AutumnDeck Studio**.
-3. Open **`⚙` App Settings** in the top-right header to toggle **Launch at Windows Login** or **Export / Import Setup**.
+3. Open **`⚙` App Settings** in the top-right header to toggle **Launch at Windows Login**, configure **Auto-Updates**, or **Export / Import Setup**.
 
 #### Security & Transparency
 Standalone GitHub releases are **unsigned**; the Microsoft Store edition is digitally signed by Microsoft. All binaries are compiled transparently from open-source Rust code with zero telemetry and zero third-party bundled software. Full privacy details: [PRIVACY.md](PRIVACY.md).
@@ -153,6 +153,18 @@ If you love AutumnDeck and want to support ongoing development, new presets, and
 
 ---
 
-## Privacy Policy
-This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it (e.g., retrieving weather data from Open-Meteo only when the Weather widget is enabled). AutumnDeck does not collect, track, or share any personal data, analytics, or telemetry. Full details: [PRIVACY.md](PRIVACY.md).
+## Permissions & Privacy Disclosure
+
+AutumnDeck runs **offline with zero telemetry** and never scans personal folders (`Downloads`, `Videos`, `Pictures`, `OneDrive`). Optional features remain **Off (opt-in)** until you enable them:
+
+| Category | Capability | Default | Details |
+| :--- | :--- | :--- | :--- |
+| **Core** | Taskbar & Window Hooks (Win32 / UIA) | Active | Reads window icons/titles & dock pins locally in memory to render your dock/taskbar. |
+| **Core** | Local Config & Portable Shortcuts | Active | Stores settings in `%APPDATA%\AutumnDeck\config.ini` (or `.\Data\config.ini` + `.\Data\Shortcuts\` in Portable Mode). |
+| **Opt-In** | Live Wallpaper & Browse Media | **Off** | 12 built-in offline DX11 Live Themes; external media files load only when manually selected via **Browse Media...**. |
+| **Opt-In** | Audio Visualizer / Audio React | **Off** | Local WASAPI loopback FFT levels in RAM only; zero recording or disk writes. |
+| **Optional** | Auto-Check Updates | **On** (toggleable) | Checks GitHub `latest.json` (or Microsoft Store API on Store builds) for new versions; can be turned **Off** anytime in `⚙` App Settings. |
+| **Opt-In** | Weather Widget | **Off** | HTTPS lookup (`ipwho.is` + `open-meteo.com`) runs only if you enable the Weather widget. |
+
+Full privacy details: [PRIVACY.md](PRIVACY.md).
 

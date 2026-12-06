@@ -13,9 +13,9 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, SetWindowPos, ShowWindow,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, WM_NCHITTEST, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, WM_ERASEBKGND, WM_NCHITTEST, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const ACRYLIC_BACKDROP_CLASS: PCWSTR = w!("AutumnDeckGlassAcrylicWnd");
@@ -66,6 +66,9 @@ unsafe extern "system" fn acrylic_backdrop_wnd_proc(
     // over desktop icons, app title bars, or status bars!
     if msg == WM_NCHITTEST {
         return LRESULT(-1);
+    }
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
@@ -177,36 +180,17 @@ impl Default for LiquidBackdropWindow {
     }
 }
 
-/// Returns `true` when an intermediate Fish-Eye hover frame can safely defer resizing
-/// Windows 11 `ACCENT_ENABLE_ACRYLICBLURBEHIND` HWNDs so `dwm.exe` does not synchronously
-/// rebuild the Acrylic blur graph 45-60 times per second during hover motion.
+/// Returns `true` only when the Acrylic pill geometry is byte-for-byte identical to the
+/// previous committed frame. Every 1px+ hover/magnification change updates immediately so the
+/// hardware DWM Acrylic blur sides track the Direct2D glass shelf smoothly at full dock FPS
+/// (60/90/120 FPS) with zero 15 FPS stepping or frosted edge overhang.
 pub(crate) fn should_defer_acrylic_motion_resize(
-    motion_active: bool,
+    _motion_active: bool,
     prev: &[AcrylicPillRect],
     next: &[AcrylicPillRect],
-    elapsed_since_resize: Option<Duration>,
+    _elapsed_since_resize: Option<Duration>,
 ) -> bool {
-    if !motion_active || prev.len() != next.len() || prev.is_empty() {
-        return false;
-    }
-    let mut max_delta = 0i32;
-    for (a, b) in prev.iter().zip(next.iter()) {
-        if a.rounded != b.rounded {
-            return false;
-        }
-        max_delta = max_delta
-            .max((a.screen_rect.left - b.screen_rect.left).abs())
-            .max((a.screen_rect.top - b.screen_rect.top).abs())
-            .max((a.screen_rect.right - b.screen_rect.right).abs())
-            .max((a.screen_rect.bottom - b.screen_rect.bottom).abs());
-    }
-    if max_delta == 0 {
-        return true;
-    }
-    if max_delta < 4 {
-        return true;
-    }
-    elapsed_since_resize.is_some_and(|e| e < Duration::from_millis(48))
+    prev.len() == next.len() && !prev.is_empty() && prev == next
 }
 
 impl LiquidBackdropWindow {
@@ -226,6 +210,22 @@ impl LiquidBackdropWindow {
     #[allow(dead_code)]
     pub fn is_live_active(&self) -> bool {
         self.live_active && self.visible_count > 0
+    }
+
+    /// Returns `true` when any active Acrylic pill is contracting or shifting inward compared
+    /// to the last committed screen rectangles, so callers can shrink the blur window BEFORE
+    /// `UpdateLayeredWindow` shrinks the foreground glass rim (eliminating frosted edge overhang).
+    pub fn pills_contracting(&self, pills: &[AcrylicPillRect]) -> bool {
+        let count = pills.len().min(MAX_ACRYLIC_PILLS);
+        if !self.live_active || self.visible_count != count || self.last_pills.len() != count {
+            return false;
+        }
+        self.last_pills.iter().zip(&pills[..count]).any(|(prev, next)| {
+            next.screen_rect.left > prev.screen_rect.left
+                || next.screen_rect.right < prev.screen_rect.right
+                || next.screen_rect.top > prev.screen_rect.top
+                || next.screen_rect.bottom < prev.screen_rect.bottom
+        })
     }
 
     fn create_pill_hwnd(hinst: HINSTANCE) -> HWND {
@@ -382,15 +382,16 @@ impl LiquidBackdropWindow {
             if need_accent {
                 ctx.apply_backdrop(hw, abgr_tint, blur_style);
             }
-            if need_layout {
+            if need_layout && (structural_change || prev_pill != Some(*pill)) {
                 let rc = pill.screen_rect;
                 let w = (rc.right - rc.left).max(4);
                 let h = (rc.bottom - rc.top).max(4);
                 let was_shown = i < self.visible_count;
                 let flags = if was_shown && self.last_owner == owner_fg_hwnd {
-                    // Use SWP_ASYNCWINDOWPOS on resize/move so Windows 11 DWM Acrylic never
-                    // synchronously stalls the dock UI thread during Fish-Eye magnification.
-                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS
+                    // Synchronous commit without SWP_ASYNCWINDOWPOS keeps DWM Acrylic bounds
+                    // phase-locked to the foreground UpdateLayeredWindow glass border on the same
+                    // compositor frame (no 15 FPS edge stepping or cross-frame frosted overhang).
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING
                 } else {
                     SWP_NOACTIVATE | SWP_SHOWWINDOW
                 };
@@ -545,13 +546,13 @@ mod tests {
     }
 
     #[test]
-    fn acrylic_motion_resize_defers_intermediate_hover_frames_and_snaps_on_settle() {
+    fn acrylic_motion_resize_tracks_every_1px_frame_and_detects_contraction() {
         let p0 = [AcrylicPillRect {
             screen_rect: RECT { left: 100, top: 900, right: 700, bottom: 964 },
             rounded: true,
         }];
         let p_small = [AcrylicPillRect {
-            screen_rect: RECT { left: 98, top: 900, right: 702, bottom: 964 },
+            screen_rect: RECT { left: 99, top: 900, right: 701, bottom: 964 },
             rounded: true,
         }];
         let p_big = [AcrylicPillRect {
@@ -559,23 +560,25 @@ mod tests {
             rounded: true,
         }];
 
+        // Identical geometry is skipped (zero redundant SetWindowPos calls)
         assert!(should_defer_acrylic_motion_resize(
+            true,
+            &p0,
+            &p0,
+            Some(Duration::from_millis(16)),
+        ));
+        // Any 1px+ delta updates immediately during hover motion (no 48ms / 15 FPS cap!)
+        assert!(!should_defer_acrylic_motion_resize(
             true,
             &p0,
             &p_small,
-            Some(Duration::from_millis(100)),
-        ));
-        assert!(should_defer_acrylic_motion_resize(
-            true,
-            &p0,
-            &p_big,
-            Some(Duration::from_millis(16)),
+            Some(Duration::from_millis(8)),
         ));
         assert!(!should_defer_acrylic_motion_resize(
             true,
             &p0,
             &p_big,
-            Some(Duration::from_millis(60)),
+            Some(Duration::from_millis(16)),
         ));
         assert!(!should_defer_acrylic_motion_resize(
             false,
@@ -583,5 +586,84 @@ mod tests {
             &p_small,
             Some(Duration::from_millis(5)),
         ));
+
+        // Verify contraction detection and measure live Win11 synchronous SetWindowPos cadence
+        let hinst = unsafe {
+            GetModuleHandleW(None)
+                .map(|m| HINSTANCE(m.0))
+                .unwrap_or_default()
+        };
+        let mut ctx = LiquidBackdropContext::new();
+        let owner = LiquidBackdropWindow::create_pill_hwnd(hinst);
+        let mut win = LiquidBackdropWindow::new();
+        let start_pill = [AcrylicPillRect {
+            screen_rect: RECT { left: -3800, top: -3900, right: -3200, bottom: -3840 },
+            rounded: true,
+        }];
+        assert!(win.sync_pills_styled(
+            hinst,
+            &mut ctx,
+            owner,
+            &start_pill,
+            pack_abgr(240, 246, 255, 28),
+            BackdropBlurStyle::FrostedAcrylic,
+            true,
+            true,
+        ));
+        let expanded = [AcrylicPillRect {
+            screen_rect: RECT { left: -3810, top: -3900, right: -3190, bottom: -3840 },
+            rounded: true,
+        }];
+        assert!(!win.pills_contracting(&expanded));
+        assert!(win.sync_pills_styled(
+            hinst,
+            &mut ctx,
+            owner,
+            &expanded,
+            pack_abgr(240, 246, 255, 28),
+            BackdropBlurStyle::FrostedAcrylic,
+            true,
+            true,
+        ));
+        let contracted = [AcrylicPillRect {
+            screen_rect: RECT { left: -3808, top: -3900, right: -3192, bottom: -3840 },
+            rounded: true,
+        }];
+        assert!(win.pills_contracting(&contracted));
+
+        let t_bench = Instant::now();
+        for step in 0..60i32 {
+            let delta = if step < 30 { step } else { 60 - step };
+            let cur = [AcrylicPillRect {
+                screen_rect: RECT {
+                    left: -3800 - delta,
+                    top: -3900,
+                    right: -3200 + delta,
+                    bottom: -3840,
+                },
+                rounded: true,
+            }];
+            assert!(win.sync_pills_styled(
+                hinst,
+                &mut ctx,
+                owner,
+                &cur,
+                pack_abgr(240, 246, 255, 28),
+                BackdropBlurStyle::FrostedAcrylic,
+                true,
+                true,
+            ));
+        }
+        let elapsed_ms = t_bench.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            elapsed_ms < 500.0,
+            "60 synchronous Acrylic resizes should complete rapidly without stalling UI (took {:.2} ms)",
+            elapsed_ms
+        );
+
+        win.destroy();
+        unsafe {
+            let _ = DestroyWindow(owner);
+        }
     }
 }

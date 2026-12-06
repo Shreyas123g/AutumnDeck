@@ -659,9 +659,17 @@ pub(super) unsafe fn draw_flagship_skin(
             }
 
             // Sculpted dauphine watch hands (hour, minute, sweeping seconds with crescent tail)
-            let sec_f = t.second as f32 + if live.is_preview { (live.anim_phase * 2.2) % 60.0 } else { 0.0 };
+            let subsec_live = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_millis() as f32 / 1000.0)
+                .unwrap_or(0.0);
+            let sec_f = if live.is_preview {
+                t.second as f32 + (live.anim_phase * 2.2) % 60.0
+            } else {
+                t.second as f32 + subsec_live
+            };
             let hr_ang = (((t.hour % 12) as f32 + t.minute as f32 / 60.0) / 12.0) * TAU - FRAC_PI_2;
-            let min_ang = ((t.minute as f32 + (t.second as f32) / 60.0) / 60.0) * TAU - FRAC_PI_2;
+            let min_ang = ((t.minute as f32 + sec_f / 60.0) / 60.0) * TAU - FRAC_PI_2;
             let sec_ang = ((sec_f % 60.0) / 60.0) * TAU - FRAC_PI_2;
 
             let draw_lance = |ang: f32, len: f32, tail: f32, half_w: f32, br: &ID2D1Brush| {

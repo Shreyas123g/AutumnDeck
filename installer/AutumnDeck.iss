@@ -4,7 +4,7 @@
 ; restoration + startup task cleanup on uninstall.
 
 #define MyAppName "AutumnDeck"
-#define MyAppVersion "1.7.0"
+#define MyAppVersion "2.2.1"
 #define MyAppPublisher "AutumnDeck"
 #define MyAppExeName "AutumnDeck.exe"
 #define MyAppDesc "Native Windows 11 Taskbar Styler, Interactive PBR Docks, Modular Desktop Widgets & Live Wallpaper Suite"
@@ -35,7 +35,7 @@ SolidCompression=yes
 WizardStyle=modern dynamic
 CloseApplications=no
 RestartIfNeededByRun=no
-VersionInfoVersion=1.7.0.0
+VersionInfoVersion=2.2.1.0
 VersionInfoProductName={#MyAppName}
 VersionInfoDescription={#MyAppName} Setup
 
@@ -66,8 +66,10 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [Run]
 ; Repair ALL APPLICATION PACKAGES (S-1-15-2-1) RX ACL using installer permissions
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--repair-acl"; Flags: runhidden waituntilterminated
-; Optionally launch AutumnDeck after install
+; Interactive install: optional Launch checkbox (skipped under /SILENT)
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName} now"; Flags: nowait postinstall skipifsilent
+; In-app silent auto-update (/SILENT /AUTOUPDATE): relaunch directly into updated AutumnDeck
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--settings"; Flags: nowait postinstall; Check: IsAutoUpdateMode
 
 [UninstallRun]
 ; Cleanly stop running instance, restore native Windows taskbar/workarea, and remove logon task
@@ -80,9 +82,25 @@ Type: files; Name: "{app}\AutumnGuard.exe"
 Type: filesandordirs; Name: "{app}\Themes"
 Type: files; Name: "{app}\AutumnXamlTap.old.dll"
 Type: files; Name: "{app}\AutumnDeck.old.exe"
+Type: files; Name: "{app}\AutumnWatchdog.old.exe"
 Type: files; Name: "{app}\AutumnGuard.exe"
 
 [Code]
+function IsAutoUpdateMode: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), '/AUTOUPDATE') = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ExePath: String;

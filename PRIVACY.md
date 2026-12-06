@@ -1,6 +1,6 @@
-# Privacy Policy for AutumnDeck
+# Privacy Policy & Permissions Disclosure for AutumnDeck
 
-**Effective Date:** November 23, 2026  
+**Effective Date:** December 5, 2026  
 **Project:** AutumnDeck  
 **Maintainer:** Shreyas ([@Shreyas123g](https://github.com/Shreyas123g))  
 **Repository:** [https://github.com/Shreyas123g/AutumnDeck](https://github.com/Shreyas123g/AutumnDeck)
@@ -12,16 +12,27 @@ AutumnDeck is free and open-source desktop software. It does **not** collect, st
 
 ---
 
-## 2. Network Activity
-AutumnDeck operates entirely offline on your local machine, with the following single, optional exception:
-- **Weather Widget:** When enabled by the user, AutumnDeck queries the public [Open-Meteo API](https://open-meteo.com) (`https://api.open-meteo.com`) to retrieve current temperature, weather conditions, and forecast data. No personal data is sent with this query. If geolocation is set to automatic, a coarse IP lookup via `ip-api.com` is used solely to determine your city coordinates.
+## 2. Feature & Permission Breakdown
 
-AutumnDeck will **never** transfer any other information to networked systems unless specifically and deliberately requested by the user.
+### Core Features (Enabled for Taskbar & Dock Functionality)
+- **Window & Taskbar Management (Win32 / UI Automation):** Enumerates open top-level windows, reads window titles/icons, and adjusts taskbar/work-area layout locally in memory so the replacement dock/taskbar works accurately.
+- **Pinned Shortcuts & Launcher Grid:** Reads your Windows taskbar pinned `.lnk` / AppUserModelID shortcuts to mirror them in the dock. In **Portable Mode**, `.lnk` shortcuts are copied into `.\Data\Shortcuts\` with relative paths (`Data\Shortcuts\...`) so portable configs never store personal `C:\Users\...` paths.
+
+### Optional Update Check (On by Default — Toggleable Anytime)
+- **In-App Update Check (`On` by default, toggleable Off anytime in `⚙` App Settings):** Checks for new releases when Auto-Check Updates is enabled or when you click **Check Updates**:
+  - **Microsoft Store Edition:** Official Windows Microsoft Store service (`Windows.Services.Store`) only — never contacts GitHub.
+  - **Installer / Portable Editions:** HTTPS requests to `https://github.com/Shreyas123g/AutumnDeck/releases/latest` (`latest.json` SHA-256 manifest) solely to compare version numbers and download user-confirmed Setup `.exe` or Portable `.zip` updates. In Portable Mode, updates stage and replace binaries strictly inside the portable app folder (`.\Data\update_tmp\`, `.\Data\update_stage\`) without touching `%APPDATA%` or overwriting `.\Data\`.
+
+### Strictly Opt-In Features (Off Until Enabled by You)
+- **Weather Widget (`Off` by default):** Only when you enable the Weather widget does AutumnDeck query coarse HTTPS IP geolocation (`https://ipwho.is`) and weather forecast (`https://api.open-meteo.com`, fallback `https://wttr.in`) to display temperature and forecast data. No personal data is sent.
+- **Live Wallpaper & Custom Media (`Off` by default):** Includes 12 built-in offline D3D11 Live Themes. AutumnDeck **never** scans `Downloads`, `Videos`, `Pictures`, `OneDrive`, or external folders automatically; custom local videos/images are loaded only when you explicitly pick a file via **Browse Media...**.
+- **Audio Visualizer / Audio React (`Opt-in` when enabled on dock/taskbar/wallpaper):** Captures desktop audio levels locally via Windows WASAPI loopback strictly in memory for real-time FFT spectrum rendering. Nothing is ever recorded or stored.
+- **Clipboard History / Quick Notes Widgets (`Off` by default):** Accessed strictly locally in RAM / local config only while the corresponding desktop widget is enabled.
 
 ---
 
 ## 3. Local Storage
-All user configuration, themes, widget layouts, and preferences are stored locally in your Windows user profile (`%APPDATA%\AutumnDeck\config.ini`). AutumnDeck does not upload your configuration to the cloud.
+All user configuration, themes, widget layouts, and preferences are stored locally in `%APPDATA%\AutumnDeck\config.ini` (or inside `.\Data\config.ini` + `.\Data\Shortcuts\` in Portable Mode). AutumnDeck does **not** upload configuration or touch external folders without explicit action.
 
 ---
 
@@ -32,4 +43,4 @@ Standalone GitHub Release binaries are currently unsigned. The Microsoft Store e
 ---
 
 ## 5. Contact
-If you have questions regarding privacy, please open an issue on the [GitHub repository](https://github.com/Shreyas123g/AutumnDeck/issues).
+If you have questions regarding privacy or permissions, please open an issue on the [GitHub repository](https://github.com/Shreyas123g/AutumnDeck/issues).

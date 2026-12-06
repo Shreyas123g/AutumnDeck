@@ -61,7 +61,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 use crate::config::{
     apply_win_explorer_pref, apply_win_explorer_pref_checked, apps_style_badge, apps_style_horology,
     apps_style_label, apps_style_subtitle, apps_styles_in_folder, cc_style_badge, cc_style_horology,
-    cc_style_label, cc_style_subtitle, cc_styles_in_folder, default_dock_pinned, discover_video_wallpapers, discover_wallpapers_fast_local,
+    cc_style_label, cc_style_subtitle, cc_styles_in_folder, default_dock_pinned,
     is_msix_packaged, is_portable_mode, is_startup_enabled, is_static_image_wallpaper_path,
     open_app_data_folder, open_kofi_support_page, open_microsoft_store_review,
     open_razorpay_support_page, portable_data_dir_display,
@@ -78,10 +78,13 @@ use crate::config::{
     RainmeterSkinConfig, RainmeterSkinId, StartBadgeStyle, StudioTheme, SurfaceMode, TaskbarMode,
     TaskbarTheme,
     TaskbarThemeFolder, TaskbarVizStyle, TaskbarWidgetTab, TrayAudioMeterStyle,
-    TrayBatteryMeterStyle, TrayNetMeterStyle, VideoWallpaperPreset, VitalsThemeFolder,
-    VizColorMode, WallpaperFpsCap,
+    TrayBatteryMeterStyle, TrayNetMeterStyle, VitalsThemeFolder,
+    VizColorMode, LiveWallpaperTheme, WallpaperFpsCap, WallpaperGalleryFilter,
     WidgetCanvasTarget, WinTaskbarPrefs, KOFI_SUPPORT_URL, RAZORPAY_SUPPORT_URL,
 };
+use crate::updater::{detect_current_channel, UpdateChannel, UpdateSnapshot, UpdateStage};
+use crate::soundscapes::{resolve_effective_track, SoundscapeTrack};
+use crate::smart_rules::{format_rule_status, SmartRuleDecision};
 use crate::horology_pbr::{
     HorologyBezelFinish, HorologyDialFinish, HorologyPartConfig, HorologyTheme,
     HOROLOGY_ACCENT_SWATCHES, HOROLOGY_BEZEL_SWATCHES, HOROLOGY_DIAL_SWATCHES,
@@ -108,7 +111,8 @@ use crate::theme::{
     resolve_palette_for, rgb_to_hsl, rgb_to_u32, u32_to_rgb, FontCategory, FontEntry, ThemePalette,
 };
 use crate::video_wallpaper::{
-    decode_wallpaper_thumbnail_bgra, is_lively_running, pick_video_file, VideoDecodeMode,
+    decode_wallpaper_thumbnail_bgra, is_lively_running, pick_audio_file, pick_video_file,
+    VideoDecodeMode,
 };
 use crate::widgets_extra::{
     draw_ext_widget_with_boxes, draw_ext_widget_with_viz, widget_feature_spec, ExtFontStyle,
@@ -125,7 +129,6 @@ const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
 const WM_APP_INSTALLED_READY: u32 = 0x8000 + 402;
 const WM_APP_WP_THUMB_READY: u32 = 0x8000 + 403;
-const WM_APP_WP_LIST_READY: u32 = 0x8000 + 404;
 const WM_APP_STUDIO_RESCALE: u32 = 0x8000 + 405;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -163,6 +166,10 @@ struct WallpaperThumbCache {
     bitmaps: HashMap<String, ID2D1Bitmap>,
 }
 
+fn shader_thumb_key(theme: LiveWallpaperTheme, variant: u8) -> String {
+    format!("shader://{}/{}", theme.as_str(), variant & 1)
+}
+
 impl WallpaperThumbCache {
     fn new() -> Self {
         Self {
@@ -186,8 +193,22 @@ impl WallpaperThumbCache {
             .spawn(move || {
                 while let Ok((path, hwnd_raw)) = req_rx.recv() {
                     let key = path.to_ascii_lowercase();
-                    let pix = decode_wallpaper_thumbnail_bgra(&path, 192, 128)
-                        .map(|bgra| (192u32, 128u32, bgra));
+                    let pix = if let Some(rest) = key.strip_prefix("shader://") {
+                        let mut parts = rest.split('/');
+                        let theme = LiveWallpaperTheme::from_str(parts.next().unwrap_or(""));
+                        let variant = parts
+                            .next()
+                            .and_then(|v| v.parse::<u8>().ok())
+                            .unwrap_or(0);
+                        crate::live_wallpaper_shaders::render_offscreen_theme_bgra(
+                            theme, variant, 192, 128, 12,
+                        )
+                        .ok()
+                        .map(|bgra| (192u32, 128u32, bgra))
+                    } else {
+                        decode_wallpaper_thumbnail_bgra(&path, 192, 128)
+                            .map(|bgra| (192u32, 128u32, bgra))
+                    };
                     if res_tx.send((key, pix)).is_err() {
                         break;
                     }
@@ -214,7 +235,7 @@ impl WallpaperThumbCache {
         let mut any = false;
         while let Ok((key, pix)) = rx.try_recv() {
             self.in_flight.remove(&key);
-            if self.decoded.len() >= 32 && !self.decoded.contains_key(&key) {
+            if self.decoded.len() >= 160 && !self.decoded.contains_key(&key) {
                 self.decoded.clear();
                 self.bitmaps.clear();
             }
@@ -526,6 +547,7 @@ enum SliderKind {
     ExtFontScale,
     HoroGlare,
     WallpaperVolume,
+    WallpaperSpeed,
     MacDockIconSize,
     MacDockMagPct,
     MacDockShelfOpacity,
@@ -1304,11 +1326,9 @@ fn visible_dock_module_tabs(cfg: &AppConfig) -> Vec<TaskbarWidgetTab> {
     tabs.push(TaskbarWidgetTab::AppDock);
     tabs.push(TaskbarWidgetTab::Clock);
     tabs.push(TaskbarWidgetTab::SystemTray);
-    if !cfg.tb_theme.is_clean_minimal()
-        && matches!(
-            spec.layout,
-            DockLayoutKind::HudConsoleDeck | DockLayoutKind::MultiIslandBar
-        )
+    if spec.layout == DockLayoutKind::HudConsoleDeck
+        || (!cfg.tb_theme.uses_clean_dock_architecture()
+            && spec.layout == DockLayoutKind::MultiIslandBar)
     {
         tabs.push(TaskbarWidgetTab::HudWing);
     }
@@ -1336,7 +1356,7 @@ fn dock_module_tab_rect(idx: usize, total: usize) -> (f32, f32, f32, f32) {
 
 fn dock_module_prop_specs(tab: TaskbarWidgetTab, cfg: &AppConfig) -> Vec<(HitZone, String)> {
     let spec = crate::dock_themes::dock_spec(cfg.tb_theme);
-    let is_clean = cfg.tb_theme.is_clean_minimal();
+    let is_clean = cfg.tb_theme.uses_clean_dock_architecture();
     match tab {
         TaskbarWidgetTab::ShelfFrame => {
             if is_clean {
@@ -1592,7 +1612,7 @@ fn dock_module_prop_rect(idx: usize, total: usize) -> (f32, f32, f32, f32) {
 
 fn dock_widget_elem_toggles(tab: TaskbarWidgetTab, cfg: &AppConfig) -> Vec<(&'static str, bool, u8)> {
     let spec = crate::dock_themes::dock_spec(cfg.tb_theme);
-    let is_clean = cfg.tb_theme.is_clean_minimal();
+    let is_clean = cfg.tb_theme.uses_clean_dock_architecture();
     match tab {
         TaskbarWidgetTab::ShelfFrame => vec![
             ("Plate Backdrop", cfg.w_shelf.show_plate, 0),
@@ -1669,16 +1689,18 @@ pub enum DockCustomTab {
     Modules,
     FxColor,
     Animations,
+    QuickSettings,
 }
 
 impl DockCustomTab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::LayoutHide,
         Self::SizeGlass,
         Self::TopBar,
         Self::Modules,
         Self::FxColor,
         Self::Animations,
+        Self::QuickSettings,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1689,6 +1711,7 @@ impl DockCustomTab {
             Self::Modules => "4. Dock Modules",
             Self::FxColor => "5. FX & Color",
             Self::Animations => "6. Animations",
+            Self::QuickSettings => "7. Quick Settings",
         }
     }
 
@@ -1700,6 +1723,7 @@ impl DockCustomTab {
             Self::Modules => "4. Modules",
             Self::FxColor => "5. FX & Color",
             Self::Animations => "6. Motion",
+            Self::QuickSettings => "7. Quick Set",
         }
     }
 }
@@ -1718,7 +1742,7 @@ fn dock_custom_tab_rect(idx: usize, total: usize) -> (f32, f32, f32, f32) {
         (tx0, 224.0, tx0 + 171.0, 256.0)
     } else {
         let n = total as f32;
-        let gap = 6.0;
+        let gap = if total >= 7 { 5.0 } else { 6.0 };
         let avail = 734.0 - 26.0;
         let w = (avail - gap * (n - 1.0)) / n;
         let tx0 = 26.0 + (idx as f32) * (w + gap);
@@ -2049,6 +2073,7 @@ enum GlobalSettingTarget {
     Suites,
     AppSettings,
     Onboarding,
+    AutomationHub,
 }
 
 struct StudioSettingEntry {
@@ -2216,6 +2241,13 @@ const STUDIO_SETTINGS_INDEX: &[StudioSettingEntry] = &[
         section: "Taskbar • 6. Motion",
         keywords: "animation hover click wave zoom spring lift tilt pop ripple bounce idle motion",
         target: GlobalSettingTarget::TaskbarDockTab(DockCustomTab::Animations),
+    },
+    StudioSettingEntry {
+        title: "Quick Settings Panel (AutumnDeck vs Windows Native)",
+        subtitle: "Choose AutumnDeck or Windows Win+A and toggle individual Quick Settings sections",
+        section: "Taskbar • 7. Quick Settings",
+        keywords: "quick settings control center windows native win+a autumn toggle wifi bluetooth media brightness volume battery audio settings icon gear customize",
+        target: GlobalSettingTarget::TaskbarDockTab(DockCustomTab::QuickSettings),
     },
     // Custom Skins (Rainmeter)
     StudioSettingEntry {
@@ -2403,6 +2435,13 @@ const STUDIO_SETTINGS_INDEX: &[StudioSettingEntry] = &[
         target: GlobalSettingTarget::Wallpaper,
     },
     StudioSettingEntry {
+        title: "Interactive Living Art & GPU Themes (12)",
+        subtitle: "Kyoto Shrine, Anime Chiaroscuro, Rainy Alley, Eclipse, Sakura, Ocean & GPU Physics",
+        section: "Wallpaper • Live Themes",
+        keywords: "interactive live wallpaper themes living art anime kyoto autumn shrine pond midnight rainy alley eclipse sea sakura moon ocean swell gpu shader physics kintsugi sumi washi basalt sand cymatics ferrofluid mercury fluted crystal travertine tidepool coral rain glass parallax mouse audio react",
+        target: GlobalSettingTarget::Wallpaper,
+    },
+    StudioSettingEntry {
         title: "Complete Desktop Suites",
         subtitle: "Apply coordinated taskbar, widget & wallpaper desktop themes",
         section: "Suites",
@@ -2439,13 +2478,51 @@ const STUDIO_SETTINGS_INDEX: &[StudioSettingEntry] = &[
         target: GlobalSettingTarget::AppSettings,
     },
     StudioSettingEntry {
+        title: "Auto-Update & Check for Updates",
+        subtitle: "Channel-isolated updates (Store only, Setup .exe only, Portable .zip only)",
+        section: "Settings",
+        keywords: "auto update check version upgrade store msix portable zip setup exe installer download",
+        target: GlobalSettingTarget::AppSettings,
+    },
+    StudioSettingEntry {
         title: "Quick Setup Onboarding Wizard",
         subtitle: "Re-run the 3-step guided setup for dock style, hide mode & weather",
         section: "Settings",
         keywords: "onboarding quick setup wizard tutorial first run reset",
         target: GlobalSettingTarget::Onboarding,
     },
+    StudioSettingEntry {
+        title: "Ambient Soundscape Mixer",
+        subtitle: "Offline rain, campfire, night wind & Scene Sync audio mixer (auto-mutes in games/music)",
+        section: "Settings",
+        keywords: "soundscape audio ambient rain campfire wind mixer noise lo-fi scene sync mute volume",
+        target: GlobalSettingTarget::AutomationHub,
+    },
+    StudioSettingEntry {
+        title: "Multi-Monitor 2nd Display Scene & Dock",
+        subtitle: "Independent live 3D wallpaper world & dock edge on secondary monitors",
+        section: "Settings",
+        keywords: "multi monitor second display 2nd screen dual monitor independent wallpaper dock edge mirror",
+        target: GlobalSettingTarget::AutomationHub,
+    },
+    StudioSettingEntry {
+        title: "Smart Rules (Day/Night & Focus-App Eco)",
+        subtitle: "Auto-switch day/night live worlds by clock hour and Eco-throttle while coding or editing",
+        section: "Settings",
+        keywords: "smart rules automation sunrise sunset schedule day night focus app eco ide blender obs",
+        target: GlobalSettingTarget::AutomationHub,
+    },
 ];
+
+fn wp_filter_pill_bounds(fi: usize) -> (f32, f32) {
+    match fi {
+        0 => (36.0, 78.0),
+        1 => (84.0, 146.0),
+        2 => (152.0, 214.0),
+        3 => (220.0, 286.0),
+        _ => (292.0, 358.0),
+    }
+}
 
 fn filter_global_settings(query: &str) -> Vec<usize> {
     let q = query.trim().to_ascii_lowercase();
@@ -2612,6 +2689,11 @@ enum HitZone {
     SetDockHoverAnim(DockHoverAnim),
     SetDockClickAnim(DockClickAnim),
     SetDockIdleAnim(DockIdleAnim),
+    SetQuickSettingsNative(bool),
+    ToggleQsSection(u8),
+    QsPresetAll,
+    QsPresetMinimal,
+    ResetQuickSettings,
     BtnRescanDockPinned,
     TbWidgetTabBtn(TaskbarWidgetTab),
     TbWidgetProp1,
@@ -2635,6 +2717,8 @@ enum HitZone {
     ClearSearchWidget,
     SearchWidgetThemeFocus,
     ClearSearchWidgetTheme,
+    SearchWpFocus,
+    ClearSearchWp,
     DockModColorToggleTarget,
     DockModColorSwatch(usize),
     DockModColorPick,
@@ -2846,8 +2930,12 @@ enum HitZone {
     WallpaperFpsCap(WallpaperFpsCap),
     BtnBrowseWallpaper,
     BtnStopLively,
-    BtnRefreshWallpapers,
-    SelectWallpaperPreset(usize),
+    SelectLiveWallpaperTheme(LiveWallpaperTheme),
+    SetWallpaperFilter(WallpaperGalleryFilter),
+    ToggleWallpaperMouseReact,
+    ToggleWallpaperAudioReact,
+    SetWallpaperThemeVariant(u8),
+    BtnResetWallpaperSim,
     ScrollWpUp,
     ScrollWpDown,
     BtnApplyWallpaper,
@@ -2870,6 +2958,8 @@ enum HitZone {
     ResetWidgetColors,
     BtnOpenConfigFolder,
     BtnRunOnboarding,
+    ToggleAutoUpdate,
+    BtnUpdateAction,
     BtnRateStore,
     BtnSupportKofi,
     BtnSupportRazorpay,
@@ -2878,6 +2968,24 @@ enum HitZone {
     BtnStoreCardRate,
     BtnStoreCardDismiss,
     StoreRatingCardBody,
+
+    // Ambient Soundscapes, Multi-Monitor & Smart Rules Hub Modal
+    OpenAutomationModal,
+    CloseAutomationModal,
+    AutomationModalBody,
+    SetSoundscapeTrack(SoundscapeTrack),
+    SetSoundscapeVolume(u8),
+    ToggleSoundscapePauseMedia,
+    BtnBrowseCustomAudio,
+    BtnClearCustomAudio,
+    StepSecondaryWallpaper(i8),
+    SetSecondaryDockEdge(Option<MacDockEdge>),
+    ToggleSmartRules,
+    ToggleSmartFocusEco,
+    StepSmartDayTheme(i8),
+    StepSmartNightTheme(i8),
+    StepSmartDayHour(i8),
+    StepSmartNightHour(i8),
 }
 
 pub enum SettingsCommand {
@@ -2891,6 +2999,7 @@ pub enum SettingsCommand {
     WallpaperConfigUpdated,
     ResampleWallpaper,
     StopExternalLively,
+    ResetWallpaperSim,
     MacDockPreview,
     MacDockUpdated,
     SuiteApplied,
@@ -2904,6 +3013,10 @@ pub enum SettingsCommand {
     RefreshWeatherLocation,
     SecondaryDisplayUpdated,
     StudioAppearanceUpdated,
+    AutoUpdatePrefUpdated,
+    TriggerUpdateAction,
+    SoundscapeUpdated,
+    SmartRulesUpdated,
     QuitApp,
 }
 
@@ -3300,17 +3413,19 @@ pub struct SettingsController {
     installed_scroll: usize,
     pick_replace_slot: Option<usize>,
     pick_selected_apps: Vec<(String, String)>,
-    wallpaper_presets: Vec<VideoWallpaperPreset>,
-    wp_presets_loaded: bool,
-    wp_presets_scanning: bool,
-    wp_presets_shared: Arc<Mutex<Option<Vec<VideoWallpaperPreset>>>>,
-    wallpaper_scroll: usize,
+    wp_theme_scroll: usize,
+    wp_filter: WallpaperGalleryFilter,
+    wp_search_query: String,
+    wp_search_focused: bool,
     wallpaper_status: String,
     wallpaper_decode_mode: VideoDecodeMode,
     lively_running: bool,
     wp_thumbs: WallpaperThumbCache,
     applied_flash: bool,
     export_flash_until: Option<Instant>,
+    update_snap: UpdateSnapshot,
+    automation_modal_open: bool,
+    smart_rule_decision: SmartRuleDecision,
     pub onboarding_active: bool,
     pub onboarding_step: u8,
     #[cfg(test)]
@@ -3347,7 +3462,7 @@ pub struct SettingsController {
     wc_selected_slot: usize,
     wc_city_page: usize,
     preview_ext_state: ExtRuntimeState,
-    widget_preview_sims: Option<Box<[VizSnapshot; 19]>>,
+    widget_preview_sims: Option<Box<[VizSnapshot; 5 + crate::widgets_extra::EXT_WIDGET_COUNT]>>,
     ext_theme_sims: Option<Box<[VizSnapshot; ExtWidgetTheme::ALL.len()]>>,
     last_widget_anim_tick: Instant,
     suite_gallery_page: SuiteGalleryPage,
@@ -3625,17 +3740,19 @@ impl SettingsController {
             installed_scroll: 0,
             pick_replace_slot: None,
             pick_selected_apps: Vec::new(),
-            wallpaper_presets: Vec::new(),
-            wp_presets_loaded: false,
-            wp_presets_scanning: false,
-            wp_presets_shared: Arc::new(Mutex::new(None)),
-            wallpaper_scroll: 0,
+            wp_theme_scroll: 0,
+            wp_filter: WallpaperGalleryFilter::All,
+            wp_search_query: String::new(),
+            wp_search_focused: false,
             wallpaper_status: "Disabled".to_string(),
             wallpaper_decode_mode: VideoDecodeMode::Unknown,
             lively_running: false,
             wp_thumbs: WallpaperThumbCache::new(),
             applied_flash: false,
             export_flash_until: None,
+            update_snap: UpdateSnapshot::initial(detect_current_channel()),
+            automation_modal_open: false,
+            smart_rule_decision: SmartRuleDecision::default(),
             onboarding_active: false,
             onboarding_step: 0,
             #[cfg(test)]
@@ -3880,7 +3997,36 @@ impl SettingsController {
         Some((slice, p, max_p, total))
     }
 
+    fn filtered_wallpaper_themes(&self) -> Vec<LiveWallpaperTheme> {
+        let q = self.wp_search_query.trim().to_ascii_lowercase();
+        let tokens: Vec<&str> = q.split_whitespace().collect();
+        LiveWallpaperTheme::ALL_THEMES
+            .iter()
+            .copied()
+            .filter(|t| {
+                if !t.matches_filter(self.wp_filter) {
+                    return false;
+                }
+                if tokens.is_empty() {
+                    return true;
+                }
+                let hay = format!(
+                    "{} {} {} {}",
+                    t.title(),
+                    t.subtitle(),
+                    t.badge(),
+                    t.as_str(),
+                )
+                .to_ascii_lowercase();
+                tokens.iter().all(|tok| hay.contains(tok))
+            })
+            .collect()
+    }
+
     fn apply_mouse_wheel_delta(&mut self, delta: i16) -> bool {
+        if self.color_picker.is_some() || self.automation_modal_open {
+            return false;
+        }
         if self.global_search_open {
             let step = self.consume_wheel_step(delta, 120);
             let matches = filter_global_settings(&self.global_search_query);
@@ -4041,12 +4187,12 @@ impl SettingsController {
             }
         } else if self.active_tab == StudioTab::Wallpaper {
             let step = self.consume_wheel_step(delta, 75);
-            let max_scroll = self.wallpaper_presets.len().saturating_sub(4);
-            if step < 0 && self.wallpaper_scroll < max_scroll {
-                self.wallpaper_scroll += 1;
+            let max_scroll = self.filtered_wallpaper_themes().len().saturating_sub(4);
+            if step < 0 && self.wp_theme_scroll < max_scroll {
+                self.wp_theme_scroll = (self.wp_theme_scroll + 2).min(max_scroll);
                 return true;
-            } else if step > 0 && self.wallpaper_scroll > 0 {
-                self.wallpaper_scroll -= 1;
+            } else if step > 0 && self.wp_theme_scroll > 0 {
+                self.wp_theme_scroll = self.wp_theme_scroll.saturating_sub(2);
                 return true;
             }
         } else if self.active_tab == StudioTab::CustomSkins {
@@ -4187,6 +4333,26 @@ impl SettingsController {
         if self.is_visible() {
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    pub fn set_update_snapshot(&mut self, snap: UpdateSnapshot) {
+        self.update_snap = snap;
+        if self.is_visible() {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    pub fn sync_smart_rule_decision(&mut self, decision: SmartRuleDecision) {
+        if self.smart_rule_decision != decision {
+            self.smart_rule_decision = decision;
+            if self.is_visible() && self.automation_modal_open {
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
             }
         }
     }
@@ -4986,133 +5152,7 @@ impl SettingsController {
         if self.draft_cfg.wallpaper_path.eq_ignore_ascii_case(old_path) {
             self.draft_cfg.wallpaper_path = new_path.to_string();
         }
-        for preset in &mut self.wallpaper_presets {
-            if preset.path.eq_ignore_ascii_case(old_path) {
-                preset.path = new_path.to_string();
-            }
-        }
-        // Deduplicate gallery cards if the cached destination path already existed in the list.
-        let mut seen: Vec<String> = Vec::with_capacity(self.wallpaper_presets.len());
-        self.wallpaper_presets.retain(|p| {
-            let key = p.path.to_ascii_lowercase();
-            if seen.contains(&key) {
-                false
-            } else {
-                seen.push(key);
-                true
-            }
-        });
-        let max_scroll = self.wallpaper_presets.len().saturating_sub(4);
-        if self.wallpaper_scroll > max_scroll {
-            self.wallpaper_scroll = max_scroll;
-        }
         self.invalidate_redraw();
-    }
-
-    fn prepend_browsed_wallpaper(&mut self, path: &str) {
-        if path.is_empty() {
-            return;
-        }
-        if let Some(pos) = self
-            .wallpaper_presets
-            .iter()
-            .position(|p| p.path.eq_ignore_ascii_case(path))
-        {
-            if pos > 0 {
-                let item = self.wallpaper_presets.remove(pos);
-                self.wallpaper_presets.insert(0, item);
-            }
-            self.wallpaper_scroll = 0;
-            return;
-        }
-        let stem = std::path::Path::new(path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Selected Wallpaper")
-            .replace(['-', '_'], " ");
-        self.wallpaper_presets.insert(
-            0,
-            VideoWallpaperPreset {
-                title: stem,
-                path: path.to_string(),
-            },
-        );
-        self.wallpaper_presets.truncate(24);
-        self.wallpaper_scroll = 0;
-    }
-
-    fn ensure_wp_discovery_scan(&mut self, force: bool) {
-        if force {
-            self.wp_presets_loaded = false;
-            if let Ok(mut guard) = self.wp_presets_shared.lock() {
-                *guard = None;
-            }
-        }
-        if self.wallpaper_presets.is_empty() || force {
-            self.wallpaper_presets =
-                discover_wallpapers_fast_local(&self.draft_cfg.wallpaper_path);
-        }
-        if (self.wp_presets_loaded && !force) || self.wp_presets_scanning {
-            return;
-        }
-        self.wp_presets_scanning = true;
-        let shared = Arc::clone(&self.wp_presets_shared);
-        let cur_path = self.draft_cfg.wallpaper_path.clone();
-        let notify_raw = self.hwnd.0 as usize;
-        let _ = std::thread::Builder::new()
-            .name("autumn-wp-scan".to_string())
-            .spawn(move || {
-                let found = discover_video_wallpapers(&cur_path);
-                if let Ok(mut guard) = shared.lock() {
-                    *guard = Some(found);
-                }
-                if notify_raw != 0 {
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(notify_raw as *mut c_void)),
-                            WM_APP_WP_LIST_READY,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                }
-            });
-    }
-
-    fn pull_wp_discovery_scan(&mut self) -> bool {
-        let ready = self
-            .wp_presets_shared
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take());
-        if let Some(mut list) = ready {
-            // Keep currently selected draft wallpaper pinned at top if valid.
-            let cur = self.draft_cfg.wallpaper_path.clone();
-            if !cur.is_empty() && !list.iter().any(|p| p.path.eq_ignore_ascii_case(&cur)) {
-                let stem = std::path::Path::new(&cur)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Active Wallpaper")
-                    .replace(['-', '_'], " ");
-                list.insert(
-                    0,
-                    VideoWallpaperPreset {
-                        title: stem,
-                        path: cur,
-                    },
-                );
-                list.truncate(24);
-            }
-            self.wallpaper_presets = list;
-            self.wp_presets_loaded = true;
-            self.wp_presets_scanning = false;
-            let max_wp = self.wallpaper_presets.len().saturating_sub(4);
-            if self.wallpaper_scroll > max_wp {
-                self.wallpaper_scroll = max_wp;
-            }
-            return true;
-        }
-        false
     }
 
     fn ensure_installed_scan(&mut self, force: bool) {
@@ -5249,9 +5289,6 @@ impl SettingsController {
         self.applied_flash = false;
         self.editing_app_name = None;
         self.apps_scroll = 0;
-        self.wallpaper_presets = discover_wallpapers_fast_local(&self.draft_cfg.wallpaper_path);
-        self.wp_presets_loaded = false;
-        self.wallpaper_scroll = 0;
         self.lively_running = is_lively_running();
 
         if self.hwnd.0.is_null() {
@@ -5260,9 +5297,6 @@ impl SettingsController {
             self.sync_studio_window_scale(cfg);
         }
         self.sync_studio_dwm_chrome(cfg.studio_theme);
-        if self.active_tab == StudioTab::Wallpaper {
-            self.ensure_wp_discovery_scan(false);
-        }
         if !self.hwnd.0.is_null() {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_RESTORE);
@@ -5302,13 +5336,6 @@ impl SettingsController {
         self.dwrite_factory = None;
         self.d2d_factory = None;
         self.wic_factory = None;
-        self.wallpaper_presets.clear();
-        self.wallpaper_presets.shrink_to_fit();
-        self.wp_presets_loaded = false;
-        self.wp_presets_scanning = false;
-        if let Ok(mut guard) = self.wp_presets_shared.lock() {
-            *guard = None;
-        }
         self.wp_thumbs.invalidate();
         self.tb_preview_sims = None;
         self.tb_mouse_logic = None;
@@ -5617,18 +5644,6 @@ impl SettingsController {
                 }
                 Some((LRESULT(0), SettingsCommand::None))
             }
-            WM_APP_WP_LIST_READY => {
-                if self.pull_wp_discovery_scan()
-                    && !self.hwnd.0.is_null()
-                    && unsafe { IsWindowVisible(self.hwnd).as_bool() }
-                    && self.active_tab == StudioTab::Wallpaper
-                {
-                    unsafe {
-                        let _ = InvalidateRect(Some(self.hwnd), None, false);
-                    }
-                }
-                Some((LRESULT(0), SettingsCommand::None))
-            }
             WM_APP_STUDIO_RESCALE => {
                 self.sync_studio_window_scale(cfg);
                 Some((LRESULT(0), SettingsCommand::None))
@@ -5763,6 +5778,15 @@ impl SettingsController {
                     self.editing_note_slot = None;
                     unsafe {
                         let _ = InvalidateRect(Some(self.hwnd), None, false);
+                    }
+                    return Some((LRESULT(0), SettingsCommand::None));
+                }
+                if self.automation_modal_open {
+                    if wparam.0 == VK_ESCAPE_CODE {
+                        self.automation_modal_open = false;
+                        unsafe {
+                            let _ = InvalidateRect(Some(self.hwnd), None, false);
+                        }
                     }
                     return Some((LRESULT(0), SettingsCommand::None));
                 }
@@ -5984,6 +6008,38 @@ impl SettingsController {
                         }
                         _ => {}
                     }
+                } else if self.active_tab == StudioTab::Wallpaper && self.wp_search_focused {
+                    match wparam.0 {
+                        VK_ESCAPE_CODE => {
+                            if !self.wp_search_query.is_empty() {
+                                self.wp_search_query.clear();
+                                self.wp_theme_scroll = 0;
+                            } else {
+                                self.wp_search_focused = false;
+                            }
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                            return Some((LRESULT(0), SettingsCommand::None));
+                        }
+                        VK_RETURN_CODE => {
+                            self.wp_search_focused = false;
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                            return Some((LRESULT(0), SettingsCommand::None));
+                        }
+                        VK_BACK_CODE => {
+                            if self.wp_search_query.pop().is_some() {
+                                self.wp_theme_scroll = 0;
+                                unsafe {
+                                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                                }
+                            }
+                            return Some((LRESULT(0), SettingsCommand::None));
+                        }
+                        _ => {}
+                    }
                 } else if self.active_tab == StudioTab::DesktopWidgets
                     && self.widget_page == WidgetPage::PickInstalledApp
                     && self.app_search_focused
@@ -6129,6 +6185,9 @@ impl SettingsController {
                     }
                     return Some((LRESULT(0), live_cmd));
                 }
+                if self.automation_modal_open {
+                    return Some((LRESULT(0), SettingsCommand::None));
+                }
                 if self.global_search_open {
                     let ch = (wparam.0 & 0xFFFF) as u16;
                     if ch >= 32 && ch != 127 {
@@ -6232,6 +6291,20 @@ impl SettingsController {
                                     WidgetPage::ExtFolders(id) => WidgetPage::ExtThemes(id),
                                     other => other,
                                 };
+                            }
+                            unsafe {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                        }
+                    }
+                    return Some((LRESULT(0), SettingsCommand::None));
+                } else if self.active_tab == StudioTab::Wallpaper && self.wp_search_focused {
+                    let ch = (wparam.0 & 0xFFFF) as u16;
+                    if ch >= 32 && ch != 127 {
+                        if let Some(c) = char::from_u32(ch as u32) {
+                            if self.wp_search_query.chars().count() < 36 {
+                                self.wp_search_query.push(c);
+                                self.wp_theme_scroll = 0;
                             }
                             unsafe {
                                 let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -6509,6 +6582,9 @@ impl SettingsController {
                 ) {
                     self.widget_theme_search_focused = false;
                 }
+                if !matches!(zone, HitZone::SearchWpFocus | HitZone::ClearSearchWp) {
+                    self.wp_search_focused = false;
+                }
 
                 match zone {
                     HitZone::TitleDrag => {
@@ -6686,6 +6762,10 @@ impl SettingsController {
                         }
                     } else if kind == SliderKind::WallpaperVolume {
                         cfg.wallpaper_volume_pct = self.draft_cfg.wallpaper_volume_pct;
+                        self.applied_flash = true;
+                        SettingsCommand::WallpaperConfigUpdated
+                    } else if kind == SliderKind::WallpaperSpeed {
+                        cfg.wallpaper_theme_speed_pct = self.draft_cfg.wallpaper_theme_speed_pct;
                         self.applied_flash = true;
                         SettingsCommand::WallpaperConfigUpdated
                     } else if matches!(kind, SliderKind::CustomSkinScale | SliderKind::CustomSkinOpacity) {
@@ -7617,6 +7697,7 @@ impl SettingsController {
             | SliderKind::ExtRim
             | SliderKind::ExtFontScale => (496.0, 666.0),
             SliderKind::WallpaperVolume => (340.0, 662.0),
+            SliderKind::WallpaperSpeed => (302.0, 524.0),
         }
     }
 
@@ -8049,6 +8130,14 @@ impl SettingsController {
             SliderKind::WallpaperVolume => {
                 self.draft_cfg.wallpaper_volume_pct = (t * 100.0).round() as u8;
             }
+            SliderKind::WallpaperSpeed => {
+                let sp = (25.0 + t * 175.0).round().clamp(25.0, 200.0) as u8;
+                if self.draft_cfg.wallpaper_theme_speed_pct != sp {
+                    self.draft_cfg.wallpaper_theme_speed_pct = sp;
+                    cfg.wallpaper_theme_speed_pct = sp;
+                    return Some(SettingsCommand::WallpaperConfigUpdated);
+                }
+            }
             SliderKind::CustomSkinScale => {
                 let sc = (60.0 + t * 120.0).round().clamp(60.0, 180.0) as u16;
                 let idx = self.selected_custom_skin.idx();
@@ -8104,6 +8193,7 @@ impl SettingsController {
                 | HitZone::BtnHeaderRazorpay
                 | HitZone::BtnHeaderKofi
                 | HitZone::BtnRateStore
+                | HitZone::BtnUpdateAction
                 | HitZone::BtnSupportKofi
                 | HitZone::BtnSupportRazorpay
                 | HitZone::BtnStoreCardRate
@@ -8136,6 +8226,8 @@ impl SettingsController {
                 | HitZone::ClearSearchWidget
                 | HitZone::SearchWidgetThemeFocus
                 | HitZone::ClearSearchWidgetTheme
+                | HitZone::SearchWpFocus
+                | HitZone::ClearSearchWp
                 | HitZone::DockModColorToggleTarget
                 | HitZone::TopBarColorToggleTarget
                 | HitZone::CustomSkinColorTarget
@@ -8447,12 +8539,7 @@ impl SettingsController {
                 self.editing_app_name = None;
                 self.app_search_focused = false;
                 self.pick_replace_slot = None;
-                self.ensure_wp_discovery_scan(false);
                 self.lively_running = is_lively_running();
-                let max_wp = self.wallpaper_presets.len().saturating_sub(4);
-                if self.wallpaper_scroll > max_wp {
-                    self.wallpaper_scroll = max_wp;
-                }
                 SettingsCommand::None
             }
             HitZone::TabSuiteGallery => {
@@ -8503,6 +8590,23 @@ impl SettingsController {
                 self.startup_on = is_startup_enabled();
                 SettingsCommand::None
             }
+            HitZone::ToggleAutoUpdate => {
+                cfg.auto_check_updates = !cfg.auto_check_updates;
+                self.draft_cfg.auto_check_updates = cfg.auto_check_updates;
+                self.setup_feedback = Some((
+                    true,
+                    if cfg.auto_check_updates {
+                        format!(
+                            "Auto-check updates ON ({} channel)",
+                            self.update_snap.channel.badge_label()
+                        )
+                    } else {
+                        "Auto-check updates OFF (manual check only)".to_string()
+                    },
+                ));
+                SettingsCommand::AutoUpdatePrefUpdated
+            }
+            HitZone::BtnUpdateAction => SettingsCommand::TriggerUpdateAction,
             HitZone::BtnRateStore | HitZone::BtnStoreCardRate => {
                 open_microsoft_store_review();
                 cfg.store_review_dismissed = true;
@@ -8519,6 +8623,123 @@ impl SettingsController {
                 SettingsCommand::StoreReviewUpdated
             }
             HitZone::StoreRatingCardBody => SettingsCommand::None,
+            HitZone::OpenAutomationModal => {
+                if !self.onboarding_active {
+                    self.global_search_open = false;
+                    self.automation_modal_open = true;
+                }
+                SettingsCommand::None
+            }
+            HitZone::CloseAutomationModal => {
+                self.automation_modal_open = false;
+                SettingsCommand::None
+            }
+            HitZone::AutomationModalBody => SettingsCommand::None,
+            HitZone::SetSoundscapeTrack(track) => {
+                cfg.soundscape_track = track;
+                self.draft_cfg.soundscape_track = track;
+                SettingsCommand::SoundscapeUpdated
+            }
+            HitZone::SetSoundscapeVolume(vol) => {
+                let v = vol.min(100);
+                cfg.soundscape_volume_pct = v;
+                self.draft_cfg.soundscape_volume_pct = v;
+                SettingsCommand::SoundscapeUpdated
+            }
+            HitZone::ToggleSoundscapePauseMedia => {
+                cfg.soundscape_pause_on_media = !cfg.soundscape_pause_on_media;
+                self.draft_cfg.soundscape_pause_on_media = cfg.soundscape_pause_on_media;
+                SettingsCommand::SoundscapeUpdated
+            }
+            HitZone::BtnBrowseCustomAudio => {
+                if let Some(chosen) = pick_audio_file(self.hwnd) {
+                    cfg.soundscape_custom_path = chosen.clone();
+                    self.draft_cfg.soundscape_custom_path = chosen;
+                    cfg.soundscape_track = SoundscapeTrack::CustomFile;
+                    self.draft_cfg.soundscape_track = SoundscapeTrack::CustomFile;
+                    if cfg.soundscape_volume_pct == 0 {
+                        cfg.soundscape_volume_pct = 35;
+                        self.draft_cfg.soundscape_volume_pct = 35;
+                    }
+                    SettingsCommand::SoundscapeUpdated
+                } else {
+                    SettingsCommand::None
+                }
+            }
+            HitZone::BtnClearCustomAudio => {
+                cfg.soundscape_custom_path.clear();
+                self.draft_cfg.soundscape_custom_path.clear();
+                if cfg.soundscape_track == SoundscapeTrack::CustomFile {
+                    cfg.soundscape_track = SoundscapeTrack::Off;
+                    self.draft_cfg.soundscape_track = SoundscapeTrack::Off;
+                }
+                SettingsCommand::SoundscapeUpdated
+            }
+            HitZone::StepSecondaryWallpaper(dir) => {
+                let next = if dir == 0 {
+                    LiveWallpaperTheme::None
+                } else {
+                    cycle_live_wallpaper_theme(cfg.secondary_wallpaper_theme, dir, true)
+                };
+                cfg.secondary_wallpaper_theme = next;
+                self.draft_cfg.secondary_wallpaper_theme = next;
+                if next.is_shader() && !cfg.secondary_display_enabled {
+                    cfg.secondary_display_enabled = true;
+                    self.draft_cfg.secondary_display_enabled = true;
+                }
+                SettingsCommand::SecondaryDisplayUpdated
+            }
+            HitZone::SetSecondaryDockEdge(edge_opt) => {
+                cfg.secondary_dock_edge = edge_opt;
+                self.draft_cfg.secondary_dock_edge = edge_opt;
+                if edge_opt.is_some() && !cfg.secondary_display_enabled {
+                    cfg.secondary_display_enabled = true;
+                    self.draft_cfg.secondary_display_enabled = true;
+                }
+                SettingsCommand::SecondaryDisplayUpdated
+            }
+            HitZone::ToggleSmartRules => {
+                cfg.smart_rules_enabled = !cfg.smart_rules_enabled;
+                self.draft_cfg.smart_rules_enabled = cfg.smart_rules_enabled;
+                SettingsCommand::SmartRulesUpdated
+            }
+            HitZone::ToggleSmartFocusEco => {
+                cfg.smart_focus_eco_apps = !cfg.smart_focus_eco_apps;
+                self.draft_cfg.smart_focus_eco_apps = cfg.smart_focus_eco_apps;
+                SettingsCommand::SmartRulesUpdated
+            }
+            HitZone::StepSmartDayTheme(dir) => {
+                let next = cycle_live_wallpaper_theme(
+                    cfg.smart_day_theme,
+                    dir,
+                    false,
+                );
+                cfg.smart_day_theme = next;
+                self.draft_cfg.smart_day_theme = next;
+                SettingsCommand::SmartRulesUpdated
+            }
+            HitZone::StepSmartNightTheme(dir) => {
+                let next = cycle_live_wallpaper_theme(
+                    cfg.smart_night_theme,
+                    dir,
+                    false,
+                );
+                cfg.smart_night_theme = next;
+                self.draft_cfg.smart_night_theme = next;
+                SettingsCommand::SmartRulesUpdated
+            }
+            HitZone::StepSmartDayHour(delta) => {
+                let next = ((cfg.smart_day_start_hour as i16 + delta as i16).rem_euclid(24)) as u8;
+                cfg.smart_day_start_hour = next;
+                self.draft_cfg.smart_day_start_hour = next;
+                SettingsCommand::SmartRulesUpdated
+            }
+            HitZone::StepSmartNightHour(delta) => {
+                let next = ((cfg.smart_night_start_hour as i16 + delta as i16).rem_euclid(24)) as u8;
+                cfg.smart_night_start_hour = next;
+                self.draft_cfg.smart_night_start_hour = next;
+                SettingsCommand::SmartRulesUpdated
+            }
             HitZone::BtnSupportKofi | HitZone::BtnHeaderKofi => {
                 open_kofi_support_page();
                 self.setup_feedback = Some((
@@ -8718,22 +8939,16 @@ impl SettingsController {
             HitZone::ToggleWallpaperQuick => {
                 cfg.wallpaper_enabled = !cfg.wallpaper_enabled;
                 if cfg.wallpaper_enabled
+                    && cfg.wallpaper_theme == LiveWallpaperTheme::None
                     && (cfg.wallpaper_path.is_empty()
                         || !std::path::Path::new(&cfg.wallpaper_path).exists())
                 {
-                    let mut found = discover_wallpapers_fast_local("");
-                    if found.is_empty() {
-                        found = discover_video_wallpapers("");
-                    }
-                    if let Some(first) = found
-                        .iter()
-                        .find(|p| p.path.to_ascii_lowercase().contains("evening"))
-                        .or_else(|| found.first())
-                    {
-                        cfg.wallpaper_path = first.path.clone();
-                    }
+                    cfg.wallpaper_theme = LiveWallpaperTheme::AutumnShrinePond;
+                    cfg.wallpaper_theme_variant = 0;
                 }
                 self.draft_cfg.wallpaper_enabled = cfg.wallpaper_enabled;
+                self.draft_cfg.wallpaper_theme = cfg.wallpaper_theme;
+                self.draft_cfg.wallpaper_theme_variant = cfg.wallpaper_theme_variant;
                 self.draft_cfg.wallpaper_path = cfg.wallpaper_path.clone();
                 SettingsCommand::WallpaperConfigUpdated
             }
@@ -8768,7 +8983,7 @@ impl SettingsController {
                             self.draft_cfg.w_shelf.shape_override = Some(DockShelfShape::Pill);
                         }
                     }
-                    if pill == PillMode::SplitPills && !cfg.tb_theme.is_clean_minimal() {
+                    if pill == PillMode::SplitPills && !cfg.tb_theme.uses_clean_dock_architecture() {
                         cfg.mac_dock_split_tray_right = true;
                         self.draft_cfg.mac_dock_split_tray_right = true;
                     } else if pill != PillMode::SplitPills {
@@ -9052,17 +9267,18 @@ impl SettingsController {
             }
             HitZone::OnboardToggleWallpaper => {
                 let next_on = !cfg.wallpaper_enabled;
-                if next_on && cfg.wallpaper_path.is_empty() {
-                    let def = crate::config::detect_default_wallpaper();
-                    if !def.is_empty() {
-                        cfg.wallpaper_path = def;
-                    }
+                if next_on
+                    && cfg.wallpaper_theme == LiveWallpaperTheme::None
+                    && cfg.wallpaper_path.is_empty()
+                {
+                    cfg.wallpaper_theme = LiveWallpaperTheme::AutumnShrinePond;
+                    cfg.wallpaper_theme_variant = 0;
                 }
-                cfg.wallpaper_enabled = next_on && !cfg.wallpaper_path.is_empty();
+                cfg.wallpaper_enabled = next_on;
                 self.draft_cfg.wallpaper_enabled = cfg.wallpaper_enabled;
+                self.draft_cfg.wallpaper_theme = cfg.wallpaper_theme;
+                self.draft_cfg.wallpaper_theme_variant = cfg.wallpaper_theme_variant;
                 self.draft_cfg.wallpaper_path = cfg.wallpaper_path.clone();
-                self.wallpaper_presets =
-                    discover_wallpapers_fast_local(&self.draft_cfg.wallpaper_path);
                 SettingsCommand::WallpaperConfigUpdated
             }
             HitZone::OnboardDetectWeather => {
@@ -9081,6 +9297,51 @@ impl SettingsController {
             HitZone::DockCustomTabBtn(tab) => {
                 self.dock_custom_tab = tab;
                 SettingsCommand::None
+            }
+            HitZone::SetQuickSettingsNative(native) => {
+                cfg.dock_tray_native_quick_settings = native;
+                self.draft_cfg.dock_tray_native_quick_settings = native;
+                SettingsCommand::MacDockUpdated
+            }
+            HitZone::ToggleQsSection(idx) => {
+                match idx {
+                    0 => cfg.qs_show_connectivity = !cfg.qs_show_connectivity,
+                    1 => cfg.qs_show_toggles = !cfg.qs_show_toggles,
+                    2 => cfg.qs_show_actions = !cfg.qs_show_actions,
+                    3 => cfg.qs_show_media = !cfg.qs_show_media,
+                    4 => cfg.qs_show_brightness = !cfg.qs_show_brightness,
+                    5 => cfg.qs_show_volume = !cfg.qs_show_volume,
+                    6 => cfg.qs_show_battery = !cfg.qs_show_battery,
+                    7 => cfg.qs_show_audio_out = !cfg.qs_show_audio_out,
+                    8 => cfg.qs_show_settings_btn = !cfg.qs_show_settings_btn,
+                    _ => {}
+                }
+                self.draft_cfg = cfg.clone();
+                SettingsCommand::MacDockUpdated
+            }
+            HitZone::QsPresetAll => {
+                cfg.reset_quick_settings_sections();
+                self.draft_cfg = cfg.clone();
+                SettingsCommand::MacDockUpdated
+            }
+            HitZone::QsPresetMinimal => {
+                cfg.qs_show_connectivity = true;
+                cfg.qs_show_toggles = false;
+                cfg.qs_show_actions = false;
+                cfg.qs_show_media = false;
+                cfg.qs_show_brightness = true;
+                cfg.qs_show_volume = true;
+                cfg.qs_show_battery = false;
+                cfg.qs_show_audio_out = false;
+                cfg.qs_show_settings_btn = true;
+                self.draft_cfg = cfg.clone();
+                SettingsCommand::MacDockUpdated
+            }
+            HitZone::ResetQuickSettings => {
+                cfg.dock_tray_native_quick_settings = false;
+                cfg.reset_quick_settings_sections();
+                self.draft_cfg = cfg.clone();
+                SettingsCommand::MacDockUpdated
             }
             HitZone::BtnResetDockStyle => {
                 cfg.reset_dock_style_keep_theme();
@@ -9558,7 +9819,17 @@ impl SettingsController {
             HitZone::TbWidgetCycleTheme => {
                 let active_tab = active_dock_module_tab(self.tb_widget_tab, cfg);
                 self.tb_widget_tab = active_tab;
-                let presets: &[Option<TaskbarTheme>] = if cfg.tb_theme.is_clean_minimal() {
+                let presets: &[Option<TaskbarTheme>] = if cfg.tb_theme.is_artisan_collector() {
+                    &[
+                        None,
+                        Some(TaskbarTheme::TourbillonNoirDock),
+                        Some(TaskbarTheme::KyotoHinokiDock),
+                        Some(TaskbarTheme::OrbitalTelemetryDock),
+                        Some(TaskbarTheme::PrismaticCrystalDock),
+                        Some(TaskbarTheme::ObsidianGoldVaultDock),
+                        Some(TaskbarTheme::AlabasterBrassDock),
+                    ]
+                } else if cfg.tb_theme.is_clean_minimal() {
                     &[
                         None,
                         Some(TaskbarTheme::Os26LiquidGlassLight),
@@ -12112,12 +12383,16 @@ impl SettingsController {
             // Video Wallpaper Tab actions
             HitZone::ToggleWallpaperMaster => {
                 self.draft_cfg.wallpaper_enabled = !self.draft_cfg.wallpaper_enabled;
-                if self.draft_cfg.wallpaper_enabled && self.draft_cfg.wallpaper_path.is_empty() {
-                    if let Some(first) = self.wallpaper_presets.first() {
-                        self.draft_cfg.wallpaper_path = first.path.clone();
-                    }
+                if self.draft_cfg.wallpaper_enabled
+                    && self.draft_cfg.wallpaper_theme == LiveWallpaperTheme::None
+                    && self.draft_cfg.wallpaper_path.is_empty()
+                {
+                    self.draft_cfg.wallpaper_theme = LiveWallpaperTheme::AutumnShrinePond;
+                    self.draft_cfg.wallpaper_theme_variant = 0;
                 }
                 cfg.wallpaper_enabled = self.draft_cfg.wallpaper_enabled;
+                cfg.wallpaper_theme = self.draft_cfg.wallpaper_theme;
+                cfg.wallpaper_theme_variant = self.draft_cfg.wallpaper_theme_variant;
                 cfg.wallpaper_path = self.draft_cfg.wallpaper_path.clone();
                 self.applied_flash = true;
                 SettingsCommand::WallpaperConfigUpdated
@@ -12142,11 +12417,19 @@ impl SettingsController {
             }
             HitZone::BtnBrowseWallpaper => {
                 if let Some(chosen) = pick_video_file(self.hwnd) {
+                    let keep_rain_photo = self
+                        .draft_cfg
+                        .wallpaper_theme
+                        .uses_custom_photo_backdrop()
+                        && is_static_image_wallpaper_path(&chosen);
+                    if !keep_rain_photo {
+                        self.draft_cfg.wallpaper_theme = LiveWallpaperTheme::None;
+                        cfg.wallpaper_theme = LiveWallpaperTheme::None;
+                    }
                     self.draft_cfg.wallpaper_path = chosen.clone();
                     self.draft_cfg.wallpaper_enabled = true;
                     cfg.wallpaper_path = chosen.clone();
                     cfg.wallpaper_enabled = true;
-                    self.prepend_browsed_wallpaper(&chosen);
                     self.applied_flash = true;
                     SettingsCommand::WallpaperConfigUpdated
                 } else {
@@ -12154,35 +12437,66 @@ impl SettingsController {
                 }
             }
             HitZone::BtnStopLively => SettingsCommand::StopExternalLively,
-            HitZone::BtnRefreshWallpapers => {
-                self.wallpaper_scroll = 0;
-                self.lively_running = is_lively_running();
-                self.ensure_wp_discovery_scan(true);
+            HitZone::SelectLiveWallpaperTheme(th) => {
+                if self.draft_cfg.wallpaper_theme != th {
+                    self.draft_cfg.wallpaper_theme_variant = 0;
+                    cfg.wallpaper_theme_variant = 0;
+                }
+                self.draft_cfg.wallpaper_theme = th;
+                self.draft_cfg.wallpaper_enabled = true;
+                cfg.wallpaper_theme = th;
+                cfg.wallpaper_enabled = true;
+                self.applied_flash = true;
+                SettingsCommand::WallpaperConfigUpdated
+            }
+            HitZone::ToggleWallpaperMouseReact => {
+                self.draft_cfg.wallpaper_mouse_react = !self.draft_cfg.wallpaper_mouse_react;
+                cfg.wallpaper_mouse_react = self.draft_cfg.wallpaper_mouse_react;
+                self.applied_flash = true;
+                SettingsCommand::WallpaperConfigUpdated
+            }
+            HitZone::ToggleWallpaperAudioReact => {
+                self.draft_cfg.wallpaper_audio_react = !self.draft_cfg.wallpaper_audio_react;
+                cfg.wallpaper_audio_react = self.draft_cfg.wallpaper_audio_react;
+                self.applied_flash = true;
+                SettingsCommand::WallpaperConfigUpdated
+            }
+            HitZone::SetWallpaperThemeVariant(v) => {
+                let vv = v.min(1);
+                self.draft_cfg.wallpaper_theme_variant = vv;
+                cfg.wallpaper_theme_variant = vv;
+                self.applied_flash = true;
+                SettingsCommand::WallpaperConfigUpdated
+            }
+            HitZone::BtnResetWallpaperSim => {
+                self.applied_flash = true;
+                SettingsCommand::ResetWallpaperSim
+            }
+            HitZone::SetWallpaperFilter(filter) => {
+                if self.wp_filter != filter {
+                    self.wp_filter = filter;
+                    self.wp_theme_scroll = 0;
+                }
                 SettingsCommand::None
             }
-            HitZone::SelectWallpaperPreset(idx) => {
-                if let Some(p) = self.wallpaper_presets.get(idx) {
-                    let chosen = p.path.clone();
-                    self.draft_cfg.wallpaper_path = chosen.clone();
-                    self.draft_cfg.wallpaper_enabled = true;
-                    cfg.wallpaper_path = chosen;
-                    cfg.wallpaper_enabled = true;
-                    self.applied_flash = true;
-                    SettingsCommand::WallpaperConfigUpdated
-                } else {
-                    SettingsCommand::None
-                }
+            HitZone::SearchWpFocus => {
+                self.wp_search_focused = true;
+                SettingsCommand::None
+            }
+            HitZone::ClearSearchWp => {
+                self.wp_search_query.clear();
+                self.wp_theme_scroll = 0;
+                self.wp_search_focused = true;
+                SettingsCommand::None
             }
             HitZone::ScrollWpUp => {
-                if self.wallpaper_scroll > 0 {
-                    self.wallpaper_scroll -= 1;
-                }
+                self.wp_theme_scroll = self.wp_theme_scroll.saturating_sub(2);
                 SettingsCommand::None
             }
             HitZone::ScrollWpDown => {
-                let max_scroll = self.wallpaper_presets.len().saturating_sub(4);
-                if self.wallpaper_scroll < max_scroll {
-                    self.wallpaper_scroll += 1;
+                let max_scroll = self.filtered_wallpaper_themes().len().saturating_sub(4);
+                if self.wp_theme_scroll < max_scroll {
+                    self.wp_theme_scroll = (self.wp_theme_scroll + 2).min(max_scroll);
                 }
                 SettingsCommand::None
             }
@@ -12194,6 +12508,11 @@ impl SettingsController {
                 merged.wallpaper_mute = self.draft_cfg.wallpaper_mute;
                 merged.wallpaper_volume_pct = self.draft_cfg.wallpaper_volume_pct;
                 merged.wallpaper_fps_cap = self.draft_cfg.wallpaper_fps_cap;
+                merged.wallpaper_theme = self.draft_cfg.wallpaper_theme;
+                merged.wallpaper_theme_variant = self.draft_cfg.wallpaper_theme_variant;
+                merged.wallpaper_theme_speed_pct = self.draft_cfg.wallpaper_theme_speed_pct;
+                merged.wallpaper_mouse_react = self.draft_cfg.wallpaper_mouse_react;
+                merged.wallpaper_audio_react = self.draft_cfg.wallpaper_audio_react;
                 *cfg = merged.clone();
                 self.draft_cfg = merged;
                 self.applied_flash = true;
@@ -12480,6 +12799,13 @@ impl SettingsController {
                 self.onboarding_active = true;
                 self.onboarding_step = 0;
             }
+            GlobalSettingTarget::AutomationHub => {
+                if self.active_tab != StudioTab::Settings {
+                    self.prev_non_settings_tab = self.active_tab;
+                }
+                self.active_tab = StudioTab::Settings;
+                self.automation_modal_open = true;
+            }
         }
     }
 
@@ -12652,6 +12978,107 @@ impl SettingsController {
         HitZone::ColorPickerBody
     }
 
+    fn hit_test_automation_modal(&self, x: f32, y: f32) -> HitZone {
+        // Modal surface bounds: (56..704, 56..594)
+        if !in_rect(x, y, 56.0, 56.0, 704.0, 594.0) {
+            return HitZone::CloseAutomationModal;
+        }
+        if in_rect(x, y, 654.0, 68.0, 684.0, 96.0) || in_rect(x, y, 594.0, 552.0, 686.0, 582.0) {
+            return HitZone::CloseAutomationModal;
+        }
+
+        // Section 1: Ambient Soundscape Mixer
+        for (i, &vol) in [0u8, 20, 35, 55, 80, 100].iter().enumerate() {
+            let vx0 = 264.0 + (i as f32) * 44.0;
+            if in_rect(x, y, vx0, 114.0, vx0 + 40.0, 136.0) {
+                return HitZone::SetSoundscapeVolume(vol);
+            }
+        }
+        if in_rect(x, y, 532.0, 114.0, 676.0, 136.0) {
+            return HitZone::ToggleSoundscapePauseMedia;
+        }
+        for (idx, &track) in SoundscapeTrack::ALL.iter().enumerate() {
+            let row = idx / 5;
+            let col = idx % 5;
+            let tx0 = 84.0 + (col as f32) * 119.5;
+            let ty0 = if row == 0 { 142.0 } else { 192.0 };
+            if in_rect(x, y, tx0, ty0, tx0 + 113.5, ty0 + 44.0) {
+                return HitZone::SetSoundscapeTrack(track);
+            }
+        }
+        // Custom Local Music File Strip (MP3 / WAV / M4A / FLAC)
+        if in_rect(x, y, 84.0, 242.0, 456.0, 266.0) {
+            return HitZone::SetSoundscapeTrack(SoundscapeTrack::CustomFile);
+        }
+        if in_rect(x, y, 464.0, 242.0, 596.0, 266.0) {
+            return HitZone::BtnBrowseCustomAudio;
+        }
+        if in_rect(x, y, 602.0, 242.0, 676.0, 266.0) {
+            return HitZone::BtnClearCustomAudio;
+        }
+
+        // Section 2: Multi-Monitor Display 2+
+        if in_rect(x, y, 526.0, 292.0, 676.0, 314.0) {
+            return HitZone::ToggleSecondaryDisplay;
+        }
+        if in_rect(x, y, 216.0, 322.0, 248.0, 354.0) {
+            return HitZone::StepSecondaryWallpaper(-1);
+        }
+        if in_rect(x, y, 560.0, 322.0, 592.0, 354.0) {
+            return HitZone::StepSecondaryWallpaper(1);
+        }
+        if in_rect(x, y, 598.0, 322.0, 676.0, 354.0) {
+            return HitZone::StepSecondaryWallpaper(0);
+        }
+        let edges = [
+            None,
+            Some(MacDockEdge::Bottom),
+            Some(MacDockEdge::Top),
+            Some(MacDockEdge::Left),
+            Some(MacDockEdge::Right),
+        ];
+        for (i, &edge_opt) in edges.iter().enumerate() {
+            let ex0 = 216.0 + (i as f32) * 93.0;
+            if in_rect(x, y, ex0, 364.0, ex0 + 87.0, 394.0) {
+                return HitZone::SetSecondaryDockEdge(edge_opt);
+            }
+        }
+
+        // Section 3: Smart Automation Rules
+        if in_rect(x, y, 356.0, 422.0, 540.0, 444.0) {
+            return HitZone::ToggleSmartFocusEco;
+        }
+        if in_rect(x, y, 548.0, 422.0, 676.0, 444.0) {
+            return HitZone::ToggleSmartRules;
+        }
+        if in_rect(x, y, 128.0, 454.0, 156.0, 488.0) {
+            return HitZone::StepSmartDayHour(-1);
+        }
+        if in_rect(x, y, 222.0, 454.0, 250.0, 488.0) {
+            return HitZone::StepSmartDayHour(1);
+        }
+        if in_rect(x, y, 262.0, 454.0, 294.0, 488.0) {
+            return HitZone::StepSmartDayTheme(-1);
+        }
+        if in_rect(x, y, 644.0, 454.0, 676.0, 488.0) {
+            return HitZone::StepSmartDayTheme(1);
+        }
+        if in_rect(x, y, 128.0, 496.0, 156.0, 530.0) {
+            return HitZone::StepSmartNightHour(-1);
+        }
+        if in_rect(x, y, 222.0, 496.0, 250.0, 530.0) {
+            return HitZone::StepSmartNightHour(1);
+        }
+        if in_rect(x, y, 262.0, 496.0, 294.0, 530.0) {
+            return HitZone::StepSmartNightTheme(-1);
+        }
+        if in_rect(x, y, 644.0, 496.0, 676.0, 530.0) {
+            return HitZone::StepSmartNightTheme(1);
+        }
+
+        HitZone::AutomationModalBody
+    }
+
     fn hit_test(&self, x: f32, y: f32) -> HitZone {
         if in_rect(x, y, 662.0, 14.0, 694.0, 44.0) {
             return HitZone::BtnMinimize;
@@ -12661,6 +13088,9 @@ impl SettingsController {
         }
         if self.color_picker.is_some() && !self.onboarding_active {
             return self.hit_test_color_picker(x, y);
+        }
+        if self.automation_modal_open && !self.onboarding_active {
+            return self.hit_test_automation_modal(x, y);
         }
         if self.global_search_open && !self.onboarding_active {
             return self.hit_test_global_search(x, y);
@@ -12878,8 +13308,10 @@ impl SettingsController {
                     if in_rect(x, y, 26.0, 584.0, 186.0, 622.0) {
                         return HitZone::BtnExportDiagnostics;
                     }
-                    if (self.tb_folder == TaskbarThemeFolder::CleanMinimal
-                        || self.draft_cfg.mac_dock_enabled)
+                    if (matches!(
+                        self.tb_folder,
+                        TaskbarThemeFolder::CleanMinimal | TaskbarThemeFolder::ArtisanCollector
+                    ) || self.draft_cfg.mac_dock_enabled)
                         && self.draft_cfg.is_dock_bar_on()
                     {
                         if in_rect(x, y, 194.0, 584.0, 266.0, 622.0) {
@@ -13270,6 +13702,32 @@ impl SettingsController {
                                     let px0 = 36.0 + (i as f32) * 138.8;
                                     if in_rect(x, y, px0, 537.0, px0 + 132.8, 567.0) {
                                         return HitZone::SetDockIdleAnim(anim);
+                                    }
+                                }
+                            }
+                            DockCustomTab::QuickSettings => {
+                                if in_rect(x, y, 624.0, 269.0, 722.0, 289.0) {
+                                    return HitZone::ResetQuickSettings;
+                                }
+                                if in_rect(x, y, 38.0, 294.0, 374.0, 352.0) {
+                                    return HitZone::SetQuickSettingsNative(false);
+                                }
+                                if in_rect(x, y, 386.0, 294.0, 722.0, 352.0) {
+                                    return HitZone::SetQuickSettingsNative(true);
+                                }
+                                if in_rect(x, y, 530.0, 377.0, 622.0, 399.0) {
+                                    return HitZone::QsPresetAll;
+                                }
+                                if in_rect(x, y, 630.0, 377.0, 722.0, 399.0) {
+                                    return HitZone::QsPresetMinimal;
+                                }
+                                for idx in 0..9u8 {
+                                    let col = (idx % 3) as f32;
+                                    let row = (idx / 3) as f32;
+                                    let tx0 = 38.0 + col * 232.0;
+                                    let ty0 = 408.0 + row * 52.0;
+                                    if in_rect(x, y, tx0, ty0, tx0 + 220.0, ty0 + 44.0) {
+                                        return HitZone::ToggleQsSection(idx);
                                     }
                                 }
                             }
@@ -15366,27 +15824,44 @@ impl SettingsController {
             },
 
             StudioTab::Wallpaper => {
-                if in_rect(x, y, 542.0, 110.0, 720.0, 144.0) {
+                if self.lively_running {
+                    if in_rect(x, y, 542.0, 108.0, 638.0, 140.0) {
+                        return HitZone::BtnBrowseWallpaper;
+                    }
+                    if in_rect(x, y, 642.0, 108.0, 720.0, 140.0) {
+                        return HitZone::BtnStopLively;
+                    }
+                } else if in_rect(x, y, 542.0, 108.0, 720.0, 140.0) {
                     return HitZone::BtnBrowseWallpaper;
                 }
-                if in_rect(x, y, 542.0, 148.0, 720.0, 182.0) {
-                    return if self.lively_running {
-                        HitZone::BtnStopLively
-                    } else {
-                        HitZone::BtnRefreshWallpapers
-                    };
+                if in_rect(x, y, 542.0, 146.0, 720.0, 182.0) {
+                    return HitZone::OpenAutomationModal;
                 }
-                if self.wallpaper_presets.len() > 4 {
-                    if in_rect(x, y, 648.0, 208.0, 680.0, 232.0) {
+                for (fi, &filter) in WallpaperGalleryFilter::ALL.iter().enumerate() {
+                    let (fx0, fx1) = wp_filter_pill_bounds(fi);
+                    if in_rect(x, y, fx0, 207.0, fx1, 231.0) {
+                        return HitZone::SetWallpaperFilter(filter);
+                    }
+                }
+                if in_rect(x, y, 364.0, 207.0, 576.0, 231.0) {
+                    if !self.wp_search_query.is_empty() && in_rect(x, y, 550.0, 207.0, 576.0, 231.0) {
+                        return HitZone::ClearSearchWp;
+                    }
+                    return HitZone::SearchWpFocus;
+                }
+                let filtered_wps = self.filtered_wallpaper_themes();
+                let list_len = filtered_wps.len();
+                if list_len > 4 {
+                    if in_rect(x, y, 648.0, 207.0, 682.0, 231.0) {
                         return HitZone::ScrollWpUp;
                     }
-                    if in_rect(x, y, 686.0, 208.0, 720.0, 232.0) {
+                    if in_rect(x, y, 686.0, 207.0, 720.0, 231.0) {
                         return HitZone::ScrollWpDown;
                     }
                 }
                 for vis in 0..4usize {
-                    let idx = self.wallpaper_scroll + vis;
-                    if idx >= self.wallpaper_presets.len() {
+                    let idx = self.wp_theme_scroll + vis;
+                    if idx >= filtered_wps.len() {
                         break;
                     }
                     let col = vis % 2;
@@ -15394,13 +15869,38 @@ impl SettingsController {
                     let cx0 = if col == 0 { 38.0 } else { 384.0 };
                     let cy0 = 238.0 + (row as f32) * 90.0;
                     if in_rect(x, y, cx0, cy0, cx0 + 338.0, cy0 + 82.0) {
-                        return HitZone::SelectWallpaperPreset(idx);
+                        return HitZone::SelectLiveWallpaperTheme(filtered_wps[idx]);
                     }
                 }
                 if in_rect(x, y, 38.0, 444.0, 722.0, 482.0) {
                     return HitZone::ToggleWallpaperPauseMax;
                 }
-                if !is_static_image_wallpaper_path(&self.draft_cfg.wallpaper_path) {
+                if self.draft_cfg.wallpaper_theme.is_shader() {
+                    if in_rect(x, y, 38.0, 490.0, 200.0, 526.0) {
+                        return HitZone::ToggleWallpaperMouseReact;
+                    }
+                    if in_rect(x, y, 208.0, 490.0, 368.0, 526.0) {
+                        return HitZone::ToggleWallpaperAudioReact;
+                    }
+                    if in_rect(x, y, 378.0, 490.0, 546.0, 526.0) {
+                        return HitZone::SetWallpaperThemeVariant(0);
+                    }
+                    if in_rect(x, y, 554.0, 490.0, 722.0, 526.0) {
+                        return HitZone::SetWallpaperThemeVariant(1);
+                    }
+                    if in_rect(x, y, 96.0, 534.0, 162.0, 562.0) {
+                        return HitZone::WallpaperFpsCap(WallpaperFpsCap::Fps60);
+                    }
+                    if in_rect(x, y, 168.0, 534.0, 234.0, 562.0) {
+                        return HitZone::WallpaperFpsCap(WallpaperFpsCap::Fps30);
+                    }
+                    if in_rect(x, y, 246.0, 532.0, 584.0, 564.0) {
+                        return HitZone::Slider(SliderKind::WallpaperSpeed);
+                    }
+                    if in_rect(x, y, 594.0, 534.0, 722.0, 562.0) {
+                        return HitZone::BtnResetWallpaperSim;
+                    }
+                } else if !is_static_image_wallpaper_path(&self.draft_cfg.wallpaper_path) {
                     if in_rect(x, y, 38.0, 490.0, 252.0, 526.0) {
                         return HitZone::ToggleWallpaperMute;
                     }
@@ -15637,17 +16137,23 @@ impl SettingsController {
                 }
 
                 // Card 3: Tools & About (414..572)
-                if in_rect(x, y, 38.0, 444.0, 258.0, 494.0) {
+                if in_rect(x, y, 38.0, 444.0, 260.0, 492.0) {
                     return HitZone::BtnExportDiagnostics;
                 }
-                if in_rect(x, y, 268.0, 444.0, 490.0, 494.0) {
+                if in_rect(x, y, 269.0, 444.0, 491.0, 492.0) {
                     return HitZone::BtnOpenConfigFolder;
                 }
-                if in_rect(x, y, 500.0, 444.0, 722.0, 494.0) {
+                if in_rect(x, y, 500.0, 444.0, 722.0, 492.0) {
                     return HitZone::BtnRunOnboarding;
                 }
                 if !is_msix_packaged() && in_rect(x, y, 564.0, 504.0, 716.0, 526.0) {
                     return HitZone::BtnTogglePortable;
+                }
+                if in_rect(x, y, 460.0, 538.0, 576.0, 562.0) {
+                    return HitZone::ToggleAutoUpdate;
+                }
+                if in_rect(x, y, 582.0, 538.0, 716.0, 562.0) {
+                    return HitZone::BtnUpdateAction;
                 }
 
                 // Footer (584..622) — Razorpay sits right beside Ko-fi
@@ -15827,19 +16333,30 @@ impl SettingsController {
                     .sync_paths(&visible_paths, self.wic_factory.as_ref(), rt);
             }
             if !self.onboarding_active && self.active_tab == StudioTab::Wallpaper {
-                let mut visible_wp: Vec<&str> = Vec::with_capacity(5);
-                if !self.draft_cfg.wallpaper_path.is_empty() {
-                    visible_wp.push(self.draft_cfg.wallpaper_path.as_str());
+                let mut owned_keys: Vec<String> = Vec::with_capacity(6);
+                if self.draft_cfg.wallpaper_theme.is_shader() {
+                    owned_keys.push(shader_thumb_key(
+                        self.draft_cfg.wallpaper_theme,
+                        self.draft_cfg.wallpaper_theme_variant,
+                    ));
+                } else if !self.draft_cfg.wallpaper_path.is_empty() {
+                    owned_keys.push(self.draft_cfg.wallpaper_path.clone());
                 }
-                for p in self
-                    .wallpaper_presets
+                let visible_wps = self.filtered_wallpaper_themes();
+                for &th in visible_wps
                     .iter()
-                    .skip(self.wallpaper_scroll)
+                    .skip(self.wp_theme_scroll)
                     .take(4)
                 {
-                    visible_wp.push(p.path.as_str());
+                    let v = if self.draft_cfg.wallpaper_theme == th {
+                        self.draft_cfg.wallpaper_theme_variant
+                    } else {
+                        0
+                    };
+                    owned_keys.push(shader_thumb_key(th, v));
                 }
-                self.wp_thumbs.sync_visible(&visible_wp, rt, self.hwnd);
+                let refs: Vec<&str> = owned_keys.iter().map(|s| s.as_str()).collect();
+                self.wp_thumbs.sync_visible(&refs, rt, self.hwnd);
             }
             let needs_cover_preview = !self.onboarding_active
                 && self.active_tab == StudioTab::DesktopWidgets
@@ -16047,19 +16564,24 @@ impl SettingsController {
                         }
                     }
                     StudioTab::Wallpaper => {
+                        let is_shader = self.draft_cfg.wallpaper_theme.is_shader();
                         let is_img = is_static_image_wallpaper_path(&self.draft_cfg.wallpaper_path);
                         match classify_wallpaper_status(&self.wallpaper_status) {
                             WallpaperStatusKind::Error => "Load Error".to_string(),
                             WallpaperStatusKind::Loading => "Loading...".to_string(),
                             WallpaperStatusKind::Active => {
-                                if is_img {
+                                if is_shader {
+                                    "Live Shader".to_string()
+                                } else if is_img {
                                     "Static Image Active".to_string()
                                 } else {
                                     "Video Wallpaper Active".to_string()
                                 }
                             }
                             WallpaperStatusKind::Stopped => {
-                                if is_img {
+                                if is_shader {
+                                    "Live Theme Off".to_string()
+                                } else if is_img {
                                     "Image Off".to_string()
                                 } else {
                                     "Wallpaper Off".to_string()
@@ -16221,6 +16743,26 @@ impl SettingsController {
                     },
                     if cfg_act { &r.amber_dim } else { &r.card_bg },
                 );
+                if self.update_snap.has_available_update() {
+                    let bx = 651.0 * u;
+                    let by = 19.0 * u;
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 { X: bx, Y: by },
+                            radiusX: 4.5 * u,
+                            radiusY: 4.5 * u,
+                        },
+                        &r.card_bg,
+                    );
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 { X: bx, Y: by },
+                            radiusX: 3.1 * u,
+                            radiusY: 3.1 * u,
+                        },
+                        &r.sun_gold,
+                    );
+                }
             }
 
             // Minimize & Close
@@ -16311,6 +16853,9 @@ impl SettingsController {
                 if self.global_search_open {
                     self.render_global_search_overlay(rt, r, u);
                 }
+                if self.automation_modal_open {
+                    self.render_automation_modal_overlay(rt, r, cfg, u);
+                }
                 if self.color_picker.is_some() {
                     self.render_color_picker_overlay(rt, r, u);
                 }
@@ -16318,6 +16863,526 @@ impl SettingsController {
 
             rt.EndDraw(None, None).is_ok()
         }
+    }
+
+    unsafe fn render_automation_modal_overlay(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        r: &PaintResources,
+        cfg: &AppConfig,
+        u: f32,
+    ) {
+        let is_light = r.theme == StudioTheme::CleanLight;
+        if let Some(scrim) = solid(
+            rt,
+            if is_light {
+                rgb_u8(16, 20, 28, 0.44)
+            } else {
+                rgb_u8(6, 5, 4, 0.76)
+            },
+        ) {
+            rt.FillRectangle(&rect_f(0.0, 0.0, LOGICAL_W, LOGICAL_H, u), &scrim);
+        }
+
+        if let Some(sh) = solid(rt, rgb_u8(0, 0, 0, if is_light { 0.22 } else { 0.62 })) {
+            rt.FillRoundedRectangle(&rrect(52.0, 60.0, 708.0, 600.0, 18.0, u), &sh);
+        }
+        let modal_rr = rrect(56.0, 56.0, 704.0, 594.0, 16.0, u);
+        if let Some(body) = solid(
+            rt,
+            match r.theme {
+                StudioTheme::WarmDark => rgb_u8(26, 21, 17, 0.99),
+                StudioTheme::SlateDark => rgb_u8(20, 26, 35, 0.99),
+                StudioTheme::CleanLight => rgb_u8(250, 249, 246, 0.99),
+                StudioTheme::Forest => rgb_u8(16, 26, 22, 0.99),
+            },
+        ) {
+            rt.FillRoundedRectangle(&modal_rr, &body);
+        } else {
+            rt.FillRoundedRectangle(&modal_rr, &r.card_bg);
+        }
+        rt.DrawRoundedRectangle(&modal_rr, &r.sun_gold, 1.3 * u, None);
+
+        // Header
+        draw_txt(
+            rt,
+            "♪  Soundscapes, Multi-Monitor & Smart Rules",
+            &r.tf_title,
+            rect_f(76.0, 68.0, 480.0, 96.0, u),
+            &r.sun_gold,
+        );
+        let eff_track = resolve_effective_track(cfg.soundscape_track, cfg.wallpaper_theme);
+        let status_pill = if cfg.smart_rules_enabled {
+            format_rule_status(cfg, self.smart_rule_decision)
+        } else if eff_track != SoundscapeTrack::Off && cfg.soundscape_volume_pct > 0 {
+            format!("{} • {}%", eff_track.label(), cfg.soundscape_volume_pct)
+        } else {
+            "Ambient Mixer Ready".to_string()
+        };
+        let pill_rr = rrect(486.0, 70.0, 644.0, 94.0, 11.0, u);
+        rt.FillRoundedRectangle(&pill_rr, &r.card_active);
+        rt.DrawRoundedRectangle(&pill_rr, &r.sage, 1.0 * u, None);
+        draw_txt(rt, &status_pill, &r.tf_badge, pill_rr.rect, &r.sage);
+
+        let x_rr = rrect(654.0, 68.0, 684.0, 96.0, 8.0, u);
+        let x_hov = self.hovered == HitZone::CloseAutomationModal;
+        rt.FillRoundedRectangle(&x_rr, if x_hov { &r.card_hover } else { &r.card_active });
+        rt.DrawRoundedRectangle(
+            &x_rr,
+            if x_hov { &r.sun_gold } else { &r.card_border },
+            1.0 * u,
+            None,
+        );
+        draw_txt(rt, "✕", &r.tf_badge, x_rr.rect, &r.cream);
+
+        // Section 1: Ambient Soundscape Mixer (74..686, 106..274)
+        let s1 = rrect(74.0, 106.0, 686.0, 274.0, 12.0, u);
+        rt.FillRoundedRectangle(&s1, &r.card_bg);
+        rt.DrawRoundedRectangle(&s1, &r.card_border, 1.0 * u, None);
+        draw_txt(
+            rt,
+            "AMBIENT & MUSIC MIXER",
+            &r.tf_sec,
+            rect_f(84.0, 114.0, 256.0, 136.0, u),
+            &r.sun_gold,
+        );
+        for (i, &vol) in [0u8, 20, 35, 55, 80, 100].iter().enumerate() {
+            let vx0 = 264.0 + (i as f32) * 44.0;
+            let vrr = rrect(vx0, 114.0, vx0 + 40.0, 136.0, 6.5, u);
+            let active = cfg.soundscape_volume_pct == vol;
+            let hov = self.hovered == HitZone::SetSoundscapeVolume(vol);
+            rt.FillRoundedRectangle(
+                &vrr,
+                if active {
+                    &r.sun_gold
+                } else if hov {
+                    &r.card_hover
+                } else {
+                    &r.card_active
+                },
+            );
+            rt.DrawRoundedRectangle(
+                &vrr,
+                if active || hov { &r.sun_gold } else { &r.card_border },
+                1.0 * u,
+                None,
+            );
+            let vlbl = if vol == 0 {
+                "Mute".to_string()
+            } else {
+                format!("{}%", vol)
+            };
+            draw_txt(
+                rt,
+                &vlbl,
+                &r.tf_badge,
+                vrr.rect,
+                if active { &r.dark_ink } else { &r.cream },
+            );
+        }
+        let pm_rr = rrect(532.0, 114.0, 676.0, 136.0, 6.5, u);
+        let pm_on = cfg.soundscape_pause_on_media;
+        let pm_hov = self.hovered == HitZone::ToggleSoundscapePauseMedia;
+        rt.FillRoundedRectangle(
+            &pm_rr,
+            if pm_on {
+                &r.amber_dim
+            } else if pm_hov {
+                &r.card_hover
+            } else {
+                &r.card_active
+            },
+        );
+        rt.DrawRoundedRectangle(
+            &pm_rr,
+            if pm_on { &r.sage } else if pm_hov { &r.sun_gold } else { &r.card_border },
+            1.0 * u,
+            None,
+        );
+        draw_txt(
+            rt,
+            if pm_on { "Auto-Mute Music: ON" } else { "Auto-Mute Music: OFF" },
+            &r.tf_badge,
+            pm_rr.rect,
+            if pm_on { &r.sage } else { &r.muted_txt },
+        );
+
+        for (idx, &track) in SoundscapeTrack::ALL.iter().enumerate() {
+            let row = idx / 5;
+            let col = idx % 5;
+            let tx0 = 84.0 + (col as f32) * 119.5;
+            let ty0 = if row == 0 { 142.0 } else { 192.0 };
+            let trr = rrect(tx0, ty0, tx0 + 113.5, ty0 + 44.0, 8.5, u);
+            let active = cfg.soundscape_track == track;
+            let hov = self.hovered == HitZone::SetSoundscapeTrack(track);
+            rt.FillRoundedRectangle(
+                &trr,
+                if active {
+                    &r.sun_gold
+                } else if hov {
+                    &r.card_hover
+                } else {
+                    &r.card_active
+                },
+            );
+            rt.DrawRoundedRectangle(
+                &trr,
+                if active || hov { &r.sun_gold } else { &r.card_border },
+                if active || hov { 1.2 * u } else { 1.0 * u },
+                None,
+            );
+            draw_txt(
+                rt,
+                track.label(),
+                &r.tf_badge,
+                rect_f(tx0 + 4.0, ty0 + 4.0, tx0 + 109.5, ty0 + 23.0, u),
+                if active { &r.dark_ink } else { &r.cream },
+            );
+            let tag = if track == SoundscapeTrack::AutoScene {
+                "Matches World"
+            } else if track == SoundscapeTrack::Off {
+                "Silent"
+            } else {
+                "Studio Synth"
+            };
+            draw_txt(
+                rt,
+                tag,
+                &r.tf_badge,
+                rect_f(tx0 + 4.0, ty0 + 23.0, tx0 + 109.5, ty0 + 40.0, u),
+                if active { &r.dark_ink } else { &r.muted_txt },
+            );
+        }
+
+        // Custom Local Song Strip (MP3 / WAV / M4A / FLAC)
+        let cust_active = cfg.soundscape_track == SoundscapeTrack::CustomFile
+            && !cfg.soundscape_custom_path.trim().is_empty();
+        let cust_rr = rrect(84.0, 242.0, 456.0, 266.0, 7.0, u);
+        let cust_hov = self.hovered == HitZone::SetSoundscapeTrack(SoundscapeTrack::CustomFile);
+        rt.FillRoundedRectangle(
+            &cust_rr,
+            if cust_active {
+                &r.amber_dim
+            } else if cust_hov {
+                &r.card_hover
+            } else {
+                &r.card_active
+            },
+        );
+        rt.DrawRoundedRectangle(
+            &cust_rr,
+            if cust_active { &r.sage } else if cust_hov { &r.sun_gold } else { &r.card_border },
+            1.0 * u,
+            None,
+        );
+        let cust_lbl = if cfg.soundscape_custom_path.trim().is_empty() {
+            "♪ Custom Song: Pick any local MP3, WAV, M4A or FLAC to loop".to_string()
+        } else {
+            let fname = std::path::Path::new(&cfg.soundscape_custom_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Custom Track");
+            format!("♪ Custom Song: {}", truncate_chars(fname, 36))
+        };
+        draw_txt(
+            rt,
+            &cust_lbl,
+            &r.tf_sub,
+            rect_f(94.0, 242.0, 448.0, 266.0, u),
+            if cust_active { &r.sage } else { &r.cream },
+        );
+
+        let brw_a_rr = rrect(464.0, 242.0, 596.0, 266.0, 7.0, u);
+        let brw_a_hov = self.hovered == HitZone::BtnBrowseCustomAudio;
+        rt.FillRoundedRectangle(&brw_a_rr, if brw_a_hov { &r.cream } else { &r.sun_gold });
+        draw_txt(rt, "Browse Audio...", &r.tf_badge, brw_a_rr.rect, &r.dark_ink);
+
+        let clr_a_rr = rrect(602.0, 242.0, 676.0, 266.0, 7.0, u);
+        let clr_a_hov = self.hovered == HitZone::BtnClearCustomAudio;
+        rt.FillRoundedRectangle(
+            &clr_a_rr,
+            if clr_a_hov { &r.card_hover } else { &r.card_active },
+        );
+        rt.DrawRoundedRectangle(
+            &clr_a_rr,
+            if clr_a_hov { &r.sun_gold } else { &r.card_border },
+            1.0 * u,
+            None,
+        );
+        draw_txt(rt, "Clear", &r.tf_badge, clr_a_rr.rect, &r.cream);
+
+        // Section 2: Multi-Monitor Display 2+ (74..686, 284..406)
+        let s2 = rrect(74.0, 284.0, 686.0, 406.0, 12.0, u);
+        rt.FillRoundedRectangle(&s2, &r.card_bg);
+        rt.DrawRoundedRectangle(&s2, &r.card_border, 1.0 * u, None);
+        draw_txt(
+            rt,
+            "MULTI-MONITOR (DISPLAY 2+)",
+            &r.tf_sec,
+            rect_f(84.0, 294.0, 360.0, 312.0, u),
+            &r.sun_gold,
+        );
+        let d2_rr = rrect(526.0, 292.0, 676.0, 314.0, 6.5, u);
+        let d2_on = cfg.secondary_display_enabled;
+        let d2_hov = self.hovered == HitZone::ToggleSecondaryDisplay;
+        rt.FillRoundedRectangle(
+            &d2_rr,
+            if d2_on {
+                &r.amber_dim
+            } else if d2_hov {
+                &r.card_hover
+            } else {
+                &r.card_active
+            },
+        );
+        rt.DrawRoundedRectangle(
+            &d2_rr,
+            if d2_on { &r.sage } else if d2_hov { &r.sun_gold } else { &r.card_border },
+            1.0 * u,
+            None,
+        );
+        draw_txt(
+            rt,
+            if d2_on { "2nd Display: ON" } else { "2nd Display: OFF" },
+            &r.tf_badge,
+            d2_rr.rect,
+            if d2_on { &r.sage } else { &r.muted_txt },
+        );
+
+        draw_txt(
+            rt,
+            "2nd Screen Scene",
+            &r.tf_toggle,
+            rect_f(84.0, 322.0, 210.0, 354.0, u),
+            &r.cream,
+        );
+        for (bx0, bx1, lbl, hz) in [
+            (216.0f32, 248.0f32, "<", HitZone::StepSecondaryWallpaper(-1)),
+            (560.0, 592.0, ">", HitZone::StepSecondaryWallpaper(1)),
+            (598.0, 676.0, "Mirror", HitZone::StepSecondaryWallpaper(0)),
+        ] {
+            let brr = rrect(bx0, 322.0, bx1, 354.0, 7.5, u);
+            let hov = self.hovered == hz;
+            let active = hz == HitZone::StepSecondaryWallpaper(0)
+                && cfg.secondary_wallpaper_theme == LiveWallpaperTheme::None;
+            rt.FillRoundedRectangle(
+                &brr,
+                if active {
+                    &r.sun_gold
+                } else if hov {
+                    &r.card_hover
+                } else {
+                    &r.card_active
+                },
+            );
+            rt.DrawRoundedRectangle(
+                &brr,
+                if active || hov { &r.sun_gold } else { &r.card_border },
+                1.0 * u,
+                None,
+            );
+            draw_txt(
+                rt,
+                lbl,
+                &r.tf_badge,
+                brr.rect,
+                if active { &r.dark_ink } else { &r.cream },
+            );
+        }
+        let sec_box = rrect(254.0, 322.0, 554.0, 354.0, 7.5, u);
+        rt.FillRoundedRectangle(&sec_box, &r.card_active);
+        rt.DrawRoundedRectangle(&sec_box, &r.card_border, 1.0 * u, None);
+        let sec_scene_lbl = if cfg.secondary_wallpaper_theme.is_shader() {
+            cfg.secondary_wallpaper_theme.title()
+        } else {
+            "Mirror Display 1 (0 Extra GPU)"
+        };
+        draw_txt(
+            rt,
+            sec_scene_lbl,
+            &r.tf_badge,
+            sec_box.rect,
+            if cfg.secondary_wallpaper_theme.is_shader() {
+                &r.sun_gold
+            } else {
+                &r.cream
+            },
+        );
+
+        draw_txt(
+            rt,
+            "2nd Screen Dock",
+            &r.tf_toggle,
+            rect_f(84.0, 364.0, 210.0, 394.0, u),
+            &r.cream,
+        );
+        let edges = [
+            (None, "Match D1"),
+            (Some(MacDockEdge::Bottom), "Bottom"),
+            (Some(MacDockEdge::Top), "Top"),
+            (Some(MacDockEdge::Left), "Left"),
+            (Some(MacDockEdge::Right), "Right"),
+        ];
+        for (i, &(edge_opt, lbl)) in edges.iter().enumerate() {
+            let ex0 = 216.0 + (i as f32) * 93.0;
+            let err = rrect(ex0, 364.0, ex0 + 87.0, 394.0, 7.5, u);
+            let active = cfg.secondary_dock_edge == edge_opt;
+            let hov = self.hovered == HitZone::SetSecondaryDockEdge(edge_opt);
+            rt.FillRoundedRectangle(
+                &err,
+                if active {
+                    &r.sun_gold
+                } else if hov {
+                    &r.card_hover
+                } else {
+                    &r.card_active
+                },
+            );
+            rt.DrawRoundedRectangle(
+                &err,
+                if active || hov { &r.sun_gold } else { &r.card_border },
+                1.0 * u,
+                None,
+            );
+            draw_txt(
+                rt,
+                lbl,
+                &r.tf_badge,
+                err.rect,
+                if active { &r.dark_ink } else { &r.cream },
+            );
+        }
+
+        // Section 3: Smart Automation Rules (74..686, 416..542)
+        let s3 = rrect(74.0, 416.0, 686.0, 542.0, 12.0, u);
+        rt.FillRoundedRectangle(&s3, &r.card_bg);
+        rt.DrawRoundedRectangle(&s3, &r.card_border, 1.0 * u, None);
+        draw_txt(
+            rt,
+            "SMART AUTOMATION RULES",
+            &r.tf_sec,
+            rect_f(84.0, 424.0, 344.0, 442.0, u),
+            &r.sun_gold,
+        );
+
+        let fe_rr = rrect(356.0, 422.0, 540.0, 444.0, 6.5, u);
+        let fe_on = cfg.smart_focus_eco_apps;
+        let fe_hov = self.hovered == HitZone::ToggleSmartFocusEco;
+        rt.FillRoundedRectangle(
+            &fe_rr,
+            if fe_on {
+                &r.amber_dim
+            } else if fe_hov {
+                &r.card_hover
+            } else {
+                &r.card_active
+            },
+        );
+        rt.DrawRoundedRectangle(
+            &fe_rr,
+            if fe_on { &r.sage } else if fe_hov { &r.sun_gold } else { &r.card_border },
+            1.0 * u,
+            None,
+        );
+        draw_txt(
+            rt,
+            if fe_on { "Focus-App Eco 30 FPS: ON" } else { "Focus-App Eco 30 FPS: OFF" },
+            &r.tf_badge,
+            fe_rr.rect,
+            if fe_on { &r.sage } else { &r.muted_txt },
+        );
+
+        let sr_rr = rrect(548.0, 422.0, 676.0, 444.0, 6.5, u);
+        let sr_on = cfg.smart_rules_enabled;
+        let sr_hov = self.hovered == HitZone::ToggleSmartRules;
+        rt.FillRoundedRectangle(
+            &sr_rr,
+            if sr_on {
+                &r.sun_gold
+            } else if sr_hov {
+                &r.card_hover
+            } else {
+                &r.card_active
+            },
+        );
+        rt.DrawRoundedRectangle(
+            &sr_rr,
+            if sr_on || sr_hov { &r.sun_gold } else { &r.card_border },
+            1.0 * u,
+            None,
+        );
+        draw_txt(
+            rt,
+            if sr_on { "Smart Rules: ON" } else { "Smart Rules: OFF" },
+            &r.tf_badge,
+            sr_rr.rect,
+            if sr_on { &r.dark_ink } else { &r.cream },
+        );
+
+        let rule_rows = [
+            (
+                454.0f32,
+                "Day",
+                cfg.smart_day_start_hour,
+                cfg.smart_day_theme.title(),
+                HitZone::StepSmartDayHour(-1),
+                HitZone::StepSmartDayHour(1),
+                HitZone::StepSmartDayTheme(-1),
+                HitZone::StepSmartDayTheme(1),
+            ),
+            (
+                496.0f32,
+                "Night",
+                cfg.smart_night_start_hour,
+                cfg.smart_night_theme.title(),
+                HitZone::StepSmartNightHour(-1),
+                HitZone::StepSmartNightHour(1),
+                HitZone::StepSmartNightTheme(-1),
+                HitZone::StepSmartNightTheme(1),
+            ),
+        ];
+        for (ry, lbl, hr, theme_lbl, h_dec, h_inc, t_prev, t_next) in rule_rows {
+            draw_txt(rt, lbl, &r.tf_toggle, rect_f(84.0, ry, 124.0, ry + 34.0, u), &r.cream);
+            for (bx0, bx1, sym, hz) in [
+                (128.0f32, 156.0f32, "−", h_dec),
+                (222.0, 250.0, "+", h_inc),
+                (262.0, 294.0, "<", t_prev),
+                (644.0, 676.0, ">", t_next),
+            ] {
+                let brr = rrect(bx0, ry, bx1, ry + 34.0, 7.0, u);
+                let hov = self.hovered == hz;
+                rt.FillRoundedRectangle(&brr, if hov { &r.card_hover } else { &r.card_active });
+                rt.DrawRoundedRectangle(
+                    &brr,
+                    if hov { &r.sun_gold } else { &r.card_border },
+                    1.0 * u,
+                    None,
+                );
+                draw_txt(rt, sym, &r.tf_badge, brr.rect, &r.cream);
+            }
+            let hrr = rrect(160.0, ry, 218.0, ry + 34.0, 7.0, u);
+            rt.FillRoundedRectangle(&hrr, &r.card_active);
+            rt.DrawRoundedRectangle(&hrr, &r.card_border, 1.0 * u, None);
+            draw_txt(rt, &format!("{:02}:00", hr % 24), &r.tf_badge, hrr.rect, &r.sun_gold);
+
+            let trr = rrect(300.0, ry, 638.0, ry + 34.0, 7.0, u);
+            rt.FillRoundedRectangle(&trr, &r.card_active);
+            rt.DrawRoundedRectangle(&trr, &r.card_border, 1.0 * u, None);
+            draw_txt(rt, theme_lbl, &r.tf_badge, trr.rect, &r.cream);
+        }
+
+        // Footer
+        draw_txt(
+            rt,
+            "Auto-mutes in fullscreen games & external media • Non-destructive Day/Night rules • Esc to close",
+            &r.tf_sub,
+            rect_f(76.0, 556.0, 584.0, 578.0, u),
+            &r.muted_txt,
+        );
+        let done_rr = rrect(594.0, 552.0, 686.0, 582.0, 9.0, u);
+        let done_hov = self.hovered == HitZone::CloseAutomationModal;
+        rt.FillRoundedRectangle(&done_rr, if done_hov { &r.cream } else { &r.sun_gold });
+        draw_txt(rt, "Done", &r.tf_btn, done_rr.rect, &r.dark_ink);
     }
 
     unsafe fn render_color_picker_overlay(
@@ -17883,10 +18948,10 @@ impl SettingsController {
                         .and_then(|s| s.to_str())
                         .unwrap_or("Starter Loop")
                         .to_string()
-                } else if let Some(first) = self.wallpaper_presets.first() {
-                    format!("Ready: {}", first.title)
+                } else if self.draft_cfg.wallpaper_theme.is_shader() {
+                    format!("Live Theme: {}", self.draft_cfg.wallpaper_theme.title())
                 } else {
-                    "Keep current Windows desktop wallpaper (add .mp4 anytime in Studio)".to_string()
+                    "Ready: Autumn Shrine & Pond (or pick any Live Theme in Studio)".to_string()
                 };
                 draw_txt(
                     rt,
@@ -18214,8 +19279,10 @@ impl SettingsController {
         );
 
         if (self.taskbar_page == TaskbarPage::Themes
-            && (self.tb_folder == TaskbarThemeFolder::CleanMinimal
-                || cfg.mac_dock_enabled))
+            && (matches!(
+                self.tb_folder,
+                TaskbarThemeFolder::CleanMinimal | TaskbarThemeFolder::ArtisanCollector
+            ) || cfg.mac_dock_enabled))
             || (self.taskbar_page == TaskbarPage::Folders && cfg.mac_dock_enabled)
         {
             let bar_on = cfg.is_dock_bar_on();
@@ -20931,6 +21998,256 @@ impl SettingsController {
                                 );
                             }
                         }
+                        DockCustomTab::QuickSettings => {
+                            let native = cfg.dock_tray_native_quick_settings;
+
+                            // Card 1 (264..362): Choose AutumnDeck Quick Settings vs Windows Native (Win+A)
+                            let c1 = rrect(26.0, 264.0, 734.0, 362.0, 12.0, u);
+                            rt.FillRoundedRectangle(&c1, &r.card_bg);
+                            rt.DrawRoundedRectangle(&c1, &r.card_border, 1.0 * u, None);
+                            draw_txt(
+                                rt,
+                                "QUICK SETTINGS MENU STYLE",
+                                &r.tf_sec,
+                                rect_f(38.0, 270.0, 400.0, 288.0, u),
+                                &r.sun_gold,
+                            );
+
+                            let st_rr = rrect(418.0, 269.0, 616.0, 289.0, 7.0, u);
+                            rt.FillRoundedRectangle(&st_rr, &r.card_active);
+                            rt.DrawRoundedRectangle(&st_rr, &r.card_border, 0.9 * u, None);
+                            draw_txt(
+                                rt,
+                                if native {
+                                    "Active: Windows Native"
+                                } else {
+                                    "Active: AutumnDeck Menu"
+                                },
+                                &r.tf_badge,
+                                st_rr.rect,
+                                &r.sun_gold,
+                            );
+
+                            let rst_hov = self.hovered == HitZone::ResetQuickSettings;
+                            let rst_rr = rrect(624.0, 269.0, 722.0, 289.0, 7.0, u);
+                            rt.FillRoundedRectangle(
+                                &rst_rr,
+                                if rst_hov { &r.coral } else { &r.card_active },
+                            );
+                            rt.DrawRoundedRectangle(&rst_rr, &r.coral, 0.9 * u, None);
+                            draw_txt(
+                                rt,
+                                "Reset",
+                                &r.tf_badge,
+                                rst_rr.rect,
+                                if rst_hov { &r.dark_ink } else { &r.coral },
+                            );
+
+                            let style_cards = [
+                                (
+                                    false,
+                                    38.0f32,
+                                    374.0f32,
+                                    "AutumnDeck Quick Settings",
+                                    "Custom glass menu with Wi-Fi, BT, media & sliders",
+                                ),
+                                (
+                                    true,
+                                    386.0f32,
+                                    722.0f32,
+                                    "Windows Native (Win+A)",
+                                    "Opens the built-in Windows 11 Quick Settings flyout",
+                                ),
+                            ];
+                            for (is_nat, cx0, cx1, title, desc) in style_cards {
+                                let act = native == is_nat;
+                                let hov = self.hovered == HitZone::SetQuickSettingsNative(is_nat);
+                                let rr = rrect(cx0, 294.0, cx1, 352.0, 10.0, u);
+                                rt.FillRoundedRectangle(
+                                    &rr,
+                                    if act {
+                                        &r.card_active
+                                    } else if hov {
+                                        &r.card_hover
+                                    } else {
+                                        &r.card_bg
+                                    },
+                                );
+                                rt.DrawRoundedRectangle(
+                                    &rr,
+                                    if act || hov { &r.sun_gold } else { &r.card_border },
+                                    if act { 1.45 * u } else { 1.0 * u },
+                                    None,
+                                );
+                                draw_txt(
+                                    rt,
+                                    title,
+                                    &r.tf_title,
+                                    rect_f(cx0 + 14.0, 300.0, cx1 - 44.0, 324.0, u),
+                                    if act { &r.sun_gold } else { &r.cream },
+                                );
+                                draw_txt(
+                                    rt,
+                                    desc,
+                                    &r.tf_sub,
+                                    rect_f(cx0 + 14.0, 325.0, cx1 - 14.0, 346.0, u),
+                                    &r.warm_sub,
+                                );
+                                let dot_x = (cx1 - 22.0) * u;
+                                let dot_y = 313.0 * u;
+                                if act {
+                                    rt.FillEllipse(
+                                        &D2D1_ELLIPSE {
+                                            point: Vector2 { X: dot_x, Y: dot_y },
+                                            radiusX: 7.0 * u,
+                                            radiusY: 7.0 * u,
+                                        },
+                                        &r.sun_gold,
+                                    );
+                                    rt.DrawLine(
+                                        Vector2 { X: dot_x - 3.0 * u, Y: dot_y + 0.2 * u },
+                                        Vector2 { X: dot_x - 0.6 * u, Y: dot_y + 2.6 * u },
+                                        &r.dark_ink,
+                                        1.5 * u,
+                                        None,
+                                    );
+                                    rt.DrawLine(
+                                        Vector2 { X: dot_x - 0.6 * u, Y: dot_y + 2.6 * u },
+                                        Vector2 { X: dot_x + 3.4 * u, Y: dot_y - 2.4 * u },
+                                        &r.dark_ink,
+                                        1.5 * u,
+                                        None,
+                                    );
+                                } else {
+                                    rt.DrawEllipse(
+                                        &D2D1_ELLIPSE {
+                                            point: Vector2 { X: dot_x, Y: dot_y },
+                                            radiusX: 7.0 * u,
+                                            radiusY: 7.0 * u,
+                                        },
+                                        &r.card_border,
+                                        1.2 * u,
+                                        None,
+                                    );
+                                }
+                            }
+
+                            // Card 2 (370..572): Per-module toggles for AutumnDeck Quick Settings
+                            let c2 = rrect(26.0, 370.0, 734.0, 572.0, 12.0, u);
+                            rt.FillRoundedRectangle(&c2, &r.card_bg);
+                            rt.DrawRoundedRectangle(&c2, &r.card_border, 1.0 * u, None);
+                            let vis_cnt = cfg.qs_visible_section_count();
+                            let sec_hdr = if native {
+                                format!("AUTUMNDECK SECTIONS  •  {}/9  (APPLIES TO AUTUMNDECK)", vis_cnt)
+                            } else {
+                                format!("AUTUMNDECK QUICK SETTINGS SECTIONS  •  {}/9 VISIBLE", vis_cnt)
+                            };
+                            draw_txt(
+                                rt,
+                                &sec_hdr,
+                                &r.tf_sec,
+                                rect_f(38.0, 378.0, 520.0, 398.0, u),
+                                if native { &r.warm_sub } else { &r.sun_gold },
+                            );
+
+                            for (hz, px0, px1, lbl) in [
+                                (HitZone::QsPresetAll, 530.0f32, 622.0f32, "Show All"),
+                                (HitZone::QsPresetMinimal, 630.0f32, 722.0f32, "Minimal"),
+                            ] {
+                                let hov = self.hovered == hz;
+                                let prr = rrect(px0, 377.0, px1, 399.0, 7.0, u);
+                                rt.FillRoundedRectangle(
+                                    &prr,
+                                    if hov { &r.card_hover } else { &r.card_active },
+                                );
+                                rt.DrawRoundedRectangle(
+                                    &prr,
+                                    if hov { &r.sun_gold } else { &r.card_border },
+                                    0.9 * u,
+                                    None,
+                                );
+                                draw_txt(
+                                    rt,
+                                    lbl,
+                                    &r.tf_badge,
+                                    prr.rect,
+                                    if hov { &r.sun_gold } else { &r.cream },
+                                );
+                            }
+
+                            let qs_items: [(&str, &str, bool); 9] = [
+                                ("Connectivity", "Wi-Fi • BT • Hotspot", cfg.qs_show_connectivity),
+                                ("Quick Toggles", "Night • Air • Energy", cfg.qs_show_toggles),
+                                ("Screen Actions", "Captions • Cast • Proj", cfg.qs_show_actions),
+                                ("Media Player", "Now Playing controls", cfg.qs_show_media),
+                                ("Brightness", "Display slider", cfg.qs_show_brightness),
+                                ("Sound Volume", "Volume & mute slider", cfg.qs_show_volume),
+                                ("Battery Status", "Charge & power link", cfg.qs_show_battery),
+                                ("Audio Output", "Speaker switcher", cfg.qs_show_audio_out),
+                                ("Win Settings", "Settings gear button", cfg.qs_show_settings_btn),
+                            ];
+                            for (idx, (title, sub, is_on)) in qs_items.into_iter().enumerate() {
+                                let col = (idx % 3) as f32;
+                                let row = (idx / 3) as f32;
+                                let tx0 = 38.0 + col * 232.0;
+                                let ty0 = 408.0 + row * 52.0;
+                                let tx1 = tx0 + 220.0;
+                                let ty1 = ty0 + 44.0;
+                                let hov = self.hovered == HitZone::ToggleQsSection(idx as u8);
+                                let trr = rrect(tx0, ty0, tx1, ty1, 9.0, u);
+                                let active_hi = is_on && !native;
+                                rt.FillRoundedRectangle(
+                                    &trr,
+                                    if hov {
+                                        &r.card_hover
+                                    } else if active_hi {
+                                        &r.card_active
+                                    } else {
+                                        &r.card_bg
+                                    },
+                                );
+                                rt.DrawRoundedRectangle(
+                                    &trr,
+                                    if hov {
+                                        &r.sun_gold
+                                    } else if active_hi {
+                                        &r.sun_gold
+                                    } else {
+                                        &r.card_border
+                                    },
+                                    if active_hi { 1.1 * u } else { 0.9 * u },
+                                    None,
+                                );
+                                draw_txt(
+                                    rt,
+                                    title,
+                                    &r.tf_title,
+                                    rect_f(tx0 + 11.0, ty0 + 3.0, tx1 - 54.0, ty0 + 23.0, u),
+                                    if native {
+                                        &r.muted_txt
+                                    } else if is_on {
+                                        &r.cream
+                                    } else {
+                                        &r.warm_sub
+                                    },
+                                );
+                                draw_txt(
+                                    rt,
+                                    sub,
+                                    &r.tf_sub,
+                                    rect_f(tx0 + 11.0, ty0 + 22.0, tx1 - 54.0, ty1 - 3.0, u),
+                                    if native { &r.muted_txt } else { &r.warm_sub },
+                                );
+                                draw_switch_r(
+                                    rt,
+                                    r,
+                                    tx1 - 50.0,
+                                    (ty0 + ty1) * 0.5 - 11.0,
+                                    u,
+                                    is_on,
+                                );
+                            }
+                        }
                     }
                 } else {
                     // Sub-Header (96..126): [← Themes] Theme Title [Backdrop] [Rim] [Live FX] [Super Taskbar / Wallpaper]
@@ -22023,7 +23340,7 @@ impl SettingsController {
                     118.0,
                     &self.widget_search_query,
                     self.widget_search_focused,
-                    "Search 19 widgets...",
+                    "Search 22 widgets...",
                     HitZone::SearchWidgetFocus,
                     HitZone::ClearSearchWidget,
                 );
@@ -27423,8 +28740,11 @@ impl SettingsController {
             None,
         );
 
-        let cur_is_image = is_static_image_wallpaper_path(&self.draft_cfg.wallpaper_path);
-        let cur_name = if self.draft_cfg.wallpaper_path.is_empty() {
+        let cur_is_shader = self.draft_cfg.wallpaper_theme.is_shader();
+        let cur_is_image = !cur_is_shader && is_static_image_wallpaper_path(&self.draft_cfg.wallpaper_path);
+        let cur_name = if cur_is_shader {
+            self.draft_cfg.wallpaper_theme.title().to_string()
+        } else if self.draft_cfg.wallpaper_path.is_empty() {
             "No wallpaper selected".to_string()
         } else {
             std::path::Path::new(&self.draft_cfg.wallpaper_path)
@@ -27436,25 +28756,61 @@ impl SettingsController {
 
         // Widescreen Preview Thumbnail (38..134, 110..182)
         let ico = rrect(38.0, 110.0, 134.0, 182.0, 10.0, u);
+        let hero_thumb_key = if cur_is_shader {
+            shader_thumb_key(
+                self.draft_cfg.wallpaper_theme,
+                self.draft_cfg.wallpaper_theme_variant,
+            )
+        } else {
+            self.draft_cfg.wallpaper_path.clone()
+        };
         let drew_hero_thumb = self
             .wp_thumbs
-            .get(&self.draft_cfg.wallpaper_path)
+            .get(&hero_thumb_key)
             .map(|bmp| draw_rounded_bitmap_cover(rt, bmp, &ico))
             .unwrap_or(false);
         if !drew_hero_thumb {
-            rt.FillRoundedRectangle(&ico, &r.card_hover);
-            let sun_ell = D2D1_ELLIPSE {
-                point: Vector2 { X: 112.0 * u, Y: 128.0 * u },
-                radiusX: 10.0 * u,
-                radiusY: 10.0 * u,
-            };
-            rt.FillEllipse(&sun_ell, &r.amber_dim);
+            if cur_is_shader {
+                let (c0, c1, c2) = self
+                    .draft_cfg
+                    .wallpaper_theme
+                    .preview_palette(self.draft_cfg.wallpaper_theme_variant);
+                if let Some(ref tg) = create_grad(
+                    rt,
+                    Vector2 { X: 38.0 * u, Y: 110.0 * u },
+                    Vector2 { X: 134.0 * u, Y: 182.0 * u },
+                    &[
+                        D2D1_GRADIENT_STOP { position: 0.0, color: rgb_hex(c0, 1.0) },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: rgb_hex(c1, 1.0) },
+                    ],
+                ) {
+                    rt.FillRoundedRectangle(&ico, tg);
+                }
+                if let Some(ref acc) = solid(rt, rgb_hex(c2, 0.72)) {
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 { X: 108.0 * u, Y: 132.0 * u },
+                            radiusX: 11.0 * u,
+                            radiusY: 11.0 * u,
+                        },
+                        acc,
+                    );
+                }
+            } else {
+                rt.FillRoundedRectangle(&ico, &r.card_hover);
+                let sun_ell = D2D1_ELLIPSE {
+                    point: Vector2 { X: 112.0 * u, Y: 128.0 * u },
+                    radiusX: 10.0 * u,
+                    radiusY: 10.0 * u,
+                };
+                rt.FillEllipse(&sun_ell, &r.amber_dim);
+            }
         }
         let hor = rrect(38.0, 158.0, 134.0, 182.0, 8.0, u);
         if let Some(ref hb) = solid(rt, rgb_u8(8, 12, 16, if drew_hero_thumb { 0.56 } else { 0.42 })) {
             rt.FillRoundedRectangle(&hor, hb);
         }
-        if !cur_is_image {
+        if !cur_is_image && !cur_is_shader {
             let play_circle = D2D1_ELLIPSE {
                 point: Vector2 { X: 86.0 * u, Y: 136.0 * u },
                 radiusX: 12.5 * u,
@@ -27491,8 +28847,10 @@ impl SettingsController {
                 rt.FillRoundedRectangle(&rrect(87.5, 130.5, 90.5, 141.5, 1.3, u), &r.warm_sub);
             }
         }
-        let sw_decode_warn =
-            self.draft_cfg.wallpaper_enabled && !cur_is_image && self.wallpaper_decode_mode.is_software_fallback();
+        let sw_decode_warn = self.draft_cfg.wallpaper_enabled
+            && !cur_is_image
+            && !cur_is_shader
+            && self.wallpaper_decode_mode.is_software_fallback();
         let chip_rr = rrect(44.0, 161.0, 128.0, 177.0, 5.0, u);
         if let Some(ref cb) = solid(rt, rgb_u8(8, 12, 16, 0.78)) {
             rt.FillRoundedRectangle(&chip_rr, cb);
@@ -27501,6 +28859,12 @@ impl SettingsController {
             rt,
             if !self.draft_cfg.wallpaper_enabled {
                 "OFF"
+            } else if cur_is_shader {
+                if self.draft_cfg.wallpaper_theme.is_living_art() {
+                    "● LIVING ART"
+                } else {
+                    "● GPU SIM"
+                }
             } else if cur_is_image {
                 "● IMAGE"
             } else if sw_decode_warn {
@@ -27534,6 +28898,12 @@ impl SettingsController {
                 "STANDBY"
             } else if wp_kind == WallpaperStatusKind::Error {
                 "MEDIA LOAD ERROR"
+            } else if cur_is_shader {
+                if self.draft_cfg.wallpaper_theme.is_living_art() {
+                    "INTERACTIVE LIVING ART"
+                } else {
+                    "INTERACTIVE GPU PHYSICS"
+                }
             } else if cur_is_image {
                 "IMAGE WALLPAPER"
             } else {
@@ -27566,8 +28936,20 @@ impl SettingsController {
                 _ => &r.warm_sub,
             },
         );
-        let path_disp = if self.draft_cfg.wallpaper_path.is_empty() {
-            "Choose a wallpaper below or browse local media".to_string()
+        let path_disp = if cur_is_shader {
+            if self.draft_cfg.wallpaper_theme.uses_custom_photo_backdrop()
+                && is_static_image_wallpaper_path(&self.draft_cfg.wallpaper_path)
+            {
+                let fname = std::path::Path::new(&self.draft_cfg.wallpaper_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Custom Photo");
+                format!("Custom photo behind glass: {}", fname)
+            } else {
+                self.draft_cfg.wallpaper_theme.subtitle().to_string()
+            }
+        } else if self.draft_cfg.wallpaper_path.is_empty() {
+            "Choose a live theme below or browse a custom media file".to_string()
         } else if self.draft_cfg.wallpaper_path.len() > 54 {
             format!("...{}", &self.draft_cfg.wallpaper_path[self.draft_cfg.wallpaper_path.len() - 51..])
         } else {
@@ -27576,86 +28958,173 @@ impl SettingsController {
         draw_txt(rt, &path_disp, &r.tf_sub, rect_f(146.0, 167.0, 530.0, 185.0, u), &r.muted_txt);
 
         // Banner Right Action Buttons (exact hit-test coords preserved, 100% theme-matched)
-        let brw = rrect(542.0, 110.0, 720.0, 144.0, 9.0, u);
-        let brw_hov = self.hovered == HitZone::BtnBrowseWallpaper;
-        rt.FillRoundedRectangle(&brw, if brw_hov { &r.cream } else { &r.sun_gold });
-        draw_txt(rt, "Browse Media...", &r.tf_btn, brw.rect, &r.dark_ink);
-
-        let sec_rr = rrect(542.0, 148.0, 720.0, 182.0, 9.0, u);
+        let brw_lbl = "Browse Media...";
         if self.lively_running {
+            let brw = rrect(542.0, 108.0, 638.0, 140.0, 8.5, u);
+            let brw_hov = self.hovered == HitZone::BtnBrowseWallpaper;
+            rt.FillRoundedRectangle(&brw, if brw_hov { &r.cream } else { &r.sun_gold });
+            draw_txt(rt, brw_lbl, &r.tf_badge, brw.rect, &r.dark_ink);
+
+            let sec_rr = rrect(642.0, 108.0, 720.0, 140.0, 8.5, u);
             let lh = self.hovered == HitZone::BtnStopLively;
             rt.FillRoundedRectangle(&sec_rr, if lh { &r.coral } else { &r.card_hover });
             rt.DrawRoundedRectangle(&sec_rr, &r.coral, 1.0 * u, None);
-            draw_txt(rt, "Stop Lively.exe", &r.tf_btn, sec_rr.rect, if lh { &r.dark_ink } else { &r.coral });
+            draw_txt(rt, "Stop Lively", &r.tf_badge, sec_rr.rect, if lh { &r.dark_ink } else { &r.coral });
         } else {
-            let rh = self.hovered == HitZone::BtnRefreshWallpapers;
-            rt.FillRoundedRectangle(&sec_rr, if rh { &r.card_hover } else { &r.card_active });
-            rt.DrawRoundedRectangle(
-                &sec_rr,
-                if rh { &r.sun_gold } else { &r.card_border },
-                1.0 * u,
-                None,
-            );
-            draw_txt(rt, "↻  Rescan Folders", &r.tf_btn, sec_rr.rect, &r.cream);
+            let brw = rrect(542.0, 108.0, 720.0, 140.0, 8.5, u);
+            let brw_hov = self.hovered == HitZone::BtnBrowseWallpaper;
+            rt.FillRoundedRectangle(&brw, if brw_hov { &r.cream } else { &r.sun_gold });
+            draw_txt(rt, brw_lbl, &r.tf_btn, brw.rect, &r.dark_ink);
         }
+
+        // Soundscapes, Rules & 2nd Display Hub Pill — exclusively inside Live Wallpaper tab!
+        let auto_rr = rrect(542.0, 146.0, 720.0, 182.0, 8.5, u);
+        let auto_hov = self.hovered == HitZone::OpenAutomationModal;
+        let auto_active = cfg.soundscape_track != SoundscapeTrack::Off
+            || cfg.smart_rules_enabled
+            || cfg.secondary_wallpaper_theme.is_shader()
+            || cfg.secondary_dock_edge.is_some();
+        rt.FillRoundedRectangle(
+            &auto_rr,
+            if auto_hov {
+                &r.sun_gold
+            } else if auto_active {
+                &r.amber_dim
+            } else {
+                &r.card_active
+            },
+        );
+        rt.DrawRoundedRectangle(
+            &auto_rr,
+            if auto_hov || auto_active { &r.sun_gold } else { &r.card_border },
+            if auto_hov { 1.2 * u } else { 1.0 * u },
+            None,
+        );
+        let auto_pill_lbl = if cfg.soundscape_track != SoundscapeTrack::Off {
+            format!("♪ {} • Rules", truncate_chars(cfg.soundscape_track.label(), 12))
+        } else if cfg.smart_rules_enabled {
+            "♪ Music & Rules: ON".to_string()
+        } else {
+            "♪ Music, Rules & 2nd".to_string()
+        };
+        draw_txt(
+            rt,
+            &auto_pill_lbl,
+            &r.tf_badge,
+            auto_rr.rect,
+            if auto_hov {
+                &r.dark_ink
+            } else if auto_active {
+                &r.sun_gold
+            } else {
+                &r.cream
+            },
+        );
 
         // Wallpaper Library 2x2 Gallery Panel (26..734, 202..424)
         let list_pnl = rrect(26.0, 202.0, 734.0, 424.0, 12.0, u);
         rt.FillRoundedRectangle(&list_pnl, &r.card_bg);
         rt.DrawRoundedRectangle(&list_pnl, &r.card_border, 1.0 * u, None);
 
-        draw_txt(
-            rt,
-            "WALLPAPER LIBRARY",
-            &r.tf_sec,
-            rect_f(40.0, 208.0, 420.0, 232.0, u),
-            &r.sun_gold,
-        );
-        if !self.wallpaper_presets.is_empty() {
-            let start = self.wallpaper_scroll + 1;
-            let end = (self.wallpaper_scroll + 4).min(self.wallpaper_presets.len());
-            let cnt_lbl = format!("{}-{} of {}", start, end, self.wallpaper_presets.len());
-            draw_txt(rt, &cnt_lbl, &r.tf_right, rect_f(520.0, 208.0, 640.0, 232.0, u), &r.warm_sub);
+        for (fi, &filter) in WallpaperGalleryFilter::ALL.iter().enumerate() {
+            let (fx0, fx1) = wp_filter_pill_bounds(fi);
+            let prr = rrect(fx0, 207.0, fx1, 231.0, 6.0, u);
+            let is_act = self.wp_filter == filter;
+            let is_hov = self.hovered == HitZone::SetWallpaperFilter(filter);
+            rt.FillRoundedRectangle(
+                &prr,
+                if is_act {
+                    &r.sun_gold
+                } else if is_hov {
+                    &r.card_hover
+                } else {
+                    &r.card_active
+                },
+            );
+            rt.DrawRoundedRectangle(
+                &prr,
+                if is_act || is_hov { &r.sun_gold } else { &r.card_border },
+                1.0 * u,
+                None,
+            );
+            draw_txt(
+                rt,
+                filter.label(),
+                &r.tf_badge,
+                prr.rect,
+                if is_act { &r.dark_ink } else { &r.cream },
+            );
         }
-        if self.wallpaper_presets.len() > 4 {
-            let up_rr = rrect(648.0, 208.0, 680.0, 232.0, 6.0, u);
+
+        // Inline Live Wallpaper Search Bar (364..576, 207..231)
+        let wp_ph = format!("Search {} worlds...", LiveWallpaperTheme::ALL_THEMES.len());
+        self.draw_inline_search_box(
+            rt,
+            r,
+            u,
+            364.0,
+            207.0,
+            576.0,
+            231.0,
+            &self.wp_search_query,
+            self.wp_search_focused,
+            &wp_ph,
+            HitZone::SearchWpFocus,
+            HitZone::ClearSearchWp,
+        );
+
+        let filtered_wps = self.filtered_wallpaper_themes();
+        let total_items = filtered_wps.len();
+        let active_scroll = self.wp_theme_scroll.min(total_items.saturating_sub(4));
+        if total_items > 0 {
+            let start = active_scroll + 1;
+            let end = (active_scroll + 4).min(total_items);
+            let cnt_lbl = format!("{}-{}/{}", start, end, total_items);
+            draw_txt(rt, &cnt_lbl, &r.tf_right, rect_f(578.0, 207.0, 644.0, 231.0, u), &r.warm_sub);
+        } else {
+            draw_txt(rt, "0 found", &r.tf_right, rect_f(578.0, 207.0, 644.0, 231.0, u), &r.muted_txt);
+        }
+        if total_items > 4 {
+            let up_rr = rrect(648.0, 207.0, 682.0, 231.0, 6.0, u);
             let up_h = self.hovered == HitZone::ScrollWpUp;
             rt.FillRoundedRectangle(&up_rr, if up_h { &r.card_hover } else { &r.card_active });
             rt.DrawRoundedRectangle(&up_rr, if up_h { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-            draw_txt(rt, "▲", &r.tf_btn, up_rr.rect, if self.wallpaper_scroll > 0 { &r.cream } else { &r.muted_txt });
+            draw_txt(rt, "▲", &r.tf_btn, up_rr.rect, if active_scroll > 0 { &r.cream } else { &r.muted_txt });
 
-            let dn_rr = rrect(686.0, 208.0, 720.0, 232.0, 6.0, u);
+            let dn_rr = rrect(686.0, 207.0, 720.0, 231.0, 6.0, u);
             let dn_h = self.hovered == HitZone::ScrollWpDown;
             rt.FillRoundedRectangle(&dn_rr, if dn_h { &r.card_hover } else { &r.card_active });
             rt.DrawRoundedRectangle(&dn_rr, if dn_h { &r.sun_gold } else { &r.card_border }, 1.0 * u, None);
-            let can_dn = self.wallpaper_scroll < self.wallpaper_presets.len().saturating_sub(4);
+            let can_dn = active_scroll < total_items.saturating_sub(4);
             draw_txt(rt, "▼", &r.tf_btn, dn_rr.rect, if can_dn { &r.cream } else { &r.muted_txt });
         }
 
-        if self.wallpaper_presets.is_empty() {
+        if filtered_wps.is_empty() {
             draw_txt(
                 rt,
-                "No video or image wallpapers found. Click Browse Media to pick one.",
+                &format!("No live worlds match \"{}\"", self.wp_search_query.trim()),
+                &r.tf_title,
+                rect_f(60.0, 290.0, 700.0, 326.0, u),
+                &r.warm_sub,
+            );
+            draw_txt(
+                rt,
+                "Try: anime, ghibli, nature, mars, moon, black hole, waterfall, harbor",
                 &r.tf_sub,
-                rect_f(44.0, 290.0, 716.0, 340.0, u),
+                rect_f(60.0, 328.0, 700.0, 356.0, u),
                 &r.muted_txt,
             );
-        } else {
-            for vis in 0..4usize {
-                let idx = self.wallpaper_scroll + vis;
-                if idx >= self.wallpaper_presets.len() {
+        }
+
+        for vis in 0..4usize {
+            let idx = active_scroll + vis;
+                if idx >= filtered_wps.len() {
                     break;
                 }
-                let preset = &self.wallpaper_presets[idx];
-                let is_img_preset = is_static_image_wallpaper_path(&preset.path);
-                let is_sel = !self.draft_cfg.wallpaper_path.is_empty()
-                    && self.draft_cfg.wallpaper_path.eq_ignore_ascii_case(&preset.path);
-                let is_live_cfg = cfg.wallpaper_enabled
-                    && !cfg.wallpaper_path.is_empty()
-                    && cfg.wallpaper_path.eq_ignore_ascii_case(&preset.path);
-                let is_applied = is_live_cfg && wp_kind != WallpaperStatusKind::Error;
-                let is_failed = is_live_cfg && wp_kind == WallpaperStatusKind::Error;
-                let is_hov = self.hovered == HitZone::SelectWallpaperPreset(idx);
+                let th = filtered_wps[idx];
+                let is_sel = self.draft_cfg.wallpaper_theme == th;
+                let is_applied = cfg.wallpaper_enabled && cfg.wallpaper_theme == th;
+                let is_hov = self.hovered == HitZone::SelectLiveWallpaperTheme(th);
 
                 let col = vis % 2;
                 let row = vis / 2;
@@ -27682,92 +29151,47 @@ impl SettingsController {
                     None,
                 );
 
-                // Thumbnail Poster (104x66)
                 let th_x0 = cx0 + 8.0;
                 let th_y0 = cy0 + 8.0;
                 let th_x1 = cx0 + 112.0;
                 let th_y1 = cy0 + 74.0;
                 let th_rr = rrect(th_x0, th_y0, th_x1, th_y1, 8.0, u);
+                let v = if is_sel { self.draft_cfg.wallpaper_theme_variant } else { 0 };
+                let tkey = shader_thumb_key(th, v);
                 let drew_thumb = self
                     .wp_thumbs
-                    .get(&preset.path)
+                    .get(&tkey)
                     .map(|bmp| draw_rounded_bitmap_cover(rt, bmp, &th_rr))
                     .unwrap_or(false);
                 if !drew_thumb {
-                    let h = preset
-                        .title
-                        .bytes()
-                        .fold(idx as u32 + 17, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
-                    let (c_top, c_bot, c_orb) = match h % 6 {
-                        0 => (rgb_u8(54, 42, 92, 0.98), rgb_u8(168, 96, 62, 0.95), rgb_u8(255, 204, 118, 0.68)),
-                        1 => (rgb_u8(24, 68, 108, 0.98), rgb_u8(42, 138, 126, 0.96), rgb_u8(126, 236, 224, 0.66)),
-                        2 => (rgb_u8(98, 42, 62, 0.98), rgb_u8(38, 26, 56, 0.98), rgb_u8(255, 162, 132, 0.66)),
-                        3 => (rgb_u8(24, 76, 62, 0.98), rgb_u8(16, 46, 68, 0.98), rgb_u8(136, 234, 174, 0.66)),
-                        4 => (rgb_u8(48, 44, 112, 0.98), rgb_u8(26, 86, 128, 0.96), rgb_u8(178, 166, 255, 0.66)),
-                        _ => (rgb_u8(42, 62, 82, 0.98), rgb_u8(22, 34, 48, 0.98), rgb_u8(168, 212, 245, 0.66)),
-                    };
+                    let (c0, c1, c2) = th.preview_palette(v);
                     if let Some(ref tg) = create_grad(
                         rt,
                         Vector2 { X: th_x0 * u, Y: th_y0 * u },
                         Vector2 { X: th_x1 * u, Y: th_y1 * u },
                         &[
-                            D2D1_GRADIENT_STOP { position: 0.0, color: c_top },
-                            D2D1_GRADIENT_STOP { position: 1.0, color: c_bot },
+                            D2D1_GRADIENT_STOP { position: 0.0, color: rgb_hex(c0, 1.0) },
+                            D2D1_GRADIENT_STOP { position: 1.0, color: rgb_hex(c1, 1.0) },
                         ],
                     ) {
                         rt.FillRoundedRectangle(&th_rr, tg);
                     }
-                    let orb_x = th_x0 + 78.0 - ((h % 3) as f32) * 14.0;
-                    if let Some(ref ob) = solid(rt, c_orb) {
+                    if let Some(ref ob) = solid(rt, rgb_hex(c2, 0.65)) {
                         rt.FillEllipse(
                             &D2D1_ELLIPSE {
-                                point: Vector2 { X: orb_x * u, Y: (th_y0 + 18.0) * u },
-                                radiusX: 9.5 * u,
-                                radiusY: 9.5 * u,
+                                point: Vector2 { X: (th_x0 + 72.0) * u, Y: (th_y0 + 24.0) * u },
+                                radiusX: 11.0 * u,
+                                radiusY: 11.0 * u,
                             },
                             ob,
                         );
                     }
                 }
-                if !is_img_preset {
-                    let p_cen_x = th_x0 + 52.0;
-                    let p_cen_y = th_y0 + 34.0;
-                    let p_ell = D2D1_ELLIPSE {
-                        point: Vector2 { X: p_cen_x * u, Y: p_cen_y * u },
-                        radiusX: 10.5 * u,
-                        radiusY: 10.5 * u,
-                    };
-                    if let Some(ref pb_fill) = solid(rt, rgb_u8(10, 14, 18, 0.58)) {
-                        rt.FillEllipse(&p_ell, pb_fill);
-                    }
-                    rt.DrawEllipse(&p_ell, if is_sel || is_hov { &r.sun_gold } else { &r.cream }, 1.0 * u, None);
-                    if let Ok(geo) = d2d.CreatePathGeometry() {
-                        if let Ok(sink) = geo.Open() {
-                            sink.BeginFigure(
-                                Vector2 { X: (p_cen_x - 3.0) * u, Y: (p_cen_y - 4.4) * u },
-                                windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_FILLED,
-                            );
-                            sink.AddLines(&[
-                                Vector2 { X: (p_cen_x + 4.8) * u, Y: p_cen_y * u },
-                                Vector2 { X: (p_cen_x - 3.0) * u, Y: (p_cen_y + 4.4) * u },
-                            ]);
-                            sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_CLOSED);
-                            if sink.Close().is_ok() {
-                                rt.FillGeometry(&geo, if is_sel { &r.sun_gold } else { &r.cream }, None);
-                            }
-                        }
-                    }
+                let b_rr = rrect(th_x0 + 4.0, th_y0 + 4.0, th_x0 + 68.0, th_y0 + 18.0, 4.0, u);
+                if let Some(ref bbg) = solid(rt, rgb_u8(10, 14, 18, 0.80)) {
+                    rt.FillRoundedRectangle(&b_rr, bbg);
                 }
-                let ext_str = std::path::Path::new(&preset.path)
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("vid")
-                    .to_ascii_uppercase();
-                let ext_rr = rrect(th_x0 + 4.0, th_y0 + 4.0, th_x0 + 40.0, th_y0 + 18.0, 4.0, u);
-                if let Some(ref ebg) = solid(rt, rgb_u8(10, 14, 18, 0.78)) {
-                    rt.FillRoundedRectangle(&ext_rr, ebg);
-                }
-                draw_txt(rt, &ext_str, &r.tf_badge, ext_rr.rect, &r.cream);
+                draw_txt(rt, th.badge(), &r.tf_badge, b_rr.rect, &r.sun_gold);
                 rt.DrawRoundedRectangle(
                     &th_rr,
                     if is_sel { &r.sun_gold } else { &r.card_border },
@@ -27775,57 +29199,42 @@ impl SettingsController {
                     None,
                 );
 
-                // Metadata & Action Row
-                let disp_title = if preset.title.chars().count() > 30 {
-                    let s: String = preset.title.chars().take(28).collect();
-                    format!("{}…", s.trim_end())
-                } else {
-                    preset.title.clone()
-                };
                 draw_txt(
                     rt,
-                    &disp_title,
+                    th.title(),
                     &r.tf_title,
-                    rect_f(cx0 + 122.0, cy0 + 8.0, cx1 - 10.0, cy0 + 42.0, u),
+                    rect_f(cx0 + 122.0, cy0 + 6.0, cx1 - 10.0, cy0 + 27.0, u),
                     &r.cream,
                 );
+                draw_txt(
+                    rt,
+                    th.subtitle(),
+                    &r.tf_sub,
+                    rect_f(cx0 + 122.0, cy0 + 26.0, cx1 - 10.0, cy0 + 46.0, u),
+                    &r.warm_sub,
+                );
 
-                let low_p = preset.path.to_ascii_lowercase();
-                let (src_lbl, src_fg) = if is_failed {
-                    ("Error", &r.coral)
-                } else if is_applied {
-                    ("Active", &r.sage)
-                } else if is_sel {
-                    ("Selected", &r.sun_gold)
-                } else if low_p.contains("lively") {
-                    ("Lively", &r.warm_sub)
-                } else if low_p.contains("downloads") {
-                    ("Downloads", &r.warm_sub)
-                } else if low_p.contains("videos") {
-                    ("Videos", &r.warm_sub)
-                } else {
-                    ("Local", &r.warm_sub)
-                };
                 let src_rr = rrect(cx0 + 122.0, cy0 + 49.0, cx0 + 198.0, cy0 + 72.0, 6.0, u);
                 rt.FillRoundedRectangle(&src_rr, &r.card_hover);
                 rt.DrawRoundedRectangle(&src_rr, &r.card_border, 0.8 * u, None);
-                draw_txt(rt, src_lbl, &r.tf_badge, src_rr.rect, src_fg);
+                draw_txt(
+                    rt,
+                    if is_applied { "Active" } else { "Interactive" },
+                    &r.tf_badge,
+                    src_rr.rect,
+                    if is_applied { &r.sage } else { &r.warm_sub },
+                );
 
                 let act_rr = rrect(cx0 + 206.0, cy0 + 49.0, cx1 - 10.0, cy0 + 72.0, 6.0, u);
                 if is_sel {
                     rt.FillRoundedRectangle(&act_rr, &r.sun_gold);
-                    let btn_lbl = if is_failed {
-                        "Retry"
-                    } else if is_applied {
-                        if wp_kind == WallpaperStatusKind::Loading {
-                            "Loading…"
-                        } else {
-                            "✓ Active"
-                        }
-                    } else {
-                        "Selected"
-                    };
-                    draw_txt(rt, btn_lbl, &r.tf_badge, act_rr.rect, &r.dark_ink);
+                    draw_txt(
+                        rt,
+                        if is_applied { "✓ Active" } else { "Selected" },
+                        &r.tf_badge,
+                        act_rr.rect,
+                        &r.dark_ink,
+                    );
                 } else {
                     rt.FillRoundedRectangle(&act_rr, if is_hov { &r.sun_gold } else { &r.amber_dim });
                     rt.DrawRoundedRectangle(&act_rr, &r.sun_gold, 0.9 * u, None);
@@ -27838,7 +29247,6 @@ impl SettingsController {
                     );
                 }
             }
-        }
 
         // Playback & Audio Panel (26..734, 434..572) — 100% theme-aware
         let pb = rrect(26.0, 434.0, 734.0, 572.0, 12.0, u);
@@ -27858,7 +29266,123 @@ impl SettingsController {
             self.hovered == HitZone::ToggleWallpaperPauseMax,
         );
 
-        if cur_is_image {
+        if cur_is_shader {
+            // Row 2: Mouse React | Audio React | 2 Curated Theme Mood Variant Pills
+            draw_compact_toggle(
+                rt,
+                r,
+                u,
+                38.0,
+                490.0,
+                200.0,
+                526.0,
+                "Mouse React",
+                self.draft_cfg.wallpaper_mouse_react,
+                self.hovered == HitZone::ToggleWallpaperMouseReact,
+            );
+            draw_compact_toggle(
+                rt,
+                r,
+                u,
+                208.0,
+                490.0,
+                368.0,
+                526.0,
+                "Audio React",
+                self.draft_cfg.wallpaper_audio_react,
+                self.hovered == HitZone::ToggleWallpaperAudioReact,
+            );
+            let (v0_lbl, v1_lbl) = self.draft_cfg.wallpaper_theme.variant_labels();
+            for (vi, vx0, vx1, vlbl) in [
+                (0u8, 378.0f32, 546.0f32, v0_lbl),
+                (1u8, 554.0f32, 722.0f32, v1_lbl),
+            ] {
+                let is_sel = (self.draft_cfg.wallpaper_theme_variant & 1) == vi;
+                let is_hov = self.hovered == HitZone::SetWallpaperThemeVariant(vi);
+                let vrr = rrect(vx0, 490.0, vx1, 526.0, 8.0, u);
+                rt.FillRoundedRectangle(
+                    &vrr,
+                    if is_sel {
+                        &r.sun_gold
+                    } else if is_hov {
+                        &r.card_hover
+                    } else {
+                        &r.card_active
+                    },
+                );
+                rt.DrawRoundedRectangle(
+                    &vrr,
+                    if is_sel || is_hov { &r.sun_gold } else { &r.card_border },
+                    1.0 * u,
+                    None,
+                );
+                draw_txt(
+                    rt,
+                    vlbl,
+                    &r.tf_badge,
+                    vrr.rect,
+                    if is_sel { &r.dark_ink } else { &r.cream },
+                );
+            }
+
+            // Row 3: FPS Cap (60 / 30) | Motion Speed Slider | Reset Sim Button
+            draw_txt(
+                rt,
+                "FPS Cap",
+                &r.tf_sub,
+                rect_f(40.0, 534.0, 94.0, 562.0, u),
+                &r.warm_sub,
+            );
+            for (cap, px0, px1) in [
+                (WallpaperFpsCap::Fps60, 96.0f32, 162.0f32),
+                (WallpaperFpsCap::Fps30, 168.0f32, 234.0f32),
+            ] {
+                let is_sel = self.draft_cfg.wallpaper_fps_cap == cap;
+                let is_hov = self.hovered == HitZone::WallpaperFpsCap(cap);
+                let prr = rrect(px0, 534.0, px1, 562.0, 7.0, u);
+                if is_sel {
+                    rt.FillRoundedRectangle(&prr, &r.sun_gold);
+                } else {
+                    rt.FillRoundedRectangle(&prr, if is_hov { &r.card_hover } else { &r.card_active });
+                    rt.DrawRoundedRectangle(&prr, &r.card_border, 1.0 * u, None);
+                }
+                draw_txt(
+                    rt,
+                    cap.short_label(),
+                    &r.tf_badge,
+                    prr.rect,
+                    if is_sel { &r.dark_ink } else { &r.cream },
+                );
+            }
+
+            let t_spd = ((self.draft_cfg.wallpaper_theme_speed_pct.clamp(25, 200) as f32) - 25.0) / 175.0;
+            let spd_lbl = format!("{:.2}x", self.draft_cfg.wallpaper_theme_speed_pct as f32 / 100.0);
+            draw_compact_slider(
+                rt,
+                r,
+                u,
+                "Speed",
+                246.0,
+                302.0,
+                524.0,
+                548.0,
+                t_spd,
+                &spd_lbl,
+                self.hovered == HitZone::Slider(SliderKind::WallpaperSpeed)
+                    || self.dragging_slider == Some(SliderKind::WallpaperSpeed),
+            );
+
+            let rst_rr = rrect(594.0, 534.0, 722.0, 562.0, 7.0, u);
+            let rst_hov = self.hovered == HitZone::BtnResetWallpaperSim;
+            rt.FillRoundedRectangle(&rst_rr, if rst_hov { &r.card_hover } else { &r.card_active });
+            rt.DrawRoundedRectangle(
+                &rst_rr,
+                if rst_hov { &r.sun_gold } else { &r.card_border },
+                1.0 * u,
+                None,
+            );
+            draw_txt(rt, "↻  Reset Sim", &r.tf_badge, rst_rr.rect, &r.cream);
+        } else if cur_is_image {
             let info_rr = rrect(38.0, 490.0, 722.0, 526.0, 8.0, u);
             rt.FillRoundedRectangle(&info_rr, &r.card_active);
             rt.DrawRoundedRectangle(&info_rr, &r.card_border, 1.0 * u, None);
@@ -27979,7 +29503,12 @@ impl SettingsController {
             || self.draft_cfg.wallpaper_pause_maximized != cfg.wallpaper_pause_maximized
             || self.draft_cfg.wallpaper_mute != cfg.wallpaper_mute
             || self.draft_cfg.wallpaper_volume_pct != cfg.wallpaper_volume_pct
-            || self.draft_cfg.wallpaper_fps_cap != cfg.wallpaper_fps_cap;
+            || self.draft_cfg.wallpaper_fps_cap != cfg.wallpaper_fps_cap
+            || self.draft_cfg.wallpaper_theme != cfg.wallpaper_theme
+            || self.draft_cfg.wallpaper_theme_variant != cfg.wallpaper_theme_variant
+            || self.draft_cfg.wallpaper_theme_speed_pct != cfg.wallpaper_theme_speed_pct
+            || self.draft_cfg.wallpaper_mouse_react != cfg.wallpaper_mouse_react
+            || self.draft_cfg.wallpaper_audio_react != cfg.wallpaper_audio_react;
         let f_msg = if self.applied_flash {
             "✓ Wallpaper engine updated"
         } else if dirty {
@@ -28473,12 +30002,12 @@ impl SettingsController {
             rt,
             "GENERAL & DISPLAY",
             &r.tf_sec,
-            rect_f(40.0, 104.0, 320.0, 122.0, u),
+            rect_f(40.0, 104.0, 260.0, 122.0, u),
             &r.sun_gold,
         );
         draw_txt(
             rt,
-            "Applies across taskbar, dock, widgets & wallpaper",
+            "Startup, tray, dual monitor & frame rate",
             &r.tf_right,
             rect_f(340.0, 104.0, 720.0, 122.0, u),
             &r.muted_txt,
@@ -28826,7 +30355,7 @@ impl SettingsController {
             );
         }
 
-        // Card 3: Tools & About (26..734, 414..572)
+        // Card 3: Tools & About (26..734, 414..572) — clean header + symmetrical 4-column utility grid
         let p2 = rrect(26.0, 414.0, 734.0, 572.0, 12.0, u);
         rt.FillRoundedRectangle(&p2, &r.card_bg);
         rt.DrawRoundedRectangle(&p2, &r.card_border, 1.0 * u, None);
@@ -28834,14 +30363,14 @@ impl SettingsController {
             rt,
             "TOOLS & ABOUT",
             &r.tf_sec,
-            rect_f(40.0, 420.0, 320.0, 438.0, u),
+            rect_f(40.0, 420.0, 240.0, 438.0, u),
             &r.sun_gold,
         );
         draw_txt(
             rt,
-            concat!("v", env!("CARGO_PKG_VERSION"), " • Hotkey: Ctrl + Alt + T"),
+            concat!("AutumnDeck v", env!("CARGO_PKG_VERSION"), "  •  Hotkey: Ctrl + Alt + T"),
             &r.tf_right,
-            rect_f(340.0, 420.0, 720.0, 438.0, u),
+            rect_f(320.0, 420.0, 720.0, 438.0, u),
             &r.muted_txt,
         );
 
@@ -28850,15 +30379,15 @@ impl SettingsController {
         let tool_btns = [
             (
                 38.0f32,
-                258.0f32,
+                260.0f32,
                 HitZone::BtnExportDiagnostics,
                 if ex_saved { "Logs Saved ✓" } else { "Export Logs" },
                 "Save diagnostics bundle",
                 ex_saved,
             ),
             (
-                268.0,
-                490.0,
+                269.0,
+                491.0,
                 HitZone::BtnOpenConfigFolder,
                 "Open Data Folder",
                 data_dir_sub.as_str(),
@@ -28875,7 +30404,7 @@ impl SettingsController {
         ];
         for (x0, x1, hz, title, sub, ok_hi) in tool_btns {
             let hov = self.hovered == hz;
-            let rr = rrect(x0, 444.0, x1, 494.0, 9.0, u);
+            let rr = rrect(x0, 444.0, x1, 492.0, 9.0, u);
             rt.FillRoundedRectangle(&rr, if hov { &r.card_hover } else { &r.card_active });
             rt.DrawRoundedRectangle(
                 &rr,
@@ -28893,21 +30422,21 @@ impl SettingsController {
                 rt,
                 title,
                 &r.tf_toggle,
-                rect_f(x0 + 14.0, 448.0, x1 - 24.0, 470.0, u),
+                rect_f(x0 + 11.0, 448.0, x1 - 22.0, 469.0, u),
                 if ok_hi { &r.sage } else { &r.cream },
             );
             draw_txt(
                 rt,
                 sub,
                 &r.tf_sub,
-                rect_f(x0 + 14.0, 470.0, x1 - 14.0, 490.0, u),
+                rect_f(x0 + 11.0, 469.0, x1 - 11.0, 488.0, u),
                 &r.warm_sub,
             );
             draw_txt(
                 rt,
                 "›",
                 &r.tf_right,
-                rect_f(x1 - 24.0, 448.0, x1 - 10.0, 490.0, u),
+                rect_f(x1 - 21.0, 448.0, x1 - 9.0, 488.0, u),
                 if ok_hi { &r.sage } else if hov { &r.sun_gold } else { &r.warm_sub },
             );
         }
@@ -28968,19 +30497,146 @@ impl SettingsController {
             );
         }
 
+        // Row 3: Channel-Isolated Updates Bar (38..722, 534..566)
+        let up_rr = rrect(38.0, 534.0, 722.0, 566.0, 7.5, u);
+        let up_border = match self.update_snap.stage {
+            UpdateStage::Available => &r.sun_gold,
+            UpdateStage::Downloading | UpdateStage::Applying => &r.sage,
+            UpdateStage::Error => &r.coral,
+            _ => &r.card_border,
+        };
+        rt.FillRoundedRectangle(&up_rr, &r.card_active);
+        rt.DrawRoundedRectangle(&up_rr, up_border, 1.0 * u, None);
+
+        // Left: Channel badge pill (46..162, 539..561)
+        let ch_rr = rrect(46.0, 539.0, 162.0, 561.0, 5.5, u);
+        let ch_fill = match self.update_snap.channel {
+            UpdateChannel::Store => &r.amber_dim,
+            UpdateChannel::SetupExe | UpdateChannel::PortableZip => &r.card_bg,
+            UpdateChannel::DevBuild => &r.card_hover,
+        };
+        let ch_br = match self.update_snap.channel {
+            UpdateChannel::Store => &r.sun_gold,
+            UpdateChannel::PortableZip => &r.sage,
+            UpdateChannel::SetupExe => &r.cream,
+            UpdateChannel::DevBuild => &r.warm_sub,
+        };
+        rt.FillRoundedRectangle(&ch_rr, ch_fill);
+        rt.DrawRoundedRectangle(&ch_rr, &r.card_border, 0.9 * u, None);
         draw_txt(
             rt,
-            concat!("AutumnDeck v", env!("CARGO_PKG_VERSION"), " • Win32 Direct2D"),
-            &r.tf_sub,
-            rect_f(40.0, 536.0, 440.0, 564.0, u),
-            &r.muted_txt,
+            self.update_snap.channel.badge_label(),
+            &r.tf_badge,
+            ch_rr.rect,
+            ch_br,
+        );
+
+        // Middle: Status text + live download progress bar (170..452)
+        let st_br = match self.update_snap.stage {
+            UpdateStage::Available => &r.sun_gold,
+            UpdateStage::UpToDate | UpdateStage::Downloading | UpdateStage::Applying => &r.sage,
+            UpdateStage::Error => &r.coral,
+            _ => &r.warm_sub,
+        };
+        if self.update_snap.stage == UpdateStage::Downloading {
+            draw_txt(
+                rt,
+                &self.update_snap.status_text,
+                &r.tf_sub,
+                rect_f(170.0, 535.0, 452.0, 553.0, u),
+                st_br,
+            );
+            let trk = rrect(170.0, 555.5, 450.0, 561.0, 2.75, u);
+            rt.FillRoundedRectangle(&trk, &r.card_bg);
+            let frac = (self.update_snap.progress_pct.min(100) as f32) / 100.0;
+            let fill_w = (280.0 * frac).max(6.0);
+            let fl = rrect(170.0, 555.5, 170.0 + fill_w, 561.0, 2.75, u);
+            rt.FillRoundedRectangle(&fl, &r.sage);
+        } else {
+            draw_txt(
+                rt,
+                &self.update_snap.status_text,
+                &r.tf_sub,
+                rect_f(170.0, 534.0, 452.0, 566.0, u),
+                st_br,
+            );
+        }
+
+        // Auto-Check Updates toggle pill (460..576, 538..562)
+        let auto_on = cfg.auto_check_updates;
+        let auto_hov = self.hovered == HitZone::ToggleAutoUpdate;
+        let auto_rr = rrect(460.0, 538.0, 576.0, 562.0, 6.0, u);
+        rt.FillRoundedRectangle(
+            &auto_rr,
+            if auto_hov {
+                &r.card_hover
+            } else if auto_on {
+                &r.card_bg
+            } else {
+                &r.card_active
+            },
+        );
+        rt.DrawRoundedRectangle(
+            &auto_rr,
+            if auto_on {
+                &r.sage
+            } else if auto_hov {
+                &r.sun_gold
+            } else {
+                &r.card_border
+            },
+            1.0 * u,
+            None,
         );
         draw_txt(
             rt,
-            "All settings saved automatically",
-            &r.tf_right,
-            rect_f(446.0, 536.0, 720.0, 564.0, u),
-            &r.muted_txt,
+            if auto_on { "Auto: ON ✓" } else { "Auto: OFF" },
+            &r.tf_badge,
+            auto_rr.rect,
+            if auto_on { &r.sage } else { &r.warm_sub },
+        );
+
+        // Primary Update action button (582..716, 538..562)
+        let act_hov = self.hovered == HitZone::BtnUpdateAction;
+        let act_avail = self.update_snap.stage == UpdateStage::Available;
+        let act_busy = self.update_snap.is_busy();
+        let act_rr = rrect(582.0, 538.0, 716.0, 562.0, 6.0, u);
+        rt.FillRoundedRectangle(
+            &act_rr,
+            if act_avail {
+                &r.sun_gold
+            } else if act_hov && !act_busy {
+                &r.card_hover
+            } else if self.update_snap.stage == UpdateStage::StoreFallback {
+                &r.amber_dim
+            } else {
+                &r.card_bg
+            },
+        );
+        rt.DrawRoundedRectangle(
+            &act_rr,
+            if act_avail || (act_hov && !act_busy) || self.update_snap.stage == UpdateStage::StoreFallback {
+                &r.sun_gold
+            } else {
+                &r.card_border
+            },
+            1.0 * u,
+            None,
+        );
+        draw_txt(
+            rt,
+            self.update_snap.action_button_label(),
+            &r.tf_badge,
+            act_rr.rect,
+            if act_avail {
+                &r.dark_ink
+            } else if act_busy {
+                &r.muted_txt
+            } else if self.update_snap.stage == UpdateStage::StoreFallback {
+                &r.sun_gold
+            } else {
+                &r.cream
+            },
         );
 
         // Footer (584..622) — Razorpay sits directly beside Ko-fi
@@ -30345,6 +32001,10 @@ fn rrect(l: f32, t: f32, r: f32, b: f32, rad: f32, u: f32) -> D2D1_ROUNDED_RECT 
     }
 }
 
+fn rgb_hex(rgb: u32, a: f32) -> D2D1_COLOR_F {
+    rgb_u8(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8, a)
+}
+
 fn rgb_u8(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
         r: r as f32 / 255.0,
@@ -31532,6 +33192,45 @@ fn installed_app_subtitle(path: &str) -> String {
         truncate_chars(fname, 30)
     } else {
         "Installed PC Application".to_string()
+    }
+}
+
+fn cycle_live_wallpaper_theme(
+    cur: LiveWallpaperTheme,
+    dir: i8,
+    include_none: bool,
+) -> LiveWallpaperTheme {
+    let themes = LiveWallpaperTheme::ALL_THEMES;
+    if include_none {
+        let total = themes.len() + 1;
+        let idx = if cur == LiveWallpaperTheme::None {
+            0usize
+        } else {
+            themes
+                .iter()
+                .position(|&t| t == cur)
+                .map(|i| i + 1)
+                .unwrap_or(0)
+        };
+        let next = if dir >= 0 {
+            (idx + 1) % total
+        } else {
+            (idx + total - 1) % total
+        };
+        if next == 0 {
+            LiveWallpaperTheme::None
+        } else {
+            themes[next - 1]
+        }
+    } else {
+        let total = themes.len();
+        let idx = themes.iter().position(|&t| t == cur).unwrap_or(0);
+        let next = if dir >= 0 {
+            (idx + 1) % total
+        } else {
+            (idx + total - 1) % total
+        };
+        themes[next]
     }
 }
 
@@ -32795,7 +34494,7 @@ mod tests {
         assert!(!parsed.widgets_live_material);
 
         // 2. Idle static tactile PBR themes (Saddle Leather, Brushed Titanium, Walnut Brass) burn 0 FPS
-        let sims: [VizSnapshot; 19] = std::array::from_fn(|_| VizSnapshot::default());
+        let sims: [VizSnapshot; 5 + crate::widgets_extra::EXT_WIDGET_COUNT] = std::array::from_fn(|_| VizSnapshot::default());
         let mut leather_cfg = AppConfig::default();
         leather_cfg.apply_clock_style_preset(ClockStyle::LeatherFieldClock);
         leather_cfg.apply_music_style_preset(MusicStyle::LeatherFieldAudio);
@@ -33318,16 +35017,6 @@ mod tests {
         cfg.wallpaper_path = r"C:\Users\demo\ocean_loop.mp4".to_string();
         sc.draft_cfg = cfg.clone();
         sc.active_tab = StudioTab::Wallpaper;
-        sc.wallpaper_presets = vec![
-            VideoWallpaperPreset {
-                title: "Ocean Loop".to_string(),
-                path: cfg.wallpaper_path.clone(),
-            },
-            VideoWallpaperPreset {
-                title: "Golden Coast Static".to_string(),
-                path: img_path.clone(),
-            },
-        ];
 
         // Video mode hit-tests: full-width Pause on Maximized, Mute, Volume Slider, 60/30 FPS Cap (no Auto)
         assert_eq!(sc.hit_test(180.0, 463.0), HitZone::ToggleWallpaperPauseMax);
@@ -33358,29 +35047,13 @@ mod tests {
         assert!(matches!(c_fps30_back, SettingsCommand::WallpaperConfigUpdated));
         assert_eq!(cfg.wallpaper_fps_cap, WallpaperFpsCap::Fps30);
 
-        // Browsing a file then clicking another Wallpaper Gallery card immediately switches BOTH
-        // draft and live cfg to the gallery card and never reverts to the browsed file!
+        // Live sync of cached wallpaper path updates draft cleanly when a browsed file is cached
         let browsed_path = r"C:\Users\demo\browsed_clip.mp4".to_string();
         sc.draft_cfg.wallpaper_path = browsed_path.clone();
         cfg.wallpaper_path = browsed_path.clone();
-        sc.prepend_browsed_wallpaper(&browsed_path);
-        assert_eq!(sc.wallpaper_presets[0].path, browsed_path);
-        let gallery_pick_cmd = sc.activate_zone(HitZone::SelectWallpaperPreset(1), &mut cfg);
-        assert!(matches!(gallery_pick_cmd, SettingsCommand::WallpaperConfigUpdated));
-        assert_eq!(cfg.wallpaper_path, r"C:\Users\demo\ocean_loop.mp4");
-        assert_eq!(sc.draft_cfg.wallpaper_path, r"C:\Users\demo\ocean_loop.mp4");
-        // Live palette redraw does not clobber selection; cached-path sync deduplicates entries
-        sc.invalidate_redraw();
-        assert_eq!(sc.draft_cfg.wallpaper_path, r"C:\Users\demo\ocean_loop.mp4");
-        sc.sync_cached_wallpaper_path(&browsed_path, &cfg.wallpaper_path);
-        assert_eq!(
-            sc.wallpaper_presets
-                .iter()
-                .filter(|p| p.path.eq_ignore_ascii_case(&cfg.wallpaper_path))
-                .count(),
-            1,
-            "sync_cached_wallpaper_path must deduplicate gallery cards"
-        );
+        let cached_dest = img_path.clone();
+        sc.sync_cached_wallpaper_path(&browsed_path, &cached_dest);
+        assert_eq!(sc.draft_cfg.wallpaper_path, cached_dest);
 
         // Software/WARP decode fallback renders inline diagnostic pill cleanly in Direct2D
         for mode in [
@@ -33418,9 +35091,11 @@ mod tests {
         assert!(sc.render_d2d(&cfg), "First render queues async thumbnail decode");
 
         // Wait briefly for background thumbnail worker to finish decoding our tiny BMP
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // (drain all ready items including any ahead-of-queue Live Theme shader renders).
+        let img_key = img_path.to_ascii_lowercase();
+        let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
-            if sc.wp_thumbs.drain_ready() {
+            if sc.wp_thumbs.drain_ready() && sc.wp_thumbs.decoded.contains_key(&img_key) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -33667,9 +35342,9 @@ mod tests {
         assert_eq!(cfg.anim_fps, 120);
         let _ = sc.activate_zone(HitZone::SetAnimFpsPreset(2), &mut cfg);
         assert_eq!(cfg.anim_fps, 45);
-        assert_eq!(sc.hit_test(140.0, 470.0), HitZone::BtnExportDiagnostics);
-        assert_eq!(sc.hit_test(380.0, 470.0), HitZone::BtnOpenConfigFolder);
-        assert_eq!(sc.hit_test(600.0, 470.0), HitZone::BtnRunOnboarding);
+        assert_eq!(sc.hit_test(140.0, 468.0), HitZone::BtnExportDiagnostics);
+        assert_eq!(sc.hit_test(380.0, 468.0), HitZone::BtnOpenConfigFolder);
+        assert_eq!(sc.hit_test(610.0, 468.0), HitZone::BtnRunOnboarding);
         assert_eq!(sc.hit_test(140.0, 515.0), HitZone::None);
         for (idx, mode) in [
             (0usize, PerformanceMode::Smooth),
@@ -36771,8 +38446,14 @@ mod tests {
         sc.active_tab = StudioTab::DesktopWidgets;
         sc.widget_page = WidgetPage::Gallery;
 
-        // 1. Live Widget Search filter logic across all 19 widgets (5 Core + 14 Extended)
+        // 1. Live Widget Search filter logic across all 19 free widgets (5 Core + 14 Free)
         assert_eq!(filter_gallery_widgets("", &cfg).len(), 19);
+        assert!(filter_gallery_widgets("weather forecast", &cfg)
+            .contains(&GalleryWidgetEntry::Ext(ExtWidgetId::Weather)));
+        assert!(filter_gallery_widgets("gpu gaming", &cfg)
+            .contains(&GalleryWidgetEntry::Ext(ExtWidgetId::Gpu)));
+        assert!(filter_gallery_widgets("notes sticky", &cfg)
+            .contains(&GalleryWidgetEntry::Ext(ExtWidgetId::Notes)));
         let clk = filter_gallery_widgets("clock", &cfg);
         assert!(clk.contains(&GalleryWidgetEntry::DateTime));
         assert!(clk.contains(&GalleryWidgetEntry::Ext(ExtWidgetId::WorldClock)));
@@ -37316,9 +38997,9 @@ mod tests {
         assert_eq!(cfg.w_shelf.custom_bg_rgb, Some(0x3B82F6));
         assert_eq!(cfg.w_tray.custom_bg_rgb, Some(0x1D4ED8));
 
-        // 2. Super-Dock Customize shows 6 sub-tabs including `5. FX & Color` and `6. Motion`
-        assert_eq!(dock_custom_tabs_for(&cfg).len(), 6);
-        let (fx_x0, fx_y0, fx_x1, fx_y1) = dock_custom_tab_rect(4, 6);
+        // 2. Super-Dock Customize shows 7 sub-tabs including `5. FX & Color`, `6. Motion`, and `7. Quick Set`
+        assert_eq!(dock_custom_tabs_for(&cfg).len(), 7);
+        let (fx_x0, fx_y0, fx_x1, fx_y1) = dock_custom_tab_rect(4, 7);
         assert_eq!(
             sc.hit_test((fx_x0 + fx_x1) * 0.5, (fx_y0 + fx_y1) * 0.5),
             HitZone::DockCustomTabBtn(DockCustomTab::FxColor)
@@ -37419,15 +39100,16 @@ mod tests {
         assert_eq!(sc.hit_test(640.0, 404.0), HitZone::ToggleTrayInput);
         assert!(sc.render_d2d(&cfg));
 
-        // 5. ALL Dock & Taskbar themes (Clean & Minimal, Interactive, Realistic) now expose all 6 unified tabs including FX & Color + Animations!
+        // 5. ALL Dock & Taskbar themes (Artisan, Clean & Minimal, Interactive, Realistic) expose all 7 unified tabs including Quick Settings!
         for theme in [
+            TaskbarTheme::TourbillonNoirDock,
             TaskbarTheme::Os26LiquidGlassLight,
             TaskbarTheme::QuartzShellDock,
             TaskbarTheme::BrushedTitaniumDock,
         ] {
             let mut t_cfg = AppConfig::default();
             t_cfg.apply_taskbar_theme_preset(theme);
-            assert_eq!(dock_custom_tabs_for(&t_cfg).len(), 6, "{:?} must expose all 6 tabs", theme);
+            assert_eq!(dock_custom_tabs_for(&t_cfg).len(), 7, "{:?} must expose all 7 tabs", theme);
             assert_eq!(
                 active_dock_custom_tab(DockCustomTab::FxColor, &t_cfg),
                 DockCustomTab::FxColor
@@ -37667,7 +39349,7 @@ mod tests {
         assert!(sc.render_d2d(&cfg), "Top Bar customizer tab must render cleanly");
 
         // 4. Dock Animations tab (Hover 6 live cards, Click 5 pills, Idle 5 pills)
-        let (ax0, ay0, ax1, ay1) = dock_custom_tab_rect(5, 6);
+        let (ax0, ay0, ax1, ay1) = dock_custom_tab_rect(5, 7);
         assert_eq!(
             sc.hit_test((ax0 + ax1) * 0.5, (ay0 + ay1) * 0.5),
             HitZone::DockCustomTabBtn(DockCustomTab::Animations)
@@ -38239,6 +39921,444 @@ mod tests {
             let (h, s, v) = rgb_u32_to_hsv(c);
             let back = hsv_to_rgb_u32(h, s, v);
             assert_eq!(back, c);
+        }
+        sc.hwnd = HWND::default();
+    }
+
+    #[test]
+    fn dock_customize_quick_settings_tab_and_artisan_parity() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_taskbar_theme_preset(TaskbarTheme::TourbillonNoirDock);
+        let mut sc = SettingsController::new(HINSTANCE::default());
+        sc.draft_cfg = cfg.clone();
+        sc.draft_initialized = true;
+        sc.hwnd = HWND(0x5679 as *mut c_void);
+        sc.active_tab = StudioTab::Taskbar;
+        sc.taskbar_page = TaskbarPage::Customize;
+
+        // 1. 7th Customize tab (`7. Quick Set`) is hit-tested and activates cleanly
+        assert_eq!(DockCustomTab::ALL.len(), 7);
+        let (qx0, qy0, qx1, qy1) = dock_custom_tab_rect(6, 7);
+        assert_eq!(
+            sc.hit_test((qx0 + qx1) * 0.5, (qy0 + qy1) * 0.5),
+            HitZone::DockCustomTabBtn(DockCustomTab::QuickSettings)
+        );
+        let _ = sc.activate_zone(HitZone::DockCustomTabBtn(DockCustomTab::QuickSettings), &mut cfg);
+        assert_eq!(sc.dock_custom_tab, DockCustomTab::QuickSettings);
+
+        // 2. AutumnDeck vs Windows Native selection cards
+        assert_eq!(sc.hit_test(200.0, 322.0), HitZone::SetQuickSettingsNative(false));
+        assert_eq!(sc.hit_test(550.0, 322.0), HitZone::SetQuickSettingsNative(true));
+        let _ = sc.activate_zone(HitZone::SetQuickSettingsNative(true), &mut cfg);
+        assert!(cfg.dock_tray_native_quick_settings);
+        let _ = sc.activate_zone(HitZone::SetQuickSettingsNative(false), &mut cfg);
+        assert!(!cfg.dock_tray_native_quick_settings);
+
+        // 3. All 9 Quick Settings section toggles + Minimal + Show All + Reset
+        for idx in 0..9u8 {
+            let col = (idx % 3) as f32;
+            let row = (idx / 3) as f32;
+            let cx = 38.0 + col * 232.0 + 110.0;
+            let cy = 408.0 + row * 52.0 + 22.0;
+            assert_eq!(sc.hit_test(cx, cy), HitZone::ToggleQsSection(idx));
+            let _ = sc.activate_zone(HitZone::ToggleQsSection(idx), &mut cfg);
+        }
+        assert_eq!(cfg.qs_visible_section_count(), 0);
+        assert_eq!(sc.hit_test(576.0, 388.0), HitZone::QsPresetAll);
+        let _ = sc.activate_zone(HitZone::QsPresetAll, &mut cfg);
+        assert_eq!(cfg.qs_visible_section_count(), 9);
+        assert_eq!(sc.hit_test(676.0, 388.0), HitZone::QsPresetMinimal);
+        let _ = sc.activate_zone(HitZone::QsPresetMinimal, &mut cfg);
+        assert_eq!(cfg.qs_visible_section_count(), 4);
+        assert!(cfg.qs_show_connectivity && cfg.qs_show_brightness && cfg.qs_show_volume && cfg.qs_show_settings_btn);
+        assert_eq!(sc.hit_test(672.0, 279.0), HitZone::ResetQuickSettings);
+        let _ = sc.activate_zone(HitZone::ResetQuickSettings, &mut cfg);
+        assert!(!cfg.dock_tray_native_quick_settings);
+        assert_eq!(cfg.qs_visible_section_count(), 9);
+
+        // 4. Artisan Collector OrbitalTelemetryDock keeps HudWing tab while FishEye Artisan docks match Clean Minimal
+        let mut orb_cfg = AppConfig::default();
+        orb_cfg.apply_taskbar_theme_preset(TaskbarTheme::OrbitalTelemetryDock);
+        assert!(visible_dock_module_tabs(&orb_cfg).contains(&TaskbarWidgetTab::HudWing));
+        let mut tour_cfg = AppConfig::default();
+        tour_cfg.apply_taskbar_theme_preset(TaskbarTheme::TourbillonNoirDock);
+        assert!(!visible_dock_module_tabs(&tour_cfg).contains(&TaskbarWidgetTab::HudWing));
+
+        // 5. Render verification + optional visual screenshot dump
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            sc.u = 1.0;
+            sc.win_w = LOGICAL_W as i32;
+            sc.win_h = LOGICAL_H as i32;
+            sc.ensure_graphics_init();
+            assert!(sc.backbuf.ensure_size(sc.win_w, sc.win_h));
+
+            assert!(sc.render_d2d(&cfg), "QuickSettings tab (AutumnDeck mode) must render");
+            if let Ok(d) = std::env::var("AUTUMN_QS_VERIFY_DIR") {
+                let p = std::path::PathBuf::from(d);
+                let _ = std::fs::create_dir_all(&p);
+                dump_dib_bmp(&sc.backbuf, &p.join("studio_qs_tab_autumndeck.bmp"));
+
+                let _ = sc.activate_zone(HitZone::SetQuickSettingsNative(true), &mut cfg);
+                assert!(sc.render_d2d(&cfg), "QuickSettings tab (Windows Native mode) must render");
+                dump_dib_bmp(&sc.backbuf, &p.join("studio_qs_tab_native.bmp"));
+                let _ = sc.activate_zone(HitZone::SetQuickSettingsNative(false), &mut cfg);
+
+                sc.taskbar_page = TaskbarPage::Themes;
+                sc.tb_folder = TaskbarThemeFolder::ArtisanCollector;
+                assert!(sc.render_d2d(&cfg), "Artisan Collector themes gallery must render");
+                dump_dib_bmp(&sc.backbuf, &p.join("studio_artisan_gallery.bmp"));
+            }
+
+            sc.release_idle_resources();
+            CoUninitialize();
+        }
+        sc.hwnd = HWND::default();
+    }
+
+    #[test]
+    fn settings_updates_bar_hit_test_toggle_and_visual_states() {
+        let mut cfg = AppConfig::default();
+        // Auto-check updates defaults ON; user can toggle Off/On anytime in App Settings
+        assert!(cfg.auto_check_updates);
+        let mut sc = SettingsController::new(HINSTANCE::default());
+        sc.draft_cfg = cfg.clone();
+        sc.draft_initialized = true;
+        sc.hwnd = HWND(0x567A as *mut c_void);
+        sc.active_tab = StudioTab::Settings;
+
+        // 1. Hit testing for Row 3 Updates Bar (Auto-Check toggle + Check/Update action button)
+        assert_eq!(sc.hit_test(518.0, 550.0), HitZone::ToggleAutoUpdate);
+        assert_eq!(sc.hit_test(650.0, 550.0), HitZone::BtnUpdateAction);
+
+        // 2. Toggle Auto-Check updates flips config + draft cleanly (ON -> OFF -> ON)
+        let cmd_t = sc.activate_zone(HitZone::ToggleAutoUpdate, &mut cfg);
+        assert!(matches!(cmd_t, SettingsCommand::AutoUpdatePrefUpdated));
+        assert!(!cfg.auto_check_updates);
+        assert!(!sc.draft_cfg.auto_check_updates);
+        let cmd_t2 = sc.activate_zone(HitZone::ToggleAutoUpdate, &mut cfg);
+        assert!(matches!(cmd_t2, SettingsCommand::AutoUpdatePrefUpdated));
+        assert!(cfg.auto_check_updates);
+        assert!(sc.draft_cfg.auto_check_updates);
+
+        // 3. Action button triggers update command
+        let cmd_a = sc.activate_zone(HitZone::BtnUpdateAction, &mut cfg);
+        assert!(matches!(cmd_a, SettingsCommand::TriggerUpdateAction));
+
+        // 4. Global search indexes Auto-Update under AppSettings
+        let m_up = filter_global_settings("auto update");
+        assert!(
+            m_up.iter()
+                .any(|&i| STUDIO_SETTINGS_INDEX[i].target == GlobalSettingTarget::AppSettings),
+            "Global search for 'auto update' must surface App Settings"
+        );
+
+        // 5. Render Direct2D across all 3 channels & states + optional visual PNG dump
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            sc.u = 1.0;
+            sc.win_w = LOGICAL_W as i32;
+            sc.win_h = LOGICAL_H as i32;
+            sc.ensure_graphics_init();
+            assert!(sc.backbuf.ensure_size(sc.win_w, sc.win_h));
+
+            // State A: Setup (.exe) with Update Available (shows Update Now button + header dot)
+            let mut snap_setup = UpdateSnapshot::initial(UpdateChannel::SetupExe);
+            snap_setup.stage = UpdateStage::Available;
+            snap_setup.available_version = Some("2.2.0".to_string());
+            snap_setup.status_text = "v2.2.0 available".to_string();
+            sc.set_update_snapshot(snap_setup);
+            assert!(sc.render_d2d(&cfg), "Settings Updates bar (Setup Available) must render");
+
+            if let Ok(d) = std::env::var("AUTUMN_UPDATER_VERIFY_DIR") {
+                let p = std::path::PathBuf::from(d);
+                let _ = std::fs::create_dir_all(&p);
+                dump_dib_bmp(&sc.backbuf, &p.join("settings_update_setup_avail.bmp"));
+
+                // State B: Portable (.zip) Downloading 64% with live progress bar
+                let mut snap_port = UpdateSnapshot::initial(UpdateChannel::PortableZip);
+                snap_port.stage = UpdateStage::Downloading;
+                snap_port.progress_pct = 64;
+                snap_port.status_text = "Downloading Portable v2.2.0... 64%".to_string();
+                sc.set_update_snapshot(snap_port);
+                assert!(sc.render_d2d(&cfg), "Settings Updates bar (Portable Downloading) must render");
+                dump_dib_bmp(&sc.backbuf, &p.join("settings_update_portable_dl.bmp"));
+
+                // State C: Store Only Up to date
+                let mut snap_store = UpdateSnapshot::initial(UpdateChannel::Store);
+                snap_store.stage = UpdateStage::UpToDate;
+                snap_store.status_text = "Up to date (v2.1.8 • Store)".to_string();
+                sc.set_update_snapshot(snap_store);
+                assert!(sc.render_d2d(&cfg), "Settings Updates bar (Store Only) must render");
+                dump_dib_bmp(&sc.backbuf, &p.join("settings_update_store.bmp"));
+            }
+
+            sc.release_idle_resources();
+            CoUninitialize();
+        }
+        sc.hwnd = HWND::default();
+    }
+
+    #[test]
+    fn wallpaper_live_themes_gallery_controls_and_gpu_thumbs() {
+        let mut cfg = AppConfig::default();
+        let mut sc = SettingsController::new(HINSTANCE::default());
+        sc.draft_cfg = cfg.clone();
+        sc.draft_initialized = true;
+        sc.hwnd = HWND(0x567B as *mut c_void);
+        sc.active_tab = StudioTab::Wallpaper;
+
+        // 1. Live Themes gallery shows newest featured themes at top with sticky-variant reset
+        assert_eq!(
+            sc.hit_test(180.0, 280.0),
+            HitZone::SelectLiveWallpaperTheme(LiveWallpaperTheme::ALL_THEMES[0])
+        );
+        assert_eq!(
+            sc.hit_test(520.0, 280.0),
+            HitZone::SelectLiveWallpaperTheme(LiveWallpaperTheme::ALL_THEMES[1])
+        );
+        cfg.wallpaper_theme = LiveWallpaperTheme::KintsugiSumi;
+        cfg.wallpaper_theme_variant = 1;
+        sc.draft_cfg = cfg.clone();
+        let cmd_sel = sc.activate_zone(
+            HitZone::SelectLiveWallpaperTheme(LiveWallpaperTheme::ALL_THEMES[0]),
+            &mut cfg,
+        );
+        assert!(matches!(cmd_sel, SettingsCommand::WallpaperConfigUpdated));
+        assert!(cfg.wallpaper_enabled);
+        assert_eq!(cfg.wallpaper_theme, LiveWallpaperTheme::ALL_THEMES[0]);
+        assert_eq!(
+            cfg.wallpaper_theme_variant, 0,
+            "Switching live wallpaper theme must reset variant to 0 instead of keeping previous theme color"
+        );
+
+        // 3. Interactive controls hit-test & mutate config cleanly
+        assert_eq!(sc.hit_test(120.0, 508.0), HitZone::ToggleWallpaperMouseReact);
+        assert_eq!(sc.hit_test(288.0, 508.0), HitZone::ToggleWallpaperAudioReact);
+        assert_eq!(sc.hit_test(460.0, 508.0), HitZone::SetWallpaperThemeVariant(0));
+        assert_eq!(sc.hit_test(640.0, 508.0), HitZone::SetWallpaperThemeVariant(1));
+        assert_eq!(sc.hit_test(410.0, 548.0), HitZone::Slider(SliderKind::WallpaperSpeed));
+        assert_eq!(sc.hit_test(660.0, 548.0), HitZone::BtnResetWallpaperSim);
+
+        let _ = sc.activate_zone(HitZone::SetWallpaperThemeVariant(1), &mut cfg);
+        assert_eq!(cfg.wallpaper_theme_variant, 1);
+        let _ = sc.activate_zone(HitZone::SetWallpaperThemeVariant(0), &mut cfg);
+        assert_eq!(cfg.wallpaper_theme_variant, 0);
+        let _ = sc.activate_zone(HitZone::ToggleWallpaperMouseReact, &mut cfg);
+        assert!(!cfg.wallpaper_mouse_react);
+        let _ = sc.activate_zone(HitZone::ToggleWallpaperMouseReact, &mut cfg);
+        assert!(cfg.wallpaper_mouse_react);
+        let cmd_rst = sc.activate_zone(HitZone::BtnResetWallpaperSim, &mut cfg);
+        assert!(matches!(cmd_rst, SettingsCommand::ResetWallpaperSim));
+
+        // 4. Scroll down to see indices 4 & 5
+        let _ = sc.activate_zone(HitZone::ScrollWpDown, &mut cfg);
+        assert_eq!(sc.wp_theme_scroll, 2);
+        assert_eq!(
+            sc.hit_test(180.0, 370.0),
+            HitZone::SelectLiveWallpaperTheme(LiveWallpaperTheme::ALL_THEMES[4])
+        );
+        assert_eq!(
+            sc.hit_test(520.0, 370.0),
+            HitZone::SelectLiveWallpaperTheme(LiveWallpaperTheme::ALL_THEMES[5])
+        );
+        let _ = sc.activate_zone(HitZone::ScrollWpUp, &mut cfg);
+        assert_eq!(sc.wp_theme_scroll, 0);
+
+        // 5. Render Direct2D + wait briefly for real GPU thumbnails to upload + dump visual PNG
+        sc.wallpaper_status = "Active • D3D11 Living Art".to_string();
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            sc.u = 1.0;
+            sc.win_w = LOGICAL_W as i32;
+            sc.win_h = LOGICAL_H as i32;
+            sc.ensure_graphics_init();
+            assert!(sc.backbuf.ensure_size(sc.win_w, sc.win_h));
+            assert!(sc.render_d2d(&cfg), "First render queues GPU shader thumbnails");
+
+            let deadline = Instant::now() + Duration::from_secs(14);
+            let k0 = shader_thumb_key(LiveWallpaperTheme::ALL_THEMES[0], 0);
+            let k3 = shader_thumb_key(LiveWallpaperTheme::ALL_THEMES[3], 0);
+            while Instant::now() < deadline {
+                if sc.wp_thumbs.drain_ready() {
+                    let _ = sc.render_d2d(&cfg);
+                    if sc.wp_thumbs.get(&k0).is_some() && sc.wp_thumbs.get(&k3).is_some() {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            assert!(sc.render_d2d(&cfg), "Final render with GPU shader thumbs must succeed");
+
+            if let Ok(d) = std::env::var("AUTUMN_SHADER_VERIFY_DIR") {
+                let p = std::path::PathBuf::from(d);
+                let _ = std::fs::create_dir_all(&p);
+                dump_dib_bmp(&sc.backbuf, &p.join("studio_wp_live_themes.bmp"));
+            }
+
+            sc.release_idle_resources();
+            CoUninitialize();
+        }
+        sc.hwnd = HWND::default();
+    }
+
+    #[test]
+    fn settings_wallpaper_filters_search_and_clean_settings_grid() {
+        let mut cfg = AppConfig::default();
+        let mut sc = SettingsController::new(HINSTANCE::default());
+        sc.draft_cfg = cfg.clone();
+        sc.draft_initialized = true;
+        sc.hwnd = HWND(0x567B as *mut c_void);
+        sc.active_tab = StudioTab::Settings;
+
+        // 1. Settings Card 3 symmetrical 3-tile grid without displacing Auto-Update controls
+        assert_eq!(sc.hit_test(140.0, 468.0), HitZone::BtnExportDiagnostics);
+        assert_eq!(sc.hit_test(380.0, 468.0), HitZone::BtnOpenConfigFolder);
+        assert_eq!(sc.hit_test(610.0, 468.0), HitZone::BtnRunOnboarding);
+        assert_eq!(sc.hit_test(518.0, 550.0), HitZone::ToggleAutoUpdate);
+        assert_eq!(sc.hit_test(650.0, 550.0), HitZone::BtnUpdateAction);
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            sc.u = 1.0;
+            sc.win_w = LOGICAL_W as i32;
+            sc.win_h = LOGICAL_H as i32;
+            sc.ensure_graphics_init();
+            assert!(sc.backbuf.ensure_size(sc.win_w, sc.win_h));
+            assert!(sc.render_d2d(&cfg), "Settings tab with 3 balanced tool tiles must render");
+
+            // 2. Wallpaper Library 5-Category Filter Pills + Live Search Bar across 39 Worlds
+            sc.active_tab = StudioTab::Wallpaper;
+            assert_eq!(sc.hit_test(56.0, 219.0), HitZone::SetWallpaperFilter(WallpaperGalleryFilter::All));
+            assert_eq!(sc.hit_test(115.0, 219.0), HitZone::SetWallpaperFilter(WallpaperGalleryFilter::Anime));
+            let _ = sc.activate_zone(HitZone::SetWallpaperFilter(WallpaperGalleryFilter::All), &mut cfg);
+            assert_eq!(sc.filtered_wallpaper_themes().len(), 39);
+
+            assert_eq!(sc.hit_test(450.0, 219.0), HitZone::SearchWpFocus);
+            let _ = sc.activate_zone(HitZone::SearchWpFocus, &mut cfg);
+            assert!(sc.wp_search_focused);
+            sc.wp_search_query = "solar".to_string();
+            assert_eq!(sc.filtered_wallpaper_themes(), vec![LiveWallpaperTheme::InteractiveSolarOrrery]);
+            assert_eq!(sc.hit_test(562.0, 219.0), HitZone::ClearSearchWp);
+            let _ = sc.activate_zone(HitZone::ClearSearchWp, &mut cfg);
+            assert!(sc.wp_search_query.is_empty());
+            assert!(sc.render_d2d(&cfg), "Wallpaper tab with filter pills & search must render cleanly");
+
+            sc.release_idle_resources();
+            CoUninitialize();
+        }
+        sc.hwnd = HWND::default();
+    }
+
+    #[test]
+    fn settings_automation_hub_soundscapes_rules_and_multimonitor() {
+        let mut cfg = AppConfig::default();
+        let mut sc = SettingsController::new(HINSTANCE::default());
+        sc.hwnd = HWND(0x5555usize as *mut _);
+        // 1. Settings tab stays uncluttered (no OpenAutomationModal pill); hub opens strictly from Wallpaper tab!
+        sc.active_tab = StudioTab::Settings;
+        sc.sync_from_config(&cfg);
+        assert_ne!(sc.hit_test(330.0, 112.0), HitZone::OpenAutomationModal);
+        assert_eq!(sc.hit_test(610.0, 468.0), HitZone::BtnRunOnboarding);
+        assert_eq!(sc.hit_test(120.0, 144.0), HitZone::ToggleStartup);
+        assert_eq!(sc.hit_test(600.0, 144.0), HitZone::ToggleSecondaryDisplay);
+
+        sc.active_tab = StudioTab::Wallpaper;
+        assert_eq!(sc.hit_test(620.0, 164.0), HitZone::OpenAutomationModal);
+        let _ = sc.activate_zone(HitZone::OpenAutomationModal, &mut cfg);
+        assert!(sc.automation_modal_open);
+
+        // 2. Selecting any built-in soundscape or musical bed works directly
+        let rain_hz = sc.hit_test(84.0 + 2.0 * 119.5 + 40.0, 170.0);
+        assert_eq!(rain_hz, HitZone::SetSoundscapeTrack(SoundscapeTrack::RainOnGlass));
+        assert!(matches!(
+            sc.activate_zone(rain_hz, &mut cfg),
+            SettingsCommand::SoundscapeUpdated
+        ));
+        assert_eq!(cfg.soundscape_track, SoundscapeTrack::RainOnGlass);
+
+        let ghibli_hz = sc.hit_test(84.0 + 40.0, 210.0);
+        assert_eq!(ghibli_hz, HitZone::SetSoundscapeTrack(SoundscapeTrack::GhibliFeltPiano));
+        assert!(matches!(
+            sc.activate_zone(ghibli_hz, &mut cfg),
+            SettingsCommand::SoundscapeUpdated
+        ));
+        assert_eq!(cfg.soundscape_track, SoundscapeTrack::GhibliFeltPiano);
+
+        // 3. Volume, Pause-on-Media, and Custom Audio controls work
+        let vol_hz = sc.hit_test(264.0 + 3.0 * 44.0 + 18.0, 124.0);
+        assert_eq!(vol_hz, HitZone::SetSoundscapeVolume(55));
+        assert!(matches!(
+            sc.activate_zone(vol_hz, &mut cfg),
+            SettingsCommand::SoundscapeUpdated
+        ));
+        assert_eq!(cfg.soundscape_volume_pct, 55);
+
+        let pm_hz = sc.hit_test(600.0, 124.0);
+        assert_eq!(pm_hz, HitZone::ToggleSoundscapePauseMedia);
+        assert!(matches!(
+            sc.activate_zone(pm_hz, &mut cfg),
+            SettingsCommand::SoundscapeUpdated
+        ));
+        assert!(!cfg.soundscape_pause_on_media);
+
+        assert_eq!(sc.hit_test(520.0, 254.0), HitZone::BtnBrowseCustomAudio);
+        assert_eq!(sc.hit_test(640.0, 254.0), HitZone::BtnClearCustomAudio);
+
+        // Re-open automation hub via Global Search
+        let _ = sc.activate_zone(HitZone::CloseAutomationModal, &mut cfg);
+        assert!(!sc.automation_modal_open);
+        let m_auto = filter_global_settings("soundscape rain mixer");
+        assert!(
+            !m_auto.is_empty()
+                && STUDIO_SETTINGS_INDEX[m_auto[0]].target == GlobalSettingTarget::AutomationHub
+        );
+        sc.jump_to_global_setting(m_auto[0], &cfg);
+        assert!(sc.automation_modal_open);
+
+        // Verify modal wheel guard prevents scrolling background tabs while Automation modal is open
+        assert!(!sc.apply_mouse_wheel_delta(-120));
+
+        // 4. Multi-Monitor 2nd Display Scene & Dock Edge controls
+        assert_eq!(sc.hit_test(575.0, 338.0), HitZone::StepSecondaryWallpaper(1));
+        assert!(matches!(
+            sc.activate_zone(HitZone::StepSecondaryWallpaper(1), &mut cfg),
+            SettingsCommand::SecondaryDisplayUpdated
+        ));
+        assert!(cfg.secondary_wallpaper_theme.is_shader());
+
+        let left_edge_hz = sc.hit_test(216.0 + 3.0 * 93.0 + 30.0, 378.0);
+        assert_eq!(left_edge_hz, HitZone::SetSecondaryDockEdge(Some(MacDockEdge::Left)));
+        assert!(matches!(
+            sc.activate_zone(left_edge_hz, &mut cfg),
+            SettingsCommand::SecondaryDisplayUpdated
+        ));
+        assert_eq!(cfg.secondary_dock_edge, Some(MacDockEdge::Left));
+
+        // 5. Smart Rules toggle, hour stepper & theme cycling
+        assert_eq!(sc.hit_test(600.0, 433.0), HitZone::ToggleSmartRules);
+        assert!(matches!(
+            sc.activate_zone(HitZone::ToggleSmartRules, &mut cfg),
+            SettingsCommand::SmartRulesUpdated
+        ));
+        assert!(cfg.smart_rules_enabled);
+        assert!(matches!(
+            sc.activate_zone(HitZone::StepSmartDayHour(1), &mut cfg),
+            SettingsCommand::SmartRulesUpdated
+        ));
+        assert_eq!(cfg.smart_day_start_hour, 8);
+
+        // 6. Direct2D rendering succeeds cleanly
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            sc.u = 1.0;
+            sc.win_w = LOGICAL_W as i32;
+            sc.win_h = LOGICAL_H as i32;
+            sc.ensure_graphics_init();
+            assert!(sc.backbuf.ensure_size(sc.win_w, sc.win_h));
+            assert!(sc.render_d2d(&cfg), "Automation Hub modal must render cleanly");
+            sc.release_idle_resources();
+            CoUninitialize();
         }
         sc.hwnd = HWND::default();
     }

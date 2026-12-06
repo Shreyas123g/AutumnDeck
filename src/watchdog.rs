@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, InvalidateRect, RedrawWindow, SetWindowRgn, HDC,
     HMONITOR, MONITORINFO, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE,
 };
+use windows::Win32::Storage::FileSystem::DeleteFileW;
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_WRITE};
 use windows::Win32::System::Threading::{
@@ -424,10 +425,135 @@ unsafe fn restart_explorer_cleanly() {
     }
 }
 
+fn strip_zone_identifier(path: &Path) {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() {
+        return;
+    }
+    let ads = format!("{}:Zone.Identifier", raw);
+    let w = to_wide(&ads);
+    unsafe {
+        let _ = DeleteFileW(PCWSTR(w.as_ptr()));
+    }
+}
+
+fn replace_file_with_old_fallback(src: &Path, dst: &Path, old_name: Option<&str>) -> Result<(), String> {
+    if !src.is_file() {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
+    }
+    for attempt in 0..8 {
+        if fs::copy(src, dst).is_ok() {
+            strip_zone_identifier(dst);
+            return Ok(());
+        }
+        if let Some(old_fn) = old_name {
+            if let Some(parent) = dst.parent() {
+                let old_path = parent.join(old_fn);
+                let _ = fs::remove_file(&old_path);
+                if fs::rename(dst, &old_path).is_ok() && fs::copy(src, dst).is_ok() {
+                    strip_zone_identifier(dst);
+                    return Ok(());
+                }
+            }
+        }
+        if attempt < 7 {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    Err(format!("Failed replacing {}", dst.display()))
+}
+
+/// Applies staged Portable ZIP binaries/assets into `target_dir` while strictly preserving
+/// `<target_dir>\Data\`, existing `portable.txt`, and any custom user wallpapers.
+fn apply_staged_portable_files(target_dir: &Path, stage_dir: &Path) -> Result<(), String> {
+    let required_exe = stage_dir.join("AutumnDeck.exe");
+    if !required_exe.is_file() {
+        return Err("Staged AutumnDeck.exe missing".to_string());
+    }
+
+    replace_file_with_old_fallback(
+        &required_exe,
+        &target_dir.join("AutumnDeck.exe"),
+        Some("AutumnDeck.old.exe"),
+    )?;
+    replace_file_with_old_fallback(
+        &stage_dir.join("AutumnWatchdog.exe"),
+        &target_dir.join("AutumnWatchdog.exe"),
+        Some("AutumnWatchdog.old.exe"),
+    )?;
+    replace_file_with_old_fallback(
+        &stage_dir.join("AutumnXamlTap.dll"),
+        &target_dir.join("AutumnXamlTap.dll"),
+        Some("AutumnXamlTap.old.dll"),
+    )?;
+    replace_file_with_old_fallback(&stage_dir.join("AutumnDeck.ico"), &target_dir.join("AutumnDeck.ico"), None)?;
+    replace_file_with_old_fallback(&stage_dir.join("README.txt"), &target_dir.join("README.txt"), None)?;
+
+    let staged_starter = stage_dir.join("Wallpapers").join("Autumn_Sanctuary_Starter.mp4");
+    if staged_starter.is_file() {
+        let _ = replace_file_with_old_fallback(
+            &staged_starter,
+            &target_dir.join("Wallpapers").join("Autumn_Sanctuary_Starter.mp4"),
+            None,
+        );
+    }
+
+    let target_marker = target_dir.join("portable.txt");
+    let staged_marker = stage_dir.join("portable.txt");
+    if !target_marker.exists() && staged_marker.is_file() {
+        let _ = fs::copy(&staged_marker, &target_marker);
+    }
+
+    Ok(())
+}
+
+fn run_apply_portable_update(parent_pid: u32, target_dir: &Path, stage_dir: &Path) {
+    if parent_pid != 0 {
+        unsafe {
+            if let Ok(h_proc) = OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) {
+                if !h_proc.0.is_null() {
+                    let _ = WaitForSingleObject(h_proc, 20_000);
+                    let _ = CloseHandle(h_proc);
+                }
+            }
+        }
+    }
+    std::thread::sleep(Duration::from_millis(300));
+
+    let applied = apply_staged_portable_files(target_dir, stage_dir);
+    let _ = fs::remove_dir_all(stage_dir);
+
+    let main_exe = target_dir.join("AutumnDeck.exe");
+    if main_exe.is_file() {
+        if applied.is_ok() {
+            let _ = std::process::Command::new(&main_exe)
+                .arg("--repair-acl")
+                .current_dir(target_dir)
+                .status();
+        }
+        let _ = std::process::Command::new(&main_exe)
+            .arg("--settings")
+            .current_dir(target_dir)
+            .spawn();
+    }
+}
+
 fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.len() >= 4 && raw_args[0].eq_ignore_ascii_case("--apply-portable-update") {
+        let ppid = raw_args[1].parse::<u32>().unwrap_or(0);
+        let target_dir = PathBuf::from(&raw_args[2]);
+        let stage_dir = PathBuf::from(&raw_args[3]);
+        run_apply_portable_update(ppid, &target_dir, &stage_dir);
+        return;
+    }
+
     let mut watch_pid: Option<u32> = None;
     let mut cli_portable = false;
-    let mut args = std::env::args().skip(1);
+    let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
         if a.eq_ignore_ascii_case("--portable") {
             cli_portable = true;
@@ -510,5 +636,71 @@ fn main() {
                 ),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_update_applier_replaces_binaries_and_preserves_user_data() {
+        let base = std::env::temp_dir().join(format!(
+            "autumndeck_wd_update_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let target = base.join("portable_app");
+        let stage = target.join("Data").join("update_stage");
+        fs::create_dir_all(target.join("Data").join("Themes")).unwrap();
+        fs::create_dir_all(target.join("Wallpapers")).unwrap();
+        fs::create_dir_all(stage.join("Wallpapers")).unwrap();
+
+        fs::write(target.join("AutumnDeck.exe"), b"MZ_OLD_APP").unwrap();
+        fs::write(target.join("AutumnWatchdog.exe"), b"MZ_OLD_WD").unwrap();
+        fs::write(target.join("AutumnXamlTap.dll"), b"MZ_OLD_DLL").unwrap();
+        fs::write(target.join("portable.txt"), "CUSTOM_PORTABLE_MARKER").unwrap();
+        fs::write(target.join("Data").join("config.ini"), "user_theme=CustomGold\n").unwrap();
+        fs::write(target.join("Wallpapers").join("my_custom.mp4"), b"USER_VIDEO").unwrap();
+
+        fs::write(stage.join("AutumnDeck.exe"), b"MZ_NEW_APP_218").unwrap();
+        fs::write(stage.join("AutumnWatchdog.exe"), b"MZ_NEW_WD_218").unwrap();
+        fs::write(stage.join("AutumnXamlTap.dll"), b"MZ_NEW_DLL_218").unwrap();
+        fs::write(stage.join("README.txt"), "AutumnDeck v2.1.8").unwrap();
+        fs::write(stage.join("portable.txt"), "DEFAULT_MARKER").unwrap();
+        fs::write(
+            stage.join("Wallpapers").join("Autumn_Sanctuary_Starter.mp4"),
+            b"STARTER_218",
+        )
+        .unwrap();
+
+        apply_staged_portable_files(&target, &stage).expect("portable update apply");
+
+        assert_eq!(fs::read(target.join("AutumnDeck.exe")).unwrap(), b"MZ_NEW_APP_218");
+        assert_eq!(fs::read(target.join("AutumnWatchdog.exe")).unwrap(), b"MZ_NEW_WD_218");
+        assert_eq!(fs::read(target.join("AutumnXamlTap.dll")).unwrap(), b"MZ_NEW_DLL_218");
+        assert_eq!(
+            fs::read_to_string(target.join("README.txt")).unwrap(),
+            "AutumnDeck v2.1.8"
+        );
+        // Strictly preserves user data, portable.txt, and user wallpapers
+        assert_eq!(
+            fs::read_to_string(target.join("portable.txt")).unwrap(),
+            "CUSTOM_PORTABLE_MARKER"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("Data").join("config.ini")).unwrap(),
+            "user_theme=CustomGold\n"
+        );
+        assert_eq!(
+            fs::read(target.join("Wallpapers").join("my_custom.mp4")).unwrap(),
+            b"USER_VIDEO"
+        );
+        assert_eq!(
+            fs::read(target.join("Wallpapers").join("Autumn_Sanctuary_Starter.mp4")).unwrap(),
+            b"STARTER_218"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

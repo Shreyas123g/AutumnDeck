@@ -1837,7 +1837,15 @@ fn get_lcd_brightness() -> u8 {
             .is_ok();
             let _ = CloseHandle(h);
             if ok && ret >= 3 {
-                let pct = if buf[0] == 1 { buf[1] } else { buf[2] };
+                let pct = match buf[0] {
+                    1 => buf[1],
+                    2 => buf[2],
+                    _ => {
+                        let mut sps = SYSTEM_POWER_STATUS::default();
+                        let on_ac = GetSystemPowerStatus(&mut sps).is_ok() && sps.ACLineStatus == 1;
+                        if on_ac { buf[1] } else { buf[2] }
+                    }
+                };
                 return pct.min(100);
             }
         }

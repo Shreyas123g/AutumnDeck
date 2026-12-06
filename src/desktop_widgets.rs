@@ -823,7 +823,8 @@ pub fn pick_app_file(owner: HWND) -> Option<String> {
 }
 
 fn resolve_executable_path(app_path: &str) -> String {
-    let trimmed = app_path.trim();
+    let portable = crate::config::resolve_portable_app_path(app_path);
+    let trimmed = portable.trim();
     if trimmed.is_empty() || trimmed.contains('\\') || trimmed.contains('/') || trimmed.contains(':') {
         return trimmed.to_string();
     }
@@ -953,7 +954,8 @@ pub fn enumerate_installed_apps() -> Vec<InstalledAppInfo> {
 
 /// Launches either a regular file/URI shortcut or a `shell:AppsFolder\<AUMID>` modern app cleanly.
 pub fn launch_app_path(app_path: &str) {
-    let trimmed = app_path.trim();
+    let portable = crate::config::resolve_portable_app_path(app_path);
+    let trimmed = portable.trim();
     if trimmed.is_empty() {
         return;
     }
@@ -12924,7 +12926,7 @@ pub struct DesktopWidgets {
     last_clock_sec: u32,
     last_drawn_telemetry: (i32, i32, i32, i32, i32),
     pub ext_state: ExtRuntimeState,
-    widget_sims: Box<[VizSnapshot; 19]>,
+    widget_sims: Box<[VizSnapshot; 5 + EXT_WIDGET_COUNT]>,
     last_fx_tick: Instant,
     custom_skin_phase: f32,
     last_render_at: Instant,
@@ -12969,10 +12971,13 @@ fn has_ambient_live_hover_fx(cfg: &AppConfig) -> bool {
 /// animation ticks (`TIMER_VIZ_TICK`). Returns `false` when idle on static materials.
 pub fn widgets_want_viz_tick(
     cfg: &AppConfig,
-    sims: &[VizSnapshot; 19],
+    sims: &[VizSnapshot; 5 + EXT_WIDGET_COUNT],
     pbr_hover_recent: bool,
     viz_dirty: bool,
 ) -> bool {
+    if cfg.any_continuous_custom_skin_enabled() {
+        return true;
+    }
     if !cfg.widgets_enabled {
         return cfg.any_custom_skin_enabled() && viz_dirty;
     }
@@ -13349,6 +13354,16 @@ impl DesktopWidgets {
     }
 
     #[inline]
+    fn any_continuous_custom_skin_enabled(&self) -> bool {
+        self.cfg.any_continuous_custom_skin_enabled()
+    }
+
+    #[inline]
+    fn any_mechanical_horology_skin_enabled(&self) -> bool {
+        self.cfg.any_mechanical_horology_skin_enabled()
+    }
+
+    #[inline]
     fn any_music_custom_skin_enabled(&self) -> bool {
         crate::config::RainmeterSkinId::ALL
             .iter()
@@ -13569,7 +13584,7 @@ impl DesktopWidgets {
         let custom_audio_fast = self.any_audio_custom_skin_enabled()
             && (self.media_engine.is_audio_active()
                 || self.media_engine.media_snapshot().is_playing);
-        if custom_audio_fast {
+        if custom_audio_fast || self.any_mechanical_horology_skin_enabled() {
             return true;
         }
         if !self.cfg.widgets_enabled {
@@ -13587,6 +13602,7 @@ impl DesktopWidgets {
             && self.visible
             && (self.is_ring_pill_interpolating()
                 || self.is_island_bands_decaying()
+                || self.any_continuous_custom_skin_enabled()
                 || (self.cfg.widgets_enabled
                     && self.cfg.show_music
                     && self.cfg.music_show_viz
@@ -13763,6 +13779,7 @@ impl DesktopWidgets {
             || self.cc_drag.is_some()
             || self.hover_zone != WidgetHitZone::None
             || self.wants_fast_60fps()
+            || self.any_continuous_custom_skin_enabled()
             || (self.cfg.widgets_enabled
                 && self.cfg.show_music
                 && self.cfg.music_show_viz
@@ -13799,6 +13816,7 @@ impl DesktopWidgets {
             || self.hover_zone != WidgetHitZone::None
             || self.viz_dirty
             || self.wants_fast_60fps()
+            || self.any_continuous_custom_skin_enabled()
             || (self.cfg.show_music && self.cfg.music_show_viz && self.media_engine.is_audio_active())
             || flip_mech_anim_active(&self.cfg)
         {
@@ -14046,10 +14064,12 @@ impl DesktopWidgets {
                 || self.any_audio_custom_skin_enabled())
             && self.drag_widget.is_none()
             && self.cc_drag.is_none();
-        if self.any_audio_custom_skin_enabled()
-            && !self.covered_by_maximized
-            && (self.media_engine.is_audio_active() || self.media_engine.media_snapshot().is_playing)
-        {
+        let custom_anim_on = !self.covered_by_maximized
+            && (self.any_continuous_custom_skin_enabled()
+                || (self.any_audio_custom_skin_enabled()
+                    && (self.media_engine.is_audio_active()
+                        || self.media_engine.media_snapshot().is_playing)));
+        if custom_anim_on {
             self.custom_skin_phase = (self.custom_skin_phase + dt60 * 2.8) % 1000.0;
             any_visual_change = true;
         }
@@ -16642,9 +16662,11 @@ impl DesktopWidgets {
             WidgetHitZone::MusicPrev => self.send_media_action(CcAction::MediaPrev),
             WidgetHitZone::MusicPlayPause => self.send_media_action(CcAction::MediaPlayPause),
             WidgetHitZone::MusicNext => self.send_media_action(CcAction::MediaNext),
-            WidgetHitZone::CustomSkinMediaBtn(_, 0) => self.send_media_action(CcAction::MediaPrev),
-            WidgetHitZone::CustomSkinMediaBtn(_, 1) => self.send_media_action(CcAction::MediaPlayPause),
-            WidgetHitZone::CustomSkinMediaBtn(_, _) => self.send_media_action(CcAction::MediaNext),
+            WidgetHitZone::CustomSkinMediaBtn(_id, btn) => match btn {
+                0 => self.send_media_action(CcAction::MediaPrev),
+                1 => self.send_media_action(CcAction::MediaPlayPause),
+                _ => self.send_media_action(CcAction::MediaNext),
+            }
             WidgetHitZone::CustomSkin(_) => {}
             WidgetHitZone::CcScrollUp => {
                 self.cc_scroll_y = (self.cc_scroll_y - 48.0).clamp(0.0, CC_MAX_SCROLL);
@@ -17887,6 +17909,17 @@ mod fg_cache_tests {
         assert!(compute_widgets_fast_30fps(true, false, true, true, false));
         // Decaying click ripple (ambient_idle_only = false) stays 30 FPS until settled
         assert!(compute_widgets_fast_30fps(true, false, false, true, false));
+
+        // Regression: TourbillonSkeleton (and mechanical/continuous custom skins) must wake
+        // `widgets_want_viz_tick` even when boxed `widgets_enabled` is false and no audio plays!
+        let mut cfg = AppConfig::default();
+        cfg.widgets_enabled = false;
+        let sims: [VizSnapshot; 5 + EXT_WIDGET_COUNT] = std::array::from_fn(|_| VizSnapshot::default());
+        assert!(!widgets_want_viz_tick(&cfg, &sims, false, false));
+        cfg.custom_skins[crate::config::RainmeterSkinId::TourbillonSkeleton.idx()].enabled = true;
+        assert!(cfg.any_continuous_custom_skin_enabled());
+        assert!(cfg.any_mechanical_horology_skin_enabled());
+        assert!(widgets_want_viz_tick(&cfg, &sims, false, false));
     }
 
     #[test]

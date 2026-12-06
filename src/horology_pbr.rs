@@ -1038,12 +1038,14 @@ pub fn evict_rt(rt: &ID2D1RenderTarget) {
     RT_HORO_CACHE.with(|c| {
         c.borrow_mut().entries.remove(&key);
     });
+    crate::rainmeter_skins::evict_artisan_rt(rt);
 }
 
 pub fn evict_all() {
     RT_HORO_CACHE.with(|c| {
         c.borrow_mut().entries.clear();
     });
+    crate::rainmeter_skins::evict_artisan_all();
 }
 
 #[cfg(test)]

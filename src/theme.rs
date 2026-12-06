@@ -2349,23 +2349,36 @@ fn sample_via_shell_thumb(path: &str, size: i32) -> Option<(Vec<u8>, u32, u32)> 
     }
 }
 
+/// Returns `true` when AutumnDeck is actively rendering an animated live wallpaper
+/// (either a built-in D3D11 shader / Living Art theme or a live video file), meaning a
+/// frozen static wallpaper photograph must never be stamped behind translucent dock cards.
+pub fn is_live_animated_wallpaper_active(cfg: &AppConfig) -> bool {
+    if !cfg.wallpaper_enabled {
+        return false;
+    }
+    if cfg.wallpaper_theme.is_shader() {
+        return true;
+    }
+    if !cfg.wallpaper_path.is_empty() {
+        let low = cfg.wallpaper_path.to_ascii_lowercase();
+        if crate::config::is_video_wallpaper_path(&cfg.wallpaper_path) || low.ends_with(".wmv") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Resolves the active desktop wallpaper file path (AutumnDeck custom wallpaper, Windows desktop
 /// wallpaper, or `TranscodedWallpaper` fallback) along with its modification timestamp token.
 pub fn active_wallpaper_image_key_and_mtime(cfg: &AppConfig) -> Option<(String, u64)> {
+    // When a live D3D11 shader, Living Art scene, or video wallpaper is active, never fall
+    // back to a stale saved static image path or Windows `TranscodedWallpaper`.
+    if is_live_animated_wallpaper_active(cfg) {
+        return None;
+    }
     let mut candidates: Vec<String> = Vec::with_capacity(3);
     if cfg.wallpaper_enabled && !cfg.wallpaper_path.is_empty() {
-        let low = cfg.wallpaper_path.to_ascii_lowercase();
-        let is_video = low.ends_with(".mp4")
-            || low.ends_with(".mkv")
-            || low.ends_with(".webm")
-            || low.ends_with(".mov")
-            || low.ends_with(".avi")
-            || low.ends_with(".wmv");
-        // Never invoke synchronous Shell video thumbnail extraction on the UI thread for live
-        // video wallpapers (hardware DWM Acrylic already blurs live video at 120Hz!).
-        if !is_video {
-            candidates.push(cfg.wallpaper_path.clone());
-        }
+        candidates.push(cfg.wallpaper_path.clone());
     }
     if let Some(wp) = current_windows_desktop_wallpaper_path() {
         candidates.push(wp);
@@ -3393,5 +3406,40 @@ mod tests {
         assert!(bot_gt.1 >= bot_gt.0 && bot_gt.1 >= bot_gt.2, "Bottom edge dark glass should reflect green grass tint, got {:?}", bot_gt);
         assert!(prof.dynamic_range > 0.20, "High-contrast scene should report real dynamic range");
         assert!(!prof.mood_tag().is_empty());
+    }
+
+    #[test]
+    fn live_wallpaper_disables_static_backdrop_image_fallback() {
+        let mut cfg = AppConfig::default();
+        cfg.wallpaper_enabled = true;
+        cfg.wallpaper_path = "C:\\Windows\\Web\\Wallpaper\\Windows\\img0.jpg".to_string();
+
+        // Live GPU shader theme active: never fall back to stale static path or TranscodedWallpaper
+        cfg.wallpaper_theme = crate::config::LiveWallpaperTheme::KintsugiSumi;
+        assert!(is_live_animated_wallpaper_active(&cfg));
+        assert!(
+            active_wallpaper_image_key_and_mtime(&cfg).is_none(),
+            "Live shader wallpaper must suppress static backdrop fallback"
+        );
+
+        // Living Art anime scene active: also suppresses static backdrop fallback
+        cfg.wallpaper_theme = crate::config::LiveWallpaperTheme::AnimeMoonlitSilhouette;
+        assert!(is_live_animated_wallpaper_active(&cfg));
+        assert!(active_wallpaper_image_key_and_mtime(&cfg).is_none());
+
+        // Live video wallpaper active: also suppresses static TranscodedWallpaper fallback
+        cfg.wallpaper_theme = crate::config::LiveWallpaperTheme::None;
+        cfg.wallpaper_path = "C:\\Demo\\loop.mp4".to_string();
+        assert!(is_live_animated_wallpaper_active(&cfg));
+        assert!(active_wallpaper_image_key_and_mtime(&cfg).is_none());
+
+        cfg.wallpaper_path = "C:\\Demo\\loop.wmv".to_string();
+        assert!(is_live_animated_wallpaper_active(&cfg));
+        assert!(active_wallpaper_image_key_and_mtime(&cfg).is_none());
+
+        // Wallpaper disabled: not treated as live animated wallpaper
+        cfg.wallpaper_enabled = false;
+        cfg.wallpaper_theme = crate::config::LiveWallpaperTheme::AutumnShrinePond;
+        assert!(!is_live_animated_wallpaper_active(&cfg));
     }
 }

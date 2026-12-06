@@ -8,7 +8,7 @@ DIST_DIR = os.path.join(ROOT_DIR, "dist")
 STAGE_DIR = os.path.join(DIST_DIR, "msix_stage")
 ASSETS_DIR = os.path.join(STAGE_DIR, "Assets")
 MAKEAPPX = r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.28000.0\x64\makeappx.exe"
-VERSION = "1.7.0.0"
+VERSION = "2.2.1.0"
 
 # 1. Clean & prepare stage dir
 if os.path.exists(STAGE_DIR):
@@ -62,6 +62,7 @@ if os.path.exists(mp4_src):
     wp_dir = os.path.join(STAGE_DIR, "Wallpapers")
     os.makedirs(wp_dir, exist_ok=True)
     shutil.copy2(mp4_src, os.path.join(wp_dir, "Autumn_Sanctuary_Starter.mp4"))
+
 
 # 4. Write AppxManifest.xml
 manifest_content = f"""<?xml version="1.0" encoding="utf-8"?>

@@ -1783,6 +1783,7 @@ unsafe extern "system" fn global_wnd_proc(
         WM_APP_WIDGET_CLOCK_24H => {
             let use_24h = wparam.0 != 0;
             state.config.set_clock_24h(use_24h);
+            state.widgets.sync_cfg_snapshot(&state.config);
             schedule_config_save(state);
             sync_clock_24h_if_changed(state);
             state.settings.sync_from_config(&state.config);
@@ -1794,7 +1795,8 @@ unsafe extern "system" fn global_wnd_proc(
             LRESULT(0)
         }
         WM_APP_WIDGETS_SYNC => {
-            state.config = state.widgets.cfg.clone();
+            merge_widget_cfg_sync(&mut state.config, &state.widgets.cfg);
+            state.widgets.sync_cfg_snapshot(&state.config);
             refresh_widget_cover_state(state);
             schedule_config_save(state);
             state.settings.sync_from_config(&state.config);
@@ -3309,6 +3311,7 @@ fn handle_settings_command(state: &mut AppState, cmd: SettingsCommand, prev_pill
     state
         .wallpaper
         .set_chameleon_sampling(state.config.any_match_wallpaper());
+    state.widgets.sync_cfg_snapshot(&state.config);
     update_viz_timer(state);
     update_dock_timer(state);
 }
@@ -3652,6 +3655,41 @@ fn update_viz_timer(state: &mut AppState) {
                 let _ = SetTimer(Some(state.hidden_hwnd), TIMER_VIZ_TICK, want_ms, None);
             }
         }
+    }
+}
+
+/// Applies only desktop-widget-owned edits (dragged coordinates, widget interaction modes,
+/// context bar toggles, inline notes/cities, and custom skin positions) so moving widgets
+/// never overwrites active soundscapes, wallpapers, smart rules, taskbar, or Studio settings.
+fn merge_widget_cfg_sync(dst: &mut AppConfig, w_cfg: &AppConfig) {
+    dst.widgets_enabled = w_cfg.widgets_enabled;
+    dst.widgets_locked = w_cfg.widgets_locked;
+    dst.widgets_monitor_idx = w_cfg.widgets_monitor_idx;
+    dst.widgets_24h = w_cfg.widgets_24h;
+    dst.w_clock.use_24h = w_cfg.w_clock.use_24h;
+    dst.dt_x = w_cfg.dt_x;
+    dst.dt_y = w_cfg.dt_y;
+    dst.apps = w_cfg.apps.clone();
+    dst.apps_x = w_cfg.apps_x;
+    dst.apps_y = w_cfg.apps_y;
+    dst.apps_individual_move = w_cfg.apps_individual_move;
+    dst.vitals_x = w_cfg.vitals_x;
+    dst.vitals_y = w_cfg.vitals_y;
+    dst.music_x = w_cfg.music_x;
+    dst.music_y = w_cfg.music_y;
+    dst.cc_x = w_cfg.cc_x;
+    dst.cc_y = w_cfg.cc_y;
+    for (d_ext, w_ext) in dst.ext_widgets.iter_mut().zip(w_cfg.ext_widgets.iter()) {
+        d_ext.x = w_ext.x;
+        d_ext.y = w_ext.y;
+        d_ext.mode_idx = w_ext.mode_idx;
+        d_ext.feats = w_ext.feats;
+    }
+    dst.notes_items = w_cfg.notes_items.clone();
+    dst.world_clock_cities = w_cfg.world_clock_cities.clone();
+    for (d_cs, w_cs) in dst.custom_skins.iter_mut().zip(w_cfg.custom_skins.iter()) {
+        d_cs.pos = w_cs.pos;
+        d_cs.enabled = w_cs.enabled;
     }
 }
 
@@ -4755,5 +4793,44 @@ mod tests {
         assert!(should_suppress_duplicate_popup(false, false, false, true, true, 3_000, 15_000));
         // Manual relaunch >25s later still opens Studio Settings normally
         assert!(!should_suppress_duplicate_popup(false, false, false, true, false, 35_000, 500_000));
+    }
+
+    #[test]
+    fn widget_drag_sync_preserves_soundscapes_and_smart_rules() {
+        let mut live_cfg = AppConfig::default();
+        live_cfg.soundscape_track = crate::soundscapes::SoundscapeTrack::RainOnGlass;
+        live_cfg.soundscape_volume_pct = 72;
+        live_cfg.soundscape_pause_on_media = false;
+        live_cfg.soundscape_custom_path = r"C:\Music\lofi.mp3".to_string();
+        live_cfg.smart_rules_enabled = true;
+        live_cfg.wallpaper_theme = config::LiveWallpaperTheme::AnimeGirlLofiRainRoom;
+
+        // Simulate stale widgets.cfg taken before user enabled Soundscapes, after user drags widgets
+        let mut stale_widget_cfg = AppConfig::default();
+        stale_widget_cfg.soundscape_track = crate::soundscapes::SoundscapeTrack::Off;
+        stale_widget_cfg.dt_x = 640;
+        stale_widget_cfg.dt_y = 280;
+        stale_widget_cfg.music_x = 910;
+        stale_widget_cfg.music_y = 420;
+        stale_widget_cfg.ext_widgets[0].x = 120;
+        stale_widget_cfg.ext_widgets[0].y = 510;
+        stale_widget_cfg.custom_skins[0].pos = (333, 222);
+
+        merge_widget_cfg_sync(&mut live_cfg, &stale_widget_cfg);
+
+        assert_eq!((live_cfg.dt_x, live_cfg.dt_y), (640, 280));
+        assert_eq!((live_cfg.music_x, live_cfg.music_y), (910, 420));
+        assert_eq!((live_cfg.ext_widgets[0].x, live_cfg.ext_widgets[0].y), (120, 510));
+        assert_eq!(live_cfg.custom_skins[0].pos, (333, 222));
+        assert_eq!(
+            live_cfg.soundscape_track,
+            crate::soundscapes::SoundscapeTrack::RainOnGlass,
+            "Dragging widgets must NEVER stop or reset active soundscape tracks"
+        );
+        assert_eq!(live_cfg.soundscape_volume_pct, 72);
+        assert!(!live_cfg.soundscape_pause_on_media);
+        assert_eq!(live_cfg.soundscape_custom_path, r"C:\Music\lofi.mp3");
+        assert!(live_cfg.smart_rules_enabled);
+        assert_eq!(live_cfg.wallpaper_theme, config::LiveWallpaperTheme::AnimeGirlLofiRainRoom);
     }
 }

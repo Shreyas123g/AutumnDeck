@@ -14681,9 +14681,7 @@ impl DesktopWidgets {
         }
     }
 
-    pub fn apply_config(&mut self, cfg: &AppConfig) {
-        let mon_changed = self.cfg.widgets_monitor_idx != cfg.widgets_monitor_idx
-            || self.cfg.secondary_display_enabled != cfg.secondary_display_enabled;
+    fn replace_cfg_preserving_active_drag(&mut self, cfg: &AppConfig) {
         let saved_drag_pos = self.drag_widget.map(|dk| match dk {
             DragWidgetKind::DateTime => (dk, self.cfg.dt_x, self.cfg.dt_y),
             DragWidgetKind::Apps => (dk, self.cfg.apps_x, self.cfg.apps_y),
@@ -14745,6 +14743,17 @@ impl DesktopWidgets {
                 }
             }
         }
+    }
+
+    /// Synchronizes `self.cfg` with canonical `AppConfig` without triggering a full widget redraw.
+    pub fn sync_cfg_snapshot(&mut self, cfg: &AppConfig) {
+        self.replace_cfg_preserving_active_drag(cfg);
+    }
+
+    pub fn apply_config(&mut self, cfg: &AppConfig) {
+        let mon_changed = self.cfg.widgets_monitor_idx != cfg.widgets_monitor_idx
+            || self.cfg.secondary_display_enabled != cfg.secondary_display_enabled;
+        self.replace_cfg_preserving_active_drag(cfg);
         self.visible = cfg.widgets_enabled || cfg.any_custom_skin_enabled();
         if mon_changed {
             self.dcomp_win_rect = None;

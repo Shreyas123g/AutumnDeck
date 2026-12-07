@@ -55,6 +55,12 @@ try {
         New-Item -ItemType Directory -Path $wpStage | Out-Null
         Copy-Item $starterMp4 $wpStage
     }
+    $audioSrc = Join-Path $PSScriptRoot "assets\audio"
+    if (Test-Path $audioSrc) {
+        $audioStage = Join-Path $stageDir "Audio"
+        New-Item -ItemType Directory -Path $audioStage | Out-Null
+        Copy-Item (Join-Path $audioSrc "*.wav") $audioStage
+    }
 
     $portableMarker = @"
 AutumnDeck Portable Mode

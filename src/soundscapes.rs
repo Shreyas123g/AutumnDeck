@@ -12,7 +12,7 @@
 use std::f32::consts::TAU;
 use std::fs;
 use std::mem::size_of;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -426,6 +426,51 @@ pub fn decode_audio_file_pcm(path: &Path) -> Option<Vec<i16>> {
     }
 }
 
+/// Resolves the directory containing bundled free studio WAV tracks:
+/// 1. `<exe_dir>\Audio` (Setup `.exe` and Portable `.zip` installs)
+/// 2. `<exe_dir>\assets\audio` (running `AutumnDeck.exe` directly from repo root)
+/// 3. `<CARGO_MANIFEST_DIR>\assets\audio` (debug/test builds)
+pub fn resolve_bundled_audio_dir() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(base) = exe.parent() {
+            let bundled = base.join("Audio");
+            if bundled.is_dir() {
+                return Some(bundled);
+            }
+            let repo_assets = base.join("assets").join("audio");
+            if repo_assets.is_dir() {
+                return Some(repo_assets);
+            }
+        }
+    }
+    #[cfg(any(debug_assertions, test))]
+    {
+        let dev_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("audio");
+        if dev_dir.is_dir() {
+            return Some(dev_dir);
+        }
+    }
+    None
+}
+
+fn try_load_bundled_audio_file(track: SoundscapeTrack) -> Option<Vec<i16>> {
+    if (track as u8) < 5 || track == SoundscapeTrack::CustomFile {
+        return None;
+    }
+    let dir = resolve_bundled_audio_dir()?;
+    for ext in ["wav", "mp3", "m4a"] {
+        let path = dir.join(format!("{}.{}", track.as_str(), ext));
+        if path.is_file() {
+            if let Some(pcm) = decode_audio_file_pcm(&path) {
+                return Some(pcm);
+            }
+        }
+    }
+    None
+}
+
 /// Smooth, zero-harshness multi-pole stereo ambient DSP generator (with external WAV/MP3 streaming).
 pub struct AmbientDsp {
     rng: u64,
@@ -534,7 +579,7 @@ impl AmbientDsp {
                     decode_audio_file_pcm(Path::new(p))
                 }
             } else {
-                None
+                try_load_bundled_audio_file(track)
             };
             self.wav_cursor = 0;
         }
@@ -624,9 +669,9 @@ impl AmbientDsp {
                         (self.lp2_r - self.hp_r) * 0.92,
                     )
                 }
-                // Warm, distinct real-time musical synthesis
+                // Clean, noise-free musical synthesis fallback (used only if bundled Audio\ WAVs are absent)
                 SoundscapeTrack::GhibliFeltPiano => {
-                    // Tender Fmaj9 -> Cmaj9 -> Dm9 -> Bbmaj7 felt-piano arpeggio + warm pad
+                    // Tender Fmaj9 -> Cmaj9 -> Dm9 -> Bbmaj7 felt-piano arpeggio + smooth phase-safe bass
                     const PROG: [[f32; 4]; 4] = [
                         [174.61, 220.00, 261.63, 329.63],
                         [130.81, 196.00, 246.94, 293.66],
@@ -635,24 +680,24 @@ impl AmbientDsp {
                     ];
                     let step = (t / 0.85) as usize;
                     let local_t = t % 0.85;
+                    let bar_t = t % 3.4;
                     let chord = &PROG[(step / 4) % 4];
                     let note_hz = chord[step % 4] * if (step % 8) >= 4 { 2.0 } else { 1.0 };
                     let atk = (local_t / 0.018).min(1.0);
-                    let env = atk * (-local_t * 2.1).exp();
-                    let felt = ((t * note_hz * TAU).sin() * 0.72
-                        + (t * note_hz * 2.0 * TAU).sin() * 0.16 * (-local_t * 3.5).exp())
+                    let rel = ((0.85 - local_t) / 0.06).clamp(0.0, 1.0);
+                    let env = atk * rel * (-local_t * 2.1).exp();
+                    let felt = ((local_t * note_hz * TAU).sin() * 0.76
+                        + (local_t * note_hz * 2.0 * TAU).sin() * 0.16 * (-local_t * 3.5).exp())
                         * env
-                        * 0.19;
-                    let bass = (t * chord[0] * 0.5 * TAU).sin() * 0.11;
+                        * 0.22;
+                    let bass_env =
+                        (bar_t / 0.12).min(1.0) * ((3.4 - bar_t) / 0.12).clamp(0.0, 1.0);
+                    let bass = (bar_t * chord[0] * 0.5 * TAU).sin() * bass_env * 0.11;
                     let pan = 0.35 + ((step % 4) as f32) * 0.10;
-                    (felt * (1.0 - pan * 0.4) + bass + pl * 0.05, felt * (0.6 + pan * 0.4) + bass + pr * 0.05)
+                    (felt * (1.0 - pan * 0.4) + bass, felt * (0.6 + pan * 0.4) + bass)
                 }
                 SoundscapeTrack::LofiRainRhodes => {
-                    // Warm Fender Rhodes ninth chords + velvet soft window rain bed
-                    self.lp1_l += (pl - self.lp1_l) * 0.14;
-                    self.lp1_r += (pr - self.lp1_r) * 0.14;
-                    self.lp2_l += (self.lp1_l - self.lp2_l) * 0.20;
-                    self.lp2_r += (self.lp1_r - self.lp2_r) * 0.20;
+                    // Warm Fender Rhodes ninth chords (zero harsh noise bed, smooth bar transitions)
                     const RHODES_PROG: [[f32; 3]; 4] = [
                         [220.00, 261.63, 329.63],
                         [196.00, 246.94, 293.66],
@@ -661,60 +706,59 @@ impl AmbientDsp {
                     ];
                     let bar = ((t / 3.2) as usize) % 4;
                     let bt = t % 3.2;
-                    let env = (bt / 0.025).min(1.0) * (-bt * 0.75).exp();
+                    let env = (bt / 0.03).min(1.0)
+                        * ((3.2 - bt) / 0.12).clamp(0.0, 1.0)
+                        * (-bt * 0.65).exp();
                     let ch = &RHODES_PROG[bar];
-                    let pan_lfo = 0.5 + 0.18 * (t * 2.4).sin();
-                    let tone = ((t * ch[0] * TAU).sin()
-                        + (t * ch[1] * TAU).sin() * 0.8
-                        + (t * ch[2] * TAU).sin() * 0.65)
+                    let pan_lfo = 0.5 + 0.18 * (t * 2.1).sin();
+                    let tone = ((bt * ch[0] * TAU).sin()
+                        + (bt * ch[1] * TAU).sin() * 0.8
+                        + (bt * ch[2] * TAU).sin() * 0.65
+                        + (bt * ch[0] * 2.0 * TAU).sin() * 0.14 * (-bt * 2.4).exp())
                         * env
-                        * 0.068;
-                    (
-                        self.lp2_l * 0.32 + tone * (1.0 - pan_lfo * 0.3),
-                        self.lp2_r * 0.32 + tone * (0.7 + pan_lfo * 0.3),
-                    )
+                        * 0.11;
+                    (tone * (1.0 - pan_lfo * 0.28), tone * (0.72 + pan_lfo * 0.28))
                 }
                 SoundscapeTrack::SakuraKotoGarden => {
-                    // Japanese pentatonic silk pluck + tranquil mountain brook
+                    // Japanese pentatonic silk pluck (clean harmonics, zero static hiss)
                     const KOTO: [f32; 6] = [293.66, 329.63, 392.00, 440.00, 587.33, 440.00];
-                    self.lp1_l += (pl - self.lp1_l) * 0.11;
-                    self.lp1_r += (pr - self.lp1_r) * 0.11;
                     let step = (t / 0.72) as usize;
                     let lt = t % 0.72;
                     let f = KOTO[(step * 5 + (step / 4)) % 6];
-                    let env = (lt / 0.006).min(1.0) * (-lt * 2.8).exp();
-                    let pluck = ((t * f * TAU).sin()
-                        + 0.35 * (t * f * 2.0 * TAU).sin() * (-lt * 5.0).exp())
+                    let env = (lt / 0.008).min(1.0)
+                        * ((0.72 - lt) / 0.05).clamp(0.0, 1.0)
+                        * (-lt * 2.6).exp();
+                    let pluck = ((lt * f * TAU).sin()
+                        + 0.30 * (lt * f * 2.0 * TAU).sin() * (-lt * 5.0).exp())
                         * env
-                        * 0.15;
-                    (self.lp1_l * 0.24 + pluck * 0.92, self.lp1_r * 0.24 + pluck * 1.08)
+                        * 0.19;
+                    (pluck * 0.92, pluck * 1.08)
                 }
                 SoundscapeTrack::CoastalDuskPiano => {
-                    // Slow rolling harbor surf + sparse reflective piano dyads
-                    let wave = 0.42 + 0.58 * (0.5 + 0.5 * (t * 0.16).sin()).powi(2);
-                    self.lp1_l += (pl - self.lp1_l) * (0.028 + 0.09 * wave);
-                    self.lp1_r += (pr - self.lp1_r) * (0.028 + 0.09 * wave);
-                    self.lp2_l += (self.lp1_l - self.lp2_l) * 0.09;
-                    self.lp2_r += (self.lp1_r - self.lp2_r) * 0.09;
+                    // Reflective piano dyads with smooth fade-in/out (zero loud noise bed)
                     let lt = t % 3.5;
                     let bar = ((t / 3.5) as usize) % 4;
                     let freqs = [246.94f32, 220.00, 196.00, 293.66];
                     let f = freqs[bar];
-                    let env = (lt / 0.02).min(1.0) * (-lt * 0.85).exp();
-                    let piano = ((t * f * TAU).sin() + 0.25 * (t * f * 2.0 * TAU).sin()) * env * 0.11;
-                    (self.lp2_l * 0.52 * wave + piano, self.lp2_r * 0.52 * wave + piano)
+                    let env = (lt / 0.025).min(1.0)
+                        * ((3.5 - lt) / 0.14).clamp(0.0, 1.0)
+                        * (-lt * 0.75).exp();
+                    let piano = ((lt * f * TAU).sin()
+                        + 0.55 * (lt * f * 1.5 * TAU).sin()
+                        + 0.20 * (lt * f * 2.0 * TAU).sin() * (-lt * 2.2).exp())
+                        * env
+                        * 0.12;
+                    (piano * 0.96, piano * 1.04)
                 }
                 SoundscapeTrack::StarlightDrift => {
-                    // Warm lush orchestral/celesta shimmer pad for night & space scenes
-                    let breath = 0.60 + 0.40 * (t * 0.11).sin();
-                    self.lp1_l += (pl - self.lp1_l) * 0.03;
-                    self.lp1_r += (pr - self.lp1_r) * 0.03;
-                    let pad = ((t * 146.83 * TAU).sin() * 0.070
-                        + (t * 220.00 * TAU).sin() * 0.048
-                        + (t * 261.63 * TAU).sin() * 0.030
-                        + (t * 329.63 * TAU).sin() * 0.018)
+                    // Pure lush harmonic celesta pad (zero static hiss)
+                    let breath = 0.62 + 0.38 * (t * 0.11).sin();
+                    let pad = ((t * 146.83 * TAU).sin() * 0.085
+                        + (t * 220.00 * TAU).sin() * 0.058
+                        + (t * 261.63 * TAU).sin() * 0.036
+                        + (t * 329.63 * TAU).sin() * 0.022)
                         * breath;
-                    (self.lp1_l * 0.18 + pad, self.lp1_r * 0.18 + pad * 0.96)
+                    (pad, pad * 0.96)
                 }
             };
 
@@ -1109,6 +1153,25 @@ mod tests {
         assert!(pcm.len() >= 12);
         assert_eq!(pcm.len() % 2, 0);
         assert!(decode_pcm16_wav(b"not a wav").is_none());
+    }
+
+    #[test]
+    fn bundled_free_studio_music_tracks_decode_cleanly() {
+        let free_music = [
+            SoundscapeTrack::GhibliFeltPiano,
+            SoundscapeTrack::LofiRainRhodes,
+            SoundscapeTrack::SakuraKotoGarden,
+            SoundscapeTrack::StarlightDrift,
+            SoundscapeTrack::CoastalDuskPiano,
+        ];
+        for track in free_music {
+            let pcm = try_load_bundled_audio_file(track)
+                .unwrap_or_else(|| panic!("Missing bundled WAV for {:?}", track));
+            assert!(pcm.len() > SAMPLE_RATE as usize * 2, "{:?} WAV too short", track);
+            assert_eq!(pcm.len() % 2, 0);
+            let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            assert!(peak > 500, "{:?} WAV appears silent", track);
+        }
     }
 
     #[test]

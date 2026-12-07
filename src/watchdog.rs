@@ -501,6 +501,19 @@ fn apply_staged_portable_files(target_dir: &Path, stage_dir: &Path) -> Result<()
         );
     }
 
+    let staged_audio_dir = stage_dir.join("Audio");
+    if staged_audio_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&staged_audio_dir) {
+            for entry in entries.flatten() {
+                let src = entry.path();
+                if src.is_file() {
+                    let dst = target_dir.join("Audio").join(entry.file_name());
+                    let _ = replace_file_with_old_fallback(&src, &dst, None);
+                }
+            }
+        }
+    }
+
     let target_marker = target_dir.join("portable.txt");
     let staged_marker = stage_dir.join("portable.txt");
     if !target_marker.exists() && staged_marker.is_file() {
@@ -655,6 +668,7 @@ mod tests {
         fs::create_dir_all(target.join("Data").join("Themes")).unwrap();
         fs::create_dir_all(target.join("Wallpapers")).unwrap();
         fs::create_dir_all(stage.join("Wallpapers")).unwrap();
+        fs::create_dir_all(stage.join("Audio")).unwrap();
 
         fs::write(target.join("AutumnDeck.exe"), b"MZ_OLD_APP").unwrap();
         fs::write(target.join("AutumnWatchdog.exe"), b"MZ_OLD_WD").unwrap();
@@ -671,6 +685,11 @@ mod tests {
         fs::write(
             stage.join("Wallpapers").join("Autumn_Sanctuary_Starter.mp4"),
             b"STARTER_218",
+        )
+        .unwrap();
+        fs::write(
+            stage.join("Audio").join("ghibli_felt_piano.wav"),
+            b"RIFF_STUDIO_WAV",
         )
         .unwrap();
 
@@ -699,6 +718,10 @@ mod tests {
         assert_eq!(
             fs::read(target.join("Wallpapers").join("Autumn_Sanctuary_Starter.mp4")).unwrap(),
             b"STARTER_218"
+        );
+        assert_eq!(
+            fs::read(target.join("Audio").join("ghibli_felt_piano.wav")).unwrap(),
+            b"RIFF_STUDIO_WAV"
         );
 
         let _ = fs::remove_dir_all(&base);

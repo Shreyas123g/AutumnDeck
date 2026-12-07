@@ -125,9 +125,9 @@ Search across all **19 Desktop Widgets** and filter every widget's **Clock (40)*
 > Standalone GitHub builds are **unsigned**, so Windows SmartScreen may show an *"Unknown publisher"* prompt on first run (click **More info → Run anyway**). If you prefer an officially signed build with zero SmartScreen warnings, use **[Option 1: Microsoft Store](https://apps.microsoft.com/detail/9P6NTH74WSMD)**.
 
 1. Download from **[GitHub Releases](https://github.com/Shreyas123g/AutumnDeck/releases)**:
-   - **Portable Edition (Unsigned):** `AutumnDeck-2.2.0-Portable.zip` (extract anywhere and run `AutumnDeck.exe` — includes `portable.txt` to store settings inside `.\Data\`, and updates Portable → Portable in-app).
-   - **Installer (Unsigned):** `AutumnDeck-Setup-2.2.0.exe` (updates Setup `.exe` → Setup `.exe` in-app).
-   - **MSIX Package (Unsigned):** `AutumnDeck_2.2.0.0_x64.msix`
+   - **Portable Edition (Unsigned):** `AutumnDeck-2.2.2-Portable.zip` (extract anywhere and run `AutumnDeck.exe` — includes `portable.txt` to store settings inside `.\Data\`, and updates Portable → Portable in-app).
+   - **Installer (Unsigned):** `AutumnDeck-Setup-2.2.2.exe` (updates Setup `.exe` → Setup `.exe` in-app).
+   - **MSIX Package (Unsigned):** `AutumnDeck_2.2.2.0_x64.msix`
 2. Right-click the **AutumnDeck** tray icon (or press `Ctrl + Alt + T`) to open **AutumnDeck Studio**.
 3. Open **`⚙` App Settings** in the top-right header to toggle **Launch at Windows Login**, configure **Auto-Updates**, or **Export / Import Setup**.
 

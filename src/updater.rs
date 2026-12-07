@@ -2209,6 +2209,7 @@ mod tests {
         assert!(is_newer_version("2.1.8", &m.version));
         assert!(!is_newer_version("2.2.0", &m.version));
         assert!(!is_newer_version("2.2.1", &m.version));
+        assert!(!is_newer_version("2.2.2", &m.version));
 
         // Store MUST NEVER resolve any GitHub asset
         assert!(resolve_channel_asset(UpdateChannel::Store, &m).is_none());

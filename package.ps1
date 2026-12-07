@@ -69,7 +69,7 @@ You can also toggle Portable Mode inside AutumnDeck Studio -> Settings (desktop 
 "@
     Set-Content -Path (Join-Path $stageDir "portable.txt") -Value $portableMarker -Encoding UTF8
 
-    $appVersion = "2.2.1"
+    $appVersion = "2.2.2"
     $readme = @"
 AutumnDeck v$appVersion (True Portable Edition)
 =========================================
@@ -117,7 +117,7 @@ Helpful Commands:
         portable_url    = "https://github.com/Shreyas123g/AutumnDeck/releases/download/v$appVersion/AutumnDeck-$appVersion-Portable.zip"
         portable_sha256 = $portableHash
         release_url     = "https://github.com/Shreyas123g/AutumnDeck/releases/tag/v$appVersion"
-        notes           = "Custom Music & Ambient Soundscape Mixer (MP3/WAV/M4A/FLAC), Independent Multi-Monitor Scenes & Docks, Smart Day/Night & Focus-App Eco Rules, Sharp Mouse-React Live Wallpapers, and Custom Frameless Skins"
+        notes           = "Real-Time Custom Audio Streaming (Instant Play & Auto-Resume), True East-Left 3D Stellarium Sky Dome (Non-Overlapping Labels & Seamless Milky Way), Custom Music & Ambient Soundscape Mixer (MP3/WAV/M4A/FLAC), Independent Multi-Monitor Scenes & Docks, and Smart Day/Night & Focus-App Eco Rules"
     }
     $latestJsonPath = Join-Path $distDir "latest.json"
     ($latestManifest | ConvertTo-Json -Depth 3) | Set-Content -Path $latestJsonPath -Encoding UTF8

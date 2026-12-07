@@ -1444,12 +1444,15 @@ fn dock_module_prop_specs(tab: TaskbarWidgetTab, cfg: &AppConfig) -> Vec<(HitZon
                 HitZone::TbWidgetProp4,
                 format!(
                     "Preview: {}",
-                    match cfg.dock_thumb_delay_ms {
-                        0 => "Off (Tooltip)",
-                        1..=220 => "Instant",
-                        221..=550 => "Fast (0.35s)",
-                        551..=1499 => "1.0s Delay",
-                        _ => "2.0s Delay",
+                    if !cfg.dock_hover_preview || cfg.dock_thumb_delay_ms == 0 {
+                        "Off (Tooltip)"
+                    } else {
+                        match cfg.dock_thumb_delay_ms {
+                            1..=220 => "Instant",
+                            221..=550 => "Fast (0.35s)",
+                            551..=1499 => "1.0s Delay",
+                            _ => "2.0s Delay",
+                        }
                     }
                 ),
             ),
@@ -2152,6 +2155,13 @@ const STUDIO_SETTINGS_INDEX: &[StudioSettingEntry] = &[
         target: GlobalSettingTarget::TaskbarDockTab(DockCustomTab::SizeGlass),
     },
     StudioSettingEntry {
+        title: "Hover Window Preview & App Name Display",
+        subtitle: "Toggle live hover thumbnail previews ON/OFF and pick Tooltip, Active App, All Open Apps, or Hover Expand",
+        section: "Taskbar • 2. Size",
+        keywords: "hover preview thumbnail popup window small preview tooltip active app all open hover expand name label",
+        target: GlobalSettingTarget::TaskbarDockTab(DockCustomTab::SizeGlass),
+    },
+    StudioSettingEntry {
         title: "Top Menu Bar Toggle & Placement",
         subtitle: "Enable macOS-style top bar or stack it cleanly at the bottom",
         section: "Taskbar • 3. Top Bar",
@@ -2669,6 +2679,7 @@ enum HitZone {
     DockCustomTabBtn(DockCustomTab),
     BtnResetDockStyle,
     SetDockLabelMode(DockRunningLabelMode),
+    ToggleDockHoverPreview,
     ToggleMacDockBounce,
     ToggleMacDockDots,
     ToggleMacDockAlignLeft,
@@ -9353,6 +9364,16 @@ impl SettingsController {
                 self.draft_cfg.w_apps.label_mode = mode;
                 SettingsCommand::MacDockUpdated
             }
+            HitZone::ToggleDockHoverPreview => {
+                let next = !cfg.dock_hover_preview_enabled();
+                cfg.dock_hover_preview = next;
+                if next && cfg.dock_thumb_delay_ms == 0 {
+                    cfg.dock_thumb_delay_ms = 350;
+                }
+                self.draft_cfg.dock_hover_preview = cfg.dock_hover_preview;
+                self.draft_cfg.dock_thumb_delay_ms = cfg.dock_thumb_delay_ms;
+                SettingsCommand::MacDockUpdated
+            }
             HitZone::SetCleanTopBarEdge(edge) => {
                 if !cfg.is_dock_bar_on() {
                     return SettingsCommand::None;
@@ -10038,13 +10059,18 @@ impl SettingsController {
                 self.tb_widget_tab = active_tab;
                 match active_tab {
                     TaskbarWidgetTab::AppDock => {
-                        cfg.dock_thumb_delay_ms = match cfg.dock_thumb_delay_ms {
-                            0 => 140,
-                            1..=220 => 350,
-                            221..=550 => 1000,
-                            551..=1499 => 2000,
-                            _ => 0,
-                        };
+                        if !cfg.dock_hover_preview || cfg.dock_thumb_delay_ms == 0 {
+                            cfg.dock_hover_preview = true;
+                            cfg.dock_thumb_delay_ms = 140;
+                        } else {
+                            cfg.dock_thumb_delay_ms = match cfg.dock_thumb_delay_ms {
+                                1..=220 => 350,
+                                221..=550 => 1000,
+                                551..=1499 => 2000,
+                                _ => 0,
+                            };
+                            cfg.dock_hover_preview = cfg.dock_thumb_delay_ms > 0;
+                        }
                     }
                     TaskbarWidgetTab::SystemTray => {
                         let idx = DockSlotCardStyle::ALL
@@ -13425,7 +13451,7 @@ impl SettingsController {
                                     return HitZone::Slider(SliderKind::MacDockLabelFontSize);
                                 }
                                 for (i, mode) in [
-                                    DockRunningLabelMode::InheritTheme,
+                                    DockRunningLabelMode::IconOnly,
                                     DockRunningLabelMode::ActiveAppOnly,
                                     DockRunningLabelMode::AllRunningApps,
                                     DockRunningLabelMode::HoverExpandMorph,
@@ -13444,10 +13470,13 @@ impl SettingsController {
                                 if in_rect(x, y, 490.0, 496.0, 666.0, 522.0) {
                                     return HitZone::Slider(SliderKind::MacDockIconGap);
                                 }
-                                if in_rect(x, y, 40.0, 528.0, 372.0, 564.0) {
+                                if in_rect(x, y, 40.0, 528.0, 258.0, 564.0) {
+                                    return HitZone::ToggleDockHoverPreview;
+                                }
+                                if in_rect(x, y, 270.0, 528.0, 488.0, 564.0) {
                                     return HitZone::ToggleAmberRim;
                                 }
-                                if in_rect(x, y, 388.0, 528.0, 720.0, 564.0) {
+                                if in_rect(x, y, 500.0, 528.0, 720.0, 564.0) {
                                     return HitZone::ToggleMatchWallpaper(MatchTarget::Taskbar);
                                 }
                             }
@@ -20447,7 +20476,7 @@ impl SettingsController {
                                 &r.cream,
                             );
                             let label_modes = [
-                                (DockRunningLabelMode::InheritTheme, "Tooltip Only"),
+                                (DockRunningLabelMode::IconOnly, "Tooltip Only"),
                                 (DockRunningLabelMode::ActiveAppOnly, "Active App"),
                                 (DockRunningLabelMode::AllRunningApps, "All Open Apps"),
                                 (DockRunningLabelMode::HoverExpandMorph, "Hover Expand"),
@@ -20456,8 +20485,8 @@ impl SettingsController {
                                 let px0 = 164.0 + (i as f32) * 141.0;
                                 let prr = rrect(px0, 460.0, px0 + 133.0, 488.0, 8.0, u);
                                 let act = cfg.w_apps.label_mode == mode
-                                    || (mode == DockRunningLabelMode::InheritTheme
-                                        && cfg.w_apps.label_mode == DockRunningLabelMode::IconOnly);
+                                    || (mode == DockRunningLabelMode::IconOnly
+                                        && cfg.w_apps.label_mode == DockRunningLabelMode::InheritTheme);
                                 let hov = self.hovered == HitZone::SetDockLabelMode(mode);
                                 if act {
                                     rt.FillRoundedRectangle(&prr, &r.sun_gold);
@@ -20520,7 +20549,19 @@ impl SettingsController {
                                 u,
                                 40.0,
                                 528.0,
-                                372.0,
+                                258.0,
+                                564.0,
+                                "Hover Preview",
+                                cfg.dock_hover_preview_enabled(),
+                                self.hovered == HitZone::ToggleDockHoverPreview,
+                            );
+                            draw_compact_toggle(
+                                rt,
+                                r,
+                                u,
+                                270.0,
+                                528.0,
+                                488.0,
                                 564.0,
                                 "Border Glow",
                                 cfg.amber_border,
@@ -20530,11 +20571,11 @@ impl SettingsController {
                                 rt,
                                 r,
                                 u,
-                                388.0,
+                                500.0,
                                 528.0,
                                 720.0,
                                 564.0,
-                                "Match Wallpaper Accent",
+                                "Match Wallpaper",
                                 cfg.tb_match_wallpaper,
                                 self.hovered == HitZone::ToggleMatchWallpaper(MatchTarget::Taskbar),
                             );
@@ -37779,7 +37820,31 @@ mod tests {
         assert_eq!(sc.hit_test(400.0, 382.0), HitZone::Slider(SliderKind::MacDockShelfOpacity));
         assert_eq!(sc.hit_test(400.0, 409.0), HitZone::Slider(SliderKind::MacDockCardOpacity));
         assert_eq!(sc.hit_test(400.0, 436.0), HitZone::Slider(SliderKind::MacDockLabelFontSize));
+        assert_eq!(sc.hit_test(230.0, 476.0), HitZone::SetDockLabelMode(DockRunningLabelMode::IconOnly));
+        assert_eq!(sc.hit_test(370.0, 476.0), HitZone::SetDockLabelMode(DockRunningLabelMode::ActiveAppOnly));
         assert_eq!(sc.hit_test(512.0, 476.0), HitZone::SetDockLabelMode(DockRunningLabelMode::AllRunningApps));
+        assert_eq!(sc.hit_test(650.0, 476.0), HitZone::SetDockLabelMode(DockRunningLabelMode::HoverExpandMorph));
+        assert_eq!(sc.hit_test(140.0, 546.0), HitZone::ToggleDockHoverPreview);
+        assert_eq!(sc.hit_test(380.0, 546.0), HitZone::ToggleAmberRim);
+        assert_eq!(sc.hit_test(600.0, 546.0), HitZone::ToggleMatchWallpaper(MatchTarget::Taskbar));
+
+        // Toggle Hover Preview OFF preserves preferred delay, toggling ON restores immediately
+        cfg.dock_thumb_delay_ms = 2000;
+        sc.draft_cfg.dock_thumb_delay_ms = 2000;
+        assert!(cfg.dock_hover_preview_enabled());
+        let cmd_hp_off = sc.activate_zone(HitZone::ToggleDockHoverPreview, &mut cfg);
+        assert!(matches!(cmd_hp_off, SettingsCommand::MacDockUpdated));
+        assert!(!cfg.dock_hover_preview && !cfg.dock_hover_preview_enabled());
+        assert_eq!(cfg.dock_thumb_delay_ms, 2000);
+        let cmd_hp_on = sc.activate_zone(HitZone::ToggleDockHoverPreview, &mut cfg);
+        assert!(matches!(cmd_hp_on, SettingsCommand::MacDockUpdated));
+        assert!(cfg.dock_hover_preview && cfg.dock_hover_preview_enabled());
+        assert_eq!(cfg.dock_thumb_delay_ms, 2000);
+        cfg.dock_thumb_delay_ms = 0;
+        cfg.dock_hover_preview = false;
+        let _ = sc.activate_zone(HitZone::ToggleDockHoverPreview, &mut cfg);
+        assert!(cfg.dock_hover_preview && cfg.dock_hover_preview_enabled());
+        assert_eq!(cfg.dock_thumb_delay_ms, 350);
 
         // Drag Hover Magnification to ends -> full 100..=400% range (Issue #3)!
         let _ = sc.update_slider_from_x(SliderKind::MacDockMagPct, 640.0, &mut cfg);

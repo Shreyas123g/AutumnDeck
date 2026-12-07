@@ -4878,8 +4878,11 @@ pub struct AppConfig {
     pub qs_show_battery: bool,
     pub qs_show_audio_out: bool,
     pub qs_show_settings_btn: bool,
+    /// Master ON/OFF toggle for live window thumbnail previews when hovering over running dock apps.
+    /// When `false`, hovering shows only the clean app name tooltip (preserving `dock_thumb_delay_ms`).
+    pub dock_hover_preview: bool,
     /// Hover dwell delay (milliseconds, `0..=5000`) before an active dock app reveals its live window thumbnail preview
-    /// over the tooltip. `0` = Thumbnails Off (Tooltip Only); default `2000` (2.0s).
+    /// over the tooltip. `0` = Thumbnails Off (Tooltip Only); default `350` (0.35s).
     pub dock_thumb_delay_ms: u16,
     /// Windows 11 taskbar alignment for Full Bar & Split Pills: `false` = Center, `true` = Left.
     pub mac_dock_align_left: bool,
@@ -7506,6 +7509,7 @@ impl Default for AppConfig {
             qs_show_battery: true,
             qs_show_audio_out: true,
             qs_show_settings_btn: true,
+            dock_hover_preview: true,
             dock_thumb_delay_ms: 350,
             mac_dock_align_left: false,
             mac_dock_split_tray_right: false,
@@ -7591,6 +7595,11 @@ impl AppConfig {
     /// When OFF, the bottom dock renders the full all-in-one taskbar (tray + clock + hidden icons) with no Top Bar.
     pub fn is_dock_bar_on(&self) -> bool {
         self.mac_dock_enabled && self.dock_bar_enabled
+    }
+
+    /// True when hovering over a running dock app should reveal the small live window preview popup.
+    pub fn dock_hover_preview_enabled(&self) -> bool {
+        self.dock_hover_preview && self.dock_thumb_delay_ms > 0
     }
 
     pub fn reset_quick_settings_sections(&mut self) {
@@ -7756,6 +7765,7 @@ impl AppConfig {
         self.mac_dock_dots = true;
         self.dock_tray_native_quick_settings = false;
         self.reset_quick_settings_sections();
+        self.dock_hover_preview = true;
         self.dock_thumb_delay_ms = 350;
         self.mac_dock_align_left = false;
         self.mac_dock_split_tray_right = false;
@@ -10037,6 +10047,7 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
     let mut saw_anim_fps = false;
     let mut saw_viz_color_mode = false;
     let mut saw_dock_bar_enabled = false;
+    let mut saw_dock_hover_preview = false;
     let mut canvas_schema: u8 = 5;
     let mut legacy_dynamic_accent: Option<bool> = None;
     let mut pending_ext_elems: Vec<(usize, usize, ClockElemTransform)> = Vec::new();
@@ -10428,6 +10439,10 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                 "qs_show_battery" => cfg.qs_show_battery = parse_bool(val),
                 "qs_show_audio_out" => cfg.qs_show_audio_out = parse_bool(val),
                 "qs_show_settings_btn" => cfg.qs_show_settings_btn = parse_bool(val),
+                "dock_hover_preview" => {
+                    cfg.dock_hover_preview = parse_bool(val);
+                    saw_dock_hover_preview = true;
+                }
                 "dock_thumb_delay_ms" => if let Ok(v) = val.parse::<u16>() { cfg.dock_thumb_delay_ms = v.min(5000); },
                 "mac_dock_align_left" => cfg.mac_dock_align_left = parse_bool(val),
                 "mac_dock_split_tray_right" => cfg.mac_dock_split_tray_right = parse_bool(val),
@@ -10841,6 +10856,9 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
     }
     if !saw_onboarding {
         cfg.onboarding_done = true;
+    }
+    if !saw_dock_hover_preview && cfg.dock_thumb_delay_ms == 0 {
+        cfg.dock_hover_preview = false;
     }
 
     if let Some(dcnt) = dock_pin_count {
@@ -11294,6 +11312,7 @@ pub fn serialize_config_ini(cfg: &AppConfig) -> String {
     out.push_str(&format!("qs_show_battery={}\n", b(cfg.qs_show_battery)));
     out.push_str(&format!("qs_show_audio_out={}\n", b(cfg.qs_show_audio_out)));
     out.push_str(&format!("qs_show_settings_btn={}\n", b(cfg.qs_show_settings_btn)));
+    out.push_str(&format!("dock_hover_preview={}\n", b(cfg.dock_hover_preview)));
     out.push_str(&format!("dock_thumb_delay_ms={}\n", cfg.dock_thumb_delay_ms.min(5000)));
     out.push_str(&format!("mac_dock_align_left={}\n", b(cfg.mac_dock_align_left)));
     out.push_str(&format!("mac_dock_split_tray_right={}\n", b(cfg.mac_dock_split_tray_right)));
@@ -12877,6 +12896,25 @@ ext_elem_0_4=0,0,100,0,0x778899,100,1
         assert_eq!(parsed_clamped.widgets_monitor_idx, 8);
         assert_eq!(parsed_clamped.mac_dock_mag_pct, 400);
         assert_eq!(parsed_clamped.dock_thumb_delay_ms, 5000);
+
+        // Hover preview master ON/OFF switch INI roundtrip & legacy `dock_thumb_delay_ms=0` compat
+        assert!(cfg.dock_hover_preview && cfg.dock_hover_preview_enabled());
+        cfg.dock_hover_preview = false;
+        cfg.dock_thumb_delay_ms = 2000;
+        assert!(!cfg.dock_hover_preview_enabled());
+        let hp_ini = serialize_config_ini(&cfg);
+        assert!(hp_ini.contains("dock_hover_preview=0"));
+        let hp_parsed = parse_config_ini(&hp_ini).expect("parsed hover preview ini");
+        assert!(!hp_parsed.dock_hover_preview);
+        assert_eq!(hp_parsed.dock_thumb_delay_ms, 2000);
+        assert!(!hp_parsed.dock_hover_preview_enabled());
+
+        let legacy_off_ini = hp_ini
+            .replace("dock_hover_preview=0\n", "")
+            .replace("dock_thumb_delay_ms=2000", "dock_thumb_delay_ms=0");
+        let legacy_parsed = parse_config_ini(&legacy_off_ini).expect("parsed legacy off ini");
+        assert!(!legacy_parsed.dock_hover_preview);
+        assert!(!legacy_parsed.dock_hover_preview_enabled());
     }
 
     #[test]

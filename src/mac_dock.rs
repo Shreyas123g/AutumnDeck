@@ -87,14 +87,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, BringWindowToTop, CheckMenuItem, CreatePopupMenu,
     CreateWindowExW, DeregisterShellHookWindow, DestroyIcon, DestroyMenu, DestroyWindow,
-    EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GetClassLongPtrW, GetClassNameW,
-    GetCursorPos, GetDlgItem, GetForegroundWindow, GetLastActivePopup, GetMenuItemCount,
-    GetMenuItemInfoW, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    LoadCursorW, PostMessageW, PrivateExtractIconsW, RegisterClassExW, RegisterShellHookWindow,
-    RegisterWindowMessageW,
-    SendMessageTimeoutW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync,
-    SwitchToThisWindow, TrackPopupMenu, UpdateLayeredWindow, ASFW_ANY, GCLP_HICON, GCLP_HICONSM,
+    EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GetAncestor, GetClassLongPtrW,
+    GetClassNameW, GetCursorPos, GetDlgItem, GetForegroundWindow, GetLastActivePopup,
+    GetMenuItemCount, GetMenuItemInfoW, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, LoadCursorW, PostMessageW, PrivateExtractIconsW, RegisterClassExW,
+    RegisterShellHookWindow, RegisterWindowMessageW, SendMessageTimeoutW, SetCursor,
+    SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, SwitchToThisWindow,
+    TrackPopupMenu, UpdateLayeredWindow, ASFW_ANY, GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM,
     GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HICON, HMENU, HWND_TOPMOST, ICON_BIG, ICON_SMALL2,
     IDC_ARROW, IDC_HAND, MENUITEMINFOW, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MIIM_ID, MIIM_STRING, SC_CLOSE, SC_MAXIMIZE,
@@ -2070,6 +2070,7 @@ pub struct MacDockEngine {
     hover_dwell_pane: HWND,
     hover_dwell_key: String,
     hover_dwell_since: Option<Instant>,
+    last_active_app_hwnd: HWND,
     stable_group_order: Vec<String>,
     active_menu_target: (HWND, RECT),
 
@@ -2444,6 +2445,7 @@ impl MacDockEngine {
             hover_dwell_pane: HWND::default(),
             hover_dwell_key: String::new(),
             hover_dwell_since: None,
+            last_active_app_hwnd: HWND::default(),
             stable_group_order: Vec::new(),
             active_menu_target: (
                 HWND::default(),
@@ -3258,7 +3260,7 @@ impl MacDockEngine {
                 bat_low,
             );
         let dwell_waiting = self.hover_dwell_since.is_some()
-            && cfg.dock_thumb_delay_ms > 0
+            && cfg.dock_hover_preview_enabled()
             && !self.thumb_popup.visible;
         let mut fast_16 = bouncing
             || osd_active
@@ -4482,7 +4484,41 @@ impl MacDockEngine {
             (42.0 + tip_extra * 1.6) * u
         };
 
-        let fg_hwnd = unsafe { GetForegroundWindow() };
+        let raw_fg_hwnd = unsafe { GetForegroundWindow() };
+        let fg_root_owner = if !raw_fg_hwnd.0.is_null() {
+            unsafe { GetAncestor(raw_fg_hwnd, GA_ROOTOWNER) }
+        } else {
+            HWND::default()
+        };
+        let fg_is_own_process = if !raw_fg_hwnd.0.is_null() {
+            let mut pid = 0u32;
+            unsafe {
+                let _ = GetWindowThreadProcessId(raw_fg_hwnd, Some(&mut pid));
+                pid != 0 && pid == GetCurrentProcessId()
+            }
+        } else {
+            false
+        };
+        let prev_active_app = self.last_active_app_hwnd;
+        let fg_hwnd = resolve_effective_dock_active_hwnd(
+            &self.slots,
+            raw_fg_hwnd,
+            fg_root_owner,
+            fg_is_own_process,
+            self.last_active_app_hwnd,
+        );
+        if !fg_hwnd.0.is_null() && dock_slots_contain_hwnd(&self.slots, fg_hwnd) {
+            self.last_active_app_hwnd = fg_hwnd;
+        } else if !self.last_active_app_hwnd.0.is_null()
+            && !dock_slots_contain_hwnd(&self.slots, self.last_active_app_hwnd)
+        {
+            self.last_active_app_hwnd = HWND::default();
+        }
+        if cfg.w_apps.label_mode == DockRunningLabelMode::ActiveAppOnly
+            && self.last_active_app_hwnd != prev_active_app
+        {
+            pane.dirty_paint = true;
+        }
         let divider_w = 10.0 * u;
         let spacer_w = dock_user_spacer_span(base_sz, u);
         let air_gap = 18.0 * u;
@@ -4938,6 +4974,29 @@ impl MacDockEngine {
             }
         }
 
+        // Precompute hovered index cleanly for FishEyeShelf too so HoverExpandMorph and
+        // per-icon hover animations (`SpringLift`/`TiltPop`/`RippleGlow`/`SubtleScale`)
+        // receive the true live hovered slot during Step 2 instead of always seeing `false`.
+        let mut wave_hover_idx: Option<usize> = None;
+        if spec.layout == DockLayoutKind::FishEyeShelf && pane.cursor_in_dock {
+            let mut best_wave: Option<(usize, f32)> = None;
+            for idx in 0..self.slots.len() {
+                if rest_is_div[idx] || rest_is_sp[idx] {
+                    continue;
+                }
+                let rw = rest_fit_widths[idx];
+                let d = (rest_centers[idx] - cursor_rest).abs();
+                if d < (base_sz * 0.85).max(rw * 0.55) {
+                    match best_wave {
+                        None => best_wave = Some((idx, d)),
+                        Some((_, bd)) if d < bd => best_wave = Some((idx, d)),
+                        _ => {}
+                    }
+                }
+            }
+            wave_hover_idx = best_wave.map(|(i, _)| i);
+        }
+
         // Step 2: Compute smoothed scale, inline expansion, bounce & layout slots
         // Keep per-pane animation state maps strictly bounded even across rapid app open/close churn.
         let max_anim_entries = self.slot_keys.len() + 16;
@@ -4951,13 +5010,14 @@ impl MacDockEngine {
         }
         let mut slot_widths = Vec::with_capacity(self.slots.len());
         let mut slot_delta_ws = Vec::with_capacity(self.slots.len());
+        let mut slot_expand_extras = Vec::with_capacity(self.slots.len());
         let mut slot_sm_scales = Vec::with_capacity(self.slots.len());
         let mut slot_steady_wides = Vec::with_capacity(self.slots.len());
         let mut icon_sizes = Vec::with_capacity(self.slots.len());
         let mut inline_alphas = Vec::with_capacity(self.slots.len());
         let mut lifts = Vec::with_capacity(self.slots.len());
-        let mut best_wave_hover: Option<(usize, f32)> = None;
         let mut want_extra_span = 0.0f32;
+        let explicit_hover_morph = cfg.w_apps.label_mode == DockRunningLabelMode::HoverExpandMorph;
 
         for (idx, s) in self.slots.iter().enumerate() {
             if rest_is_div[idx] || rest_is_sp[idx] {
@@ -4968,6 +5028,7 @@ impl MacDockEngine {
                 };
                 slot_widths.push(rw);
                 slot_delta_ws.push(0.0);
+                slot_expand_extras.push(0.0);
                 slot_sm_scales.push(1.0);
                 slot_steady_wides.push(true);
                 icon_sizes.push(rw);
@@ -4982,15 +5043,7 @@ impl MacDockEngine {
                 .unwrap_or("");
             let rw = rest_fit_widths[idx];
             let is_hov = if spec.layout == DockLayoutKind::FishEyeShelf {
-                let d = (rest_centers[idx] - cursor_rest).abs();
-                if pane.cursor_in_dock && d < (base_sz * 0.85).max(rw * 0.55) {
-                    match best_wave_hover {
-                        None => best_wave_hover = Some((idx, d)),
-                        Some((_, bd)) if d < bd => best_wave_hover = Some((idx, d)),
-                        _ => {}
-                    }
-                }
-                false
+                wave_hover_idx == Some(idx)
             } else {
                 non_wave_hover == Some(idx)
             };
@@ -5134,9 +5187,9 @@ impl MacDockEngine {
 
             // Inline horizontal label expansion for InlineMorphRail or HoverExpandMorph override
             let morph_capable = !is_vertical
-                && cfg.tb_hover_react
-                && (cfg.w_apps.label_mode == DockRunningLabelMode::HoverExpandMorph
-                    || (cfg.w_apps.label_mode == DockRunningLabelMode::InheritTheme
+                && (explicit_hover_morph
+                    || (cfg.tb_hover_react
+                        && cfg.w_apps.label_mode == DockRunningLabelMode::InheritTheme
                         && spec.layout == DockLayoutKind::InlineMorphRail))
                 && matches!(
                     s,
@@ -5166,6 +5219,10 @@ impl MacDockEngine {
                 } else {
                     pane.slot_expands.insert(id_key.to_string(), sm_ex);
                 }
+            }
+            if morph_capable && sm_ex > 0.005 {
+                // Keep expanding inline-name pills grounded at shelf scale instead of fighting vertical zoom
+                sm_s = sm_s * (1.0 - sm_ex) + 1.0 * sm_ex;
             }
 
             let mut lift_px = match spec.layout {
@@ -5281,14 +5338,19 @@ impl MacDockEngine {
                 }
             }
 
+            if morph_capable && sm_ex > 0.005 {
+                lift_px *= 1.0 - sm_ex;
+            }
+
             let label_scale_t =
                 ((cfg.w_apps.label_font_size_px.clamp(10, 20) as f32 - 10.0) / 10.0).clamp(0.0, 1.0);
-            let expand_extra = (88.0 + label_scale_t * 54.0) * u * sm_ex;
-            let delta_w = rw * (sm_s - 1.0) + expand_extra;
+            let pill_target_w = inline_pill_w.max(rw + (96.0 + label_scale_t * 54.0) * u);
+            let expand_extra = (pill_target_w - rw).max(0.0) * sm_ex;
+            let delta_w = rw * (sm_s - 1.0);
             if delta_w > 0.0 {
                 want_extra_span += delta_w;
             }
-            let ico_sz = if matches!(
+            let base_ico_sz = if matches!(
                 s,
                 DockSlotKind::HiddenTrayChevron
                     | DockSlotKind::EmojiButton
@@ -5302,6 +5364,12 @@ impl MacDockEngine {
             } else {
                 base_sz * sm_s
             };
+            let pill_ico_sz = (base_sz * 0.72).clamp(20.0 * u, 52.0 * u);
+            let ico_sz = if morph_capable && sm_ex > 0.005 {
+                base_ico_sz * (1.0 - sm_ex) + pill_ico_sz * sm_ex
+            } else {
+                base_ico_sz
+            };
             let label_alpha = if sm_ex > 0.03 {
                 sm_ex
             } else if !is_vertical && rw > base_sz * 1.35 {
@@ -5312,6 +5380,7 @@ impl MacDockEngine {
 
             slot_widths.push(rw);
             slot_delta_ws.push(delta_w);
+            slot_expand_extras.push(expand_extra);
             slot_sm_scales.push(sm_s);
             slot_steady_wides.push(steady_wide);
             icon_sizes.push(ico_sz);
@@ -5322,19 +5391,22 @@ impl MacDockEngine {
         // Budget horizontal hover width expansion strictly inside available spare monitor span
         // so hovering on crowded docks (e.g. 19+ icons on 1280px) NEVER overflows `max_mon_span`
         // and NEVER shrinks/jitters non-hovered icons or shifts the shelf height!
+        let total_morph_extra: f32 = slot_expand_extras.iter().copied().sum();
+        let mag_spare_span = (hover_spare_span - total_morph_extra).max(0.0);
         let expand_budget =
-            compute_hover_expand_budget(want_extra_span, hover_spare_span, rest_fit_k);
+            compute_hover_expand_budget(want_extra_span, mag_spare_span, rest_fit_k);
         let mut used_fixed_without_flex = pad_span + right_pad_span;
         for (idx, s) in self.slots.iter().enumerate() {
             if !rest_is_div[idx] && !rest_is_sp[idx] {
                 let dw = slot_delta_ws[idx];
+                let ex_w = slot_expand_extras[idx];
                 let budgeted_w = if dw > 0.0 {
-                    slot_widths[idx] + dw * expand_budget
+                    slot_widths[idx] + dw * expand_budget + ex_w
                 } else {
-                    (slot_widths[idx] + dw).max(slot_widths[idx] * 0.85)
+                    (slot_widths[idx] + dw).max(slot_widths[idx] * 0.85) + ex_w
                 };
                 slot_widths[idx] = budgeted_w;
-                if expand_budget < 0.999 && !slot_steady_wides[idx] {
+                if expand_budget < 0.999 && !slot_steady_wides[idx] && ex_w <= 0.5 {
                     let sm_s = slot_sm_scales[idx];
                     let rw = rest_fit_widths[idx];
                     let is_square_ico = !matches!(
@@ -5391,7 +5463,7 @@ impl MacDockEngine {
         }
 
         let new_hov = if spec.layout == DockLayoutKind::FishEyeShelf {
-            best_wave_hover.map(|(i, _)| i)
+            wave_hover_idx
         } else {
             non_wave_hover
         };
@@ -5638,9 +5710,16 @@ impl MacDockEngine {
                     | DockSlotKind::InputIndicator { .. }
                     | DockSlotKind::ClockModule { .. }
             );
-            let cx = if !is_vertical && !is_div && !is_sp && !is_centered_sys_slot && w > ico_sz * 1.28 {
+            let cx = if !is_vertical
+                && !is_div
+                && !is_sp
+                && !is_centered_sys_slot
+                && (w > ico_sz * 1.18 || inline_alphas[idx] > 0.08)
+            {
                 let left_cx = slot_rect.left + 8.0 * u + ico_sz * 0.5;
-                let t_left = ((w - ico_sz * 1.1) / (26.0 * u)).clamp(0.0, 1.0);
+                let t_left = ((w - ico_sz * 1.08) / (24.0 * u))
+                    .clamp(0.0, 1.0)
+                    .max(inline_alphas[idx].clamp(0.0, 1.0));
                 rest_cx * (1.0 - t_left) + left_cx * t_left
             } else {
                 rest_cx
@@ -5975,7 +6054,7 @@ impl MacDockEngine {
         } else {
             None
         };
-        if !cfg.tb_hover_react || self.menu_open || !pane.window_shown || pane.slide_t < 0.70 {
+        if !cfg.dock_hover_preview_enabled() || self.menu_open || !pane.window_shown || pane.slide_t < 0.70 {
             if self.thumb_owner_hwnd == pane.hwnd {
                 self.thumb_popup.hide();
                 self.thumb_owner_hwnd = HWND::default();
@@ -6028,7 +6107,7 @@ impl MacDockEngine {
                 }
                 ThumbHoverAction::SwitchOrOpen => {
                     if let Some((key, windows, anchor)) = preview_target {
-                        if cfg.dock_thumb_delay_ms == 0 {
+                        if !cfg.dock_hover_preview_enabled() {
                             if self.hover_dwell_pane == pane.hwnd {
                                 self.hover_dwell_pane = HWND::default();
                                 self.hover_dwell_key.clear();
@@ -6387,8 +6466,11 @@ impl MacDockEngine {
         if got_hover_pt && moved_enough {
             self.panes[pi].last_hover_mouse_pt = hover_pt;
         }
-        let triggered_hover =
-            (!was_in && self.panes[pi].cursor_in_dock) || (cfg.tb_hover_react && moved_enough);
+        let triggered_hover = (!was_in && self.panes[pi].cursor_in_dock)
+            || ((cfg.tb_hover_react
+                || cfg.dock_hover_preview_enabled()
+                || cfg.w_apps.label_mode == DockRunningLabelMode::HoverExpandMorph)
+                && moved_enough);
         if triggered_hover {
             self.panes[pi].dirty_paint = true;
         }
@@ -11919,6 +12001,42 @@ impl MacDockEngine {
                     );
                 }
 
+                if item.inline_alpha > 0.08
+                    && !in_unified_tray
+                    && cfg.tb_theme.uses_clean_dock_architecture()
+                    && cfg.w_apps.card_style == DockSlotCardStyle::InheritTheme
+                    && cfg.w_apps.show_cards
+                {
+                    let pill_r = D2D_RECT_F {
+                        left: item.slot_rect.left + 1.0 * u,
+                        top: item.slot_rect.top + 2.0 * u,
+                        right: item.slot_rect.right - 1.0 * u,
+                        bottom: item.slot_rect.bottom - 2.0 * u,
+                    };
+                    let p_rad = ((pill_r.bottom - pill_r.top) * 0.42).clamp(6.0 * u, 14.0 * u);
+                    let a_k = item.inline_alpha.clamp(0.0, 1.0);
+                    br.SetColor(&if spec.light_mode_paper {
+                        rgba(0, 0, 0, (if item.is_active || is_hov { 0.11 } else { 0.07 }) * a_k)
+                    } else {
+                        rgba(255, 255, 255, (if item.is_active || is_hov { 0.16 } else { 0.10 }) * a_k)
+                    });
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: pill_r, radiusX: p_rad, radiusY: p_rad },
+                        &br,
+                    );
+                    br.SetColor(&if spec.light_mode_paper {
+                        rgba(0, 0, 0, 0.14 * a_k)
+                    } else {
+                        rgba(255, 255, 255, 0.22 * a_k)
+                    });
+                    rt.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: pill_r, radiusX: p_rad, radiusY: p_rad },
+                        &br,
+                        0.9 * u,
+                        None,
+                    );
+                }
+
                 let draw_inline_text = |text: &str, alpha: f32| {
                     if alpha > 0.04 && !text.is_empty() {
                         if let Some(ref tfl) = self.tf_left {
@@ -14242,6 +14360,55 @@ fn should_dismiss_overflow_on_esc(
 
 fn dock_user_spacer_span(base_sz: f32, u: f32) -> f32 {
     (base_sz * 0.20).clamp(8.0 * u, 13.0 * u)
+}
+
+fn dock_slots_contain_hwnd(slots: &[DockSlotKind], target: HWND) -> bool {
+    if target.0.is_null() {
+        return false;
+    }
+    slots.iter().any(|s| match s {
+        DockSlotKind::PinnedApp { windows, .. } | DockSlotKind::RunningApp { windows, .. } => {
+            windows.iter().any(|w| w.hwnd == target)
+        }
+        _ => false,
+    })
+}
+
+/// Resolves which dock app window counts as "active" for `ActiveAppOnly` labels and active indicators.
+/// Matches exact foreground window or its root owner (child dialogs/popups), preserves the last
+/// active dock app when focus temporarily moves to Studio/Desktop/Dock, and falls back to the first
+/// running dock app while AutumnDeck Studio itself is foreground so clicking `Active App` previews
+/// immediately.
+fn resolve_effective_dock_active_hwnd(
+    slots: &[DockSlotKind],
+    raw_fg: HWND,
+    fg_root_owner: HWND,
+    fg_is_own_process: bool,
+    last_active: HWND,
+) -> HWND {
+    if dock_slots_contain_hwnd(slots, raw_fg) {
+        return raw_fg;
+    }
+    if dock_slots_contain_hwnd(slots, fg_root_owner) {
+        return fg_root_owner;
+    }
+    if dock_slots_contain_hwnd(slots, last_active) {
+        return last_active;
+    }
+    if fg_is_own_process {
+        for s in slots {
+            match s {
+                DockSlotKind::PinnedApp { windows, .. }
+                | DockSlotKind::RunningApp { windows, .. } => {
+                    if let Some(w0) = windows.first() {
+                        return w0.hwnd;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    raw_fg
 }
 
 fn should_keep_same_thumb_open(
@@ -26338,5 +26505,156 @@ mod tests {
             }
         }
         eng.panes.clear();
+    }
+
+    #[test]
+    fn app_name_display_modes_are_distinct_on_fisheye_and_preserve_active_app() {
+        let hinst = unsafe {
+            windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+                .map(|m| HINSTANCE(m.0))
+                .unwrap_or_default()
+        };
+        let hw_a = HWND(0x1111 as *mut c_void);
+        let hw_b = HWND(0x2222 as *mut c_void);
+        let hw_studio = HWND(0x9999 as *mut c_void);
+        let slots = vec![
+            DockSlotKind::PinnedApp {
+                name: "Notepad".into(),
+                path: r"C:\Windows\notepad.exe".into(),
+                windows: vec![WinEntry {
+                    hwnd: hw_a,
+                    title: "Notes.txt - Notepad".into(),
+                    exe_path: r"C:\Windows\notepad.exe".into(),
+                    aumid: String::new(),
+                    icon_hwnd: hw_a,
+                    is_iconic: false,
+                }],
+            },
+            DockSlotKind::PinnedApp {
+                name: "Calculator".into(),
+                path: r"C:\Windows\calc.exe".into(),
+                windows: vec![WinEntry {
+                    hwnd: hw_b,
+                    title: "Calculator".into(),
+                    exe_path: r"C:\Windows\calc.exe".into(),
+                    aumid: String::new(),
+                    icon_hwnd: hw_b,
+                    is_iconic: false,
+                }],
+            },
+            DockSlotKind::PinnedApp {
+                name: "Paint".into(),
+                path: r"C:\Windows\mspaint.exe".into(),
+                windows: vec![],
+            },
+        ];
+
+        // 1. Active HWND resolution handles direct match, root owner, preserved last active, and Studio fallback
+        assert_eq!(
+            resolve_effective_dock_active_hwnd(&slots, hw_b, HWND::default(), false, hw_a),
+            hw_b
+        );
+        assert_eq!(
+            resolve_effective_dock_active_hwnd(&slots, hw_studio, hw_b, false, hw_a),
+            hw_b
+        );
+        assert_eq!(
+            resolve_effective_dock_active_hwnd(&slots, hw_studio, HWND::default(), true, hw_b),
+            hw_b
+        );
+        assert_eq!(
+            resolve_effective_dock_active_hwnd(&slots, hw_studio, HWND::default(), true, HWND::default()),
+            hw_a
+        );
+
+        // 2. On a FishEyeShelf theme (AutumnCrystal), all 4 App Name Display modes produce distinct layouts
+        let mut eng = MacDockEngine::new(hinst);
+        eng.slots = slots;
+        eng.slot_keys = build_unique_slot_keys(&eng.slots);
+        eng.last_active_app_hwnd = hw_a;
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let mut pane = DockMonitorPane::new(mon, true);
+        pane.hwnd = HWND(1 as *mut c_void);
+        pane.dpi_u = 1.0;
+        pane.window_shown = true;
+        pane.dock_inited = true;
+        pane.slide_t = 1.0;
+
+        let mut cfg = AppConfig::default();
+        cfg.apply_taskbar_theme_preset(TaskbarTheme::AutumnCrystal);
+        cfg.mac_dock_enabled = true;
+        cfg.mac_dock_hide = MacDockHideMode::AlwaysVisible;
+        cfg.tb_hover_react = true;
+        let now = Instant::now();
+
+        // Tooltip Only (IconOnly): 0 inline labels
+        cfg.w_apps.label_mode = DockRunningLabelMode::IconOnly;
+        eng.tick_pane(&mut pane, &cfg, POINT { x: 10, y: 10 }, true, 0.05, now);
+        assert_eq!(pane.layout.len(), 3);
+        assert_eq!(
+            pane.layout.iter().filter(|it| it.inline_alpha > 0.5).count(),
+            0,
+            "IconOnly must render zero inline labels"
+        );
+
+        // Active App (ActiveAppOnly): exactly 1 expanded inline label (the active app hw_a)
+        cfg.w_apps.label_mode = DockRunningLabelMode::ActiveAppOnly;
+        eng.tick_pane(&mut pane, &cfg, POINT { x: 10, y: 10 }, true, 0.05, now);
+        let active_inline: Vec<usize> = pane
+            .layout
+            .iter()
+            .filter(|it| it.inline_alpha > 0.5)
+            .map(|it| it.slot_idx)
+            .collect();
+        assert_eq!(active_inline, vec![0], "ActiveAppOnly must expand only the active running app");
+
+        // All Open Apps (AllRunningApps): both running apps (0 & 1) expand, closed pinned app (2) stays compact
+        cfg.w_apps.label_mode = DockRunningLabelMode::AllRunningApps;
+        eng.tick_pane(&mut pane, &cfg, POINT { x: 10, y: 10 }, true, 0.05, now);
+        let all_inline: Vec<usize> = pane
+            .layout
+            .iter()
+            .filter(|it| it.inline_alpha > 0.5)
+            .map(|it| it.slot_idx)
+            .collect();
+        assert_eq!(all_inline, vec![0, 1], "AllRunningApps must expand all running apps");
+
+        // Hover Expand (HoverExpandMorph): at rest 0 inline labels; hovering slot 2 on FishEyeShelf expands slot 2!
+        cfg.w_apps.label_mode = DockRunningLabelMode::HoverExpandMorph;
+        eng.tick_pane(&mut pane, &cfg, POINT { x: 10, y: 10 }, true, 0.05, now);
+        assert_eq!(
+            pane.layout.iter().filter(|it| it.inline_alpha > 0.5).count(),
+            0,
+            "HoverExpandMorph must keep all slots compact when cursor is outside dock"
+        );
+        let slot2 = pane.layout[2].clone();
+        let hover_pt = POINT {
+            x: pane.canvas_rect.left + slot2.center_x.round() as i32,
+            y: pane.canvas_rect.top + slot2.center_y.round() as i32,
+        };
+        let rest_w2 = slot2.slot_rect.right - slot2.slot_rect.left;
+        for step in 1..=20 {
+            eng.tick_pane(
+                &mut pane,
+                &cfg,
+                hover_pt,
+                true,
+                0.03,
+                now + Duration::from_millis(step * 30),
+            );
+        }
+        let expanded_slot2 = &pane.layout[2];
+        let expanded_w2 = expanded_slot2.slot_rect.right - expanded_slot2.slot_rect.left;
+        assert!(
+            expanded_slot2.inline_alpha > 0.85 && expanded_w2 > rest_w2 + 60.0,
+            "HoverExpandMorph on FishEyeShelf must expand hovered icon cleanly (alpha={}, w={} vs rest={})",
+            expanded_slot2.inline_alpha,
+            expanded_w2,
+            rest_w2
+        );
+        assert!(
+            pane.layout[0].inline_alpha < 0.05 && pane.layout[1].inline_alpha < 0.05,
+            "Non-hovered slots must remain compact under HoverExpandMorph"
+        );
     }
 }

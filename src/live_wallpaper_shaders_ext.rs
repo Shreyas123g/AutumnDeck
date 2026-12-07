@@ -1111,17 +1111,17 @@ float4 PSDisplay(PSIn inp) : SV_TARGET {
     float t = uResTime.z;
     bool isGold = (uSimRes.w > 0.5);
 
-    // Exact 3D Stellarium Perspective Camera matching `stellarium_project_ra_dec` in Rust!
+    // Exact 3D Stellarium Perspective Camera (inside-looking-out East-left sky) matching `stellarium_project_ra_dec`!
     float mouseW = saturate(uMouseVel.z * uExtra.y);
-    float camRa  = 5.60 * (2.0 * PI / 24.0) + t * 0.012 + (uPan.z - 0.5) * 4.40 * mouseW + uPan.x;
-    float camDec = clamp(0.22 - (uPan.w - 0.5) * 2.40 * mouseW, -1.32, 1.36);
-    float fovTan = 0.88;
+    float camRa  = 5.55 * (2.0 * PI / 24.0) + t * 0.010 - (uPan.z - 0.5) * 4.40 * mouseW - uPan.x;
+    float camDec = clamp(0.08 - (uPan.w - 0.5) * 2.40 * mouseW, -1.32, 1.36);
+    float fovTan = 0.95;
 
     float cd = cos(camDec), sd = sin(camDec);
     float sr = sin(camRa),  cr = cos(camRa);
-    float3 fwd   = float3(cd * sr, sd, cd * cr);
-    float3 right = float3(cr, 0.0, -sr);
-    float3 up    = float3(-sd * sr, cd, -sd * cr);
+    float3 fwd   = float3(-cd * sr, sd, cd * cr);
+    float3 right = float3(cr, 0.0, sr);
+    float3 up    = float3(sd * sr, cd, -sd * cr);
 
     float2 p = (uv - 0.5) * float2(aspect, 1.0);
     float3 dir = normalize(fwd + right * (p.x * fovTan) - up * (p.y * fovTan));
@@ -1130,22 +1130,27 @@ float4 PSDisplay(PSIn inp) : SV_TARGET {
     // Deep Planetarium Zenith-to-Horizon Sky Dome Gradient
     float3 col = isGold ? float3(0.005, 0.008, 0.020) : float3(0.003, 0.008, 0.024);
 
-    // True 3D J2000 Galactic Plane Milky Way (`62.87°` inclination + Great Rift dust lanes!)
-    float3 gnp = normalize(float3(-0.8677, 0.4596, -0.1904));
-    float3 gCenter = normalize(float3(-0.996, -0.484, -0.095));
+    // True 3D J2000 Galactic Plane Milky Way in East-left spherical basis (`[-cd*sin(ra), sd, cd*cos(ra)]`)
+    // GNP: RA 12h 51m 26s (192.86°), Dec +27.13°; Galactic Center (Sgr A*): RA 17h 45m 40s (266.42°), Dec -29.01°
+    float3 gnp = normalize(float3(0.1981, 0.4560, -0.8677));
+    float3 gCenter = normalize(float3(0.8728, -0.4849, -0.0547));
+    float3 gEast = normalize(cross(gnp, gCenter));
     float galSinB = dot(dir, gnp);
+    float gCx = dot(dir, gCenter);
+    float gEx = dot(dir, gEast);
     float galEnv = exp(-galSinB * galSinB * 14.0);
-    float coreBoost = 0.65 + 0.85 * pow(saturate(dot(dir, gCenter) * 0.5 + 0.5), 3.0);
-    float2 galNoiseUv = float2(atan2(dir.z, dir.x) * 2.6, galSinB * 7.5);
-    float mwCloud = fbm(galNoiseUv * 2.4) * 0.65 + fbm(galNoiseUv * 5.2 + 3.1) * 0.35;
-    float darkRift = smoothstep(0.42, 0.66, fbm(galNoiseUv * 6.8 + float2(1.7, 4.2))) * exp(-galSinB * galSinB * 72.0);
+    float coreBoost = 0.65 + 0.85 * pow(saturate(gCx * 0.5 + 0.5), 3.0);
+    // Seam-free continuous 3D Galactic coordinates (never jumps at atan2 ±PI!)
+    float2 galNoiseUv = float2(gCx * 2.9 + gEx * 2.1, galSinB * 7.2 + gEx * 1.1);
+    float mwCloud = fbm(galNoiseUv * 2.2) * 0.65 + fbm(galNoiseUv * 4.8 + float2(gEx * 2.4, 3.1)) * 0.35;
+    float darkRift = smoothstep(0.42, 0.66, fbm(galNoiseUv * 6.0 + float2(1.7 - gCx * 1.5, 4.2))) * exp(-galSinB * galSinB * 68.0);
     float3 mwHue = isGold ? float3(0.24, 0.22, 0.38) : float3(0.14, 0.26, 0.48);
     col += mwHue * galEnv * coreBoost * mwCloud * (1.0 - darkRift * 0.78) * 0.46;
 
-    // Iconic Real J2000 Deep-Sky Nebulae (Orion M42, Pleiades M45, Andromeda M31, Lagoon M8)
-    float3 oriM42 = normalize(float3(cos(-0.094) * sin(1.463), sin(-0.094), cos(-0.094) * cos(1.463)));
-    float3 m45Dir = normalize(float3(cos(0.421) * sin(0.992),  sin(0.421),  cos(0.421) * cos(0.992)));
-    float3 m31Dir = normalize(float3(cos(0.720) * sin(0.186),  sin(0.720),  cos(0.720) * cos(0.186)));
+    // Iconic Real J2000 Deep-Sky Nebulae (Orion M42, Pleiades M45, Andromeda M31) in East-left coordinates
+    float3 oriM42 = normalize(float3(-cos(-0.094) * sin(1.463), sin(-0.094), cos(-0.094) * cos(1.463)));
+    float3 m45Dir = normalize(float3(-cos(0.421) * sin(0.992),  sin(0.421),  cos(0.421) * cos(0.992)));
+    float3 m31Dir = normalize(float3(-cos(0.720) * sin(0.186),  sin(0.720),  cos(0.720) * cos(0.186)));
     col += float3(0.95, 0.32, 0.58) * pow(saturate(dot(dir, oriM42)), 260.0) * 0.55;
     col += float3(0.26, 0.62, 1.00) * pow(saturate(dot(dir, m45Dir)), 320.0) * 0.52;
     col += float3(0.88, 0.78, 0.62) * pow(saturate(dot(dir, m31Dir)), 240.0) * 0.42;

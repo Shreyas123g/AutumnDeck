@@ -3815,14 +3815,32 @@ mod tests {
         assert!(st_sol.handle_click(LiveWallpaperTheme::InteractiveSolarOrrery, su, sv, t_sol, aspect, cur0));
         assert_eq!(st_sol.selected_id, Some(5));
 
-        // 3. 3D Stellarium Dome: clicking Orion (default) + full 360-deg orbit to Scorpius/Cygnus/Centaurus!
+        // 3. 3D Stellarium Dome: clicking Orion (default), East-left sky orientation, Dock-safe framing, & 360-deg orbit to Cygnus!
         let mut st_con = InteractiveThemeState::default();
         let (ou, ov, _) = crate::live_wallpaper_stellarium::stellarium_constellation_screen_uv(0, 1.0, aspect, cur0)
             .expect("Orion visible in default 3D Stellarium camera");
         assert!(st_con.handle_click(LiveWallpaperTheme::ConstellationStarAtlas, ou, ov, 1.0, aspect, cur0));
         assert_eq!(st_con.selected_id, Some(0));
-        // Pan around opposite hemisphere (-2.41 rad + northern tilt) and confirm Cygnus (idx=8) becomes clickable!
-        let cur_cygnus = (0.5f32, 0.30f32, 1.0f32, -2.41f32);
+        // Verify true inside-looking-out East-left sky orientation (Betelgeuse on LEFT, Rigel on RIGHT, Saiph clear above bottom Dock)
+        let (bet_u, bet_v, _) = crate::live_wallpaper_stellarium::stellarium_project_ra_dec(5.92, 7.41, 0.0, aspect, cur0)
+            .expect("Betelgeuse visible");
+        let (rig_u, rig_v, _) = crate::live_wallpaper_stellarium::stellarium_project_ra_dec(5.24, -8.20, 0.0, aspect, cur0)
+            .expect("Rigel visible");
+        let (_, saiph_v, _) = crate::live_wallpaper_stellarium::stellarium_project_ra_dec(5.80, -9.67, 0.0, aspect, cur0)
+            .expect("Saiph visible");
+        assert!(bet_u < rig_u, "Betelgeuse (East, RA 5.92h) must project LEFT of Rigel (West, RA 5.24h)");
+        assert!(bet_v < rig_v, "Betelgeuse (+7.4°) must project ABOVE Rigel (-8.2°)");
+        assert!(saiph_v < 0.82, "Orion feet (Saiph v={:.3}) must clear bottom Taskbar/Dock zone", saiph_v);
+        // Verify `dirToEqUv(ra_dec_to_unit_vec)` matches baked East-left `u = (1 - ra/24).rem_euclid(1)` for all 24 constellations
+        for c in &crate::live_wallpaper_stellarium::STELLARIUM_24 {
+            let d = crate::live_wallpaper_stellarium::ra_dec_to_unit_vec(c.center_ra_h, c.center_dec_deg);
+            let hlsl_u = (d[0].atan2(d[2]) / std::f32::consts::TAU).rem_euclid(1.0);
+            let map_u = (1.0 - c.center_ra_h / 24.0).rem_euclid(1.0);
+            let du = (hlsl_u - map_u).abs().min(1.0 - (hlsl_u - map_u).abs());
+            assert!(du < 1e-4, "Dome UV mismatch for {}: hlsl_u={} map_u={}", c.name, hlsl_u, map_u);
+        }
+        // Pan around opposite hemisphere (+2.40 rad + northern tilt) and confirm Cygnus (idx=8) becomes clickable!
+        let cur_cygnus = (0.5f32, 0.30f32, 1.0f32, 2.40f32);
         let (cu_cyg, cv_cyg, _) = crate::live_wallpaper_stellarium::stellarium_constellation_screen_uv(8, 1.0, aspect, cur_cygnus)
             .expect("Cygnus (idx=8) must be reachable via 360-degree camera orbit");
         let mut st_cyg = InteractiveThemeState::default();
@@ -4072,7 +4090,7 @@ mod tests {
                 ("06_solar_3d_system", LiveWallpaperTheme::InteractiveSolarOrrery, None, (0.5, 0.5), None),
                 ("07_solar_3d_saturn", LiveWallpaperTheme::InteractiveSolarOrrery, Some(5), (0.50, 0.50), None),
                 ("08_stellarium_3d_dome", LiveWallpaperTheme::ConstellationStarAtlas, None, (0.5, 0.5), None),
-                ("08b_stellarium_edge_cygnus", LiveWallpaperTheme::ConstellationStarAtlas, None, (0.5, 0.5), Some((0.035, 0.30, -0.45))),
+                ("08b_stellarium_edge_cygnus", LiveWallpaperTheme::ConstellationStarAtlas, None, (0.5, 0.5), Some((0.965, 0.30, 0.35))),
                 ("09_stellarium_3d_orion", LiveWallpaperTheme::ConstellationStarAtlas, Some(0), (0.50, 0.50), None),
                 ("10_sunset_sea_viaduct_4k", LiveWallpaperTheme::SunsetSeaTrain, None, (0.5, 0.5), None),
             ];

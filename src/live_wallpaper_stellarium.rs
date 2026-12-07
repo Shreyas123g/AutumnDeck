@@ -443,10 +443,11 @@ pub const STELLARIUM_24: [StellariumConstellation; 24] = [
 
 #[inline]
 pub fn ra_dec_to_unit_vec(ra_hours: f32, dec_deg: f32) -> [f32; 3] {
+    // Inside-looking-out celestial sphere: North = +Y, East (+RA) = screen LEFT!
     let ra = (ra_hours / 24.0) * TAU;
     let dec = dec_deg.to_radians();
     let cd = dec.cos();
-    [cd * ra.sin(), dec.sin(), cd * ra.cos()]
+    [-cd * ra.sin(), dec.sin(), cd * ra.cos()]
 }
 
 /// Synchronized 3D Stellarium perspective camera matching `HLSL_CONSTELLATION_ATLAS`!
@@ -470,19 +471,21 @@ pub fn stellarium_project_ra_dec(
 ) -> Option<(f32, f32, f32)> {
     let a = aspect.max(0.5);
     let mouse_w = cursor.2.clamp(0.0, 1.0);
-    let cam_ra = 5.60 * (TAU / 24.0) + elapsed_sec * 0.012 + (cursor.0 - 0.5) * 4.40 * mouse_w + cursor.3;
-    let cam_dec = (0.22 - (cursor.1 - 0.5) * 2.40 * mouse_w).clamp(-1.32, 1.36);
-    let fov_tan = 0.88f32; // ~86 deg horizontal wide-field Stellarium sky dome
+    // Moving cursor/pan RIGHT looks further West (decreasing RA), while diurnal drift gently sweeps East->West.
+    // Default framing centers Orion cleanly above the bottom Windows Taskbar / AutumnDeck Dock!
+    let cam_ra = 5.55 * (TAU / 24.0) + elapsed_sec * 0.010 - (cursor.0 - 0.5) * 4.40 * mouse_w - cursor.3;
+    let cam_dec = (0.08 - (cursor.1 - 0.5) * 2.40 * mouse_w).clamp(-1.32, 1.36);
+    let fov_tan = 0.95f32; // ~90 deg wide-field Stellarium sky dome
 
     let cd = cam_dec.cos();
     let sd = cam_dec.sin();
     let sr = cam_ra.sin();
     let cr = cam_ra.cos();
 
-    let fwd = [cd * sr, sd, cd * cr];
-    let right = [cr, 0.0, -sr];
-    // up = cross(fwd, right) = (-sd * sr, cd, -sd * cr)
-    let up = [-sd * sr, cd, -sd * cr];
+    let fwd = [-cd * sr, sd, cd * cr];
+    let right = [cr, 0.0, sr];
+    // up = d(fwd)/d(dec) = (sd * sr, cd, -sd * cr) -> Celestial North points UP!
+    let up = [sd * sr, cd, -sd * cr];
 
     let s = ra_dec_to_unit_vec(ra_hours, dec_deg);
     let dz = s[0] * fwd[0] + s[1] * fwd[1] + s[2] * fwd[2];
@@ -572,7 +575,9 @@ pub fn bake_stellarium_dome_4k(
         rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
 
         let map_eq = |ra_h: f32, dec_d: f32| -> (f32, f32, f32) {
-            let u = (ra_h / 24.0).rem_euclid(1.0);
+            // Inside-looking-out East-left sky dome: higher RA maps to smaller `u` (LEFT on screen),
+            // matching `dirToEqUv(dir)` so constellations match the real sky while text reads left-to-right!
+            let u = (1.0 - ra_h / 24.0).rem_euclid(1.0);
             let v = ((90.0 - dec_d) / 180.0).clamp(0.002, 0.998);
             let stretch = (1.0 / dec_d.to_radians().cos().abs().max(0.20)).min(5.0);
             (u * wf, v * hf, stretch)
@@ -611,7 +616,7 @@ pub fn bake_stellarium_dome_4k(
                 let to_uv = |lam: f32| -> (f32, f32) {
                     let dec = (lam.sin() * obliq.sin()).asin();
                     let ra = (lam.sin() * obliq.cos()).atan2(lam.cos()).rem_euclid(TAU);
-                    ((ra / TAU) * wf, (0.5 - dec / PI) * hf)
+                    (((1.0 - ra / TAU).rem_euclid(1.0)) * wf, (0.5 - dec / PI) * hf)
                 };
                 let p0 = to_uv(l0);
                 let p1 = to_uv(l1);
@@ -701,7 +706,33 @@ pub fn bake_stellarium_dome_4k(
             }
         };
 
+        // Collect all constellation star positions, edges & centers so labels never overlap
+        // bright stars, lines, or drift into a neighboring constellation's territory!
+        let mut all_star_px: Vec<(f32, f32)> = Vec::with_capacity(220);
+        let mut all_edges_px: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(240);
+        let mut all_centers_px: Vec<(f32, f32)> = Vec::with_capacity(STELLARIUM_24.len());
         for c in &STELLARIUM_24 {
+            let (ccx, ccy, _) = map_eq(c.center_ra_h, c.center_dec_deg);
+            all_centers_px.push((ccx, ccy));
+            for &(ra_h, dec_d, _, _) in c.stars {
+                let (sx, sy, _) = map_eq(ra_h, dec_d);
+                all_star_px.push((sx, sy));
+            }
+            for &(a, b) in c.edges {
+                let (ax, ay, _) = map_eq(c.stars[a].0, c.stars[a].1);
+                let (bx, by, _) = map_eq(c.stars[b].0, c.stars[b].1);
+                let mut dx = bx - ax;
+                if dx > wf * 0.5 {
+                    dx -= wf;
+                } else if dx < -wf * 0.5 {
+                    dx += wf;
+                }
+                all_edges_px.push((ax, ay, ax + dx, by));
+            }
+        }
+        let mut placed_labels: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(STELLARIUM_24.len());
+
+        for (ci_self, c) in STELLARIUM_24.iter().enumerate() {
             if let Some(ref lbr) = line_br {
                 for &(a, b) in c.edges {
                     let pa = map_eq(c.stars[a].0, c.stars[a].1);
@@ -710,8 +741,26 @@ pub fn bake_stellarium_dome_4k(
                 }
             }
 
+            let (cx_raw, cy_raw, _) = map_eq(c.center_ra_h, c.center_dec_deg);
+            let mut min_ux = f32::INFINITY;
+            let mut max_ux = f32::NEG_INFINITY;
+            let mut min_uy = f32::INFINITY;
+            let mut max_uy = f32::NEG_INFINITY;
+
             for &(ra_h, dec_d, rel_sz, hex) in c.stars {
                 let (sx, sy, stretch) = map_eq(ra_h, dec_d);
+                let mut dx_u = sx - cx_raw;
+                if dx_u > wf * 0.5 {
+                    dx_u -= wf;
+                } else if dx_u < -wf * 0.5 {
+                    dx_u += wf;
+                }
+                let ux = cx_raw + dx_u;
+                min_ux = min_ux.min(ux);
+                max_ux = max_ux.max(ux);
+                min_uy = min_uy.min(sy);
+                max_uy = max_uy.max(sy);
+
                 let r = 1.15 * rel_sz * s;
                 // Tight concentrated optical corona (stays razor-sharp when projected onto 4K/8K dome!)
                 let stops = [
@@ -769,32 +818,157 @@ pub fn bake_stellarium_dome_4k(
                 }
             }
 
-            // Crisp Stellarium constellation name & IAU code
-            let (lx, ly_raw, l_stretch) = map_eq(c.center_ra_h, c.center_dec_deg);
-            let ly = (ly_raw + 14.0 * s).clamp(18.0 * s, hf - 18.0 * s);
-            let box_w = 88.0 * s * l_stretch.min(2.0);
-            if let (Some(ref tf), Ok(tbr)) = (&tf_name, rt.CreateSolidColorBrush(&rgb_f(0xB8DCFF, 0.88), None)) {
-                let up_name = c.name.to_uppercase();
-                let wide: Vec<u16> = up_name.encode_utf16().collect();
-                rt.DrawText(
-                    &wide,
-                    tf,
-                    &D2D_RECT_F { left: lx - box_w, top: ly - 7.0 * s, right: lx + box_w, bottom: ly + 6.5 * s },
-                    &tbr,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
+            // Smart non-overlapping Stellarium label placement cleanly outside stars/lines & neighboring constellations!
+            let mid_ux = 0.5 * (min_ux + max_ux);
+            let mid_uy = 0.5 * (min_uy + max_uy);
+            let stretch_c = (1.0 / c.center_dec_deg.to_radians().cos().abs().max(0.20)).min(2.6);
+            let candidates = [
+                (mid_ux, max_uy + 14.5 * s, 0.0f32),
+                (min_ux * 0.25 + max_ux * 0.75, max_uy + 14.0 * s, -0.5),
+                (min_ux * 0.75 + max_ux * 0.25, max_uy + 14.0 * s, -0.5),
+                (mid_ux, min_uy - 17.0 * s, -0.9),
+                (cx_raw, cy_raw, -1.4), // Clean open center for wide hollow polygons (e.g. Auriga, Pegasus!)
+                (max_ux + 34.0 * s * stretch_c, mid_uy, -1.8),
+                (min_ux - 34.0 * s * stretch_c, mid_uy, -1.8),
+                (max_ux + 24.0 * s * stretch_c, max_uy + 10.0 * s, -2.3),
+                (min_ux - 24.0 * s * stretch_c, max_uy + 10.0 * s, -2.3),
+            ];
+            let mut best_lx = mid_ux.rem_euclid(wf);
+            let mut best_ly = (max_uy + 14.5 * s).clamp(24.0 * s, hf - 24.0 * s);
+            let mut best_score = f32::NEG_INFINITY;
+
+            for &(rx, ry, pref_bias) in &candidates {
+                let lx = rx.rem_euclid(wf);
+                let ly = ry.clamp(24.0 * s, hf - 24.0 * s);
+                let dec_cand = 90.0 - (ly / hf) * 180.0;
+                let st_cand = (1.0 / dec_cand.to_radians().cos().abs().max(0.20)).min(3.5);
+
+                // Penalize proximity to ANY bright constellation star
+                let mut pen = 0.0f32;
+                let half_w_ang = (c.name.len() as f32 * 3.1 + 10.0) * s;
+                let half_h_ang = 10.5 * s;
+                for &(sx, sy) in &all_star_px {
+                    let mut dx = (sx - lx).abs();
+                    dx = dx.min(wf - dx) / st_cand;
+                    let dy = (sy - ly).abs();
+                    let rx_o = (dx - half_w_ang).max(0.0);
+                    let ry_o = (dy - half_h_ang).max(0.0);
+                    let d = (rx_o * rx_o + ry_o * ry_o).sqrt();
+                    if d < 10.0 * s {
+                        pen += (10.0 * s - d) * 3.5;
+                    }
+                }
+                // Penalize crossing ANY constellation's asterism lines
+                for &(ax, ay, bx, by) in &all_edges_px {
+                    let mid_ex = 0.5 * (ax + bx);
+                    let mut lx_rel = lx;
+                    if lx_rel - mid_ex > wf * 0.5 {
+                        lx_rel -= wf;
+                    } else if lx_rel - mid_ex < -wf * 0.5 {
+                        lx_rel += wf;
+                    }
+                    let vx = bx - ax;
+                    let vy = by - ay;
+                    let len2 = (vx * vx + vy * vy).max(1e-4);
+                    let t = (((lx_rel - ax) * vx + (ly - ay) * vy) / len2).clamp(0.0, 1.0);
+                    let px_seg = ax + vx * t;
+                    let py_seg = ay + vy * t;
+                    let d_seg = (((lx_rel - px_seg) / st_cand).powi(2) + (ly - py_seg).powi(2)).sqrt();
+                    if d_seg < 12.5 * s {
+                        pen += (12.5 * s - d_seg) * 3.0;
+                    }
+                }
+                // Penalize drifting closer to a NEIGHBOR constellation's center than to our own!
+                let mut d_ctr = (lx - cx_raw).abs();
+                d_ctr = d_ctr.min(wf - d_ctr) / st_cand;
+                let dist_self = (d_ctr * d_ctr + (ly - cy_raw).powi(2)).sqrt();
+                for (oi, &(ocx, ocy)) in all_centers_px.iter().enumerate() {
+                    if oi == ci_self {
+                        continue;
+                    }
+                    let mut odx = (lx - ocx).abs();
+                    odx = odx.min(wf - odx) / st_cand;
+                    let dist_other = (odx * odx + (ly - ocy).powi(2)).sqrt();
+                    if dist_other < dist_self * 1.08 {
+                        pen += (dist_self * 1.08 - dist_other) * 2.2;
+                    }
+                }
+                // Penalize overlap with already-placed labels
+                for &(plx, ply, plhw, plhh) in &placed_labels {
+                    let mut dx = (plx - lx).abs();
+                    dx = dx.min(wf - dx);
+                    let dy = (ply - ly).abs();
+                    if dx < (plhw + half_w_ang * st_cand) && dy < (plhh + half_h_ang) {
+                        pen += 120.0;
+                    }
+                }
+                let score = pref_bias - pen - (dist_self / s) * 0.04;
+                if score > best_score {
+                    best_score = score;
+                    best_lx = lx;
+                    best_ly = ly;
+                }
             }
-            if let (Some(ref tf), Ok(sbr)) = (&tf_sub, rt.CreateSolidColorBrush(&rgb_f(0x88AED8, 0.58), None)) {
-                let wide: Vec<u16> = c.iau.encode_utf16().collect();
-                rt.DrawText(
-                    &wide,
-                    tf,
-                    &D2D_RECT_F { left: lx - box_w, top: ly + 5.5 * s, right: lx + box_w, bottom: ly + 15.0 * s },
-                    &sbr,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
+
+            let dec_lbl = 90.0 - (best_ly / hf) * 180.0;
+            let l_stretch = (1.0 / dec_lbl.to_radians().cos().abs().max(0.20)).min(2.2);
+            let box_w = 88.0 * s * l_stretch;
+            let est_hw = (c.name.len() as f32 * 3.1 + 10.0) * s * l_stretch;
+            placed_labels.push((best_lx, best_ly, est_hw, 11.0 * s));
+
+            let up_name = c.name.to_uppercase();
+            let wide_name: Vec<u16> = up_name.encode_utf16().collect();
+            let wide_iau: Vec<u16> = c.iau.encode_utf16().collect();
+            let shadow_br = rt.CreateSolidColorBrush(&rgb_f(0x020610, 0.85), None).ok();
+            let name_br = rt.CreateSolidColorBrush(&rgb_f(0xC2E2FF, 0.90), None).ok();
+            let iau_br = rt.CreateSolidColorBrush(&rgb_f(0x88B2DC, 0.62), None).ok();
+
+            // Wrap-duplicate label if close to the RA = 0h/24h texture edge so it never clips!
+            let mut draw_xs = [best_lx, -1e9, -1e9];
+            let mut n_xs = 1usize;
+            if best_lx < box_w {
+                draw_xs[n_xs] = best_lx + wf;
+                n_xs += 1;
+            } else if best_lx > wf - box_w {
+                draw_xs[n_xs] = best_lx - wf;
+                n_xs += 1;
+            }
+            for &lx in &draw_xs[..n_xs] {
+                if let (Some(ref tf), Some(ref tbr)) = (&tf_name, &name_br) {
+                    if let Some(ref sbr) = shadow_br {
+                        rt.DrawText(
+                            &wide_name,
+                            tf,
+                            &D2D_RECT_F {
+                                left: lx - box_w + 0.9 * s,
+                                top: best_ly - 7.0 * s + 0.9 * s,
+                                right: lx + box_w + 0.9 * s,
+                                bottom: best_ly + 6.5 * s + 0.9 * s,
+                            },
+                            sbr,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                    rt.DrawText(
+                        &wide_name,
+                        tf,
+                        &D2D_RECT_F { left: lx - box_w, top: best_ly - 7.0 * s, right: lx + box_w, bottom: best_ly + 6.5 * s },
+                        tbr,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+                if let (Some(ref tf), Some(ref sbr)) = (&tf_sub, &iau_br) {
+                    rt.DrawText(
+                        &wide_iau,
+                        tf,
+                        &D2D_RECT_F { left: lx - box_w, top: best_ly + 5.5 * s, right: lx + box_w, bottom: best_ly + 15.0 * s },
+                        sbr,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
             }
         }
 
@@ -839,8 +1013,9 @@ pub fn bake_stellarium_dome_4k(
         let cd = dec.cos();
         let sd = dec.sin();
         for px in 0..mw {
-            let ra = ((px as f32 + 0.5) / mw as f32) * TAU;
-            let dir = [cd * ra.sin(), sd, cd * ra.cos()];
+            // `theta = u * TAU = atan2(d.x, d.z)` matches `dirToEqUv(dir)` for inside-looking-out East-left sky!
+            let theta = ((px as f32 + 0.5) / mw as f32) * TAU;
+            let dir = [cd * theta.sin(), sd, cd * theta.cos()];
             let mut best_id = 0usize;
             let mut best_dot = -1.0f32;
             for (ci, c3) in centers_3d.iter().enumerate() {

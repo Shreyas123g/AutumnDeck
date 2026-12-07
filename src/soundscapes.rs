@@ -259,18 +259,31 @@ pub fn decode_pcm16_wav(bytes: &[u8]) -> Option<Vec<i16>> {
     if raw.len() < 4 {
         return None;
     }
-    let mut stereo = Vec::with_capacity(if channels == 1 { raw.len() } else { raw.len() / 2 });
+    let cap_samples = MAX_CUSTOM_PCM_SAMPLES & !1;
+    let raw_samples = if channels == 1 {
+        raw.len().min(cap_samples)
+    } else {
+        (raw.len() / 2).min(cap_samples)
+    };
+    let mut stereo = Vec::with_capacity(raw_samples);
     if channels == 2 {
         for ch in raw.chunks_exact(2) {
             stereo.push(i16::from_le_bytes([ch[0], ch[1]]));
+            if stereo.len() >= cap_samples {
+                break;
+            }
         }
     } else {
         for ch in raw.chunks_exact(2) {
             let s = i16::from_le_bytes([ch[0], ch[1]]);
             stereo.push(s);
             stereo.push(s);
+            if stereo.len() >= cap_samples {
+                break;
+            }
         }
     }
+    stereo.truncate(stereo.len() & !1);
     if stereo.len() < 4 {
         return None;
     }
@@ -279,7 +292,8 @@ pub fn decode_pcm16_wav(bytes: &[u8]) -> Option<Vec<i16>> {
     }
     // High-quality linear stereo resampler to 44.1 kHz
     let src_frames = stereo.len() / 2;
-    let dst_frames = ((src_frames as u64) * (SAMPLE_RATE as u64) / (src_rate as u64)) as usize;
+    let dst_frames = (((src_frames as u64) * (SAMPLE_RATE as u64) / (src_rate as u64)) as usize)
+        .min(cap_samples / 2);
     if dst_frames < 2 {
         return None;
     }
@@ -306,12 +320,13 @@ pub fn decode_audio_file_pcm(path: &Path) -> Option<Vec<i16>> {
     if !path.is_file() {
         return None;
     }
-    // Fast-path uncompressed PCM WAV without COM/MF overhead
+    // Fast-path uncompressed PCM WAV without COM/MF overhead (cap at 64 MB so huge WAVs stream safely via MF)
     if path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("wav"))
         .unwrap_or(false)
+        && fs::metadata(path).map(|m| m.len() <= 64 * 1024 * 1024).unwrap_or(false)
     {
         if let Ok(bytes) = fs::read(path) {
             if let Some(pcm) = decode_pcm16_wav(&bytes) {
@@ -383,6 +398,7 @@ pub fn decode_audio_file_pcm(path: &Path) -> Option<Vec<i16>> {
                     break;
                 }
             }
+            out.truncate(out.len() & !1);
             if out.len() >= 4 {
                 // Smooth 30ms fade-in/out on custom tracks so loop boundaries never click
                 let fade = (SAMPLE_RATE as usize * 30 / 1000).min(out.len() / 8);
@@ -789,11 +805,16 @@ impl SoundscapeEngine {
         }
     }
 
-    pub fn stop(&mut self) {
+    /// Non-blocking shutdown signal (safe during `WM_ENDSESSION` or before restoring taskbar on exit).
+    pub fn signal_stop(&self) {
         self.shared.shutdown.store(true, Ordering::Release);
         self.shared
             .track
             .store(SoundscapeTrack::Off as u8, Ordering::Release);
+    }
+
+    pub fn stop(&mut self) {
+        self.signal_stop();
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
@@ -804,6 +825,13 @@ impl Drop for SoundscapeEngine {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Decides whether `soundscape_worker_loop` should tear down and reopen `WAVE_MAPPER` after
+/// audio output errors or a stalled output device (e.g. headphone unplug, Bluetooth disconnect,
+/// or Modern Standby sleep/wake).
+pub(crate) fn should_reopen_wave_out(write_failed: bool, stalled_ticks: u16) -> bool {
+    write_failed || stalled_ticks >= 60
 }
 
 fn soundscape_worker_loop(shared: Arc<SoundscapeShared>) {
@@ -827,6 +855,7 @@ fn soundscape_worker_loop(shared: Arc<SoundscapeShared>) {
     let mut hdrs: [WAVEHDR; 2] = [WAVEHDR::default(), WAVEHDR::default()];
     let mut in_flight = [false; 2];
     let mut idle_fade_ticks = 0u8;
+    let mut stalled_ticks = 0u16;
 
     while !shared.shutdown.load(Ordering::Acquire) {
         let track = SoundscapeTrack::from_u8(shared.track.load(Ordering::Acquire));
@@ -844,6 +873,7 @@ fn soundscape_worker_loop(shared: Arc<SoundscapeShared>) {
         let active = track != SoundscapeTrack::Off && vol > 0 && !suppressed;
 
         if !active {
+            stalled_ticks = 0;
             if let Some(dev) = hwo {
                 if idle_fade_ticks < 2 {
                     idle_fade_ticks += 1;
@@ -868,9 +898,18 @@ fn soundscape_worker_loop(shared: Arc<SoundscapeShared>) {
                             unsafe {
                                 if waveOutPrepareHeader(dev, &mut hdrs[i], size_of::<WAVEHDR>() as u32)
                                     == 0
-                                    && waveOutWrite(dev, &mut hdrs[i], size_of::<WAVEHDR>() as u32) == 0
                                 {
-                                    in_flight[i] = true;
+                                    if waveOutWrite(dev, &mut hdrs[i], size_of::<WAVEHDR>() as u32)
+                                        == 0
+                                    {
+                                        in_flight[i] = true;
+                                    } else {
+                                        let _ = waveOutUnprepareHeader(
+                                            dev,
+                                            &mut hdrs[i],
+                                            size_of::<WAVEHDR>() as u32,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -902,17 +941,21 @@ fn soundscape_worker_loop(shared: Arc<SoundscapeShared>) {
             if rc == 0 && !raw.0.is_null() {
                 hwo = Some(raw);
                 in_flight = [false; 2];
+                stalled_ticks = 0;
             } else {
                 thread::sleep(Duration::from_millis(500));
                 continue;
             }
         }
 
-        let dev = hwo.unwrap();
+        let Some(dev) = hwo else {
+            continue;
+        };
         let norm_v = (vol as f32) / 100.0;
         let target_gain = (norm_v * norm_v) * 0.72;
 
         let mut submitted = false;
+        let mut write_failed = false;
         for i in 0..2 {
             let ready = !in_flight[i] || (hdrs[i].dwFlags & WHDR_DONE) != 0;
             if ready {
@@ -933,14 +976,37 @@ fn soundscape_worker_loop(shared: Arc<SoundscapeShared>) {
                     ..Default::default()
                 };
                 unsafe {
-                    if waveOutPrepareHeader(dev, &mut hdrs[i], size_of::<WAVEHDR>() as u32) == 0
-                        && waveOutWrite(dev, &mut hdrs[i], size_of::<WAVEHDR>() as u32) == 0
-                    {
-                        in_flight[i] = true;
-                        submitted = true;
+                    if waveOutPrepareHeader(dev, &mut hdrs[i], size_of::<WAVEHDR>() as u32) == 0 {
+                        if waveOutWrite(dev, &mut hdrs[i], size_of::<WAVEHDR>() as u32) == 0 {
+                            in_flight[i] = true;
+                            submitted = true;
+                        } else {
+                            let _ = waveOutUnprepareHeader(
+                                dev,
+                                &mut hdrs[i],
+                                size_of::<WAVEHDR>() as u32,
+                            );
+                            write_failed = true;
+                            break;
+                        }
+                    } else {
+                        write_failed = true;
+                        break;
                     }
                 }
             }
+        }
+        if submitted {
+            stalled_ticks = 0;
+        } else {
+            stalled_ticks = stalled_ticks.saturating_add(1);
+        }
+        if should_reopen_wave_out(write_failed, stalled_ticks) {
+            close_wave_out(dev, &mut hdrs, &mut in_flight);
+            hwo = None;
+            stalled_ticks = 0;
+            thread::sleep(Duration::from_millis(320));
+            continue;
         }
         thread::sleep(Duration::from_millis(if submitted { 18 } else { 25 }));
     }
@@ -1041,6 +1107,48 @@ mod tests {
         }
         let pcm = decode_pcm16_wav(&wav).expect("valid 24kHz WAV must decode & resample");
         assert!(pcm.len() >= 12);
+        assert_eq!(pcm.len() % 2, 0);
         assert!(decode_pcm16_wav(b"not a wav").is_none());
+    }
+
+    #[test]
+    fn high_stability_soundscape_device_recovery_wav_cap_and_dsp_stress() {
+        // Audio device recovery trigger: write error or >= 60 stalled ticks (~1.5s)
+        assert!(!should_reopen_wave_out(false, 0));
+        assert!(!should_reopen_wave_out(false, 59));
+        assert!(should_reopen_wave_out(false, 60));
+        assert!(should_reopen_wave_out(true, 0));
+
+        // Malformed / degenerate WAV inputs must return None cleanly (never panic or OOM)
+        assert!(decode_pcm16_wav(&[]).is_none());
+        assert!(decode_pcm16_wav(b"RIFF\x00\x00\x00\x00WAVEfmt ").is_none());
+        let mut bad_rate_wav = Vec::new();
+        bad_rate_wav.extend_from_slice(b"RIFF");
+        bad_rate_wav.extend_from_slice(&44u32.to_le_bytes());
+        bad_rate_wav.extend_from_slice(b"WAVEfmt ");
+        bad_rate_wav.extend_from_slice(&16u32.to_le_bytes());
+        bad_rate_wav.extend_from_slice(&1u16.to_le_bytes());
+        bad_rate_wav.extend_from_slice(&2u16.to_le_bytes());
+        bad_rate_wav.extend_from_slice(&0u32.to_le_bytes()); // 0 Hz invalid
+        bad_rate_wav.extend_from_slice(&0u32.to_le_bytes());
+        bad_rate_wav.extend_from_slice(&4u16.to_le_bytes());
+        bad_rate_wav.extend_from_slice(&16u16.to_le_bytes());
+        bad_rate_wav.extend_from_slice(b"data");
+        bad_rate_wav.extend_from_slice(&8u32.to_le_bytes());
+        bad_rate_wav.extend_from_slice(&[1u8; 8]);
+        assert!(decode_pcm16_wav(&bad_rate_wav).is_none());
+
+        // Rapid track-switching DSP stress test across all tracks (zero panics / bounded PCM)
+        let mut dsp = AmbientDsp::new();
+        let mut buf = vec![0i16; 512];
+        let mut all = SoundscapeTrack::ALL.to_vec();
+        all.extend_from_slice(&SoundscapeTrack::PLUS_THEME_TRACKS);
+        for round in 0..8 {
+            for &track in &all {
+                let gain = if round % 2 == 0 { 0.65 } else { 0.15 };
+                dsp.render_block(track, gain, &mut buf);
+                assert!(buf.iter().all(|&s| s.unsigned_abs() <= 32767));
+            }
+        }
     }
 }

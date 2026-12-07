@@ -2591,22 +2591,24 @@ impl MacDockEngine {
         if (!want_top_bar && !want_dock) || self.panes.is_empty() {
             return Vec::new();
         }
-        let dock_edge = match cfg.mac_dock_edge {
-            MacDockEdge::Bottom => crate::taskbar_hide::TaskbarEdge::Bottom,
-            MacDockEdge::Top => crate::taskbar_hide::TaskbarEdge::Top,
-            MacDockEdge::Left => crate::taskbar_hide::TaskbarEdge::Left,
-            MacDockEdge::Right => crate::taskbar_hide::TaskbarEdge::Right,
-        };
         let top_edge = match cfg.clean_top_bar_edge {
             CleanTopBarEdge::Top => crate::taskbar_hide::TaskbarEdge::Top,
             CleanTopBarEdge::Bottom | CleanTopBarEdge::BottomStacked => {
                 crate::taskbar_hide::TaskbarEdge::Bottom
             }
         };
-        let stacked_bottom = cfg.is_bottom_stacked_top_bar();
         let floating_top = cfg.resolved_clean_top_bar_floating();
         let mut out = Vec::with_capacity(self.panes.len() * 2);
         for pane in &self.panes {
+            let pcfg = pane_effective_config(cfg, pane.is_primary);
+            let pane_edge = effective_pane_dock_edge(cfg, pane.is_primary);
+            let dock_edge = match pane_edge {
+                MacDockEdge::Bottom => crate::taskbar_hide::TaskbarEdge::Bottom,
+                MacDockEdge::Top => crate::taskbar_hide::TaskbarEdge::Top,
+                MacDockEdge::Left => crate::taskbar_hide::TaskbarEdge::Left,
+                MacDockEdge::Right => crate::taskbar_hide::TaskbarEdge::Right,
+            };
+            let stacked_bottom = pcfg.is_bottom_stacked_top_bar();
             let u = pane.dpi_u.max(0.75);
             let top_h = if want_top_bar {
                 if floating_top {
@@ -2622,7 +2624,7 @@ impl MacDockEngine {
             }
             if want_dock {
                 let (spec, is_vertical, _base_sz, shelf_cross, edge_gap, hud_wing_h) =
-                    dock_cross_metrics(cfg, u);
+                    dock_cross_metrics(&pcfg, u);
                 let eff_shelf = if pane.last_eff_shelf_cross > 16.0 {
                     pane.last_eff_shelf_cross
                 } else {
@@ -2757,6 +2759,7 @@ impl MacDockEngine {
                         keep_focus = true;
                         retry_hidden_tray_overflow_win_b(
                             self.hinst,
+                            self.icon_notify_hwnd,
                             req.bar_spec,
                             menu_theme,
                         );
@@ -3134,7 +3137,7 @@ impl MacDockEngine {
                     pt,
                     p.mon_rect,
                     p.shelf_rect,
-                    cfg.mac_dock_edge,
+                    effective_pane_dock_edge(cfg, p.is_primary),
                     p.dpi_u,
                 )
             });
@@ -14844,9 +14847,10 @@ unsafe fn sync_rehide_tray_window(tray: HWND, was_tray_hidden: bool) {
     if tray.0.is_null() {
         return;
     }
-    if was_tray_hidden && !TRAY_OVERFLOW_ABORT.load(std::sync::atomic::Ordering::SeqCst) {
-        // Use SetWindowPos(..., SWP_HIDEWINDOW | SWP_NOSENDCHANGING) instead of ShowWindow(SW_HIDE)
-        // so Explorer's AppBar manager never mutates rcWork or triggers maximized-window reflows.
+    let aborted = TRAY_OVERFLOW_ABORT.load(std::sync::atomic::Ordering::SeqCst);
+    if was_tray_hidden && !aborted {
+        // Use SetWindowPos(..., SWP_HIDEWINDOW | SWP_NOSENDCHANGING) first so Explorer's AppBar
+        // manager never mutates rcWork or triggers maximized-window reflows.
         let _ = SetWindowPos(
             tray,
             None,
@@ -14863,17 +14867,32 @@ unsafe fn sync_rehide_tray_window(tray: HWND, was_tray_hidden: bool) {
                 | SWP_HIDEWINDOW,
         );
         let _ = SendMessageTimeoutW(tray, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 50, None);
-        for _ in 0..10 {
+        for _ in 0..8 {
             if !IsWindowVisible(tray).as_bool() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(12));
         }
+        // Win11 24H2/26H2 XAML fallback: if Explorer refused or reverted SWP_HIDEWINDOW,
+        // force SW_HIDE asynchronously and confirm hidden before unclipping the 0x0 region!
+        if IsWindowVisible(tray).as_bool() {
+            let _ = ShowWindowAsync(tray, SW_HIDE);
+            let _ = SendMessageTimeoutW(tray, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 50, None);
+            for _ in 0..10 {
+                if !IsWindowVisible(tray).as_bool() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
+        }
         let _ = DwmFlush();
         std::thread::sleep(Duration::from_millis(12));
     }
-    // Restore normal full region only AFTER Shell_TrayWnd is confirmed hidden so zero frames flash.
-    set_tray_region_hidden(tray, false);
+    // Restore normal full region ONLY when aborted OR Shell_TrayWnd is confirmed hidden,
+    // so a stubbornly visible Shell_TrayWnd can never flash unclipped on top of the Dock.
+    if aborted || !was_tray_hidden || !IsWindowVisible(tray).as_bool() {
+        set_tray_region_hidden(tray, false);
+    }
 }
 
 pub const WM_APP_TRAY_OVERFLOW_FALLBACK: u32 = WM_APP + 33;
@@ -17882,6 +17901,7 @@ unsafe fn anchor_and_monitor_tray_overflow(
     apply_dock_theme_to_tray_overflow(ov, menu_theme);
     park_ov(ov, true);
     if was_tray_hidden {
+        set_tray_region_hidden(tray, true);
         let _ = crate::taskbar_hide::TaskbarHider::restore_work_areas_and_refit(saved_wa);
     }
     let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -17903,6 +17923,7 @@ unsafe fn anchor_and_monitor_tray_overflow(
             settled_repark = true;
             park_ov(ov, false);
             if was_tray_hidden {
+                set_tray_region_hidden(tray, true);
                 let _ = crate::taskbar_hide::TaskbarHider::restore_work_areas_and_refit(saved_wa);
             }
         }
@@ -18274,6 +18295,7 @@ unsafe fn anchor_and_monitor_tray_overflow(
 
 fn retry_hidden_tray_overflow_win_b(
     hinst: HINSTANCE,
+    notify_hwnd: HWND,
     bar_spec: TrayBarSpec,
     menu_theme: crate::glass_menu::GlassMenuTheme,
 ) {
@@ -18282,15 +18304,24 @@ fn retry_hidden_tray_overflow_win_b(
     }
     TRAY_OVERFLOW_ABORT.store(false, std::sync::atomic::Ordering::SeqCst);
     let hinst_raw = hinst.0 as isize;
+    let notify_raw = notify_hwnd.0 as isize;
     std::thread::spawn(move || unsafe {
-        struct BusyGuard;
+        struct BusyGuard {
+            notify_raw: isize,
+        }
         impl Drop for BusyGuard {
             fn drop(&mut self) {
                 TRAY_OVERFLOW_SUMMONING.store(false, std::sync::atomic::Ordering::SeqCst);
                 TRAY_OVERFLOW_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+                let nhw = HWND(self.notify_raw as *mut c_void);
+                if !nhw.0.is_null() && unsafe { IsWindow(Some(nhw)).as_bool() } {
+                    let _ = unsafe {
+                        PostMessageW(Some(nhw), WM_APP_TRAY_OVERFLOW_DONE, WPARAM(0), LPARAM(0))
+                    };
+                }
             }
         }
-        let _guard = BusyGuard;
+        let _guard = BusyGuard { notify_raw };
 
         let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
@@ -18495,6 +18526,9 @@ fn toggle_hidden_tray_overflow(
             }
             if ov.0.is_null() && !TRAY_OVERFLOW_ABORT.load(std::sync::atomic::Ordering::SeqCst) {
                 ov = trigger_tray_chevron_win_b(tray);
+            }
+            if was_tray_hidden && !ov.0.is_null() {
+                set_tray_region_hidden(tray, true);
             }
         }
 
@@ -26240,5 +26274,69 @@ mod tests {
         let prim = pane_effective_config(&cfg, true);
         assert_eq!(prim.mac_dock_edge, MacDockEdge::Bottom);
         assert!(matches!(prim, std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn high_stability_secondary_dock_edge_work_area_and_stress_layout() {
+        let hinst = unsafe {
+            windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+                .map(|m| HINSTANCE(m.0))
+                .unwrap_or_default()
+        };
+        let mut eng = MacDockEngine::new(hinst);
+        let m1 = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let m2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        eng.panes.push(DockMonitorPane::new(m1, true));
+        eng.panes.push(DockMonitorPane::new(m2, false));
+
+        let mut cfg = AppConfig::default();
+        cfg.mac_dock_enabled = true;
+        cfg.clean_top_bar_enabled = false;
+        cfg.mac_dock_hide = MacDockHideMode::AlwaysVisible;
+        cfg.mac_dock_edge = MacDockEdge::Bottom;
+        cfg.secondary_dock_edge = Some(MacDockEdge::Right);
+
+        let reserves = eng.peek_work_area_reserves(&cfg);
+        assert_eq!(reserves.len(), 2);
+        assert_eq!(reserves[0].0, m1);
+        assert_eq!(reserves[0].1, crate::taskbar_hide::TaskbarEdge::Bottom);
+        assert!(reserves[0].2 > 20 && reserves[0].2 < 240);
+        assert_eq!(reserves[1].0, m2);
+        assert_eq!(
+            reserves[1].1,
+            crate::taskbar_hide::TaskbarEdge::Right,
+            "Secondary monitor work-area reserve MUST honor secondary_dock_edge independently"
+        );
+        assert!(reserves[1].2 > 20 && reserves[1].2 < 420);
+
+        // Stress across extreme monitor geometries & all 4 edges with zero panics / out-of-bounds
+        let monitors = [
+            RECT { left: 0, top: 0, right: 1024, bottom: 768 },
+            RECT { left: 0, top: 0, right: 3840, bottom: 2160 },
+            RECT { left: -1080, top: 0, right: 0, bottom: 1920 },
+            RECT { left: 0, top: 0, right: 3440, bottom: 1440 },
+        ];
+        for mon in monitors {
+            eng.panes.clear();
+            eng.panes.push(DockMonitorPane::new(mon, true));
+            for edge in [
+                MacDockEdge::Bottom,
+                MacDockEdge::Top,
+                MacDockEdge::Left,
+                MacDockEdge::Right,
+            ] {
+                cfg.mac_dock_edge = edge;
+                let res = eng.peek_work_area_reserves(&cfg);
+                assert_eq!(res.len(), 1);
+                assert!(res[0].2 > 0);
+                let wa = crate::taskbar_hide::TaskbarHider::apply_edge_reserve(
+                    res[0].0,
+                    res[0].1,
+                    res[0].2,
+                );
+                assert!(wa.right > wa.left && wa.bottom > wa.top);
+            }
+        }
+        eng.panes.clear();
     }
 }

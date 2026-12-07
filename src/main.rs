@@ -50,7 +50,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
@@ -185,6 +185,56 @@ const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
 const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
 const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+const PBT_APMRESUMESUSPEND_WP: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC_WP: usize = 0x0012;
+const WM_WTSSESSION_CHANGE_MSG: u32 = 0x02B1;
+const WTS_CONSOLE_CONNECT_WP: usize = 0x1;
+const WTS_REMOTE_CONNECT_WP: usize = 0x3;
+const WTS_SESSION_UNLOCK_WP: usize = 0x8;
+const NOTIFY_FOR_THIS_SESSION: u32 = 0;
+
+fn register_wts_session_notification(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        let Ok(hmod) = LoadLibraryW(w!("wtsapi32.dll")) else {
+            return false;
+        };
+        let Some(fp) = GetProcAddress(hmod, windows::core::s!("WTSRegisterSessionNotification")) else {
+            return false;
+        };
+        let func: unsafe extern "system" fn(HWND, u32) -> i32 = std::mem::transmute(fp);
+        func(hwnd, NOTIFY_FOR_THIS_SESSION) != 0
+    }
+}
+
+fn unregister_wts_session_notification(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let Ok(hmod) = LoadLibraryW(w!("wtsapi32.dll")) else {
+            return;
+        };
+        if let Some(fp) = GetProcAddress(hmod, windows::core::s!("WTSUnRegisterSessionNotification")) {
+            let func: unsafe extern "system" fn(HWND) -> i32 = std::mem::transmute(fp);
+            let _ = func(hwnd);
+        }
+    }
+}
+
+fn is_power_resume_event(wparam: usize) -> bool {
+    matches!(wparam, PBT_APMRESUMESUSPEND_WP | PBT_APMRESUMEAUTOMATIC_WP)
+}
+
+fn is_session_unlock_or_connect_event(wparam: usize) -> bool {
+    matches!(
+        wparam,
+        WTS_SESSION_UNLOCK_WP | WTS_CONSOLE_CONNECT_WP | WTS_REMOTE_CONNECT_WP
+    )
+}
 
 struct AppState {
     hidden_hwnd: HWND,
@@ -203,6 +253,8 @@ struct AppState {
     peek_leave_ticks: u8,
     preview_hold_ticks: u8,
     boot_settle_ticks: u8,
+    settle_hide_retries: u8,
+    wts_registered: bool,
     viz_timer_ms: u32,
     dock_timer_ms: u32,
     dock_hi_res_timer: bool,
@@ -273,6 +325,10 @@ impl AppState {
                     *h = HWINEVENTHOOK::default();
                 }
             }
+        }
+        if self.wts_registered {
+            unregister_wts_session_notification(self.hidden_hwnd);
+            self.wts_registered = false;
         }
     }
 }
@@ -856,6 +912,8 @@ fn main() {
         peek_leave_ticks: 0,
         preview_hold_ticks: 0,
         boot_settle_ticks: 8,
+        settle_hide_retries: 0,
+        wts_registered: false,
         viz_timer_ms: 0,
         dock_timer_ms: 0,
         dock_hi_res_timer: false,
@@ -1132,6 +1190,19 @@ unsafe extern "system" fn win_event_proc(
     };
 
     if event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND {
+        if event == EVENT_SYSTEM_FOREGROUND
+            && state.hider.is_hidden
+            && !state.hider.peek_visible
+            && !mac_dock::is_tray_overflow_active()
+            && state.hider.handle_show_event(hwnd)
+        {
+            let _ = PostMessageW(
+                Some(state.hidden_hwnd),
+                WM_APP_TASKBAR_SHOW_EVT,
+                WPARAM(hwnd.0 as usize),
+                LPARAM(0),
+            );
+        }
         if state.config.mac_dock_enabled {
             post_dock_sync();
         }
@@ -1147,14 +1218,15 @@ unsafe extern "system" fn win_event_proc(
         if state.hider.is_hidden
             && !state.hider.peek_visible
             && !mac_dock::is_tray_overflow_active()
+            && state.hider.handle_show_event(hwnd)
         {
-            state.hider.handle_show_event(hwnd);
             let _ = PostMessageW(
                 Some(state.hidden_hwnd),
                 WM_APP_TASKBAR_SHOW_EVT,
                 WPARAM(hwnd.0 as usize),
                 LPARAM(0),
             );
+            return;
         }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
@@ -1186,6 +1258,19 @@ unsafe extern "system" fn win_event_proc(
     }
 
     if event == EVENT_OBJECT_REORDER {
+        if state.hider.is_hidden
+            && !state.hider.peek_visible
+            && !mac_dock::is_tray_overflow_active()
+            && state.hider.handle_show_event(hwnd)
+        {
+            let _ = PostMessageW(
+                Some(state.hidden_hwnd),
+                WM_APP_TASKBAR_SHOW_EVT,
+                WPARAM(hwnd.0 as usize),
+                LPARAM(0),
+            );
+            return;
+        }
         if native_pill_active {
             let tray_hw = state.styler.tracked_tray_hwnd();
             if !tray_hw.0.is_null() && (hwnd == tray_hw || GetAncestor(hwnd, GA_ROOT) == tray_hw) {
@@ -1602,8 +1687,17 @@ unsafe extern "system" fn global_wnd_proc(
                 && !state.hider.peek_visible
                 && !mac_dock::is_tray_overflow_active()
             {
-                state.hider.handle_show_event(target);
+                let _ = state.hider.handle_show_event(target);
+                if state.hider.any_target_taskbar_visible() {
+                    let _ = state.hider.settle_hidden(false);
+                }
                 state.styler.hide_overlays();
+                if state.config.mac_dock_enabled && !state.game_mode_active {
+                    state.mac_dock.ensure_panes_topmost();
+                    // Multi-wave settle catches Win11 XAML re-shows 50-240ms after Start/Search/Win+N
+                    state.settle_hide_retries = state.settle_hide_retries.max(2);
+                    let _ = SetTimer(Some(state.hidden_hwnd), TIMER_SETTLE_HIDE, 85, None);
+                }
             }
             LRESULT(0)
         }
@@ -1704,6 +1798,7 @@ unsafe extern "system" fn global_wnd_proc(
                 state.hooks = [hook_show, hook_loc, hook_fg, hook_move, hook_min];
                 let win_events_ok = !hook_show.0.is_null() && !hook_fg.0.is_null();
                 state.mac_dock.set_win_event_hooks_active(win_events_ok);
+                state.wts_registered = register_wts_session_notification(state.hidden_hwnd);
 
                 if state.hider.main_taskbar_exists() {
                     add_tray_icon(
@@ -1943,7 +2038,7 @@ unsafe extern "system" fn global_wnd_proc(
                 // Only touch Shell_TrayWnd or rcWork if Explorer actually drifted (never trigger
                 // spurious workarea changes or maximized-window refits after closing `^` overflow!).
                 let mut wa_changed = false;
-                if TaskbarHider::is_main_taskbar_visible() {
+                if state.hider.any_target_taskbar_visible() {
                     wa_changed |= state.hider.settle_hidden(dock_reserves.is_empty());
                 }
                 if !dock_reserves.is_empty() {
@@ -1954,6 +2049,11 @@ unsafe extern "system" fn global_wnd_proc(
                     state.self_workarea_broadcast_until =
                         Some(Instant::now() + Duration::from_millis(1200));
                 }
+                if !state.game_mode_active {
+                    state.mac_dock.ensure_panes_topmost();
+                }
+                state.settle_hide_retries = state.settle_hide_retries.max(1);
+                let _ = SetTimer(Some(state.hidden_hwnd), TIMER_SETTLE_HIDE, 120, None);
                 state.mac_dock.mark_dirty_paint();
             }
             LRESULT(0)
@@ -2024,7 +2124,16 @@ unsafe extern "system" fn global_wnd_proc(
                                 Some(Instant::now() + Duration::from_millis(1200));
                         }
                         state.styler.hide_overlays();
+                        if state.config.mac_dock_enabled && !state.game_mode_active {
+                            state.mac_dock.ensure_panes_topmost();
+                        }
+                        if state.settle_hide_retries > 0 {
+                            state.settle_hide_retries -= 1;
+                            let _ = SetTimer(Some(state.hidden_hwnd), TIMER_SETTLE_HIDE, 160, None);
+                        }
                         write_status_snapshot("SETTLE", state);
+                    } else {
+                        state.settle_hide_retries = 0;
                     }
                 }
                 TIMER_EVAL_DEBOUNCE => {
@@ -2120,6 +2229,19 @@ unsafe extern "system" fn global_wnd_proc(
                 }
                 TIMER_EDGE_PEEK => {
                     if state.config.mac_dock_enabled {
+                        if state.hider.is_hidden
+                            && !state.hider.peek_visible
+                            && !mac_dock::is_tray_overflow_active()
+                            && state.mac_dock.is_active()
+                            && TaskbarHider::is_main_taskbar_visible()
+                        {
+                            let _ = state.hider.settle_hidden(false);
+                            if !state.game_mode_active {
+                                state.mac_dock.ensure_panes_topmost();
+                            }
+                            state.settle_hide_retries = state.settle_hide_retries.max(1);
+                            let _ = SetTimer(Some(state.hidden_hwnd), TIMER_SETTLE_HIDE, 110, None);
+                        }
                         if state.dock_timer_ms == 0 {
                             state.mac_dock.tick_idle_poll(&state.config);
                             update_dock_timer(state);
@@ -2272,7 +2394,7 @@ unsafe extern "system" fn global_wnd_proc(
                             dock_active,
                             state.hider.peek_visible,
                             tray_ov_active,
-                            TaskbarHider::any_taskbar_visible(),
+                            state.hider.any_target_taskbar_visible(),
                         ) {
                             let reserves = state.mac_dock.peek_work_area_reserves(&state.config);
                             let expand_wa = !state.game_mode_active && reserves.is_empty();
@@ -2590,6 +2712,42 @@ unsafe extern "system" fn global_wnd_proc(
             evaluate_mode_and_apply(state, false);
             if !state.config.mac_dock_enabled {
                 schedule_pill_rechecks(state.hidden_hwnd);
+            }
+            LRESULT(0)
+        }
+        m if m == WM_POWERBROADCAST_MSG => {
+            if !state.shutting_down && is_power_resume_event(wparam.0) {
+                if state.hider.is_hidden
+                    && !state.hider.peek_visible
+                    && !mac_dock::is_tray_overflow_active()
+                {
+                    let _ = state.hider.settle_hidden(false);
+                }
+                if state.config.mac_dock_enabled && !state.game_mode_active {
+                    state.mac_dock.ensure_panes_topmost();
+                    state.settle_hide_retries = state.settle_hide_retries.max(3);
+                    let _ = SetTimer(Some(state.hidden_hwnd), TIMER_SETTLE_HIDE, 120, None);
+                }
+                let _ = SetTimer(Some(state.hidden_hwnd), TIMER_DISPLAY_SETTLE, 850, None);
+                diagnostics::record_event("POWER", "resume_reconcile_taskbar_and_dock");
+            }
+            LRESULT(1)
+        }
+        m if m == WM_WTSSESSION_CHANGE_MSG => {
+            if !state.shutting_down && is_session_unlock_or_connect_event(wparam.0) {
+                if state.hider.is_hidden
+                    && !state.hider.peek_visible
+                    && !mac_dock::is_tray_overflow_active()
+                {
+                    let _ = state.hider.settle_hidden(false);
+                }
+                if state.config.mac_dock_enabled && !state.game_mode_active {
+                    state.mac_dock.ensure_panes_topmost();
+                    state.settle_hide_retries = state.settle_hide_retries.max(3);
+                    let _ = SetTimer(Some(state.hidden_hwnd), TIMER_SETTLE_HIDE, 120, None);
+                }
+                let _ = SetTimer(Some(state.hidden_hwnd), TIMER_DISPLAY_SETTLE, 700, None);
+                diagnostics::record_event("SESSION", "unlock_reconcile_taskbar_and_dock");
             }
             LRESULT(0)
         }
@@ -2982,16 +3140,33 @@ fn handle_settings_command(state: &mut AppState, cmd: SettingsCommand, prev_pill
             write_status_snapshot("STYLE", state);
         }
         SettingsCommand::LayoutPrefUpdated => {
-            if state.hider.is_hidden && state.config.mode != TaskbarMode::StealthHide {
-                state.hider.peek_show(true);
-                state.preview_hold_ticks = 30;
+            if state.config.mac_dock_enabled {
+                // Never peek-show the native Windows taskbar above the interactive Dock!
+                // Explorer broadcasts WM_SETTINGCHANGE after registry pref writes, so re-assert
+                // hidden state + Dock topmost instead.
+                if state.hider.is_hidden && !mac_dock::is_tray_overflow_active() {
+                    let _ = state.hider.settle_hidden(false);
+                    if !state.game_mode_active {
+                        state.mac_dock.ensure_panes_topmost();
+                    }
+                    state.settle_hide_retries = state.settle_hide_retries.max(2);
+                    unsafe {
+                        let _ = SetTimer(Some(state.hidden_hwnd), TIMER_SETTLE_HIDE, 120, None);
+                    }
+                }
+                write_status_snapshot("LAYOUT", state);
+            } else {
+                if state.hider.is_hidden && state.config.mode != TaskbarMode::StealthHide {
+                    state.hider.peek_show(true);
+                    state.preview_hold_ticks = 30;
+                }
+                state.styler.invalidate_for_layout_change();
+                if !state.hider.is_hidden || state.hider.peek_visible {
+                    state.styler.sync_taskbar(&state.config, true);
+                    schedule_pill_rechecks(state.hidden_hwnd);
+                }
+                write_status_snapshot("LAYOUT", state);
             }
-            state.styler.invalidate_for_layout_change();
-            if !state.hider.is_hidden || state.hider.peek_visible {
-                state.styler.sync_taskbar(&state.config, true);
-                schedule_pill_rechecks(state.hidden_hwnd);
-            }
-            write_status_snapshot("LAYOUT", state);
         }
         SettingsCommand::WidgetsConfigUpdated => {
             sync_clock_24h_if_changed(state);
@@ -3818,19 +3993,22 @@ fn evaluate_mode_and_apply(state: &mut AppState, force_style: bool) {
             state.mode_switch_settle_until =
                 Some(Instant::now() + Duration::from_millis(550));
             wa_mutated |= state.hider.hide(expand_wa);
+            state.settle_hide_retries = state.settle_hide_retries.max(2);
             unsafe {
                 let _ = SetTimer(Some(state.hidden_hwnd), TIMER_SETTLE_HIDE, 140, None);
             }
         } else if state.hider.peek_visible {
             state.hider.peek_hide(false);
-        } else if (force_style || TaskbarHider::any_taskbar_visible())
+        } else if (force_style || state.hider.any_target_taskbar_visible())
             && !mac_dock::is_tray_overflow_active()
         {
             wa_mutated |= state.hider.settle_hidden(expand_wa);
-            state.mac_dock.ensure_panes_topmost();
         }
         sync_dock_snapshots(state);
         state.mac_dock.sync(&state.config);
+        if !state.game_mode_active {
+            state.mac_dock.ensure_panes_topmost();
+        }
         // Avoid duplicate SPI_SETWORKAREA pass when hide(true) already expanded full work area.
         if !expand_wa || !was_visible_tb {
             wa_mutated |= TaskbarHider::apply_dock_work_area(&dock_reserves);
@@ -4235,7 +4413,7 @@ fn fast_os_session_shutdown(state: &mut AppState) {
     }
     state.shutting_down = true;
     state.os_session_ending = true;
-    state.soundscape.stop();
+    state.soundscape.signal_stop();
     set_dock_hi_res_timer(state, false);
     if state.config_dirty {
         state.config_dirty = false;
@@ -4272,7 +4450,7 @@ fn restore_on_exit(state: &mut AppState) {
         return;
     }
     state.shutting_down = true;
-    state.soundscape.stop();
+    state.soundscape.signal_stop();
     set_dock_hi_res_timer(state, false);
     if state.config_dirty {
         state.config_dirty = false;
@@ -4320,6 +4498,7 @@ fn restore_on_exit(state: &mut AppState) {
     state.mac_dock.cleanup();
     state.widgets.cleanup();
     state.wallpaper.cleanup();
+    state.soundscape.stop();
     crate::taskbar_styler::evict_all();
     crate::dock_themes::clear_luxury_hud_caches();
     crate::desktop_widgets::evict_tf_cache();
@@ -4832,5 +5011,47 @@ mod tests {
         assert_eq!(live_cfg.soundscape_custom_path, r"C:\Music\lofi.mp3");
         assert!(live_cfg.smart_rules_enabled);
         assert_eq!(live_cfg.wallpaper_theme, config::LiveWallpaperTheme::AnimeGirlLofiRainRoom);
+    }
+
+    #[test]
+    fn high_stability_dock_taskbar_and_recovery_guards() {
+        // Sleep/wake & session unlock event matchers
+        assert!(is_power_resume_event(PBT_APMRESUMESUSPEND_WP));
+        assert!(is_power_resume_event(PBT_APMRESUMEAUTOMATIC_WP));
+        assert!(!is_power_resume_event(0x0004)); // PBT_APMSUSPEND
+        assert!(!is_power_resume_event(0x000A)); // PBT_APMPOWERSTATUSCHANGE
+
+        assert!(is_session_unlock_or_connect_event(WTS_SESSION_UNLOCK_WP));
+        assert!(is_session_unlock_or_connect_event(WTS_CONSOLE_CONNECT_WP));
+        assert!(is_session_unlock_or_connect_event(WTS_REMOTE_CONNECT_WP));
+        assert!(!is_session_unlock_or_connect_event(0x7)); // WTS_SESSION_LOCK
+        assert!(!is_session_unlock_or_connect_event(0x6)); // WTS_SESSION_LOGOFF
+
+        // 200-iteration interleaved widget drag + soundscape + smart-rule stress check
+        let mut live = AppConfig::default();
+        live.mac_dock_enabled = true;
+        live.soundscape_track = crate::soundscapes::SoundscapeTrack::LofiRainRhodes;
+        live.soundscape_volume_pct = 58;
+        live.smart_rules_enabled = true;
+        for step in 0..200i32 {
+            let mut w_cfg = AppConfig::default();
+            w_cfg.soundscape_track = crate::soundscapes::SoundscapeTrack::Off;
+            w_cfg.smart_rules_enabled = false;
+            w_cfg.mac_dock_enabled = false;
+            w_cfg.dt_x = 100 + step;
+            w_cfg.dt_y = 80 + (step % 50);
+            w_cfg.music_x = 400 + step;
+            w_cfg.music_y = 220 + (step % 40);
+            merge_widget_cfg_sync(&mut live, &w_cfg);
+            assert_eq!(live.dt_x, 100 + step);
+            assert_eq!(live.music_x, 400 + step);
+            assert!(live.mac_dock_enabled);
+            assert!(live.smart_rules_enabled);
+            assert_eq!(
+                live.soundscape_track,
+                crate::soundscapes::SoundscapeTrack::LofiRainRhodes
+            );
+            assert_eq!(live.soundscape_volume_pct, 58);
+        }
     }
 }

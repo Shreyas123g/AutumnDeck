@@ -318,11 +318,45 @@ impl TaskbarHider {
     /// Returns `true` if any native Windows taskbar (`Shell_TrayWnd` or `Shell_SecondaryTrayWnd`)
     /// is currently visible (e.g., spontaneously re-shown by Explorer after Start, UAC,
     /// notifications, display wake, or Shell restart).
+    #[allow(dead_code)]
     pub fn any_taskbar_visible() -> bool {
         unsafe {
             Self::collect_taskbar_hwnds()
                 .into_iter()
                 .any(|hw| IsWindowVisible(hw).as_bool())
+        }
+    }
+
+    /// Returns `true` if any *managed* native Windows taskbar is currently visible,
+    /// strictly honoring `self.include_secondary` so multi-monitor setups with Secondary
+    /// Display disabled never trigger spurious re-hide loops on unmanaged monitors.
+    pub fn any_target_taskbar_visible(&self) -> bool {
+        unsafe {
+            self.target_taskbar_hwnds()
+                .into_iter()
+                .any(|hw| IsWindowVisible(hw).as_bool())
+        }
+    }
+
+    /// Hides a native taskbar HWND cleanly without triggering Explorer's AppBar work-area
+    /// recalculation (`SWP_NOSENDCHANGING`) and without blocking if Explorer is hung.
+    unsafe fn hide_taskbar_hwnd_stealth(hw: HWND) {
+        if hw.0.is_null() || !IsWindowVisible(hw).as_bool() {
+            return;
+        }
+        let hung = IsHungAppWindow(hw).as_bool();
+        let mut flags = SWP_NOACTIVATE
+            | SWP_NOMOVE
+            | SWP_NOSIZE
+            | SWP_NOZORDER
+            | SWP_HIDEWINDOW
+            | SWP_NOSENDCHANGING;
+        if hung {
+            flags |= SWP_ASYNCWINDOWPOS;
+        }
+        let _ = SetWindowPos(hw, None, 0, 0, 0, 0, flags);
+        if IsWindowVisible(hw).as_bool() {
+            let _ = ShowWindowAsync(hw, SW_HIDE);
         }
     }
 
@@ -513,11 +547,9 @@ impl TaskbarHider {
                 }
             }
 
-            // Hide target taskbar windows asynchronously FIRST so Explorer cannot hang our UI thread
+            // Hide target taskbar windows stealthily FIRST so Explorer never thrashes rcWork or hangs our UI thread
             for hw in self.target_taskbar_hwnds() {
-                if IsWindowVisible(hw).as_bool() {
-                    let _ = ShowWindowAsync(hw, SW_HIDE);
-                }
+                Self::hide_taskbar_hwnd_stealth(hw);
             }
 
             if expand_workarea {
@@ -553,9 +585,7 @@ impl TaskbarHider {
         let mut wa_changed = false;
         unsafe {
             for hw in self.target_taskbar_hwnds() {
-                if IsWindowVisible(hw).as_bool() {
-                    let _ = ShowWindowAsync(hw, SW_HIDE);
-                }
+                Self::hide_taskbar_hwnd_stealth(hw);
             }
             if expand_workarea {
                 for mi in Self::query_all_monitors() {
@@ -1195,24 +1225,35 @@ impl TaskbarHider {
         }
     }
 
-    pub fn handle_show_event(&self, hwnd: HWND) {
-        if !self.is_hidden || self.peek_visible || hwnd.0.is_null() {
-            return;
+    /// Checks whether `hwnd` is a managed native taskbar class (`Shell_TrayWnd` or, when
+    /// enabled, `Shell_SecondaryTrayWnd`).
+    pub fn is_managed_taskbar_hwnd(&self, hwnd: HWND) -> bool {
+        if hwnd.0.is_null() {
+            return false;
         }
         unsafe {
             let mut buf = [0u16; 128];
             let len = GetClassNameW(hwnd, &mut buf);
-            if len > 0 {
-                let cls = String::from_utf16_lossy(&buf[..len as usize]);
-                if cls == "Shell_TrayWnd"
-                    || (self.include_secondary && cls == "Shell_SecondaryTrayWnd")
-                {
-                    if IsWindowVisible(hwnd).as_bool() {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                    }
-                }
+            if len <= 0 {
+                return false;
             }
+            let cls = String::from_utf16_lossy(&buf[..len as usize]);
+            cls == "Shell_TrayWnd"
+                || (self.include_secondary && cls == "Shell_SecondaryTrayWnd")
         }
+    }
+
+    /// Re-hides `hwnd` immediately if it is a managed native taskbar window and taskbar hiding
+    /// is currently active. Returns `true` iff `hwnd` matched a managed taskbar window so callers
+    /// can avoid flooding message queues for unrelated system windows.
+    pub fn handle_show_event(&self, hwnd: HWND) -> bool {
+        if !self.is_hidden || self.peek_visible || !self.is_managed_taskbar_hwnd(hwnd) {
+            return false;
+        }
+        unsafe {
+            Self::hide_taskbar_hwnd_stealth(hwnd);
+        }
+        true
     }
 }
 
@@ -1644,5 +1685,36 @@ mod tests {
         assert!(!classify_fullscreen_window(false, false, true, true, true));
         // Windowed game (does not cover monitor)
         assert!(!classify_fullscreen_window(false, false, false, false, false));
+    }
+
+    #[test]
+    fn high_stability_taskbar_hider_secondary_and_show_event_isolation() {
+        let mut h = TaskbarHider::new();
+        // Null HWND never matches or panics
+        assert!(!h.is_managed_taskbar_hwnd(HWND::default()));
+        assert!(!h.handle_show_event(HWND::default()));
+
+        // Never hides while not hidden or while intentional peek is visible
+        h.is_hidden = false;
+        h.peek_visible = false;
+        assert!(!h.handle_show_event(HWND::default()));
+        h.is_hidden = true;
+        h.peek_visible = true;
+        assert!(!h.handle_show_event(HWND::default()));
+        // Clear hidden flag before Drop so test never touches live desktop taskbar
+        h.is_hidden = false;
+        h.peek_visible = false;
+
+        // Stress-test apply_edge_reserve across all 4 edges + extreme thicknesses (never inverts)
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        for edge in [TaskbarEdge::Bottom, TaskbarEdge::Top, TaskbarEdge::Left, TaskbarEdge::Right] {
+            for thick in [-100, 0, 1, 48, 96, 500, 5000] {
+                let r = TaskbarHider::apply_edge_reserve(mon, edge, thick);
+                assert!(r.right - r.left >= 320, "width collapsed for {:?} thick={}", edge, thick);
+                assert!(r.bottom - r.top >= 240, "height collapsed for {:?} thick={}", edge, thick);
+                assert!(r.left >= mon.left && r.right <= mon.right);
+                assert!(r.top >= mon.top && r.bottom <= mon.bottom);
+            }
+        }
     }
 }

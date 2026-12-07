@@ -145,6 +145,13 @@ const WM_WP_PUMP: u32 = 0x8000 + 303;
 const TIMER_WP_FRAME: usize = 301;
 const TIMER_WP_STATIC_RETRY: usize = 302;
 const DXGI_STATUS_OCCLUDED_HR: i32 = 0x087A_0001u32 as i32;
+const DXGI_ERROR_DEVICE_REMOVED_HR: i32 = 0x887A_0005u32 as i32;
+const DXGI_ERROR_DEVICE_RESET_HR: i32 = 0x887A_0007u32 as i32;
+
+#[inline]
+pub(crate) fn is_dxgi_device_lost_hr(hr: i32) -> bool {
+    hr == DXGI_ERROR_DEVICE_REMOVED_HR || hr == DXGI_ERROR_DEVICE_RESET_HR
+}
 const DXGI_ERROR_WAS_STILL_DRAWING_HR: i32 = 0x887A_000Au32 as i32;
 
 /// Tracks whether live video wallpaper playback is using full D3D11/DXVA hardware decode
@@ -1408,6 +1415,7 @@ pub struct VideoWallpaperEngine {
     audio_bands: [f32; 4],
     last_shader_tick: Option<Instant>,
     shader_err: bool,
+    last_device_reset: Option<Instant>,
 }
 
 static mut GLOBAL_WP_PTR: *mut VideoWallpaperEngine = std::ptr::null_mut();
@@ -1507,6 +1515,7 @@ impl VideoWallpaperEngine {
             audio_bands: [0.0; 4],
             last_shader_tick: None,
             shader_err: false,
+            last_device_reset: None,
         }
     }
 
@@ -4484,7 +4493,9 @@ impl VideoWallpaperEngine {
                     return;
                 }
             }
-            let primary_ok = unsafe { sc.Present(0, DXGI_PRESENT(0)).is_ok() };
+            let present_hr = unsafe { sc.Present(0, DXGI_PRESENT(0)) };
+            let primary_ok = present_hr.is_ok();
+            let device_lost = is_dxgi_device_lost_hr(present_hr.0);
             if primary_ok && !self.sec_panes.is_empty() {
                 let sec_step_cfg = LiveShaderStepConfig {
                     theme: sec_active_theme,
@@ -4537,8 +4548,14 @@ impl VideoWallpaperEngine {
                     }
                 }
             }
-            primary_ok
+            (primary_ok, device_lost)
         };
+
+        if presented.1 {
+            self.recover_shader_device_lost();
+            return;
+        }
+        let presented = presented.0;
 
         if presented {
             self.last_presented_at = Some(Instant::now());
@@ -4573,6 +4590,59 @@ impl VideoWallpaperEngine {
                 }
             }
             self.frame_count = self.frame_count.wrapping_add(1);
+        }
+    }
+
+    /// Recovers gracefully from a Windows GPU driver reset (`DXGI_ERROR_DEVICE_REMOVED` /
+    /// `DXGI_ERROR_DEVICE_RESET` / TDR) during live shader rendering with a 2-second cooldown.
+    fn recover_shader_device_lost(&mut self) {
+        let now = Instant::now();
+        if self
+            .last_device_reset
+            .map(|t| now.duration_since(t) < Duration::from_secs(2))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.last_device_reset = Some(now);
+        self.clear_sample_textures();
+        self.drop_swap_chain();
+        for pane in &mut self.sec_panes {
+            pane.drop_swap_chain();
+        }
+        self.shader_renderer = None;
+        self.secondary_shader_renderer = None;
+        self.d3d_device = None;
+        self.device_has_video_support = false;
+        self.has_presented_frame = false;
+        self.swap_chain_has_frame = false;
+        if !self.active_theme.is_shader() {
+            return;
+        }
+        if !self.ensure_d3d_device_and_swap_chain() {
+            return;
+        }
+        let Some(dev) = self.d3d_device.clone() else {
+            return;
+        };
+        if let Ok(mut sr) = LiveShaderRenderer::new(&dev) {
+            if sr.ensure_theme(&dev, self.active_theme, self.theme_variant).is_ok() {
+                self.shader_renderer = Some(sr);
+                if self.active_theme.uses_custom_photo_backdrop() {
+                    let p = self.active_path.clone();
+                    self.sync_shader_custom_backdrop(&p);
+                }
+            }
+        }
+        if self.secondary_active_theme.is_shader() && self.secondary_enabled && !self.sec_panes.is_empty() {
+            if let Ok(mut sec_sr) = LiveShaderRenderer::new(&dev) {
+                if sec_sr
+                    .ensure_theme(&dev, self.secondary_active_theme, self.theme_variant)
+                    .is_ok()
+                {
+                    self.secondary_shader_renderer = Some(sec_sr);
+                }
+            }
         }
     }
 
@@ -5747,5 +5817,35 @@ mod tests {
             ),
             Some(LiveWallpaperTheme::LiveNightEarthGlobe)
         );
+    }
+
+    #[test]
+    fn high_stability_dxgi_device_lost_detection_and_degenerate_geometry() {
+        assert!(is_dxgi_device_lost_hr(DXGI_ERROR_DEVICE_REMOVED_HR));
+        assert!(is_dxgi_device_lost_hr(DXGI_ERROR_DEVICE_RESET_HR));
+        assert!(!is_dxgi_device_lost_hr(0));
+        assert!(!is_dxgi_device_lost_hr(DXGI_STATUS_OCCLUDED_HR));
+
+        // Zero / negative / extreme crop rects never divide-by-zero or panic
+        for &(sw, sh, dw, dh) in &[
+            (0, 0, 1920, 1080),
+            (1920, 1080, 0, 0),
+            (-10, 1080, 1920, -5),
+            (7680, 4320, 1080, 1920),
+            (1, 1, 3840, 2160),
+        ] {
+            let (_, _, cw, ch) = compute_cover_crop_src_rect(sw, sh, dw, dh);
+            assert!(cw >= 1 && ch >= 1);
+        }
+
+        for cap in [
+            WallpaperFpsCap::Fps30,
+            WallpaperFpsCap::Fps60,
+        ] {
+            for hz in [0u32, 24, 60, 120, 144, 240, 500] {
+                let us = compute_target_frame_interval_us(cap, hz);
+                assert!(us > 0 && us <= 100_000);
+            }
+        }
     }
 }

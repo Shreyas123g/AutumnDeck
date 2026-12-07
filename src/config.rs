@@ -9803,6 +9803,7 @@ pub const RAZORPAY_SUPPORT_URL: &str = "https://razorpay.me/@AutumnDeck";
 pub const MS_STORE_PRODUCT_ID: &str = "9P6NTH74WSMD";
 pub const MS_STORE_REVIEW_URI: &str = "ms-windows-store://review/?ProductId=9P6NTH74WSMD";
 pub const MS_STORE_PDP_URI: &str = "ms-windows-store://pdp/?productid=9P6NTH74WSMD";
+pub const MS_STORE_UPDATES_URI: &str = "ms-windows-store://downloadsAndUpdates";
 pub const MS_STORE_WEB_URL: &str = "https://apps.microsoft.com/detail/9P6NTH74WSMD";
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/Shreyas123g/AutumnDeck/releases";
 /// Minimum app launches before displaying the one-time Microsoft Store rating card.
@@ -9974,6 +9975,28 @@ pub fn open_microsoft_store_page() {
         if (res.0 as isize) <= 32 {
             let wweb = to_wide(MS_STORE_WEB_URL);
             open_shell_target(&wweb);
+        }
+    }
+}
+
+/// Opens Microsoft Store directly to the Downloads & Updates queue so paused/metered Store
+/// updates can be resumed in one click, falling back to AutumnDeck's Store product page.
+pub fn open_microsoft_store_updates_page() {
+    #[cfg(not(test))]
+    {
+        let wuri = to_wide(MS_STORE_UPDATES_URI);
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wuri.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res.0 as isize) <= 32 {
+            open_microsoft_store_page();
         }
     }
 }

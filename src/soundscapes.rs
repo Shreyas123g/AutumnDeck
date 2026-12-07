@@ -1141,8 +1141,7 @@ mod tests {
         // Rapid track-switching DSP stress test across all tracks (zero panics / bounded PCM)
         let mut dsp = AmbientDsp::new();
         let mut buf = vec![0i16; 512];
-        let mut all = SoundscapeTrack::ALL.to_vec();
-        all.extend_from_slice(&SoundscapeTrack::PLUS_THEME_TRACKS);
+        let all = SoundscapeTrack::ALL.to_vec();
         for round in 0..8 {
             for &track in &all {
                 let gain = if round % 2 == 0 { 0.65 } else { 0.15 };

@@ -2260,7 +2260,27 @@ impl TapBridge {
         let dll_path = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.join("AutumnXamlTap.dll")))
-            .filter(|p| p.exists());
+            .filter(|p| p.exists())
+            .or_else(|| {
+                #[cfg(debug_assertions)]
+                {
+                    // `cargo run` launches `target\debug\AutumnDeck.exe` while `build.ps1`
+                    // outputs `AutumnXamlTap.dll` in the workspace root (`..\..\`).
+                    return std::env::current_exe()
+                        .ok()
+                        .and_then(|p| {
+                            p.parent()
+                                .and_then(|d| d.parent())
+                                .and_then(|d| d.parent())
+                                .map(|root| root.join("AutumnXamlTap.dll"))
+                        })
+                        .filter(|p| p.exists());
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    None
+                }
+            });
         let Some(sibling_dll) = dll_path else {
             if let Ok(mut d) = self.diag.lock() {
                 d.attempted = true;

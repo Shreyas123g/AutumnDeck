@@ -271,6 +271,7 @@ struct AppState {
     last_eval_recheck: Option<Instant>,
     last_applied_24h: bool,
     launch_tick: u64,
+    last_open_update_check_epoch: u64,
     started_silent_or_logon: bool,
     config_dirty: bool,
     clean_exit_event: HANDLE,
@@ -930,6 +931,7 @@ fn main() {
         last_eval_recheck: None,
         last_applied_24h: initial_24h,
         launch_tick: boot_tick,
+        last_open_update_check_epoch: 0,
         started_silent_or_logon: minimized_on_start || boot_tick < 120_000,
         config_dirty: false,
         clean_exit_event,
@@ -1633,6 +1635,7 @@ unsafe extern "system" fn global_wnd_proc(
             if !state.shutting_down {
                 sync_studio_live(state);
                 state.settings.open(&state.config, state.hider.is_hidden);
+                maybe_auto_check_updates_on_open(state, false);
             }
             LRESULT(0)
         }
@@ -1654,6 +1657,7 @@ unsafe extern "system" fn global_wnd_proc(
                 } else {
                     sync_studio_live(state);
                     state.settings.open(&state.config, state.hider.is_hidden);
+                    maybe_auto_check_updates_on_open(state, false);
                 }
             }
             LRESULT(0)
@@ -1847,8 +1851,12 @@ unsafe extern "system" fn global_wnd_proc(
                 let _ = SetTimer(Some(state.hidden_hwnd), TIMER_PILL_SYNC, 5000, None);
                 let _ = SetTimer(Some(state.hidden_hwnd), TIMER_WIDGETS_TICK, 400, None);
                 let _ = SetTimer(Some(state.hidden_hwnd), TIMER_BOOT_SETTLE, 450, None);
+                if config::is_msix_packaged() {
+                    let restart_arg = if open_settings { "--settings" } else { "--minimized" };
+                    updater::register_store_app_restart(restart_arg);
+                }
                 if state.config.auto_check_updates {
-                    let _ = SetTimer(Some(state.hidden_hwnd), TIMER_AUTO_UPDATE, 12_000, None);
+                    let _ = SetTimer(Some(state.hidden_hwnd), TIMER_AUTO_UPDATE, 2_500, None);
                 }
                 sync_soundscape(state);
                 update_viz_timer(state);
@@ -1949,6 +1957,7 @@ unsafe extern "system" fn global_wnd_proc(
                     }
                     _ => state.settings.open(&state.config, state.hider.is_hidden),
                 }
+                maybe_auto_check_updates_on_open(state, false);
                 update_viz_timer(state);
             }
             LRESULT(0)
@@ -2096,6 +2105,30 @@ unsafe extern "system" fn global_wnd_proc(
                 );
                 if state.updater.take_quit_requested() {
                     shutdown_app(state);
+                } else {
+                    match state.updater.take_store_ui_phase() {
+                        updater::STORE_PHASE_DOWNLOAD_TRY_SILENT => {
+                            state
+                                .updater
+                                .run_store_download_on_ui_thread(state.settings.hwnd(), false);
+                        }
+                        updater::STORE_PHASE_DOWNLOAD_INTERACTIVE => {
+                            state
+                                .updater
+                                .run_store_download_on_ui_thread(state.settings.hwnd(), true);
+                        }
+                        updater::STORE_PHASE_PREPARE_AND_DEPLOY => {
+                            release_watchdog_for_store_update(state);
+                            updater::register_store_app_restart("--settings");
+                            state
+                                .updater
+                                .run_store_deploy_on_ui_thread(state.settings.hwnd());
+                        }
+                        updater::STORE_PHASE_REARM_WATCHDOG => {
+                            rearm_watchdog_after_store_cancel(state);
+                        }
+                        _ => {}
+                    }
                 }
             }
             LRESULT(0)
@@ -2601,14 +2634,7 @@ unsafe extern "system" fn global_wnd_proc(
                 }
                 TIMER_AUTO_UPDATE => {
                     let _ = KillTimer(Some(state.hidden_hwnd), TIMER_AUTO_UPDATE);
-                    let now = config::unix_epoch_secs();
-                    if updater::should_run_auto_check(
-                        state.config.auto_check_updates,
-                        state.config.last_update_check_epoch,
-                        now,
-                    ) {
-                        state.updater.start_check(state.settings.hwnd(), true);
-                    }
+                    maybe_auto_check_updates_on_open(state, true);
                 }
                 _ => {}
             }
@@ -2758,6 +2784,7 @@ unsafe extern "system" fn global_wnd_proc(
                     if !mac_dock::is_tray_overflow_suppressing_tray_click() {
                         sync_studio_live(state);
                         state.settings.open(&state.config, state.hider.is_hidden);
+                        maybe_auto_check_updates_on_open(state, false);
                     }
                 }
                 WM_RBUTTONUP => {
@@ -4365,6 +4392,7 @@ fn show_tray_menu(state: &mut AppState) {
             IDM_TRAY_SETTINGS => {
                 sync_studio_live(state);
                 state.settings.open(&state.config, state.hider.is_hidden);
+                maybe_auto_check_updates_on_open(state, false);
             }
             IDM_TRAY_APP_SETTINGS => {
                 sync_studio_live(state);
@@ -4374,6 +4402,7 @@ fn show_tray_menu(state: &mut AppState) {
                     StudioTab::Settings,
                     WidgetPage::Gallery,
                 );
+                maybe_auto_check_updates_on_open(state, false);
             }
             IDM_TRAY_ONBOARDING => {
                 sync_studio_live(state);
@@ -4398,6 +4427,48 @@ unsafe fn add_check_item(hmenu: HMENU, id: usize, label: &str, checked: bool) {
         MF_STRING | MF_UNCHECKED
     };
     let _ = AppendMenuW(hmenu, fl, id, PCWSTR(w.as_ptr()));
+}
+
+fn maybe_auto_check_updates_on_open(state: &mut AppState, force_now: bool) {
+    if state.shutting_down || !state.config.auto_check_updates {
+        return;
+    }
+    let snap = state.updater.snapshot();
+    if snap.is_busy() || snap.stage == updater::UpdateStage::Available {
+        return;
+    }
+    let now = config::unix_epoch_secs();
+    if !force_now
+        && !updater::should_run_open_update_check(
+            state.config.auto_check_updates,
+            state.last_open_update_check_epoch,
+            now,
+        )
+    {
+        return;
+    }
+    state.last_open_update_check_epoch = now;
+    state.updater.start_check(state.settings.hwnd(), true);
+}
+
+/// Signals `AutumnWatchdog.exe` to exit cleanly right before Microsoft Store begins MSIX
+/// package deployment so no helper process inside `WindowsApps` holds locks or triggers a
+/// Store "Paused" state.
+fn release_watchdog_for_store_update(state: &mut AppState) {
+    if !state.clean_exit_event.0.is_null() {
+        unsafe {
+            let _ = SetEvent(state.clean_exit_event);
+            let _ = CloseHandle(state.clean_exit_event);
+        }
+        state.clean_exit_event = HANDLE::default();
+        std::thread::sleep(Duration::from_millis(60));
+    }
+}
+
+fn rearm_watchdog_after_store_cancel(state: &mut AppState) {
+    if !state.shutting_down && state.clean_exit_event.0.is_null() {
+        state.clean_exit_event = spawn_watchdog();
+    }
 }
 
 fn is_os_session_ending_lparam(lparam: isize) -> bool {
@@ -4982,7 +5053,7 @@ mod tests {
         live_cfg.soundscape_pause_on_media = false;
         live_cfg.soundscape_custom_path = r"C:\Music\lofi.mp3".to_string();
         live_cfg.smart_rules_enabled = true;
-        live_cfg.wallpaper_theme = config::LiveWallpaperTheme::AnimeGirlLofiRainRoom;
+        live_cfg.wallpaper_theme = config::LiveWallpaperTheme::AutumnShrinePond;
 
         // Simulate stale widgets.cfg taken before user enabled Soundscapes, after user drags widgets
         let mut stale_widget_cfg = AppConfig::default();
@@ -5010,7 +5081,7 @@ mod tests {
         assert!(!live_cfg.soundscape_pause_on_media);
         assert_eq!(live_cfg.soundscape_custom_path, r"C:\Music\lofi.mp3");
         assert!(live_cfg.smart_rules_enabled);
-        assert_eq!(live_cfg.wallpaper_theme, config::LiveWallpaperTheme::AnimeGirlLofiRainRoom);
+        assert_eq!(live_cfg.wallpaper_theme, config::LiveWallpaperTheme::AutumnShrinePond);
     }
 
     #[test]

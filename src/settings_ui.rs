@@ -17401,13 +17401,6 @@ impl SettingsController {
         }
 
         // Footer
-        draw_txt(
-            rt,
-            "Auto-mutes in fullscreen games & external media • Non-destructive Day/Night rules • Esc to close",
-            &r.tf_sub,
-            rect_f(76.0, 556.0, 584.0, 578.0, u),
-            &r.muted_txt,
-        );
         let done_rr = rrect(594.0, 552.0, 686.0, 582.0, 9.0, u);
         let done_hov = self.hovered == HitZone::CloseAutomationModal;
         rt.FillRoundedRectangle(&done_rr, if done_hov { &r.cream } else { &r.sun_gold });

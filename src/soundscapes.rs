@@ -9,6 +9,7 @@
 //!   fades out and releases the audio device immediately when muted, paused in Game Safe Mode,
 //!   or auto-muted while external music/video is playing.
 
+use std::collections::VecDeque;
 use std::f32::consts::TAU;
 use std::fs;
 use std::mem::size_of;
@@ -16,28 +17,32 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use windows::core::HSTRING;
+use windows::core::{GUID, HSTRING};
 use windows::Win32::Media::Audio::{
     waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
     waveOutWrite, CALLBACK_NULL, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_FORMAT_PCM, WAVE_MAPPER,
     WHDR_DONE,
 };
 use windows::Win32::Media::MediaFoundation::{
-    MFCreateMediaType, MFCreateSourceReaderFromURL, MFShutdown, MFStartup, MFAudioFormat_PCM,
-    MFMediaType_Audio, MFSTARTUP_LITE, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
-    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    IMFSourceReader, MFAudioFormat_Float, MFAudioFormat_PCM, MFCreateMediaType,
+    MFCreateSourceReaderFromURL, MFMediaType_Audio, MFSTARTUP_LITE, MFShutdown, MFStartup,
+    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ALL_STREAMS,
     MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_VERSION,
 };
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 use crate::config::LiveWallpaperTheme;
 
 const SAMPLE_RATE: u32 = 44_100;
 const CHANNELS: u16 = 2;
-const BUFFER_FRAMES: usize = 4096; // ~92.9 ms per double-buffered chunk
-/// Cap custom audio decode to ~4 minutes of 44.1 kHz stereo PCM (~42 MB max) so huge files never balloon RAM.
+const BUFFER_FRAMES: usize = 4096; // ~92.9 ms per audio buffer
+const NUM_BUFFERS: usize = 3; // ~278 ms triple-buffered cushion against OS jitter
+/// Cap in-memory WAV decode (for small bundled tracks / non-MF fallback) to ~4 minutes (~42 MB).
+/// User-selected Browse Audio tracks stream directly via `CustomAudioStream` with unlimited duration.
 const MAX_CUSTOM_PCM_SAMPLES: usize = (SAMPLE_RATE as usize) * 2 * 240;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -314,6 +319,405 @@ pub fn decode_pcm16_wav(bytes: &[u8]) -> Option<Vec<i16>> {
     Some(out)
 }
 
+/// Media Foundation stream format metadata queried after `SetCurrentMediaType`.
+#[derive(Clone, Copy, Debug)]
+struct MfAudioFormat {
+    src_rate: u32,
+    src_channels: u16,
+    src_bits: u16,
+    is_float: bool,
+}
+
+unsafe fn configure_and_read_mf_reader(path: &Path) -> Option<(IMFSourceReader, MfAudioFormat)> {
+    let url = HSTRING::from(path.as_os_str());
+    let reader = MFCreateSourceReaderFromURL(&url, None).ok()?;
+    let stream_idx = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+    let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+    reader.SetStreamSelection(stream_idx, true).ok()?;
+
+    // Request uncompressed PCM without locking sample rate/channel count so 48 kHz, 96 kHz,
+    // mono, stereo, and 5.1 MP3/M4A/AAC/FLAC/WAV files all negotiate cleanly.
+    let mt16 = MFCreateMediaType().ok()?;
+    mt16.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).ok()?;
+    mt16.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).ok()?;
+    mt16.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16).ok()?;
+    if reader.SetCurrentMediaType(stream_idx, None, &mt16).is_err() {
+        let mt_pcm = MFCreateMediaType().ok()?;
+        mt_pcm.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).ok()?;
+        mt_pcm.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).ok()?;
+        if reader.SetCurrentMediaType(stream_idx, None, &mt_pcm).is_err() {
+            let mt_flt = MFCreateMediaType().ok()?;
+            mt_flt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).ok()?;
+            mt_flt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float).ok()?;
+            reader.SetCurrentMediaType(stream_idx, None, &mt_flt).ok()?;
+        }
+    }
+    let fmt = read_mf_audio_format(&reader)?;
+    Some((reader, fmt))
+}
+
+unsafe fn read_mf_audio_format(reader: &IMFSourceReader) -> Option<MfAudioFormat> {
+    let cur = reader
+        .GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32)
+        .ok()?;
+    let src_channels = cur
+        .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
+        .unwrap_or(2)
+        .clamp(1, 8) as u16;
+    let src_rate = cur
+        .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
+        .unwrap_or(SAMPLE_RATE)
+        .clamp(8_000, 192_000);
+    let src_bits = cur
+        .GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE)
+        .unwrap_or(16) as u16;
+    let is_float = cur
+        .GetGUID(&MF_MT_SUBTYPE)
+        .map(|g| g == MFAudioFormat_Float)
+        .unwrap_or(false);
+    if !matches!(src_bits, 16 | 24 | 32) {
+        return None;
+    }
+    Some(MfAudioFormat {
+        src_rate,
+        src_channels,
+        src_bits,
+        is_float,
+    })
+}
+
+/// Converts a raw decoded Media Foundation PCM/Float audio buffer into stereo `f32` frames in `[-32768, 32767]`,
+/// then resamples continuously to `44_100 Hz` stereo `i16` into `dst`.
+fn decode_and_resample_mf_bytes(
+    raw: &[u8],
+    fmt: MfAudioFormat,
+    prev_frame: &mut [f32; 2],
+    has_prev: &mut bool,
+    resample_pos: &mut f64,
+    mut push_stereo: impl FnMut(i16, i16),
+) -> usize {
+    let bps = (fmt.src_bits as usize) / 8;
+    let chs = fmt.src_channels as usize;
+    let frame_bytes = bps.saturating_mul(chs);
+    if frame_bytes == 0 || raw.len() < frame_bytes {
+        return 0;
+    }
+
+    let ratio = (fmt.src_rate as f64) / (SAMPLE_RATE as f64);
+    let mut emitted_frames = 0usize;
+
+    for frame in raw.chunks_exact(frame_bytes) {
+        let read_ch = |c: usize| -> f32 {
+            let off = c * bps;
+            match (fmt.src_bits, fmt.is_float) {
+                (16, false) => i16::from_le_bytes([frame[off], frame[off + 1]]) as f32,
+                (24, false) => {
+                    let s24 = i32::from_le_bytes([0, frame[off], frame[off + 1], frame[off + 2]]) >> 8;
+                    (s24 as f32) / 256.0
+                }
+                (32, false) => {
+                    let s32 = i32::from_le_bytes([
+                        frame[off],
+                        frame[off + 1],
+                        frame[off + 2],
+                        frame[off + 3],
+                    ]);
+                    (s32 as f32) / 65536.0
+                }
+                (32, true) => {
+                    let f = f32::from_le_bytes([
+                        frame[off],
+                        frame[off + 1],
+                        frame[off + 2],
+                        frame[off + 3],
+                    ]);
+                    if f.is_finite() {
+                        (f * 32767.0).clamp(-32767.0, 32767.0)
+                    } else {
+                        0.0
+                    }
+                }
+                _ => 0.0,
+            }
+        };
+
+        let cur = match chs {
+            1 => {
+                let s = read_ch(0);
+                [s, s]
+            }
+            2 => [read_ch(0), read_ch(1)],
+            _ => {
+                // Clean fold-down for 5.1/multi-channel audio (FL, FR, FC)
+                let fl = read_ch(0);
+                let fr = read_ch(1);
+                let fc = read_ch(2);
+                [
+                    (fl * 0.72 + fc * 0.45).clamp(-32767.0, 32767.0),
+                    (fr * 0.72 + fc * 0.45).clamp(-32767.0, 32767.0),
+                ]
+            }
+        };
+
+        if fmt.src_rate == SAMPLE_RATE {
+            push_stereo(
+                cur[0].clamp(-32767.0, 32767.0) as i16,
+                cur[1].clamp(-32767.0, 32767.0) as i16,
+            );
+            emitted_frames += 1;
+        } else if !*has_prev {
+            *prev_frame = cur;
+            *has_prev = true;
+            *resample_pos = 0.0;
+        } else {
+            while *resample_pos < 1.0 {
+                let frac = *resample_pos as f32;
+                let l = prev_frame[0] + (cur[0] - prev_frame[0]) * frac;
+                let r = prev_frame[1] + (cur[1] - prev_frame[1]) * frac;
+                push_stereo(
+                    l.clamp(-32767.0, 32767.0) as i16,
+                    r.clamp(-32767.0, 32767.0) as i16,
+                );
+                emitted_frames += 1;
+                *resample_pos += ratio;
+            }
+            *resample_pos -= 1.0;
+            *prev_frame = cur;
+        }
+    }
+
+    emitted_frames
+}
+
+/// Real-time streaming Media Foundation audio decoder for user-selected Browse Audio files.
+///
+/// Guarantees:
+/// - **Unlimited track length** (plays 5-minute songs or 3-hour mixes without any 4-minute cutoff).
+/// - **Tiny memory footprint** (< 256 KB ring buffer instead of 42 MB decoded PCM in RAM).
+/// - **Seamless looping** (rewinds via `SetCurrentPosition(0)` or cleanly reopens on EOF).
+/// - **Exact pause/resume** (pausing for YouTube/games/mute keeps exact position; never restarts from 00:00).
+struct CustomAudioStream {
+    path: String,
+    reader: Option<IMFSourceReader>,
+    fmt: MfAudioFormat,
+    pending: VecDeque<i16>,
+    prev_frame: [f32; 2],
+    has_prev: bool,
+    resample_pos: f64,
+    frames_since_rewind: usize,
+    played_frames_44k: u64,
+    consecutive_errors: u8,
+    com_owned: bool,
+    mf_owned: bool,
+}
+
+impl CustomAudioStream {
+    fn open(path: &Path) -> Option<Self> {
+        if !path.is_file() {
+            return None;
+        }
+        unsafe {
+            let com_owned = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let mf_owned = MFStartup(MF_VERSION, MFSTARTUP_LITE).is_ok();
+            if !mf_owned {
+                if com_owned {
+                    CoUninitialize();
+                }
+                return None;
+            }
+            match configure_and_read_mf_reader(path) {
+                Some((reader, fmt)) => Some(Self {
+                    path: path.to_string_lossy().into_owned(),
+                    reader: Some(reader),
+                    fmt,
+                    pending: VecDeque::with_capacity(BUFFER_FRAMES * 4),
+                    prev_frame: [0.0; 2],
+                    has_prev: false,
+                    resample_pos: 0.0,
+                    frames_since_rewind: 0,
+                    played_frames_44k: 0,
+                    consecutive_errors: 0,
+                    com_owned,
+                    mf_owned,
+                }),
+                None => {
+                    let _ = MFShutdown();
+                    if com_owned {
+                        CoUninitialize();
+                    }
+                    None
+                }
+            }
+        }
+    }
+
+    fn reopen_reader(&mut self) -> bool {
+        self.reader = None;
+        self.has_prev = false;
+        self.resample_pos = 0.0;
+        self.frames_since_rewind = 0;
+        let path = Path::new(&self.path);
+        if !path.is_file() {
+            return false;
+        }
+        unsafe {
+            if let Some((reader, fmt)) = configure_and_read_mf_reader(path) {
+                self.reader = Some(reader);
+                self.fmt = fmt;
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    fn rewind_to_start(&mut self) -> bool {
+        self.has_prev = false;
+        self.resample_pos = 0.0;
+        if self.frames_since_rewind > 0 {
+            if let Some(ref reader) = self.reader {
+                let zero = PROPVARIANT::from(0i64);
+                let ok = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &zero).is_ok() };
+                if ok {
+                    self.frames_since_rewind = 0;
+                    return true;
+                }
+            }
+        }
+        self.reopen_reader()
+    }
+
+    /// Reads and decodes one Media Foundation sample into `self.pending`.
+    /// Returns `true` if streaming should continue, `false` if the stream cannot produce audio.
+    fn pump_once(&mut self) -> bool {
+        let Some(reader) = self.reader.as_ref() else {
+            return self.reopen_reader();
+        };
+
+        let mut flags = 0u32;
+        let mut sample_opt = None;
+        let read_res = unsafe {
+            reader.ReadSample(
+                MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
+                0,
+                None,
+                Some(&mut flags),
+                None,
+                Some(&mut sample_opt),
+            )
+        };
+
+        if read_res.is_err() || (flags & 0x1) != 0 {
+            // Transient decode / reader error (MF_SOURCE_READERF_ERROR) — reopen cleanly.
+            self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+            if self.consecutive_errors > 3 {
+                return false;
+            }
+            return self.reopen_reader();
+        }
+
+        if (flags & 0x10) != 0 {
+            // MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED
+            if let Some(new_fmt) = unsafe { read_mf_audio_format(reader) } {
+                self.fmt = new_fmt;
+                self.has_prev = false;
+                self.resample_pos = 0.0;
+            }
+        }
+
+        if let Some(sample) = sample_opt {
+            unsafe {
+                if let Ok(buf) = sample.ConvertToContiguousBuffer() {
+                    let mut ptr: *mut u8 = std::ptr::null_mut();
+                    let mut cur_len = 0u32;
+                    if buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() {
+                        if !ptr.is_null() && cur_len > 0 {
+                            let raw = std::slice::from_raw_parts(ptr, cur_len as usize);
+                            let emitted = decode_and_resample_mf_bytes(
+                                raw,
+                                self.fmt,
+                                &mut self.prev_frame,
+                                &mut self.has_prev,
+                                &mut self.resample_pos,
+                                |l, r| {
+                                    self.pending.push_back(l);
+                                    self.pending.push_back(r);
+                                },
+                            );
+                            if emitted > 0 {
+                                self.frames_since_rewind =
+                                    self.frames_since_rewind.saturating_add(emitted);
+                                self.consecutive_errors = 0;
+                            }
+                        }
+                        let _ = buf.Unlock();
+                    }
+                }
+            }
+        }
+
+        if (flags & 0x2) != 0 {
+            // MF_SOURCE_READERF_ENDOFSTREAM — seamless loop back to 00:00
+            let had_audio = self.frames_since_rewind > 0;
+            if !self.rewind_to_start() {
+                return false;
+            }
+            if !had_audio {
+                self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+                if self.consecutive_errors >= 2 {
+                    return false;
+                }
+            }
+        }
+
+        true
+    }
+
+    fn fill_block(
+        &mut self,
+        out: &mut [i16],
+        gain: &mut f32,
+        target_gain: f32,
+        gain_slew: f32,
+    ) -> bool {
+        let mut pumps = 0usize;
+        while self.pending.len() < out.len() && pumps < 128 {
+            pumps += 1;
+            if !self.pump_once() {
+                break;
+            }
+        }
+        if self.pending.len() < 2 {
+            out.fill(0);
+            return false;
+        }
+        for frame in out.chunks_exact_mut(2) {
+            *gain += (target_gain - *gain) * gain_slew;
+            let l = self.pending.pop_front().unwrap_or(0) as f32;
+            let r = self.pending.pop_front().unwrap_or(0) as f32;
+            frame[0] = (l * *gain).clamp(-32767.0, 32767.0) as i16;
+            frame[1] = (r * *gain).clamp(-32767.0, 32767.0) as i16;
+            self.played_frames_44k = self.played_frames_44k.saturating_add(1);
+        }
+        true
+    }
+}
+
+impl Drop for CustomAudioStream {
+    fn drop(&mut self) {
+        // Always release the COM IMFSourceReader BEFORE MFShutdown / CoUninitialize!
+        self.reader = None;
+        unsafe {
+            if self.mf_owned {
+                let _ = MFShutdown();
+            }
+            if self.com_owned {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
 /// Decodes ANY local audio file supported by Windows Media Foundation (`.mp3`, `.m4a`, `.aac`,
 /// `.wav`, `.flac`, `.wma`) into 44.1 kHz stereo 16-bit PCM for seamless looping.
 pub fn decode_audio_file_pcm(path: &Path) -> Option<Vec<i16>> {
@@ -343,17 +747,10 @@ pub fn decode_audio_file_pcm(path: &Path) -> Option<Vec<i16>> {
             if !mf_ok {
                 return None;
             }
-            let url = HSTRING::from(path.as_os_str());
-            let reader = MFCreateSourceReaderFromURL(&url, None).ok()?;
-            let mt = MFCreateMediaType().ok()?;
-            mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).ok()?;
-            mt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).ok()?;
-            mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, CHANNELS as u32).ok()?;
-            mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, SAMPLE_RATE).ok()?;
-            mt.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16).ok()?;
-            reader
-                .SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, None, &mt)
-                .ok()?;
+            let (reader, mut fmt) = configure_and_read_mf_reader(path)?;
+            let mut prev_frame = [0.0f32; 2];
+            let mut has_prev = false;
+            let mut resample_pos = 0.0f64;
 
             let mut out: Vec<i16> = Vec::with_capacity(SAMPLE_RATE as usize * 2 * 16);
             loop {
@@ -372,32 +769,44 @@ pub fn decode_audio_file_pcm(path: &Path) -> Option<Vec<i16>> {
                 {
                     break;
                 }
-                if (flags & 0x2) != 0 {
-                    // MF_SOURCE_READERF_ENDOFSTREAM
-                    break;
+                if (flags & 0x10) != 0 {
+                    if let Some(new_fmt) = read_mf_audio_format(&reader) {
+                        fmt = new_fmt;
+                        has_prev = false;
+                        resample_pos = 0.0;
+                    }
                 }
                 if let Some(sample) = sample_opt {
                     if let Ok(buf) = sample.ConvertToContiguousBuffer() {
                         let mut ptr: *mut u8 = std::ptr::null_mut();
                         let mut cur_len = 0u32;
                         if buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() {
-                            if !ptr.is_null() && cur_len >= 2 {
+                            if !ptr.is_null() && cur_len > 0 {
                                 let raw = std::slice::from_raw_parts(ptr, cur_len as usize);
-                                for ch in raw.chunks_exact(2) {
-                                    out.push(i16::from_le_bytes([ch[0], ch[1]]));
-                                    if out.len() >= MAX_CUSTOM_PCM_SAMPLES {
-                                        break;
-                                    }
-                                }
+                                decode_and_resample_mf_bytes(
+                                    raw,
+                                    fmt,
+                                    &mut prev_frame,
+                                    &mut has_prev,
+                                    &mut resample_pos,
+                                    |l, r| {
+                                        if out.len() + 2 <= MAX_CUSTOM_PCM_SAMPLES {
+                                            out.push(l);
+                                            out.push(r);
+                                        }
+                                    },
+                                );
                             }
                             let _ = buf.Unlock();
                         }
                     }
                 }
-                if out.len() >= MAX_CUSTOM_PCM_SAMPLES {
+                if (flags & 0x3) != 0 || out.len() >= MAX_CUSTOM_PCM_SAMPLES {
+                    // MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM
                     break;
                 }
             }
+            drop(reader);
             out.truncate(out.len() & !1);
             if out.len() >= 4 {
                 // Smooth 30ms fade-in/out on custom tracks so loop boundaries never click
@@ -493,6 +902,8 @@ pub struct AmbientDsp {
     wav_custom_path: String,
     wav_pcm: Option<Vec<i16>>,
     wav_cursor: usize,
+    custom_stream: Option<CustomAudioStream>,
+    last_custom_retry: Option<Instant>,
 }
 
 impl AmbientDsp {
@@ -517,6 +928,83 @@ impl AmbientDsp {
             wav_custom_path: String::new(),
             wav_pcm: None,
             wav_cursor: 0,
+            custom_stream: None,
+            last_custom_retry: None,
+        }
+    }
+
+    /// Releases open custom audio streams & cached PCM and resets cursor to 00:00.
+    /// Called ONLY when the user turns Soundscapes Off (never when paused by YouTube/games/mute!).
+    pub fn unload_audio(&mut self) {
+        self.custom_stream = None;
+        self.wav_pcm = None;
+        self.wav_custom_path.clear();
+        self.wav_track = SoundscapeTrack::Off;
+        self.wav_cursor = 0;
+        self.gain = 0.0;
+        self.last_custom_retry = None;
+    }
+
+    /// Smoothly fades the currently active audio down to 0.0 WITHOUT resetting playback position
+    /// or dropping the loaded custom stream / PCM buffer, so resuming after YouTube or games
+    /// continues from the exact millisecond it paused.
+    pub fn render_pause_fade(&mut self, out: &mut [i16]) {
+        let gain_slew = 0.0024f32;
+        if let Some(ref mut stream) = self.custom_stream {
+            let _ = stream.fill_block(out, &mut self.gain, 0.0, gain_slew);
+            return;
+        }
+        if let Some(ref pcm) = self.wav_pcm {
+            let total = pcm.len() & !1;
+            if total >= 2 {
+                for frame in out.chunks_exact_mut(2) {
+                    self.gain += (0.0 - self.gain) * gain_slew;
+                    let sl = (pcm[self.wav_cursor] as f32) * self.gain;
+                    let sr = (pcm[self.wav_cursor + 1] as f32) * self.gain;
+                    self.wav_cursor += 2;
+                    if self.wav_cursor >= total {
+                        self.wav_cursor = 0;
+                    }
+                    frame[0] = sl.clamp(-32767.0, 32767.0) as i16;
+                    frame[1] = sr.clamp(-32767.0, 32767.0) as i16;
+                }
+                return;
+            }
+        }
+        self.gain = 0.0;
+        out.fill(0);
+    }
+
+    fn load_custom_source(&mut self, path_str: &str) {
+        self.custom_stream = None;
+        self.wav_pcm = None;
+        self.wav_cursor = 0;
+        let p = path_str.trim();
+        if p.is_empty() {
+            self.last_custom_retry = None;
+            return;
+        }
+        let path = Path::new(p);
+        if let Some(stream) = CustomAudioStream::open(path) {
+            self.custom_stream = Some(stream);
+            self.last_custom_retry = None;
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("wav"))
+            .unwrap_or(false)
+        {
+            // Fallback for Windows N editions without Media Foundation codecs on pure PCM WAVs
+            if let Ok(bytes) = fs::read(path) {
+                self.wav_pcm = decode_pcm16_wav(&bytes);
+            }
+            self.last_custom_retry = if self.wav_pcm.is_some() {
+                None
+            } else {
+                Some(Instant::now())
+            };
+        } else {
+            self.last_custom_retry = Some(Instant::now());
         }
     }
 
@@ -550,6 +1038,7 @@ impl AmbientDsp {
         out * 0.11
     }
 
+    #[allow(dead_code)]
     pub fn render_block(&mut self, track: SoundscapeTrack, target_gain: f32, out: &mut [i16]) {
         self.render_block_with_custom(track, "", target_gain, out);
     }
@@ -571,21 +1060,39 @@ impl AmbientDsp {
             } else {
                 String::new()
             };
-            self.wav_pcm = if track == SoundscapeTrack::CustomFile {
-                let p = custom_path.trim();
-                if p.is_empty() {
-                    None
-                } else {
-                    decode_audio_file_pcm(Path::new(p))
-                }
+            if track == SoundscapeTrack::CustomFile {
+                self.load_custom_source(custom_path);
             } else {
-                try_load_bundled_audio_file(track)
-            };
-            self.wav_cursor = 0;
+                self.custom_stream = None;
+                self.last_custom_retry = None;
+                self.wav_pcm = try_load_bundled_audio_file(track);
+                self.wav_cursor = 0;
+            }
+        } else if track == SoundscapeTrack::CustomFile
+            && self.custom_stream.is_none()
+            && self.wav_pcm.is_none()
+            && !custom_path.trim().is_empty()
+            && self
+                .last_custom_retry
+                .map(|t| t.elapsed() >= Duration::from_secs(2))
+                .unwrap_or(true)
+        {
+            // Auto-retry transient open failures (e.g., OneDrive hydration / brief file lock)
+            self.load_custom_source(custom_path);
         }
 
         let dt = 1.0f32 / (SAMPLE_RATE as f32);
         let gain_slew = 0.0012f32;
+
+        if let Some(ref mut stream) = self.custom_stream {
+            if stream.fill_block(out, &mut self.gain, target_gain, gain_slew) {
+                return;
+            }
+            // Stream died (e.g., file moved/locked mid-playback) — release and retry in 2s
+            self.custom_stream = None;
+            self.last_custom_retry = Some(Instant::now());
+            return;
+        }
 
         if let Some(ref pcm) = self.wav_pcm {
             let total = pcm.len() & !1;
@@ -878,6 +1385,14 @@ pub(crate) fn should_reopen_wave_out(write_failed: bool, stalled_ticks: u16) -> 
     write_failed || stalled_ticks >= 60
 }
 
+#[inline]
+fn is_hdr_done(hdr: &WAVEHDR) -> bool {
+    // WAVEHDR is #[repr(packed(1))] (alignment 1), so volatile-reading the struct copy
+    // is properly aligned and prevents the compiler from caching driver-mutated dwFlags.
+    let copy = unsafe { std::ptr::read_volatile(hdr as *const WAVEHDR) };
+    (copy.dwFlags & WHDR_DONE) != 0
+}
+
 fn soundscape_worker_loop(shared: Arc<SoundscapeShared>) {
     let mut dsp = AmbientDsp::new();
     let wfx = WAVEFORMATEX {
@@ -890,14 +1405,15 @@ fn soundscape_worker_loop(shared: Arc<SoundscapeShared>) {
         cbSize: 0,
     };
 
-    let mut bufs: [Vec<i16>; 2] = [
+    let mut bufs: [Vec<i16>; NUM_BUFFERS] = [
+        vec![0i16; BUFFER_FRAMES * (CHANNELS as usize)],
         vec![0i16; BUFFER_FRAMES * (CHANNELS as usize)],
         vec![0i16; BUFFER_FRAMES * (CHANNELS as usize)],
     ];
 
     let mut hwo: Option<HWAVEOUT> = None;
-    let mut hdrs: [WAVEHDR; 2] = [WAVEHDR::default(), WAVEHDR::default()];
-    let mut in_flight = [false; 2];
+    let mut hdrs: Box<[WAVEHDR; NUM_BUFFERS]> = Box::new([WAVEHDR::default(); NUM_BUFFERS]);
+    let mut in_flight = [false; NUM_BUFFERS];
     let mut idle_fade_ticks = 0u8;
     let mut stalled_ticks = 0u16;
 
@@ -921,8 +1437,8 @@ fn soundscape_worker_loop(shared: Arc<SoundscapeShared>) {
             if let Some(dev) = hwo {
                 if idle_fade_ticks < 2 {
                     idle_fade_ticks += 1;
-                    for i in 0..2 {
-                        if !in_flight[i] || (hdrs[i].dwFlags & WHDR_DONE) != 0 {
+                    for i in 0..NUM_BUFFERS {
+                        if !in_flight[i] || is_hdr_done(&hdrs[i]) {
                             if in_flight[i] {
                                 unsafe {
                                     let _ = waveOutUnprepareHeader(
@@ -933,7 +1449,8 @@ fn soundscape_worker_loop(shared: Arc<SoundscapeShared>) {
                                 }
                                 in_flight[i] = false;
                             }
-                            dsp.render_block(SoundscapeTrack::Off, 0.0, &mut bufs[i]);
+                            // Fade smoothly WITHOUT resetting wav_cursor / custom_stream!
+                            dsp.render_pause_fade(&mut bufs[i]);
                             hdrs[i] = WAVEHDR {
                                 lpData: windows::core::PSTR(bufs[i].as_mut_ptr() as *mut u8),
                                 dwBufferLength: (bufs[i].len() * 2) as u32,
@@ -958,12 +1475,17 @@ fn soundscape_worker_loop(shared: Arc<SoundscapeShared>) {
                             }
                         }
                     }
-                    thread::sleep(Duration::from_millis(45));
+                    thread::sleep(Duration::from_millis(35));
                     continue;
                 }
                 close_wave_out(dev, &mut hdrs, &mut in_flight);
                 hwo = None;
                 dsp.gain = 0.0;
+            }
+            // Only release the loaded audio stream & reset cursor when user explicitly sets Off.
+            // While paused by YouTube / external media / fullscreen game / Mute, preserve exact position!
+            if track == SoundscapeTrack::Off {
+                dsp.unload_audio();
             }
             thread::sleep(Duration::from_millis(120));
             continue;
@@ -984,7 +1506,7 @@ fn soundscape_worker_loop(shared: Arc<SoundscapeShared>) {
             };
             if rc == 0 && !raw.0.is_null() {
                 hwo = Some(raw);
-                in_flight = [false; 2];
+                in_flight = [false; NUM_BUFFERS];
                 stalled_ticks = 0;
             } else {
                 thread::sleep(Duration::from_millis(500));
@@ -1000,8 +1522,8 @@ fn soundscape_worker_loop(shared: Arc<SoundscapeShared>) {
 
         let mut submitted = false;
         let mut write_failed = false;
-        for i in 0..2 {
-            let ready = !in_flight[i] || (hdrs[i].dwFlags & WHDR_DONE) != 0;
+        for i in 0..NUM_BUFFERS {
+            let ready = !in_flight[i] || is_hdr_done(&hdrs[i]);
             if ready {
                 if in_flight[i] {
                     unsafe {
@@ -1058,12 +1580,17 @@ fn soundscape_worker_loop(shared: Arc<SoundscapeShared>) {
     if let Some(dev) = hwo {
         close_wave_out(dev, &mut hdrs, &mut in_flight);
     }
+    dsp.unload_audio();
 }
 
-fn close_wave_out(dev: HWAVEOUT, hdrs: &mut [WAVEHDR; 2], in_flight: &mut [bool; 2]) {
+fn close_wave_out(
+    dev: HWAVEOUT,
+    hdrs: &mut [WAVEHDR; NUM_BUFFERS],
+    in_flight: &mut [bool; NUM_BUFFERS],
+) {
     unsafe {
         let _ = waveOutReset(dev);
-        for i in 0..2 {
+        for i in 0..NUM_BUFFERS {
             if in_flight[i] {
                 let _ = waveOutUnprepareHeader(dev, &mut hdrs[i], size_of::<WAVEHDR>() as u32);
                 in_flight[i] = false;
@@ -1212,5 +1739,86 @@ mod tests {
                 assert!(buf.iter().all(|&s| s.unsigned_abs() <= 32767));
             }
         }
+    }
+
+    #[test]
+    fn custom_audio_streams_seamlessly_across_eof_and_resumes_after_media_pause() {
+        // Build a synthetic 0.25-second 48 kHz stereo PCM WAV file (tests 48 kHz -> 44.1 kHz
+        // streaming resampling, EOF rewind/looping, and pause/resume cursor preservation).
+        let tmp_wav = std::env::temp_dir().join(format!(
+            "autumndeck_custom_stream_test_{}.wav",
+            std::process::id()
+        ));
+        let rate: u32 = 48_000;
+        let frames: usize = (rate / 4) as usize; // 0.25 s
+        let data_bytes: u32 = (frames * 4) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // Stereo
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let phase = (i as f32) * 440.0 * TAU / (rate as f32);
+            let s = (phase.sin() * 14000.0) as i16;
+            wav.extend_from_slice(&s.to_le_bytes());
+            wav.extend_from_slice(&(-s).to_le_bytes());
+        }
+        fs::write(&tmp_wav, &wav).expect("write temp wav");
+        let path_str = tmp_wav.to_string_lossy().into_owned();
+
+        let mut dsp = AmbientDsp::new();
+        let mut buf = vec![0i16; BUFFER_FRAMES * 2];
+
+        // 1. Stream > 1.1 seconds (~4+ full loops of the 0.25s track) — must NEVER stop at EOF!
+        for block_idx in 0..12 {
+            dsp.render_block_with_custom(SoundscapeTrack::CustomFile, &path_str, 0.6, &mut buf);
+            let peak = buf.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            assert!(
+                peak > 100,
+                "Custom stream went silent on block {} (EOF loop broken)",
+                block_idx
+            );
+        }
+        assert!(dsp.custom_stream.is_some(), "Custom stream must stay active across EOF loops");
+        let pos_before_yt = dsp.custom_stream.as_ref().unwrap().played_frames_44k;
+        assert!(pos_before_yt >= (BUFFER_FRAMES as u64) * 12);
+
+        // 2. Simulate YouTube starting: smooth pause fade + audio device close (no unload_audio!)
+        dsp.render_pause_fade(&mut buf);
+        dsp.render_pause_fade(&mut buf);
+        dsp.gain = 0.0;
+        assert!(
+            dsp.custom_stream.is_some(),
+            "YouTube/media pause must NOT destroy custom stream or restart from 00:00"
+        );
+        let pos_after_pause = dsp.custom_stream.as_ref().unwrap().played_frames_44k;
+        assert!(pos_after_pause >= pos_before_yt);
+
+        // 3. Simulate YouTube closing: resume must continue monotonically from paused position!
+        dsp.render_block_with_custom(SoundscapeTrack::CustomFile, &path_str, 0.6, &mut buf);
+        let peak_resumed = buf.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(peak_resumed > 100, "Resumed custom stream must produce audio immediately");
+        let pos_after_resume = dsp.custom_stream.as_ref().unwrap().played_frames_44k;
+        assert_eq!(
+            pos_after_resume,
+            pos_after_pause + BUFFER_FRAMES as u64,
+            "Resume must continue right where it paused instead of restarting at 00:00"
+        );
+
+        // 4. Explicit Off releases the file handle & resets state cleanly
+        dsp.unload_audio();
+        assert!(dsp.custom_stream.is_none());
+        assert_eq!(dsp.wav_track, SoundscapeTrack::Off);
+
+        let _ = fs::remove_file(&tmp_wav);
     }
 }

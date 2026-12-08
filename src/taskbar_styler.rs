@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1842,6 +1842,38 @@ const MAX_BLUR_PILLS: usize = 6;
 #[allow(dead_code)]
 const WM_APP_TAP_APPLY: u32 = 0x0400 + 77;
 const WM_APP_TAP_DETACH: u32 = 0x0400 + 78;
+#[allow(dead_code)]
+const WM_APP_TAP_STATS: u32 = 0x0400 + 81;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TapStats {
+    pub frames: u8,
+    pub bg_ctrls: u8,
+    pub bg_rects: u8,
+    pub hidden: u8,
+    pub has_repeater: bool,
+}
+
+pub(crate) fn unpack_tap_stats(raw: usize) -> TapStats {
+    let v = raw as u32;
+    TapStats {
+        frames: (v & 0xFF) as u8,
+        bg_ctrls: ((v >> 8) & 0xFF) as u8,
+        bg_rects: ((v >> 16) & 0xFF) as u8,
+        hidden: ((v >> 24) & 0x7F) as u8,
+        has_repeater: (v & 0x8000_0000) != 0,
+    }
+}
+
+pub(crate) fn tap_stats_confirm_transparent(stats: &[TapStats], full_scan_done: bool) -> bool {
+    if stats.is_empty() {
+        return false;
+    }
+    if stats.iter().any(|s| s.has_repeater) {
+        return stats.iter().any(|s| s.has_repeater && s.hidden > 0);
+    }
+    full_scan_done && stats.iter().any(|s| s.hidden >= 2 && s.bg_rects >= 2)
+}
 
 const CLSID_AUTUMN_XAML_TAP: GUID = GUID::from_u128(0x9b4b6b71_3f5d_4b48_9b72_5c8312a0f004);
 
@@ -1889,6 +1921,8 @@ pub struct TapDiagSnapshot {
     pub last_stage_mode: String,
     pub last_dll_path: String,
     pub last_acl_status: String,
+    pub last_wnd_count: usize,
+    pub last_hidden_count: u32,
 }
 
 #[allow(dead_code)]
@@ -1954,6 +1988,7 @@ struct TapBridge {
     attached_slots: Arc<Mutex<Vec<(usize, u32, isize)>>>,
     probed_tray_hwnds: Vec<HWND>,
     last_explorer_pid: u32,
+    full_scan_done_pid: Arc<AtomicU32>,
     last_active: Option<bool>,
     #[allow(dead_code)]
     last_connect_try: Option<Instant>,
@@ -1966,6 +2001,8 @@ struct TapBridge {
     connecting: Arc<AtomicBool>,
     diag: Arc<Mutex<TapDiagSnapshot>>,
     detached_pids: Vec<u32>,
+    verified_tap_ok: bool,
+    verified_hidden_total: u32,
     pub tap_ok: bool,
     pub needs_explorer_restart: bool,
 }
@@ -2028,6 +2065,7 @@ impl TapBridge {
             attached_slots: Arc::new(Mutex::new(Vec::new())),
             probed_tray_hwnds: Vec::new(),
             last_explorer_pid: 0,
+            full_scan_done_pid: Arc::new(AtomicU32::new(0)),
             last_active: None,
             last_connect_try: None,
             connect_tries: 0,
@@ -2036,6 +2074,8 @@ impl TapBridge {
             connecting: Arc::new(AtomicBool::new(false)),
             diag: Arc::new(Mutex::new(TapDiagSnapshot::default())),
             detached_pids: Vec::new(),
+            verified_tap_ok: false,
+            verified_hidden_total: 0,
             tap_ok: false,
             needs_explorer_restart: false,
         }
@@ -2045,6 +2085,7 @@ impl TapBridge {
         self.connect_tries = 0;
         self.last_connect_try = None;
         self.probed_tray_hwnds.clear();
+        self.full_scan_done_pid.store(0, Ordering::Release);
         self.last_active = None;
     }
 
@@ -2060,7 +2101,7 @@ impl TapBridge {
         if !self.view.Value.is_null() {
             unsafe {
                 *(self.view.Value as *mut TapSharedConfig) = TapSharedConfig {
-                    version: 6,
+                    version: 7,
                     active: if active { 1 } else { 0 },
                     tint_argb,
                     border_argb: if include_secondary { 1 } else { 0 },
@@ -2098,12 +2139,13 @@ impl TapBridge {
     }
 
     fn find_all_existing_msg_wnds(exp_pid: u32) -> Vec<HWND> {
-        Self::find_all_msg_wnds_by_class(exp_pid, w!("AutumnTapMsgWndV6"))
+        Self::find_all_msg_wnds_by_class(exp_pid, w!("AutumnTapMsgWndV7"))
     }
 
     fn find_legacy_msg_wnds(exp_pid: u32) -> Vec<HWND> {
         let mut out = Vec::new();
         for cls in [
+            w!("AutumnTapMsgWndV6"),
             w!("AutumnTapMsgWndV5"),
             w!("AutumnTapMsgWndV4"),
             w!("AutumnTapMsgWndV3"),
@@ -2158,12 +2200,70 @@ impl TapBridge {
         tids
     }
 
+    fn query_wnd_stats(wnd: HWND) -> Option<TapStats> {
+        if wnd.0.is_null() {
+            return None;
+        }
+        unsafe {
+            if !IsWindow(Some(wnd)).as_bool() {
+                return None;
+            }
+            let mut res = 0usize;
+            let ok = SendMessageTimeoutW(
+                wnd,
+                WM_APP_TAP_STATS,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                60,
+                Some(&mut res),
+            );
+            if ok.0 != 0 {
+                Some(unpack_tap_stats(res))
+            } else {
+                None
+            }
+        }
+    }
+
+    fn update_verified_stats(&mut self, stats: &[TapStats]) {
+        let full_scan_done = self.last_explorer_pid != 0
+            && self.full_scan_done_pid.load(Ordering::Acquire) == self.last_explorer_pid;
+        let total_hidden: u32 = stats.iter().map(|s| s.hidden as u32).sum();
+        self.verified_hidden_total = total_hidden;
+        self.verified_tap_ok = tap_stats_confirm_transparent(stats, full_scan_done);
+        if let Ok(mut d) = self.diag.lock() {
+            d.last_wnd_count = self.msg_wnds.len();
+            d.last_hidden_count = total_hidden;
+        }
+    }
+
+    fn refresh_tap_stats(&mut self) {
+        if self.msg_wnds.is_empty() {
+            self.verified_tap_ok = false;
+            self.verified_hidden_total = 0;
+            if let Ok(mut d) = self.diag.lock() {
+                d.last_wnd_count = 0;
+                d.last_hidden_count = 0;
+            }
+            return;
+        }
+        let mut stats = Vec::with_capacity(self.msg_wnds.len());
+        for &wnd in &self.msg_wnds {
+            if let Some(st) = Self::query_wnd_stats(wnd) {
+                stats.push(st);
+            }
+        }
+        self.update_verified_stats(&stats);
+    }
+
     pub fn is_tray_tapped(&self, tray_hwnd: HWND) -> bool {
-        // On Windows 11, InitializeXamlDiagnosticsEx invokes SetSite on a XAML Diagnostics/Core
-        // thread whose TID can differ from Shell_TrayWnd's thread AND one VisualDiagConnection
-        // commonly hosts both Shell_TrayWnd and Shell_SecondaryTrayWnd's TaskbarFrames.
-        // Requiring strict TID equality falsely reported tap=false even when TAP v6 was active.
-        if !self.tap_ok || self.msg_wnds.is_empty() || tray_hwnd.0.is_null() {
+        // Require BOTH a live AutumnTapMsgWndV7 AND confirmed hidden taskbar background elements
+        // (via WM_APP_TAP_STATS / WM_APP_TAP_APPLY) before layering glass_hwnd behind Shell_TrayWnd.
+        // This guarantees glass_hwnd is never occluded behind an opaque taskbar if only a shadow
+        // TaskbarFrame attached or Explorer has not finished building its XAML background tree.
+        if !self.tap_ok || !self.verified_tap_ok || self.msg_wnds.is_empty() || tray_hwnd.0.is_null()
+        {
             return false;
         }
         self.msg_wnds
@@ -2189,6 +2289,7 @@ impl TapBridge {
         if !ENABLE_EXPLORER_TAP_INJECTION || valid_trays.is_empty() {
             self.msg_wnds.clear();
             self.tap_ok = false;
+            self.verified_tap_ok = false;
             return false;
         }
         let mut exp_pid = 0u32;
@@ -2198,6 +2299,7 @@ impl TapBridge {
         if exp_pid == 0 {
             self.msg_wnds.clear();
             self.tap_ok = false;
+            self.verified_tap_ok = false;
             return false;
         }
         if self.last_explorer_pid != exp_pid {
@@ -2207,6 +2309,9 @@ impl TapBridge {
             }
             self.probed_tray_hwnds.clear();
             self.tap_ok = false;
+            self.verified_tap_ok = false;
+            self.verified_hidden_total = 0;
+            self.full_scan_done_pid.store(0, Ordering::Release);
             self.connect_tries = 0;
             self.last_connect_try = None;
             self.last_active = None;
@@ -2219,6 +2324,7 @@ impl TapBridge {
         self.tap_ok = !self.msg_wnds.is_empty();
         if self.tap_ok {
             if let Ok(mut d) = self.diag.lock() {
+                d.last_wnd_count = self.msg_wnds.len();
                 if d.last_stage_mode != "attached" {
                     d.attempted = true;
                     d.last_stage_mode = "attached".to_string();
@@ -2238,11 +2344,16 @@ impl TapBridge {
         if saw_new_tray && self.probed_tray_hwnds.len() > 1 {
             self.connect_tries = 0;
             self.last_connect_try = None;
+            self.full_scan_done_pid.store(0, Ordering::Release);
         }
 
         let desired_wnds = valid_trays.len().max(1);
-        let needs_more_wnds = self.msg_wnds.len() < desired_wnds;
-        if !needs_more_wnds {
+        let full_scan_done = self.full_scan_done_pid.load(Ordering::Acquire) == exp_pid;
+        // Always complete at least one full scan of all VisualDiagConnection slots per Explorer PID
+        // because Win11 24H2/26H2 often hosts a shadow/empty TaskbarFrame at a lower connection
+        // index than the real visible Shell_TrayWnd TaskbarFrame.
+        let needs_scan = !full_scan_done || self.msg_wnds.len() < desired_wnds;
+        if !needs_scan {
             return self.tap_ok;
         }
 
@@ -2296,6 +2407,7 @@ impl TapBridge {
         let connecting_flag = Arc::clone(&self.connecting);
         let diag_arc = Arc::clone(&self.diag);
         let slots_arc = Arc::clone(&self.attached_slots);
+        let full_scan_arc = Arc::clone(&self.full_scan_done_pid);
         let notify_hwnd_raw = self.notify_hwnd;
         let notify_msg = self.notify_tap_msg;
 
@@ -2303,6 +2415,7 @@ impl TapBridge {
             let _com = ComMtaGuard::new();
             let candidates = build_tap_injection_candidates(&sibling_dll);
             let mut connected = false;
+            let mut completed_full_scan = false;
             let mut final_hr: Option<HRESULT> = None;
             let mut final_stage = String::from("no_candidate");
             let mut final_path = String::new();
@@ -2318,7 +2431,7 @@ impl TapBridge {
             if let Some(init) = init_fn {
                 for (stage_mode, path, acl_desc) in candidates {
                     let dll_w = to_wide(&path.to_string_lossy());
-                    let (ok, hr_opt) = try_init_xaml_diagnostics(
+                    let (ok, hr_opt, scanned_all) = try_init_xaml_diagnostics(
                         init,
                         exp_pid,
                         &dll_w,
@@ -2333,6 +2446,7 @@ impl TapBridge {
                     }
                     if ok {
                         connected = true;
+                        completed_full_scan = scanned_all;
                         break;
                     }
                 }
@@ -2340,6 +2454,10 @@ impl TapBridge {
                 final_stage = "no_xaml_diag_api".to_string();
             }
 
+            if completed_full_scan {
+                full_scan_arc.store(exp_pid, Ordering::Release);
+            }
+            let live_wnds = TapBridge::find_all_existing_msg_wnds(exp_pid).len();
             if let Ok(mut d) = diag_arc.lock() {
                 d.attempted = true;
                 d.last_hr = final_hr.map(|h| h.0);
@@ -2350,24 +2468,27 @@ impl TapBridge {
                 };
                 d.last_dll_path = final_path;
                 d.last_acl_status = final_acl;
+                d.last_wnd_count = live_wnds;
             }
             crate::diagnostics::record_event(
                 "TAP",
                 &format!(
-                    "v5_connect ok={} pid={} stage={} hr={:?}",
+                    "v7_connect ok={} full_scan={} wnds={} pid={} stage={} hr={:?}",
                     connected,
+                    completed_full_scan,
+                    live_wnds,
                     exp_pid,
                     final_stage,
                     final_hr.map(|h| format!("0x{:08x}", h.0 as u32))
                 ),
             );
             connecting_flag.store(false, Ordering::Release);
-            if connected && notify_hwnd_raw != 0 && notify_msg != 0 {
+            if (connected || completed_full_scan) && notify_hwnd_raw != 0 && notify_msg != 0 {
                 unsafe {
                     let _ = PostMessageW(
                         Some(HWND(notify_hwnd_raw as *mut c_void)),
                         notify_msg,
-                        WPARAM(1),
+                        WPARAM(if connected { 1 } else { 0 }),
                         LPARAM(0),
                     );
                 }
@@ -2386,17 +2507,39 @@ impl TapBridge {
         let prev_cnt = self.msg_wnds.len();
         self.write_cfg(active, 0x00000000, include_secondary);
         if active {
-            if self.ensure_connected_for(trays)
-                && (force || self.last_active != Some(true) || self.msg_wnds.len() != prev_cnt)
-            {
-                unsafe {
-                    for &wnd in &self.msg_wnds {
-                        if !wnd.0.is_null() {
-                            let _ = PostMessageW(Some(wnd), WM_APP_TAP_APPLY, WPARAM(1), LPARAM(0));
+            if self.ensure_connected_for(trays) {
+                let sec_lp = LPARAM(if include_secondary { 1 } else { 0 });
+                if force
+                    || self.last_active != Some(true)
+                    || self.msg_wnds.len() != prev_cnt
+                    || !self.verified_tap_ok
+                {
+                    let mut stats = Vec::with_capacity(self.msg_wnds.len());
+                    unsafe {
+                        for &wnd in &self.msg_wnds {
+                            if !wnd.0.is_null() && IsWindow(Some(wnd)).as_bool() {
+                                let mut res = 0usize;
+                                let ok = SendMessageTimeoutW(
+                                    wnd,
+                                    WM_APP_TAP_APPLY,
+                                    WPARAM(1),
+                                    sec_lp,
+                                    SMTO_ABORTIFHUNG,
+                                    120,
+                                    Some(&mut res),
+                                );
+                                if ok.0 != 0 {
+                                    stats.push(unpack_tap_stats(res));
+                                }
+                            }
                         }
                     }
+                    self.last_active = Some(true);
+                    self.update_verified_stats(&stats);
                 }
-                self.last_active = Some(true);
+            } else {
+                self.verified_tap_ok = false;
+                self.verified_hidden_total = 0;
             }
             return;
         }
@@ -2421,12 +2564,16 @@ impl TapBridge {
             }
         }
         self.tap_ok = false;
+        self.verified_tap_ok = false;
+        self.verified_hidden_total = 0;
         self.last_active = Some(false);
     }
 
     fn detach_all(&mut self) {
         self.write_cfg(false, 0x00000000, false);
         self.tap_ok = false;
+        self.verified_tap_ok = false;
+        self.verified_hidden_total = 0;
         if self.last_active == Some(false) {
             self.msg_wnds.clear();
             return;
@@ -3214,6 +3361,7 @@ impl TaskbarStyler {
             .collect();
         if !hws.is_empty() {
             let _ = self.tap.ensure_connected_for(&hws);
+            self.tap.refresh_tap_stats();
             self.tap_connected = !self.primary.last_tray_hwnd.0.is_null()
                 && self.tap.is_tray_tapped(self.primary.last_tray_hwnd);
         }
@@ -3749,10 +3897,18 @@ impl TaskbarStyler {
             return;
         }
         let use_tap = wants_overlay(cfg);
+        let prev_tap_connected = self.tap_connected;
         let all_hws: Vec<HWND> = trays.iter().map(|t| t.0).collect();
         self.tap
             .apply_for_trays(&all_hws, use_tap, cfg.secondary_display_enabled, false);
+        if use_tap && !self.tap.verified_tap_ok && !self.tap.msg_wnds.is_empty() {
+            self.tap.refresh_tap_stats();
+        }
         self.tap_connected = self.tap.is_tray_tapped(main_hw);
+        if self.tap_connected != prev_tap_connected {
+            self.sync_taskbar_inner(cfg, true, true, false);
+            return;
+        }
         if !use_tap {
             self.primary.pending_dwm_settle = false;
             for sec in &mut self.secondaries {
@@ -10048,7 +10204,7 @@ fn try_init_xaml_diagnostics(
     dll_w: &[u16],
     desired_wnds: usize,
     attached_slots: &Arc<Mutex<Vec<(usize, u32, isize)>>>,
-) -> (bool, Option<HRESULT>) {
+) -> (bool, Option<HRESULT>, bool) {
     let mut best_hr: Option<HRESULT> = None;
     let mut known_wnds = TapBridge::find_all_existing_msg_wnds(exp_pid);
     let initial_cnt = known_wnds.len();
@@ -10071,6 +10227,9 @@ fn try_init_xaml_diagnostics(
         (PCWSTR::null(), 8),
     ];
     for (pass_idx, &(xaml_mod_name, max_idx)) in passes.iter().enumerate() {
+        // Scan ALL VisualDiagConnection slots in this XAML module pass without early-exiting on
+        // the first TaskbarFrame: Win11 24H2/26H2 often hosts a shadow/empty TaskbarFrame at a
+        // lower connection index than the live Shell_TrayWnd TaskbarFrame.
         for idx in 1..=max_idx {
             if already_done.contains(&(pass_idx, idx)) {
                 continue;
@@ -10088,9 +10247,9 @@ fn try_init_xaml_diagnostics(
             };
             if hr.is_ok() {
                 best_hr = Some(hr);
-                // v6 creates AutumnTapMsgWndV6 strictly inside SetSite only when
+                // v7 creates AutumnTapMsgWndV7 strictly inside SetSite only when
                 // Taskbar.TaskbarFrame exists on that XAML dispatcher thread.
-                for wait_i in 0..4 {
+                for wait_i in 0..3 {
                     let cur_wnds = TapBridge::find_all_existing_msg_wnds(exp_pid);
                     let mut saw_new_wnd = false;
                     for w in cur_wnds {
@@ -10103,15 +10262,12 @@ fn try_init_xaml_diagnostics(
                         }
                     }
                     if saw_new_wnd {
-                        if known_wnds.len() >= target_cnt {
-                            return (true, Some(hr));
-                        }
                         break;
                     }
                     if wait_i == 0 {
-                        std::thread::sleep(Duration::from_millis(8));
+                        std::thread::sleep(Duration::from_millis(5));
                     } else {
-                        std::thread::sleep(Duration::from_millis(12));
+                        std::thread::sleep(Duration::from_millis(9));
                     }
                 }
             } else if best_hr.map(is_generic_diag_miss).unwrap_or(true)
@@ -10120,12 +10276,20 @@ fn try_init_xaml_diagnostics(
                 best_hr = Some(hr);
             }
         }
+        // Once a full pass over Windows.UI.Xaml.dll (or Microsoft.UI.Xaml.dll) found at least
+        // `target_cnt` windows AND at least one live TaskbarFrameRepeater host, skip fallback passes.
         if known_wnds.len() >= target_cnt {
-            return (true, best_hr);
+            let has_live_repeater = known_wnds
+                .iter()
+                .filter_map(|&w| TapBridge::query_wnd_stats(w))
+                .any(|s| s.has_repeater);
+            if has_live_repeater {
+                return (true, best_hr, true);
+            }
         }
     }
     let gained_wnd = known_wnds.len() > initial_cnt;
-    ((gained_wnd || !known_wnds.is_empty()), best_hr)
+    ((gained_wnd || !known_wnds.is_empty()), best_hr, true)
 }
 
 /// Read & Execute (`RX`) access on `path`.
@@ -10726,5 +10890,59 @@ mod tests {
         let legacy = "0,1128,1920,1200|unified|150\n388,1135,1918,1193\n";
         let loaded_legacy = crate::config::load_pill_cache_from(legacy, laptop_bar, PillMode::UnifiedPill, 1.5).unwrap();
         assert_eq!(loaded_legacy[0].right, 1918);
+    }
+
+    #[test]
+    fn tap_v7_stats_unpack_and_reject_shadow_frame_false_positive() {
+        // Matches AutumnXamlTap.cpp::PackStats bit layout:
+        // bit 31: has_repeater | bits 24..30: hidden | bits 16..23: bg_rects | bits 8..15: bg_ctrls | bits 0..7: frames
+        let raw_live: usize = (1usize << 31) | (3 << 24) | (3 << 16) | (1 << 8) | 1;
+        let live = unpack_tap_stats(raw_live);
+        assert_eq!(
+            live,
+            TapStats {
+                frames: 1,
+                bg_ctrls: 1,
+                bg_rects: 3,
+                hidden: 3,
+                has_repeater: true,
+            }
+        );
+
+        let shadow_partial = unpack_tap_stats((1usize << 24) | (1 << 16) | (1 << 8) | 1);
+        assert!(!shadow_partial.has_repeater);
+        assert_eq!(shadow_partial.hidden, 1);
+
+        // Empty stats or shadow-only partial frame must NEVER claim Shell_TrayWnd is transparent
+        // (prevents glass_hwnd from being layered behind an opaque native taskbar!).
+        assert!(!tap_stats_confirm_transparent(&[], true));
+        assert!(!tap_stats_confirm_transparent(&[shadow_partial], false));
+        assert!(!tap_stats_confirm_transparent(&[shadow_partial], true));
+
+        // Shadow frame hid 1 rect, but the real repeater host hasn't hidden any yet -> still false.
+        let live_unapplied = TapStats {
+            frames: 1,
+            bg_ctrls: 1,
+            bg_rects: 3,
+            hidden: 0,
+            has_repeater: true,
+        };
+        assert!(!tap_stats_confirm_transparent(&[shadow_partial, live_unapplied], true));
+
+        // Once the real TaskbarFrameRepeater host hides >=1 background element -> confirmed true!
+        assert!(tap_stats_confirm_transparent(&[shadow_partial, live], false));
+        assert!(tap_stats_confirm_transparent(&[live], true));
+
+        // Future OS fallback (if TaskbarFrameRepeater is ever renamed): only after full scan
+        // finishes AND >=2 background rects (e.g. ScreenEdgeStroke + BackgroundFill) are hidden.
+        let future_os = TapStats {
+            frames: 1,
+            bg_ctrls: 1,
+            bg_rects: 2,
+            hidden: 2,
+            has_repeater: false,
+        };
+        assert!(!tap_stats_confirm_transparent(&[future_os], false));
+        assert!(tap_stats_confirm_transparent(&[future_os], true));
     }
 }

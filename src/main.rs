@@ -2360,6 +2360,12 @@ unsafe extern "system" fn global_wnd_proc(
                 }
                 TIMER_PILL_RECHECK_2 => {
                     let _ = KillTimer(Some(state.hidden_hwnd), TIMER_PILL_RECHECK_2);
+                    if !state.config.mac_dock_enabled
+                        && (!state.hider.is_hidden || state.hider.peek_visible)
+                        && !state.styler.is_settled(&state.config)
+                    {
+                        state.styler.request_pill_remeasure(&state.config, true);
+                    }
                 }
                 TIMER_PILL_RECHECK_3 => {
                     let _ = KillTimer(Some(state.hidden_hwnd), TIMER_PILL_RECHECK_3);
@@ -2825,11 +2831,11 @@ unsafe extern "system" fn global_wnd_proc(
 
 fn schedule_pill_rechecks(hwnd: HWND) {
     // Coalesce rapid taskbar icon reorder/open/close bursts into a snappy 60ms UIA remeasure
-    // so pill capsules track icon layout changes smoothly without hammering Explorer.
+    // plus a 320ms settle recheck (after TAP v7's 260ms VisualState settle pass) if not settled.
     unsafe {
-        let _ = KillTimer(Some(hwnd), TIMER_PILL_RECHECK_2);
         let _ = KillTimer(Some(hwnd), TIMER_PILL_RECHECK_3);
         let _ = SetTimer(Some(hwnd), TIMER_PILL_RECHECK_1, 60, None);
+        let _ = SetTimer(Some(hwnd), TIMER_PILL_RECHECK_2, 320, None);
     }
 }
 
@@ -4778,7 +4784,7 @@ fn write_status_snapshot(tag: &str, state: &AppState) {
         state.wallpaper.adapter_name()
     };
     let content = format!(
-        "tag={} hidden={} peek={} mode={} pill={} surface={} alpha={} amber={} tap={} tap_tried={} tap_hr={} tap_mode={} pills={} bar={} work={} tray_vis={} widgets={} widgets_gpu={} wp={} wp_active={} wp_decode={:?} wp_gpu={} wp_fps={} wp_bd={} wp_hw={} wp_bvis={} wp_lay={} wp_lwa={} wp_paint={} wp_vvis={} pid={}\r\n",
+        "tag={} hidden={} peek={} mode={} pill={} surface={} alpha={} amber={} tap={} tap_tried={} tap_hr={} tap_mode={} tap_wnds={} tap_hidden={} pills={} bar={} work={} tray_vis={} widgets={} widgets_gpu={} wp={} wp_active={} wp_decode={:?} wp_gpu={} wp_fps={} wp_bd={} wp_hw={} wp_bvis={} wp_lay={} wp_lwa={} wp_paint={} wp_vvis={} pid={}\r\n",
         tag,
         state.hider.is_hidden,
         state.hider.peek_visible,
@@ -4791,6 +4797,8 @@ fn write_status_snapshot(tag: &str, state: &AppState) {
         tap_diag.attempted,
         tap_hr_str,
         tap_mode_str,
+        tap_diag.last_wnd_count,
+        tap_diag.last_hidden_count,
         state.styler.last_pill_count,
         state.styler.last_bar_rect_str,
         work_str,

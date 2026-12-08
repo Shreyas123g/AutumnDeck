@@ -466,6 +466,24 @@ fn replace_file_with_old_fallback(src: &Path, dst: &Path, old_name: Option<&str>
     Err(format!("Failed replacing {}", dst.display()))
 }
 
+fn copy_staged_dir_recursive(src_dir: &Path, dst_dir: &Path) {
+    if !src_dir.is_dir() {
+        return;
+    }
+    let _ = fs::create_dir_all(dst_dir);
+    if let Ok(entries) = fs::read_dir(src_dir) {
+        for entry in entries.flatten() {
+            let src = entry.path();
+            let dst = dst_dir.join(entry.file_name());
+            if src.is_dir() {
+                copy_staged_dir_recursive(&src, &dst);
+            } else if src.is_file() {
+                let _ = replace_file_with_old_fallback(&src, &dst, None);
+            }
+        }
+    }
+}
+
 /// Applies staged Portable ZIP binaries/assets into `target_dir` while strictly preserving
 /// `<target_dir>\Data\`, existing `portable.txt`, and any custom user wallpapers.
 fn apply_staged_portable_files(target_dir: &Path, stage_dir: &Path) -> Result<(), String> {
@@ -501,18 +519,9 @@ fn apply_staged_portable_files(target_dir: &Path, stage_dir: &Path) -> Result<()
         );
     }
 
-    let staged_audio_dir = stage_dir.join("Audio");
-    if staged_audio_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&staged_audio_dir) {
-            for entry in entries.flatten() {
-                let src = entry.path();
-                if src.is_file() {
-                    let dst = target_dir.join("Audio").join(entry.file_name());
-                    let _ = replace_file_with_old_fallback(&src, &dst, None);
-                }
-            }
-        }
-    }
+    // Sync bundled studio audio & NASA/ESA Cosmos imagery folders cleanly without touching Data/
+    copy_staged_dir_recursive(&stage_dir.join("Audio"), &target_dir.join("Audio"));
+    copy_staged_dir_recursive(&stage_dir.join("Cosmos"), &target_dir.join("Cosmos"));
 
     let target_marker = target_dir.join("portable.txt");
     let staged_marker = stage_dir.join("portable.txt");
@@ -669,6 +678,7 @@ mod tests {
         fs::create_dir_all(target.join("Wallpapers")).unwrap();
         fs::create_dir_all(stage.join("Wallpapers")).unwrap();
         fs::create_dir_all(stage.join("Audio")).unwrap();
+        fs::create_dir_all(stage.join("Cosmos")).unwrap();
 
         fs::write(target.join("AutumnDeck.exe"), b"MZ_OLD_APP").unwrap();
         fs::write(target.join("AutumnWatchdog.exe"), b"MZ_OLD_WD").unwrap();
@@ -680,16 +690,26 @@ mod tests {
         fs::write(stage.join("AutumnDeck.exe"), b"MZ_NEW_APP_218").unwrap();
         fs::write(stage.join("AutumnWatchdog.exe"), b"MZ_NEW_WD_218").unwrap();
         fs::write(stage.join("AutumnXamlTap.dll"), b"MZ_NEW_DLL_218").unwrap();
-        fs::write(stage.join("README.txt"), "AutumnDeck v2.1.8").unwrap();
+        fs::write(stage.join("README.txt"), "AutumnDeck v2.2.3").unwrap();
         fs::write(stage.join("portable.txt"), "DEFAULT_MARKER").unwrap();
         fs::write(
             stage.join("Wallpapers").join("Autumn_Sanctuary_Starter.mp4"),
-            b"STARTER_218",
+            b"STARTER_223",
         )
         .unwrap();
         fs::write(
             stage.join("Audio").join("ghibli_felt_piano.wav"),
             b"RIFF_STUDIO_WAV",
+        )
+        .unwrap();
+        fs::write(
+            stage.join("Cosmos").join("earth_day_2k.jpg"),
+            b"NASA_BLUE_MARBLE",
+        )
+        .unwrap();
+        fs::write(
+            stage.join("Cosmos").join("earth_night_2k.jpg"),
+            b"NASA_BLACK_MARBLE",
         )
         .unwrap();
 
@@ -700,7 +720,7 @@ mod tests {
         assert_eq!(fs::read(target.join("AutumnXamlTap.dll")).unwrap(), b"MZ_NEW_DLL_218");
         assert_eq!(
             fs::read_to_string(target.join("README.txt")).unwrap(),
-            "AutumnDeck v2.1.8"
+            "AutumnDeck v2.2.3"
         );
         // Strictly preserves user data, portable.txt, and user wallpapers
         assert_eq!(
@@ -717,11 +737,19 @@ mod tests {
         );
         assert_eq!(
             fs::read(target.join("Wallpapers").join("Autumn_Sanctuary_Starter.mp4")).unwrap(),
-            b"STARTER_218"
+            b"STARTER_223"
         );
         assert_eq!(
             fs::read(target.join("Audio").join("ghibli_felt_piano.wav")).unwrap(),
             b"RIFF_STUDIO_WAV"
+        );
+        assert_eq!(
+            fs::read(target.join("Cosmos").join("earth_day_2k.jpg")).unwrap(),
+            b"NASA_BLUE_MARBLE"
+        );
+        assert_eq!(
+            fs::read(target.join("Cosmos").join("earth_night_2k.jpg")).unwrap(),
+            b"NASA_BLACK_MARBLE"
         );
 
         let _ = fs::remove_dir_all(&base);

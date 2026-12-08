@@ -3288,6 +3288,24 @@ fn handle_settings_command(state: &mut AppState, cmd: SettingsCommand, prev_pill
         }
         SettingsCommand::SuiteApplied => {
             schedule_config_save(state);
+            if state.wallpaper.is_enabled() != state.config.wallpaper_enabled
+                || state.wallpaper.active_theme() != state.config.wallpaper_theme
+            {
+                unsafe {
+                    let _ = KillTimer(Some(state.hidden_hwnd), TIMER_BOOT_WP);
+                }
+                state.wallpaper.attach();
+                state
+                    .wallpaper
+                    .set_chameleon_sampling(state.config.any_match_wallpaper());
+                apply_wallpaper_with_smart_rules(state, true);
+                if state.config.wallpaper_enabled {
+                    let has_max = has_maximized_or_fullscreen_window();
+                    state.wallpaper.update_pause_for_cover(
+                        (has_max && state.config.wallpaper_pause_maximized) || state.game_mode_active,
+                    );
+                }
+            }
             if state.config.any_match_wallpaper() {
                 if !state.wallpaper.resample_live_palette() {
                     let _ = theme::ensure_wallpaper_palette_for_config(&state.config, true);

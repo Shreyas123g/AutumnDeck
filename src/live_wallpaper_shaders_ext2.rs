@@ -1539,10 +1539,45 @@ float4 PSDisplay(PSIn inp) : SV_TARGET {
 const HLSL_NIGHT_EARTH_GLOBE: &str = r#"
 float4 PSSimA(PSIn inp) : SV_TARGET { return float4(0.0, 0.0, 0.0, 0.0); }
 
+// Seamless 3D unit-sphere noise for zero-seam 180-deg clouds & polar caps (matches Observable Universe 3D!)
+float geoHash13(float3 p3) {
+    p3 = frac(p3 * 0.1031);
+    p3 += dot(p3, p3.zyx + 31.32);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float geoVnoise3(float3 p) {
+    float3 ip = floor(p);
+    float3 fp = frac(p);
+    fp = fp * fp * (3.0 - 2.0 * fp);
+    float n000 = geoHash13(ip + float3(0,0,0)), n100 = geoHash13(ip + float3(1,0,0));
+    float n010 = geoHash13(ip + float3(0,1,0)), n110 = geoHash13(ip + float3(1,1,0));
+    float n001 = geoHash13(ip + float3(0,0,1)), n101 = geoHash13(ip + float3(1,0,1));
+    float n011 = geoHash13(ip + float3(0,1,1)), n111 = geoHash13(ip + float3(1,1,1));
+    float nx00 = lerp(n000, n100, fp.x), nx10 = lerp(n010, n110, fp.x);
+    float nx01 = lerp(n001, n101, fp.x), nx11 = lerp(n011, n111, fp.x);
+    return lerp(lerp(nx00, nx10, fp.y), lerp(nx01, nx11, fp.y), fp.z);
+}
+
+float geoFbm3(float3 p) {
+    float v = 0.0, a = 0.52;
+    [loop]
+    for (int i = 0; i < 4; i++) {
+        v += a * geoVnoise3(p);
+        p = p * 2.07 + float3(13.1, 7.7, 19.3);
+        a *= 0.48;
+    }
+    return v;
+}
+
+float3 geoAcesFilmic(float3 x) {
+    return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+}
+
 float4 PSDisplay(PSIn inp) : SV_TARGET {
     float2 uv = inp.uv;
     float aspect = uResTime.x / max(uResTime.y, 1.0);
-    float t = uResTime.z;
+    float t = uResTime.z * max(uSimRes.z, 0.25);
     bool isAurora = (uSimRes.w > 0.5);
     float pxSize = 1.1 / max(uResTime.y, 720.0);
 
@@ -1550,33 +1585,46 @@ float4 PSDisplay(PSIn inp) : SV_TARGET {
     float gRad = 0.395; // Exact match to `geo_earth_city_screen_uv`!
     float r = length(p);
 
-    // 1. Deep Orbital Starfield + Subtle Milky Way Dust
-    float3 col = float3(0.0015, 0.003, 0.008);
-    float mw = exp(-pow((p.x * 0.65 - p.y * 0.78 - 0.12) * 3.6, 2.0)) * fbm(p * 3.8 + 1.7);
-    col += float3(0.06, 0.11, 0.22) * mw * 0.45;
-    for (int sl = 0; sl < 2; sl++) {
+    // 1. Deep IMAX Orbital Starfield + Subtle Milky Way Dust Band
+    float3 col = float3(0.0009, 0.0018, 0.0052);
+    float mw = exp(-pow((p.x * 0.62 - p.y * 0.78 - 0.14) * 3.4, 2.0)) * fbm(p * 3.6 + 1.7);
+    col += float3(0.055, 0.095, 0.19) * mw * 0.42;
+    [loop]
+    for (int sl = 0; sl < 3; sl++) {
         float fl = (float)sl;
-        float2 sq = p * (34.0 + fl * 26.0);
+        float2 sq = p * (30.0 + fl * 28.0);
         float2 sid = floor(sq);
         float sh = hash12(sid + 6.7 + fl * 9.3);
-        if (sh > 0.79) {
-            float d = length(frac(sq) - 0.5 - (hash22(sid + 2.3) - 0.5) * 0.62);
-            col += lerp(float3(0.76, 0.88, 1.0), float3(1.0, 0.88, 0.68), frac(sh * 13.1)) * exp(-d * d * 640.0) * (0.58 - fl * 0.20);
+        if (sh > (0.78 + fl * 0.04)) {
+            float d = length(frac(sq) - 0.5 - (hash22(sid + 2.3) - 0.5) * 0.68);
+            float3 sTint = lerp(float3(0.72, 0.86, 1.0), float3(1.0, 0.86, 0.62), frac(sh * 17.3));
+            float tw = 0.86 + 0.14 * sin(t * (1.2 + frac(sh * 5.1) * 2.2) + sh * 40.0);
+            col += sTint * exp(-d * d * (520.0 + fl * 420.0)) * (0.68 - fl * 0.16) * tw;
         }
     }
 
     // Synchronized 3D Geo-Earth camera rotation + full 360-deg orbit + mouse tilt!
     float mouseW = saturate(uMouseVel.z * uExtra.y);
-    float rotLon  = t * 0.055 + (uPan.z - 0.5) * PI * mouseW + uPan.x;
+    float rotLon  = uResTime.z * 0.055 + (uPan.z - 0.5) * PI * mouseW + uPan.x;
     float tiltLat = clamp(0.16 + (uPan.w - 0.5) * 1.30 * mouseW, -1.25, 1.25);
     float ct = cos(tiltLat), st = sin(tiltLat);
 
-    // Outer Rayleigh atmospheric corona glow around Earth's limb
-    float3 sunDir = normalize(float3(-0.92, -0.14, -0.22)); // Dramatic crescent-to-half day/night split showcasing NASA city webs!
-    float atmoOut = exp(-max(r - gRad, 0.0) * 28.0) * smoothstep(gRad - 0.03, gRad, r);
-    float sunSideRim = saturate(dot(normalize(float3(p, 0.15)), sunDir) * 0.65 + 0.45);
-    col += (isAurora ? float3(0.16, 0.88, 0.72) : float3(0.18, 0.56, 1.0)) * atmoOut * (0.28 + 0.55 * sunSideRim);
+    // Dramatic orbital solar angle revealing crisp sunlit continents & blazing NASA night city webs
+    float3 sunDir = normalize(float3(-0.88, -0.14, 0.45));
+    float atmoOut = exp(-max(r - gRad, 0.0) * 22.0) * smoothstep(gRad - 0.02, gRad + 0.002, r);
+    float sunSideRim = saturate(dot(normalize(float3(p, 0.14)), sunDir) * 0.65 + 0.42);
+    col += (isAurora ? float3(0.14, 0.88, 0.72) : float3(0.14, 0.54, 1.0)) * atmoOut * (0.32 + 0.88 * sunSideRim);
 
+    // Subtle Panavision anamorphic orbital solar flare kissing the sunlit western limb
+    float2 flarePos = float2(-gRad * 0.96, -gRad * 0.14);
+    float2 df = p - flarePos;
+    float streakH = exp(-abs(df.y) * 58.0) * exp(-abs(df.x) * 2.4) * smoothstep(gRad * 0.88, gRad * 1.03, r);
+    float sunKiss = exp(-dot(df, df) * 52.0) * smoothstep(gRad * 0.85, gRad * 1.02, r);
+    col += float3(0.52, 0.78, 1.0) * streakH * 0.24 + float3(0.95, 0.90, 0.78) * sunKiss * 0.34;
+
+    bool hasNasaPhoto = (tSceneMask.SampleLevel(sClamp, float2(0.5, 0.5), 0.0).r > 0.75);
+
+    [branch]
     if (r <= gRad + pxSize) {
         float2 sp = p / gRad;
         float r2 = min(dot(sp, sp), 1.0);
@@ -1593,90 +1641,125 @@ float4 PSDisplay(PSIn inp) : SV_TARGET {
         float mapU = frac(lon / (2.0 * PI) + 0.5);
         float mapV = 0.5 - lat / PI;
 
-        // Sample 4K (`4096x2048`) WGS84 Geo-Earth Map with seam-free `SampleGrad` across the 180-deg Date Line!
+        // Seam-free `SampleGrad` across the 180-deg International Date Line
         float2 eDx = ddx(float2(mapU, mapV));
         float2 eDy = ddy(float2(mapU, mapV));
-        if (abs(eDx.x) > 0.25) eDx.x = 0.001;
-        if (abs(eDy.x) > 0.25) eDy.x = 0.001;
-        float4 emap = tSceneArt.SampleGrad(sWrap, float2(mapU, mapV), eDx, eDy);
-        float microCoast = fbm(float2(mapU * 68.0, mapV * 34.0)) - 0.5;
-        float land   = smoothstep(0.36, 0.66, emap.r + microCoast * 0.14 * step(0.02, emap.r) * step(emap.r, 0.98));
-        float cities = emap.g;
-        float elev   = emap.b;
-        float biome  = emap.a;
+        if (abs(eDx.x) > 0.25) eDx.x = 0.0005;
+        if (abs(eDy.x) > 0.25) eDy.x = 0.0005;
 
-        // High-resolution 3D Mountain Relief + Satellite Albedo Detail
-        float eR = tSceneArt.Sample(sWrap, float2(mapU + 0.0008, mapV)).b;
-        float eD = tSceneArt.Sample(sWrap, float2(mapU, mapV + 0.0016)).b;
-        float vegTex = fbm(float2(mapU * 88.0, mapV * 44.0));
-        float3 N_bump = normalize(N + float3((elev - eR) * 3.8, (elev - eD) * 3.8, 0.0) * land);
-
-        // Multi-scale feathery cyclone clouds + real offset cloud shadow on Earth below!
-        float2 clUv = float2(mapU * 14.0 + t * 0.008, mapV * 7.0);
-        float2 clWarp = float2(fbm(clUv * 1.7), fbm(clUv * 1.7 + float2(4.2, 1.9))) - 0.5;
-        float clDensity = fbm(clUv + clWarp * 1.65) * 0.62 + fbm(clUv * 3.4 - clWarp * 1.2) * 0.38;
-        float clouds   = smoothstep(0.50, 0.80, clDensity);
-        float clShadow = smoothstep(0.50, 0.80, fbm(clUv + float2(0.04, -0.025) + clWarp * 1.65) * 0.65 + 0.20);
+        // 100% Seamless 3D unit-sphere drifting cyclone clouds + offset cloud drop-shadows!
+        float clDrift = t * 0.0065;
+        float lonCl = lon + clDrift;
+        float3 pSphere = float3(cos(lat) * sin(lonCl), -sin(lat), cos(lat) * cos(lonCl));
+        float3 cWarp = float3(
+            geoFbm3(pSphere * 3.1 + float3(1.4, 2.7, 0.9)),
+            geoFbm3(pSphere * 3.1 + float3(5.2, 0.3, 4.1)),
+            geoFbm3(pSphere * 3.1 + float3(2.8, 6.1, 3.3))
+        ) - 0.5;
+        float clMacro = geoFbm3(pSphere * 4.4 + cWarp * 1.45);
+        float clFine  = geoFbm3(pSphere * 11.2 - cWarp * 0.95);
+        float clouds  = smoothstep(0.49, 0.77, clMacro * 0.68 + clFine * 0.32);
+        float3 pCloudSh = normalize(pSphere + float3(0.022, -0.012, -0.016));
+        float clShadow = smoothstep(0.50, 0.78, geoFbm3(pCloudSh * 4.4 + cWarp * 1.45) * 0.72 + clFine * 0.28);
 
         float ndl = dot(N, sunDir);
-        float ndlBump = saturate(dot(N_bump, sunDir));
-        // Clean physically accurate soft solar terminator
         float dayMask = smoothstep(-0.10, 0.16, ndl);
-
-        // NASA Blue-Marble Biome Palette: Deep abyssal ocean + subtle shallow turquoise waters + rich forested/arid continents!
-        float polar = smoothstep(1.14, 1.36, abs(lat));
-        float alpineSnow = smoothstep(0.76, 0.94, elev) * land;
-        float3 dayOcean = lerp(float3(0.008, 0.055, 0.21), float3(0.025, 0.24, 0.48), smoothstep(0.18, 0.42, elev));
-
-        float3 rainforest = lerp(float3(0.03, 0.16, 0.06), float3(0.08, 0.26, 0.10), vegTex);
-        float3 temperate  = lerp(float3(0.10, 0.22, 0.10), float3(0.24, 0.32, 0.16), vegTex);
-        float3 desertSand = lerp(float3(0.54, 0.42, 0.26), float3(0.74, 0.60, 0.38), vegTex);
-        float3 rockRidge  = float3(0.38, 0.34, 0.30);
-
-        float3 dayLand = (biome < 0.45)
-            ? lerp(rainforest, temperate, saturate(biome / 0.45))
-            : lerp(temperate, desertSand, saturate((biome - 0.45) / 0.48));
-        dayLand = lerp(dayLand, rockRidge, smoothstep(0.48, 0.78, elev));
-        dayLand = lerp(dayLand, float3(0.92, 0.95, 0.99), saturate(max(polar, alpineSnow)));
-
-        // Night-side Black Marble base: velvet abyssal ocean + subtly visible night continents
-        float3 nightOcean = float3(0.0025, 0.007, 0.020);
-        float3 nightLand  = float3(0.010, 0.015, 0.026) + float3(0.010, 0.012, 0.018) * polar;
-        float3 nightCol   = lerp(nightOcean, nightLand, land);
-
-        float3 dayCol = lerp(dayOcean, dayLand, land) * (0.14 + 0.98 * ndlBump);
-        // Crisp solar specular reflection across sunlit oceans
+        float nightVis = 1.0 - smoothstep(-0.08, 0.11, ndl);
+        float twilight = exp(-pow((ndl + 0.01) * 14.0, 2.0));
         float3 H = normalize(sunDir + float3(0.0, 0.0, 1.0));
-        float oceanSpec = pow(saturate(dot(N, H)), 46.0) * (1.0 - land) * dayMask * (1.0 - clouds);
-        dayCol += float3(1.0, 0.94, 0.80) * oceanSpec * 0.58;
 
-        float3 earth = lerp(nightCol, dayCol * (1.0 - clShadow * 0.34), dayMask);
-        float3 cloudLit = lerp(float3(0.016, 0.024, 0.044), float3(0.96, 0.97, 1.0) * (0.35 + 0.72 * saturate(ndl + 0.12)), dayMask);
-        earth = lerp(earth, cloudLit, clouds * 0.56);
+        float3 earth;
+        [branch]
+        if (hasNasaPhoto) {
+            // REAL NASA BLUE MARBLE NEXT GENERATION (RGB) + NASA BLACK MARBLE 2016 CITY LIGHTS (A)
+            float4 tex = tSceneArt.SampleGrad(sWrap, float2(mapU, mapV), eDx, eDy);
+            float3 dayAlbedo = pow(max(tex.rgb, 0.0005), 2.2);
+            float cities = tex.a;
 
-        // Blazing NASA Black-Marble Golden Metropolitan City Webs strictly on the Night Side!
-        float nightVis = (1.0 - smoothstep(-0.08, 0.12, ndl));
-        float twinkle = 0.90 + 0.10 * sin(mapU * 320.0 + mapV * 160.0 + t * 2.8) + uAudio.z * 0.35;
-        float3 cityHue = lerp(float3(1.0, 0.58, 0.16), float3(1.0, 0.92, 0.64), cities);
-        earth += cityHue * cities * nightVis * (1.0 - clouds * 0.42) * 2.15 * twinkle;
+            // Clean ocean vs continent mask from NASA satellite chromaticity (excludes white snow/ice)
+            float maxRG = max(tex.r, tex.g);
+            float snowMask = smoothstep(0.68, 0.88, min(tex.r, tex.g));
+            float oceanMask = smoothstep(0.014, 0.082, tex.b - maxRG * 0.90) * (1.0 - snowMask);
+            float land = 1.0 - oceanMask;
 
-        // Polar Aurora Oval Curtains in Variant 1 (or subtle high-latitude airglow in Variant 0)
-        float aurStr = isAurora ? 0.78 : 0.16;
-        float aurBand = exp(-pow((abs(lat) - 1.16) * 7.2, 2.0));
-        float curtain = pow(0.5 + 0.5 * sin(lon * 10.0 + t * 1.3 + fbm(float2(lon * 3.2, t * 0.2)) * 4.2), 2.0);
-        earth += float3(0.12, 0.96, 0.58) * aurBand * curtain * nightVis * aurStr;
+            // Subtle micro-terrain normal relief on continents from satellite luminance gradient
+            float lumC = dot(tex.rgb, float3(0.299, 0.587, 0.114));
+            float lumR = dot(tSceneArt.SampleLevel(sWrap, float2(mapU + 0.0009, mapV), 0.0).rgb, float3(0.299, 0.587, 0.114));
+            float lumD = dot(tSceneArt.SampleLevel(sWrap, float2(mapU, mapV + 0.0018), 0.0).rgb, float3(0.299, 0.587, 0.114));
+            float3 N_bump = normalize(N + float3((lumC - lumR) * 2.1, (lumC - lumD) * 2.1, 0.0) * land);
+            float ndlBump = saturate(dot(N_bump, sunDir));
 
-        // Physically accurate Rayleigh sapphire limb scattering (stronger on sunlit limb, subtle on night limb)
-        float fresnel = pow(1.0 - z, 3.4);
-        float3 rimCol = isAurora ? float3(0.20, 0.90, 0.74) : float3(0.22, 0.62, 1.0);
-        earth += rimCol * fresnel * (0.28 + 0.72 * saturate(ndl + 0.35));
+            // Deep orbital ocean richness + realistic sunlit continents
+            float3 richAlbedo = lerp(
+                dayAlbedo * float3(0.66, 0.86, 1.18),
+                dayAlbedo * float3(1.10, 1.06, 0.98),
+                land
+            );
+            float3 dayCol = richAlbedo * (0.045 + 1.18 * ndlBump);
+            // Delicate realistic ISS orbital sun-glint on sunlit ocean water (no plastic white blob!)
+            float oceanSpec = pow(saturate(dot(N, H)), 120.0) * oceanMask * dayMask * (1.0 - clouds * 0.88);
+            dayCol += float3(1.0, 0.95, 0.84) * oceanSpec * 0.40;
+
+            // Deep indigo night-side continents & abyssal sea
+            float3 nightCol = lerp(float3(0.0016, 0.0042, 0.0125), dayAlbedo * float3(0.018, 0.026, 0.048), land);
+
+            earth = lerp(nightCol, dayCol * (1.0 - clShadow * 0.42), dayMask);
+            // Whisper-subtle realistic sunset amber atmospheric scatter along the solar terminator
+            earth += float3(0.95, 0.42, 0.14) * twilight * (0.022 + 0.040 * land) * (1.0 - clouds * 0.45);
+
+            // Soft 3D lit cloud deck (warm sunset edges near terminator, crisp orbital white in daylight!)
+            float3 cloudDay = lerp(float3(1.0, 0.62, 0.34), float3(0.96, 0.98, 1.0), smoothstep(-0.02, 0.22, ndl))
+                            * (0.14 + 0.96 * saturate(ndl + 0.10));
+            float3 cloudNight = float3(0.008, 0.014, 0.028);
+            float3 cloudLit = lerp(cloudNight, cloudDay, smoothstep(-0.12, 0.14, ndl));
+            earth = lerp(earth, cloudLit, clouds * 0.72);
+
+            // Blazing NASA Black Marble 2016 Golden Metropolitan City Webs on the Night Side!
+            float twinkle = 0.92 + 0.08 * sin(mapU * 340.0 + mapV * 170.0 + t * 2.6) + uAudio.z * 0.32;
+            float3 cityHue = lerp(float3(1.0, 0.56, 0.15), float3(1.0, 0.93, 0.70), smoothstep(0.18, 0.88, cities));
+            earth += cityHue * pow(cities, 1.05) * nightVis * (1.0 - clouds * 0.52) * 2.35 * twinkle;
+        } else {
+            // Graceful fallback to procedural 4K WGS84 polygon map if `Cosmos/` is absent
+            float4 emap = tSceneArt.SampleGrad(sWrap, float2(mapU, mapV), eDx, eDy);
+            float land   = smoothstep(0.36, 0.66, emap.r);
+            float cities = emap.g;
+            float elev   = emap.b;
+            float biome  = emap.a;
+            float polar  = smoothstep(1.14, 1.36, abs(lat));
+            float3 dayOcean = lerp(float3(0.008, 0.055, 0.21), float3(0.025, 0.24, 0.48), smoothstep(0.18, 0.42, elev));
+            float3 dayLand  = lerp(float3(0.06, 0.20, 0.09), float3(0.62, 0.48, 0.30), biome);
+            dayLand = lerp(dayLand, float3(0.92, 0.95, 0.99), polar);
+            float3 dayCol = lerp(dayOcean, dayLand, land) * (0.12 + 1.02 * saturate(ndl));
+            float oceanSpec = pow(saturate(dot(N, H)), 46.0) * (1.0 - land) * dayMask * (1.0 - clouds);
+            dayCol += float3(1.0, 0.94, 0.80) * oceanSpec * 0.58;
+            float3 nightCol = lerp(float3(0.0025, 0.007, 0.020), float3(0.012, 0.018, 0.030), land);
+            earth = lerp(nightCol, dayCol * (1.0 - clShadow * 0.36), dayMask);
+            float3 cloudLit = lerp(float3(0.012, 0.020, 0.038), float3(0.96, 0.97, 1.0) * (0.28 + 0.78 * saturate(ndl + 0.12)), dayMask);
+            earth = lerp(earth, cloudLit, clouds * 0.64);
+            earth += lerp(float3(1.0, 0.58, 0.16), float3(1.0, 0.92, 0.64), cities) * cities * nightVis * (1.0 - clouds * 0.45) * 2.15;
+        }
+
+        // Polar Aurora Oval Curtains (vivid emerald-to-violet dancing ribbons in Variant 1!)
+        float aurStr = isAurora ? 1.15 : 0.18;
+        float aurBand = exp(-pow((abs(lat) - 1.17) * 7.4, 2.0));
+        float aurPhase = geoFbm3(pSphere * 6.5 + float3(0.0, t * 0.18, t * 0.12));
+        float curtain = pow(0.5 + 0.5 * sin(lon * 11.0 + t * 1.4 + aurPhase * 5.2), 2.2);
+        float3 aurCol = lerp(float3(0.10, 0.98, 0.62), float3(0.52, 0.28, 1.0), smoothstep(0.45, 0.82, aurPhase));
+        earth += aurCol * aurBand * curtain * nightVis * aurStr;
+
+        // Physically accurate Rayleigh sapphire atmospheric limb scattering
+        float fresnel = pow(1.0 - z, 3.2);
+        float3 rimCol = isAurora ? float3(0.18, 0.92, 0.76) : float3(0.18, 0.58, 1.0);
+        earth += rimCol * fresnel * (0.24 + 0.96 * saturate(ndl + 0.32));
+        // Delicate warm rim whisper right on the terminator edge
+        earth += float3(0.95, 0.48, 0.22) * pow(1.0 - z, 4.5) * twilight * 0.35;
 
         float globeAA = 1.0 - smoothstep(gRad - pxSize, gRad + pxSize, r);
         col = lerp(col, earth, globeAA);
     }
 
     // 2. Inclined Low-Earth Orbit ISS Satellite with tiny solar-panel glint!
-    float issA = t * 0.20;
+    float issA = uResTime.z * 0.20;
     float3 iss3 = float3(cos(issA) * 0.435, sin(issA * 1.3) * 0.21, sin(issA) * 0.435);
     if (iss3.z > 0.0 || r > gRad) {
         float dIss = length(p - iss3.xy);
@@ -1693,6 +1776,7 @@ float4 PSDisplay(PSIn inp) : SV_TARGET {
           3.38,  28.05, 55.27, 72.88, 77.21,100.50,103.82,116.41,121.47,126.98,139.69,151.21
     };
     float2 mP = (uMouse.xy - 0.5) * float2(aspect, 1.0);
+    [loop]
     for (int ci = 0; ci < 24; ci++) {
         float lr = cLat[ci] * (PI / 180.0);
         float lo = cLon[ci] * (PI / 180.0) + rotLon;
@@ -1706,15 +1790,18 @@ float4 PSDisplay(PSIn inp) : SV_TARGET {
             float d = length(p - cp2);
             float hov = smoothstep(0.048, 0.012, length(mP - cp2)) * mouseW;
             float sel = (abs(uInteract.z - (float)(ci + 1)) < 0.25) ? 1.0 : 0.0;
-            // Delicate pinpoint beacon (only expands telemetry ring on hover or click!)
             float pulseR = exp(-pow((d - frac(t * 0.42 + (float)ci * 0.11) * 0.018) * 520.0, 2.0)) * saturate(hov * 0.8 + sel * 1.0);
             float pin = exp(-d * d * 120000.0) * 0.72 + exp(-d * d * 16000.0) * (0.14 + hov * 0.65 + sel * 0.85) + pulseR;
             col += lerp(float3(1.0, 0.86, 0.46), float3(0.36, 0.94, 1.0), saturate(hov + sel)) * pin * smoothstep(0.12, 0.34, cz);
         }
     }
 
+    // ACES Filmic cinema grade before compositing crisp UI overlay
+    col = geoAcesFilmic(col * 1.06);
+
     // Widescreen 4K WGS84 World Clock Modal (`1320x800`, 1.65:1)
     float focusMix = saturate(uInteract.w);
+    [branch]
     if (focusMix > 0.004) {
         col *= lerp(1.0, 0.26, focusMix);
         float2 center = uInteract.xy;
@@ -1731,6 +1818,8 @@ float4 PSDisplay(PSIn inp) : SV_TARGET {
         }
     }
 
-    return float4(finalizeArtColor(col, inp.pos.xy), 1.0);
+    float3 srgb = pow(saturate(col), 1.0 / 2.2);
+    float dither = (hash12(inp.pos.xy) - 0.5) / 255.0;
+    return float4(saturate(srgb + dither), 1.0);
 }
 "#;

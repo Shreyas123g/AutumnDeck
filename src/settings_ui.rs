@@ -9308,14 +9308,19 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::OnboardPickStyle(idx) => {
-                const ONBOARD_SUITES: [&str; 3] = [
-                    "autumn_sanctuary",
-                    "cupertino_aqua",
-                    "real_warm_walnut",
+                // 3 flagship 100% Free setups pairing curated Artisan docks/widgets + live wallpapers!
+                const ONBOARD_SETUPS: [(&str, LiveWallpaperTheme); 3] = [
+                    ("artisan_orbital_mk2", LiveWallpaperTheme::ObservableUniverse3D),
+                    ("artisan_prismatic_crystal", LiveWallpaperTheme::PaperTheaterLighthouse),
+                    ("artisan_kyoto_hinoki", LiveWallpaperTheme::MidnightKonbiniWindow),
                 ];
-                let sid = ONBOARD_SUITES[(idx as usize).min(2)];
+                let (sid, live_theme) = ONBOARD_SETUPS[(idx as usize).min(2)];
                 if let Some(suite) = find_suite_by_id(sid) {
                     apply_suite_to_config(suite, cfg);
+                    cfg.wallpaper_enabled = true;
+                    cfg.wallpaper_theme = live_theme;
+                    cfg.wallpaper_theme_variant = 0;
+                    cfg.wallpaper_path.clear();
                     self.draft_cfg = cfg.clone();
                     self.sync_taskbar_folder_to_active(cfg.tb_theme);
                     SettingsCommand::SuiteApplied
@@ -9352,7 +9357,7 @@ impl SettingsController {
                     && cfg.wallpaper_theme == LiveWallpaperTheme::None
                     && cfg.wallpaper_path.is_empty()
                 {
-                    cfg.wallpaper_theme = LiveWallpaperTheme::AutumnShrinePond;
+                    cfg.wallpaper_theme = LiveWallpaperTheme::ObservableUniverse3D;
                     cfg.wallpaper_theme_variant = 0;
                 }
                 cfg.wallpaper_enabled = next_on;
@@ -9369,6 +9374,9 @@ impl SettingsController {
             }
             HitZone::OnboardFinish => {
                 self.onboarding_active = false;
+                // Always land on the main Taskbar home tab after finishing or skipping Setup Guide
+                // (never drop back into Settings when Setup Guide was launched from Settings -> Tools).
+                self.active_tab = StudioTab::Taskbar;
                 cfg.onboarding_done = true;
                 self.draft_cfg.onboarding_done = true;
                 SettingsCommand::OnboardingFinished
@@ -16501,6 +16509,13 @@ impl SettingsController {
                 self.installed_icons
                     .sync_paths(&visible_paths, self.wic_factory.as_ref(), rt);
             }
+            if self.onboarding_active && self.onboarding_step == 0 {
+                let k0 = shader_thumb_key(LiveWallpaperTheme::ObservableUniverse3D, 0);
+                let k1 = shader_thumb_key(LiveWallpaperTheme::PaperTheaterLighthouse, 0);
+                let k2 = shader_thumb_key(LiveWallpaperTheme::MidnightKonbiniWindow, 0);
+                let refs = [k0.as_str(), k1.as_str(), k2.as_str()];
+                self.wp_thumbs.sync_visible(&refs, rt, self.hwnd);
+            }
             if !self.onboarding_active && self.active_tab == StudioTab::Wallpaper {
                 let mut owned_keys: Vec<String> = Vec::with_capacity(6);
                 if self.draft_cfg.wallpaper_theme.is_shader() {
@@ -18789,14 +18804,14 @@ impl SettingsController {
             0 => {
                 draw_txt(
                     rt,
-                    "Welcome to AutumnDeck — Pick Your Starter Vibe",
+                    "Pick Your Desktop Setup",
                     &r.tf_h1,
                     rect_f(44.0, 122.0, 716.0, 150.0, u),
                     &r.cream,
                 );
                 draw_txt(
                     rt,
-                    "Click any card below to preview it live on your desktop right now.",
+                    "Click any setup to preview its live wallpaper, floating dock, and widgets right now.",
                     &r.tf_sub,
                     rect_f(44.0, 149.0, 716.0, 170.0, u),
                     &r.warm_sub,
@@ -18805,40 +18820,46 @@ impl SettingsController {
                 let cards = [
                     (
                         0u8,
-                        "autumn_sanctuary",
-                        "Autumn Sanctuary",
-                        "Native Win11 Glass",
-                        "Crystal clear taskbar + warm amber clock & widgets",
-                        rgb_u8(54, 34, 22, 1.0),
-                        rgb_u8(20, 14, 11, 1.0),
-                        rgb_u8(245, 172, 72, 1.0),
-                        false,
+                        "artisan_orbital_mk2",
+                        LiveWallpaperTheme::ObservableUniverse3D,
+                        "Cosmos Odyssey",
+                        "FREE • 3D SPACE",
+                        "Real NASA Earth-to-CMB 3D universe, glass HUD dock & orbital clock",
+                        rgb_u8(10, 18, 36, 1.0),
+                        rgb_u8(4, 8, 18, 1.0),
+                        rgb_u8(86, 220, 255, 1.0),
+                        rgb_u8(245, 202, 124, 1.0),
+                        "EARTH • 10^7m",
                     ),
                     (
                         1u8,
-                        "cupertino_aqua",
-                        "Cupertino Aqua Glass",
-                        "Floating Mac Dock",
-                        "Liquid aqua dock, dynamic island & spotlight bar",
-                        rgb_u8(18, 44, 78, 1.0),
-                        rgb_u8(12, 22, 38, 1.0),
-                        rgb_u8(76, 176, 255, 1.0),
-                        true,
+                        "artisan_prismatic_crystal",
+                        LiveWallpaperTheme::PaperTheaterLighthouse,
+                        "Nordic Aurora Glass",
+                        "FREE • LIQUID GLASS",
+                        "Northern lights sea cliff, crystal glass dock & live weather",
+                        rgb_u8(12, 34, 54, 1.0),
+                        rgb_u8(7, 16, 28, 1.0),
+                        rgb_u8(94, 240, 200, 1.0),
+                        rgb_u8(140, 212, 255, 1.0),
+                        "24° CLEAR",
                     ),
                     (
                         2u8,
-                        "real_warm_walnut",
-                        "Vintage Walnut & Brass",
-                        "True Realism PBR",
-                        "Cathedral wood grain dock, brass trim & analog clock",
-                        rgb_u8(62, 38, 18, 1.0),
-                        rgb_u8(28, 18, 9, 1.0),
-                        rgb_u8(218, 178, 72, 1.0),
-                        true,
+                        "artisan_kyoto_hinoki",
+                        LiveWallpaperTheme::MidnightKonbiniWindow,
+                        "Kyoto Rain Lo-Fi",
+                        "FREE • COZY LO-FI",
+                        "Interactive rainy glass street, warm walnut dock & vinyl music",
+                        rgb_u8(42, 24, 16, 1.0),
+                        rgb_u8(16, 12, 14, 1.0),
+                        rgb_u8(245, 178, 92, 1.0),
+                        rgb_u8(232, 118, 84, 1.0),
+                        "♪ LO-FI RAIN",
                     ),
                 ];
 
-                for (i, sid, title, badge, desc, c_top, c_bot, c_acc, is_dock) in cards {
+                for (i, sid, wp_th, title, badge, desc, c_top, c_bot, c_acc, c_acc2, chip_txt) in cards {
                     let x0 = 44.0 + (i as f32) * 228.0;
                     let x1 = x0 + 216.0;
                     let c_rr = rrect(x0, 176.0, x1, 498.0, 12.0, u);
@@ -18868,43 +18889,88 @@ impl SettingsController {
                         None,
                     );
 
-                    // Miniature Live Desktop Preview Illustration (y = 190..356)
+                    // Miniature Live Desktop Preview with REAL pre-baked wallpaper art + glass widgets & dock (y = 190..356)
                     let pv_rr = rrect(x0 + 12.0, 190.0, x1 - 12.0, 356.0, 9.0, u);
-                    if let Some(ref g) = create_grad(
+                    let tkey = shader_thumb_key(wp_th, 0);
+                    let drew_wp = self
+                        .wp_thumbs
+                        .get(&tkey)
+                        .map(|bmp| draw_rounded_bitmap_cover(rt, bmp, &pv_rr))
+                        .unwrap_or(false);
+                    if !drew_wp {
+                        if let Some(ref g) = create_grad(
+                            rt,
+                            Vector2 { X: (x0 + 12.0) * u, Y: 190.0 * u },
+                            Vector2 { X: (x1 - 12.0) * u, Y: 356.0 * u },
+                            &[
+                                D2D1_GRADIENT_STOP { position: 0.0, color: c_top },
+                                D2D1_GRADIENT_STOP { position: 1.0, color: c_bot },
+                            ],
+                        ) {
+                            rt.FillRoundedRectangle(&pv_rr, g);
+                        }
+                    }
+                    // Subtle top/bottom vignette so the miniature clock widget & floating dock pop crisply
+                    if let Some(ref vig) = create_grad(
                         rt,
                         Vector2 { X: (x0 + 12.0) * u, Y: 190.0 * u },
-                        Vector2 { X: (x1 - 12.0) * u, Y: 356.0 * u },
+                        Vector2 { X: (x0 + 12.0) * u, Y: 356.0 * u },
                         &[
-                            D2D1_GRADIENT_STOP { position: 0.0, color: c_top },
-                            D2D1_GRADIENT_STOP { position: 1.0, color: c_bot },
+                            D2D1_GRADIENT_STOP { position: 0.0, color: rgb_u8(6, 8, 14, 0.42) },
+                            D2D1_GRADIENT_STOP { position: 0.45, color: rgb_u8(6, 8, 14, 0.06) },
+                            D2D1_GRADIENT_STOP { position: 1.0, color: rgb_u8(4, 6, 12, 0.68) },
                         ],
                     ) {
-                        rt.FillRoundedRectangle(&pv_rr, g);
+                        rt.FillRoundedRectangle(&pv_rr, vig);
                     }
-                    // Accent orb + mock clock widget inside preview
-                    if let Some(ref acc_br) = solid(rt, c_acc) {
-                        let w_rr = rrect(x0 + 26.0, 210.0, x0 + 114.0, 256.0, 7.0, u);
-                        if let Some(ref wbg) = solid(rt, rgb_u8(16, 13, 11, 0.56)) {
+                    if let (Some(ref acc_br), Some(ref acc2_br)) = (solid(rt, c_acc), solid(rt, c_acc2)) {
+                        // Top-left frosted mini Clock Widget
+                        let w_rr = rrect(x0 + 20.0, 200.0, x0 + 96.0, 240.0, 7.0, u);
+                        if let Some(ref wbg) = solid(rt, rgb_u8(10, 12, 18, 0.64)) {
                             rt.FillRoundedRectangle(&w_rr, wbg);
                         }
-                        rt.DrawRoundedRectangle(&w_rr, acc_br, 1.0 * u, None);
-                        draw_txt(rt, "10:08", &r.tf_title, w_rr.rect, &r.cream);
+                        rt.DrawRoundedRectangle(&w_rr, acc_br, 0.95 * u, None);
+                        draw_txt(rt, "10:08", &r.tf_title, rect_f(x0 + 24.0, 202.0, x0 + 92.0, 224.0, u), &r.cream);
+                        draw_txt(rt, "TUE • DEC", &r.tf_badge, rect_f(x0 + 24.0, 223.0, x0 + 92.0, 237.0, u), acc_br);
 
-                        let bar_rr = if is_dock {
-                            rrect(x0 + 36.0, 326.0, x1 - 36.0, 346.0, 9.0, u)
+                        // Top-right mini live widget pill (scale / weather / lo-fi music)
+                        let ch_rr = rrect(x0 + 114.0, 200.0, x1 - 20.0, 222.0, 6.0, u);
+                        if let Some(ref cbg) = solid(rt, rgb_u8(10, 12, 18, 0.66)) {
+                            rt.FillRoundedRectangle(&ch_rr, cbg);
+                        }
+                        rt.DrawRoundedRectangle(&ch_rr, acc2_br, 0.85 * u, None);
+                        draw_txt(rt, chip_txt, &r.tf_badge, ch_rr.rect, &r.cream);
+
+                        // Bottom sleek floating glass/walnut Dock bar with 5 glowing app icons
+                        let bar_rr = rrect(x0 + 28.0, 326.0, x1 - 28.0, 348.0, 9.0, u);
+                        let dock_fill = if i == 2 {
+                            rgb_u8(46, 28, 18, 0.86)
+                        } else if i == 1 {
+                            rgb_u8(20, 36, 56, 0.78)
                         } else {
-                            rrect(x0 + 20.0, 330.0, x1 - 20.0, 348.0, 6.0, u)
+                            rgb_u8(12, 18, 30, 0.84)
                         };
-                        if let Some(ref bbg) = solid(rt, rgb_u8(20, 16, 14, 0.78)) {
+                        if let Some(ref bbg) = solid(rt, dock_fill) {
                             rt.FillRoundedRectangle(&bar_rr, bbg);
                         }
-                        rt.DrawRoundedRectangle(&bar_rr, acc_br, 1.2 * u, None);
-                        for p in 0..4usize {
-                            let px = x0 + 68.0 + (p as f32) * 22.0;
-                            let pip = rrect(px, 334.0, px + 11.0, 343.0, 3.0, u);
-                            rt.FillRoundedRectangle(&pip, if p == 1 { acc_br } else { &r.cream });
+                        rt.DrawRoundedRectangle(&bar_rr, acc_br, 1.15 * u, None);
+                        for p in 0..5usize {
+                            let px = x0 + 48.0 + (p as f32) * 24.0;
+                            let pip = rrect(px, 331.0, px + 13.0, 343.0, 3.5, u);
+                            let br = match p {
+                                0 => acc_br,
+                                2 => acc2_br,
+                                _ => &r.cream,
+                            };
+                            rt.FillRoundedRectangle(&pip, br);
                         }
                     }
+                    rt.DrawRoundedRectangle(
+                        &pv_rr,
+                        if active { &r.sun_gold } else { &r.card_border },
+                        1.0 * u,
+                        None,
+                    );
 
                     // Badge + Title + Description
                     let b_rr = rrect(x0 + 14.0, 368.0, x1 - 14.0, 390.0, 6.0, u);
@@ -18929,7 +18995,7 @@ impl SettingsController {
                     rt.FillRoundedRectangle(&sel_rr, if active { &r.sun_gold } else { &r.card_hover });
                     draw_txt(
                         rt,
-                        if active { "✓ Selected" } else { "Preview Style" },
+                        if active { "✓ Selected" } else { "Try Live" },
                         &r.tf_badge,
                         sel_rr.rect,
                         if active { &r.dark_ink } else { &r.cream },
@@ -18938,7 +19004,7 @@ impl SettingsController {
 
                 draw_txt(
                     rt,
-                    "Tip: All 54 curated suites & Pen Canvas customization are always available in Studio.",
+                    "All 3 setups are 100% free. Click any card to preview live, or customize everything in Studio.",
                     &r.tf_sub,
                     rect_f(44.0, 518.0, 716.0, 546.0, u),
                     &r.warm_sub,
@@ -19099,7 +19165,7 @@ impl SettingsController {
                 );
                 draw_txt(
                     rt,
-                    "Live Ambient Video Wallpaper",
+                    "Interactive Live Wallpaper",
                     &r.tf_title,
                     rect_f(64.0, 194.0, 610.0, 222.0, u),
                     &r.cream,
@@ -19108,16 +19174,16 @@ impl SettingsController {
                     std::path::Path::new(&self.draft_cfg.wallpaper_path)
                         .file_name()
                         .and_then(|s| s.to_str())
-                        .unwrap_or("Starter Loop")
+                        .unwrap_or("Custom Media")
                         .to_string()
                 } else if self.draft_cfg.wallpaper_theme.is_shader() {
-                    format!("Live Theme: {}", self.draft_cfg.wallpaper_theme.title())
+                    self.draft_cfg.wallpaper_theme.title().to_string()
                 } else {
-                    "Ready: Autumn Shrine & Pond (or pick any Live Theme in Studio)".to_string()
+                    "Observable Universe 3D (toggle ON to activate)".to_string()
                 };
                 draw_txt(
                     rt,
-                    &format!("Loop source: {}", wp_file),
+                    &format!("Active theme: {}", wp_file),
                     &r.tf_sub,
                     rect_f(64.0, 226.0, 610.0, 252.0, u),
                     if self.draft_cfg.wallpaper_enabled { &r.sun_gold } else { &r.warm_sub },
@@ -35007,17 +35073,26 @@ mod tests {
         let mut cfg = AppConfig::default();
         assert!(!cfg.onboarding_done);
         sc.draft_cfg = cfg.clone();
+        // Simulate re-running Setup Guide from Settings tab so we prove OnboardFinish lands on Taskbar (not Settings)!
+        sc.active_tab = StudioTab::Settings;
         sc.onboarding_active = true;
         sc.onboarding_step = 0;
 
-        // Step 0: Pick Cupertino Aqua Glass card + render
+        // Step 0: Pick Nordic Aurora Glass (card 1, 100% Free suite + live wallpaper) + render
         assert_eq!(sc.hit_test(350.0, 300.0), HitZone::OnboardPickStyle(1));
         assert!(matches!(
             sc.activate_zone(HitZone::OnboardPickStyle(1), &mut cfg),
             SettingsCommand::SuiteApplied
         ));
-        assert_eq!(cfg.active_suite, "cupertino_aqua");
+        assert_eq!(cfg.active_suite, "artisan_prismatic_crystal");
+        assert!(cfg.wallpaper_enabled);
+        assert_eq!(cfg.wallpaper_theme, LiveWallpaperTheme::PaperTheaterLighthouse);
         assert!(sc.render_d2d(&cfg), "Onboarding Step 0 must render cleanly");
+        if let Ok(d) = std::env::var("AUTUMN_SHADER_VERIFY_DIR") {
+            let p = std::path::PathBuf::from(d);
+            let _ = std::fs::create_dir_all(&p);
+            dump_dib_bmp(&sc.backbuf, &p.join("onboarding_step0_new.bmp"));
+        }
 
         // Advance to Step 1: Pick Edge Hover Reveal + toggle Game Safe Mode + render
         assert_eq!(sc.hit_test(620.0, 600.0), HitZone::OnboardNext);
@@ -35047,6 +35122,11 @@ mod tests {
         ));
         assert!(!sc.onboarding_active);
         assert!(cfg.onboarding_done);
+        assert_eq!(
+            sc.active_tab,
+            StudioTab::Taskbar,
+            "Completing Setup Guide must land cleanly on Taskbar home tab (never drop back into Settings!)"
+        );
 
         sc.release_idle_resources();
         unsafe {

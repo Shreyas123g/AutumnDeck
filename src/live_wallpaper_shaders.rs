@@ -4518,6 +4518,47 @@ mod tests {
             }
             write_bgra_bmp(&out_dir.join(format!("{}.bmp", name)), &out, vw, vh);
         }
+
+        // Also render 1280x720 checks for upgraded NASA Blue/Black Marble 3D Geo-Earth Globe!
+        for &(name, var, pan_x) in &[
+            ("verify_geo_earth_nasa", 0u8, -0.35f32),
+            ("verify_geo_earth_pacific", 0u8, 3.10f32),
+            ("verify_geo_earth_aurora", 1u8, -0.35f32),
+        ] {
+            ren.ensure_theme_res(&dev, LiveWallpaperTheme::LiveNightEarthGlobe, var, true).unwrap();
+            ren.interactive.selected_id = None;
+            ren.interactive.focus_mix = 0.0;
+            ren.set_test_camera(0.5, 0.5, pan_x);
+            let gcfg = LiveShaderStepConfig {
+                theme: LiveWallpaperTheme::LiveNightEarthGlobe,
+                variant: var,
+                speed_pct: 100,
+                mouse_react: false,
+                audio_react: false,
+                audio_bands: [0.0; 4],
+            };
+            for _ in 0..4 {
+                ren.step_and_render(&dev, &rt2, vw, vh, 1.0 / 24.0, gcfg).unwrap();
+            }
+            let mut out = vec![0u8; (vw * vh * 4) as usize];
+            unsafe {
+                let s_res: ID3D11Resource = rt2.cast().unwrap();
+                let d_res: ID3D11Resource = st2.cast().unwrap();
+                ctx.CopyResource(&d_res, &s_res);
+                ctx.Flush();
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&d_res, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+                for y in 0..(vh as usize) {
+                    std::ptr::copy_nonoverlapping(
+                        (m.pData as *const u8).add(y * m.RowPitch as usize),
+                        out.as_mut_ptr().add(y * (vw as usize) * 4),
+                        (vw as usize) * 4,
+                    );
+                }
+                ctx.Unmap(&d_res, 0);
+            }
+            write_bgra_bmp(&out_dir.join(format!("{}.bmp", name)), &out, vw, vh);
+        }
     }
 
     fn write_bgra_bmp(path: &std::path::Path, bgra: &[u8], w: u32, h: u32) {

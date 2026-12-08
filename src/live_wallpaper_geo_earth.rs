@@ -476,12 +476,47 @@ unsafe fn fill_geo_poly(
     }
 }
 
-/// Rasterizes the 4K WGS84 equirectangular Geo-Earth map (`4096x2048` in `high_res`, `1024x512` for fast thumbnails/tests):
-/// - `R`: Anti-aliased WGS84 land mask (`0 = ocean, 255 = continent/island`) with natural coastal micro-detail
-/// - `G`: Real metropolitan NASA Black-Marble city-light intensity (strictly on land!)
-/// - `B`: Mountain chain elevation & ocean continental-shelf bathymetry relief
-/// - `A`: NASA Blue-Marble terrestrial biome index (`0..85 = lush rainforest/forest`, `128 = temperate`, `200..255 = golden desert`)
+/// Loads the real Public Domain NASA Blue Marble Next Generation (`Cosmos/earth_day_2k.jpg`)
+/// + NASA Black Marble 2016 (`Cosmos/earth_night_2k.jpg`) satellite texture pair (cached in
+/// `OnceLock` so switching to 3D Geo-Earth is instant!) with `tSceneMask.r = 255` signaling
+/// NASA satellite mode, falling back cleanly to the procedural 4K WGS84 polygon baker if
+/// `Cosmos/` is absent.
 pub fn bake_geo_earth_4k(high_res: bool) -> Result<(Vec<u8>, u32, u32, Vec<u8>, u32, u32), String> {
+    use std::sync::OnceLock;
+    static GEO_NASA_CACHE: OnceLock<Option<(Vec<u8>, u32, u32)>> = OnceLock::new();
+    let nasa = GEO_NASA_CACHE.get_or_init(|| {
+        let dir = crate::live_wallpaper_cosmos::resolve_cosmos_pack_dir()?;
+        let day_bytes = std::fs::read(dir.join("earth_day_2k.jpg")).ok()?;
+        let (mut earth_rgba, ew, eh) =
+            crate::live_wallpaper_shaders::decode_embedded_rgba(&day_bytes).ok()?;
+        if let Ok(night_bytes) = std::fs::read(dir.join("earth_night_2k.jpg")) {
+            if let Ok((night_rgba, nw, nh)) =
+                crate::live_wallpaper_shaders::decode_embedded_rgba(&night_bytes)
+            {
+                if nw == ew && nh == eh && night_rgba.len() == earth_rgba.len() {
+                    for i in (0..earth_rgba.len()).step_by(4) {
+                        let r = night_rgba[i] as f32;
+                        let g = night_rgba[i + 1] as f32;
+                        let b = night_rgba[i + 2] as f32;
+                        let warm = (r * 0.60 + g * 0.40 - b * 0.72).max(0.0) * 2.15;
+                        let core = (r.min(g) - 135.0).max(0.0) * 1.75;
+                        earth_rgba[i + 3] = (warm + core).clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        } else {
+            for i in (3..earth_rgba.len()).step_by(4) {
+                earth_rgba[i] = 0;
+            }
+        }
+        Some((earth_rgba, ew, eh))
+    });
+    if let Some((rgba, ew, eh)) = nasa {
+        // `mask = 255` signals real NASA Blue & Black Marble RGB+A satellite imagery to `HLSL_NIGHT_EARTH_GLOBE`!
+        let mask = vec![255u8; 16 * 16 * 4];
+        return Ok((rgba.clone(), *ew, *eh, mask, 16, 16));
+    }
+
     let (w, h) = if high_res { (4096u32, 2048u32) } else { (1024u32, 512u32) };
 
     // 1. Direct2D anti-aliased rasterization of all WGS84 world continents, islands & inland sea cutouts

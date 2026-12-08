@@ -1780,6 +1780,10 @@ impl VideoWallpaperEngine {
         self.enabled
     }
 
+    pub fn active_theme(&self) -> LiveWallpaperTheme {
+        self.active_theme
+    }
+
     pub fn active_path(&self) -> &str {
         &self.active_path
     }

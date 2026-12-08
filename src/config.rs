@@ -13215,7 +13215,7 @@ ext_elem_0_4=0,0,100,0,0x778899,100,1
 
     #[test]
     fn auto_update_settings_ini_roundtrip_and_version_check() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "2.2.2");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "2.2.3");
         let mut cfg = AppConfig::default();
         // Auto-check updates defaults ON (user can toggle Off anytime in App Settings)
         assert!(cfg.auto_check_updates);

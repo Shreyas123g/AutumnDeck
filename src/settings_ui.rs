@@ -79,7 +79,7 @@ use crate::config::{
     TaskbarTheme,
     TaskbarThemeFolder, TaskbarVizStyle, TaskbarWidgetTab, TrayAudioMeterStyle,
     TrayBatteryMeterStyle, TrayNetMeterStyle, VitalsThemeFolder,
-    VizColorMode, LiveWallpaperTheme, WallpaperFpsCap, WallpaperGalleryFilter,
+    VizColorMode, LiveWallpaperTheme, WallpaperFpsCap, WallpaperGalleryFilter, WallpaperWeightTier,
     WidgetCanvasTarget, WinTaskbarPrefs, KOFI_SUPPORT_URL, RAZORPAY_SUPPORT_URL,
 };
 use crate::updater::{detect_current_channel, UpdateChannel, UpdateSnapshot, UpdateStage};
@@ -4092,11 +4092,12 @@ impl SettingsController {
                     return true;
                 }
                 let hay = format!(
-                    "{} {} {} {}",
+                    "{} {} {} {} {}",
                     t.title(),
                     t.subtitle(),
                     t.badge(),
                     t.as_str(),
+                    t.weight_tier().search_keywords(),
                 )
                 .to_ascii_lowercase();
                 tokens.iter().all(|tok| hay.contains(tok))
@@ -9308,15 +9309,28 @@ impl SettingsController {
                 SettingsCommand::None
             }
             HitZone::OnboardPickStyle(idx) => {
-                // 3 flagship 100% Free setups pairing curated Artisan docks/widgets + live wallpapers!
+                // 3 lightweight 100% Free setups pairing sleek floating docks + light live wallpapers (zero widgets!)
                 const ONBOARD_SETUPS: [(&str, LiveWallpaperTheme); 3] = [
-                    ("artisan_orbital_mk2", LiveWallpaperTheme::ObservableUniverse3D),
+                    ("artisan_orbital_mk2", LiveWallpaperTheme::AnimeMoonlitSilhouette),
                     ("artisan_prismatic_crystal", LiveWallpaperTheme::PaperTheaterLighthouse),
                     ("artisan_kyoto_hinoki", LiveWallpaperTheme::MidnightKonbiniWindow),
                 ];
                 let (sid, live_theme) = ONBOARD_SETUPS[(idx as usize).min(2)];
                 if let Some(suite) = find_suite_by_id(sid) {
                     apply_suite_to_config(suite, cfg);
+                    // Setup Guide stays clean and widget-free: disable all desktop widgets & custom skins
+                    cfg.widgets_enabled = false;
+                    cfg.show_datetime = false;
+                    cfg.show_music = false;
+                    cfg.show_apps = false;
+                    cfg.show_vitals = false;
+                    cfg.show_cc = false;
+                    for ew in &mut cfg.ext_widgets {
+                        ew.enabled = false;
+                    }
+                    for sk in &mut cfg.custom_skins {
+                        sk.enabled = false;
+                    }
                     cfg.wallpaper_enabled = true;
                     cfg.wallpaper_theme = live_theme;
                     cfg.wallpaper_theme_variant = 0;
@@ -9357,7 +9371,7 @@ impl SettingsController {
                     && cfg.wallpaper_theme == LiveWallpaperTheme::None
                     && cfg.wallpaper_path.is_empty()
                 {
-                    cfg.wallpaper_theme = LiveWallpaperTheme::ObservableUniverse3D;
+                    cfg.wallpaper_theme = LiveWallpaperTheme::AnimeMoonlitSilhouette;
                     cfg.wallpaper_theme_variant = 0;
                 }
                 cfg.wallpaper_enabled = next_on;
@@ -16510,7 +16524,7 @@ impl SettingsController {
                     .sync_paths(&visible_paths, self.wic_factory.as_ref(), rt);
             }
             if self.onboarding_active && self.onboarding_step == 0 {
-                let k0 = shader_thumb_key(LiveWallpaperTheme::ObservableUniverse3D, 0);
+                let k0 = shader_thumb_key(LiveWallpaperTheme::AnimeMoonlitSilhouette, 0);
                 let k1 = shader_thumb_key(LiveWallpaperTheme::PaperTheaterLighthouse, 0);
                 let k2 = shader_thumb_key(LiveWallpaperTheme::MidnightKonbiniWindow, 0);
                 let refs = [k0.as_str(), k1.as_str(), k2.as_str()];
@@ -18811,7 +18825,7 @@ impl SettingsController {
                 );
                 draw_txt(
                     rt,
-                    "Click any setup to preview its live wallpaper, floating dock, and widgets right now.",
+                    "Click any setup to preview its lightweight live wallpaper and floating dock.",
                     &r.tf_sub,
                     rect_f(44.0, 149.0, 716.0, 170.0, u),
                     &r.warm_sub,
@@ -18821,45 +18835,42 @@ impl SettingsController {
                     (
                         0u8,
                         "artisan_orbital_mk2",
-                        LiveWallpaperTheme::ObservableUniverse3D,
-                        "Cosmos Odyssey",
-                        "FREE • 3D SPACE",
-                        "Real NASA Earth-to-CMB 3D universe, glass HUD dock & orbital clock",
-                        rgb_u8(10, 18, 36, 1.0),
-                        rgb_u8(4, 8, 18, 1.0),
-                        rgb_u8(86, 220, 255, 1.0),
+                        LiveWallpaperTheme::AnimeMoonlitSilhouette,
+                        "Luminous Anime",
+                        "FREE • ANIME LIGHT",
+                        "Moonlit anime art with drifting stardust & sleek dark glass dock",
+                        rgb_u8(16, 18, 28, 1.0),
+                        rgb_u8(5, 6, 12, 1.0),
+                        rgb_u8(186, 224, 255, 1.0),
                         rgb_u8(245, 202, 124, 1.0),
-                        "EARTH • 10^7m",
                     ),
                     (
                         1u8,
                         "artisan_prismatic_crystal",
                         LiveWallpaperTheme::PaperTheaterLighthouse,
                         "Nordic Aurora Glass",
-                        "FREE • LIQUID GLASS",
-                        "Northern lights sea cliff, crystal glass dock & live weather",
+                        "FREE • AURORA LIGHT",
+                        "Northern lights sea cliff, gentle waves & crystal glass dock",
                         rgb_u8(12, 34, 54, 1.0),
                         rgb_u8(7, 16, 28, 1.0),
                         rgb_u8(94, 240, 200, 1.0),
                         rgb_u8(140, 212, 255, 1.0),
-                        "24° CLEAR",
                     ),
                     (
                         2u8,
                         "artisan_kyoto_hinoki",
                         LiveWallpaperTheme::MidnightKonbiniWindow,
                         "Kyoto Rain Lo-Fi",
-                        "FREE • COZY LO-FI",
-                        "Interactive rainy glass street, warm walnut dock & vinyl music",
+                        "FREE • COZY LIGHT",
+                        "Rainy midnight street glow, soft raindrops & warm hinoki dock",
                         rgb_u8(42, 24, 16, 1.0),
                         rgb_u8(16, 12, 14, 1.0),
                         rgb_u8(245, 178, 92, 1.0),
                         rgb_u8(232, 118, 84, 1.0),
-                        "♪ LO-FI RAIN",
                     ),
                 ];
 
-                for (i, sid, wp_th, title, badge, desc, c_top, c_bot, c_acc, c_acc2, chip_txt) in cards {
+                for (i, sid, wp_th, title, badge, desc, c_top, c_bot, c_acc, c_acc2) in cards {
                     let x0 = 44.0 + (i as f32) * 228.0;
                     let x1 = x0 + 216.0;
                     let c_rr = rrect(x0, 176.0, x1, 498.0, 12.0, u);
@@ -18889,7 +18900,7 @@ impl SettingsController {
                         None,
                     );
 
-                    // Miniature Live Desktop Preview with REAL pre-baked wallpaper art + glass widgets & dock (y = 190..356)
+                    // Clean widget-free Live Desktop Preview with real pre-baked wallpaper art + floating dock (y = 190..356)
                     let pv_rr = rrect(x0 + 12.0, 190.0, x1 - 12.0, 356.0, 9.0, u);
                     let tkey = shader_thumb_key(wp_th, 0);
                     let drew_wp = self
@@ -18910,38 +18921,21 @@ impl SettingsController {
                             rt.FillRoundedRectangle(&pv_rr, g);
                         }
                     }
-                    // Subtle top/bottom vignette so the miniature clock widget & floating dock pop crisply
+                    // Subtle bottom vignette so the floating dock pops cleanly over the wallpaper art
                     if let Some(ref vig) = create_grad(
                         rt,
                         Vector2 { X: (x0 + 12.0) * u, Y: 190.0 * u },
                         Vector2 { X: (x0 + 12.0) * u, Y: 356.0 * u },
                         &[
-                            D2D1_GRADIENT_STOP { position: 0.0, color: rgb_u8(6, 8, 14, 0.42) },
-                            D2D1_GRADIENT_STOP { position: 0.45, color: rgb_u8(6, 8, 14, 0.06) },
+                            D2D1_GRADIENT_STOP { position: 0.0, color: rgb_u8(6, 8, 14, 0.06) },
+                            D2D1_GRADIENT_STOP { position: 0.62, color: rgb_u8(6, 8, 14, 0.08) },
                             D2D1_GRADIENT_STOP { position: 1.0, color: rgb_u8(4, 6, 12, 0.68) },
                         ],
                     ) {
                         rt.FillRoundedRectangle(&pv_rr, vig);
                     }
                     if let (Some(ref acc_br), Some(ref acc2_br)) = (solid(rt, c_acc), solid(rt, c_acc2)) {
-                        // Top-left frosted mini Clock Widget
-                        let w_rr = rrect(x0 + 20.0, 200.0, x0 + 96.0, 240.0, 7.0, u);
-                        if let Some(ref wbg) = solid(rt, rgb_u8(10, 12, 18, 0.64)) {
-                            rt.FillRoundedRectangle(&w_rr, wbg);
-                        }
-                        rt.DrawRoundedRectangle(&w_rr, acc_br, 0.95 * u, None);
-                        draw_txt(rt, "10:08", &r.tf_title, rect_f(x0 + 24.0, 202.0, x0 + 92.0, 224.0, u), &r.cream);
-                        draw_txt(rt, "TUE • DEC", &r.tf_badge, rect_f(x0 + 24.0, 223.0, x0 + 92.0, 237.0, u), acc_br);
-
-                        // Top-right mini live widget pill (scale / weather / lo-fi music)
-                        let ch_rr = rrect(x0 + 114.0, 200.0, x1 - 20.0, 222.0, 6.0, u);
-                        if let Some(ref cbg) = solid(rt, rgb_u8(10, 12, 18, 0.66)) {
-                            rt.FillRoundedRectangle(&ch_rr, cbg);
-                        }
-                        rt.DrawRoundedRectangle(&ch_rr, acc2_br, 0.85 * u, None);
-                        draw_txt(rt, chip_txt, &r.tf_badge, ch_rr.rect, &r.cream);
-
-                        // Bottom sleek floating glass/walnut Dock bar with 5 glowing app icons
+                        // Bottom sleek floating glass/walnut Dock bar with 5 glowing app icons (zero widgets)
                         let bar_rr = rrect(x0 + 28.0, 326.0, x1 - 28.0, 348.0, 9.0, u);
                         let dock_fill = if i == 2 {
                             rgb_u8(46, 28, 18, 0.86)
@@ -19179,7 +19173,7 @@ impl SettingsController {
                 } else if self.draft_cfg.wallpaper_theme.is_shader() {
                     self.draft_cfg.wallpaper_theme.title().to_string()
                 } else {
-                    "Observable Universe 3D (toggle ON to activate)".to_string()
+                    "Luminous Anime (toggle ON to activate)".to_string()
                 };
                 draw_txt(
                     rt,
@@ -29130,7 +29124,7 @@ impl SettingsController {
         );
 
         let wp_kind = classify_wallpaper_status(&self.wallpaper_status);
-        let hero_badge_rr = rrect(146.0, 110.0, 312.0, 127.0, 6.0, u);
+        let hero_badge_rr = rrect(146.0, 110.0, 286.0, 127.0, 6.0, u);
         rt.FillRoundedRectangle(&hero_badge_rr, &r.amber_dim);
         draw_txt(
             rt,
@@ -29162,6 +29156,20 @@ impl SettingsController {
                 }
             },
         );
+        if cur_is_shader {
+            let tier = self.draft_cfg.wallpaper_theme.weight_tier();
+            let wt_rr = rrect(292.0, 110.0, 408.0, 127.0, 6.0, u);
+            let (wt_bg_col, wt_br) = match tier {
+                WallpaperWeightTier::Light => (rgb_u8(20, 56, 40, 0.92), &r.sage),
+                WallpaperWeightTier::Balanced => (rgb_u8(56, 42, 20, 0.92), &r.sun_gold),
+                WallpaperWeightTier::Heavy3D => (rgb_u8(66, 26, 20, 0.92), &r.coral),
+            };
+            if let Some(ref wt_bg) = solid(rt, wt_bg_col) {
+                rt.FillRoundedRectangle(&wt_rr, wt_bg);
+            }
+            rt.DrawRoundedRectangle(&wt_rr, wt_br, 0.85 * u, None);
+            draw_txt(rt, tier.banner_label(), &r.tf_badge, wt_rr.rect, wt_br);
+        }
         draw_txt(rt, &cur_name, &r.tf_title, rect_f(146.0, 129.0, 530.0, 151.0, u), &r.cream);
         let st_line = format!("Status: {}", self.wallpaper_status);
         draw_txt(
@@ -29185,6 +29193,8 @@ impl SettingsController {
                     .and_then(|s| s.to_str())
                     .unwrap_or("Custom Photo");
                 format!("Custom photo behind glass: {}", fname)
+            } else if self.draft_cfg.wallpaper_theme.weight_tier() == WallpaperWeightTier::Heavy3D {
+                self.draft_cfg.wallpaper_theme.weight_tier().hardware_tip().to_string()
             } else {
                 self.draft_cfg.wallpaper_theme.subtitle().to_string()
             }
@@ -29195,7 +29205,14 @@ impl SettingsController {
         } else {
             self.draft_cfg.wallpaper_path.clone()
         };
-        draw_txt(rt, &path_disp, &r.tf_sub, rect_f(146.0, 167.0, 530.0, 185.0, u), &r.muted_txt);
+        let path_br = if cur_is_shader
+            && self.draft_cfg.wallpaper_theme.weight_tier() == WallpaperWeightTier::Heavy3D
+        {
+            &r.warm_sub
+        } else {
+            &r.muted_txt
+        };
+        draw_txt(rt, &path_disp, &r.tf_sub, rect_f(146.0, 167.0, 530.0, 185.0, u), path_br);
 
         // Banner Right Action Buttons (exact hit-test coords preserved, 100% theme-matched)
         let brw_lbl = "Browse Media...";
@@ -29432,6 +29449,18 @@ impl SettingsController {
                     rt.FillRoundedRectangle(&b_rr, bbg);
                 }
                 draw_txt(rt, th.badge(), &r.tf_badge, b_rr.rect, &r.sun_gold);
+                let tier = th.weight_tier();
+                let wt_card_rr = rrect(th_x0 + 4.0, th_y1 - 17.0, th_x0 + 72.0, th_y1 - 3.0, 4.0, u);
+                let wt_card_br = match tier {
+                    WallpaperWeightTier::Light => &r.sage,
+                    WallpaperWeightTier::Balanced => &r.sun_gold,
+                    WallpaperWeightTier::Heavy3D => &r.coral,
+                };
+                if let Some(ref wbg) = solid(rt, rgb_u8(10, 14, 18, 0.86)) {
+                    rt.FillRoundedRectangle(&wt_card_rr, wbg);
+                }
+                rt.DrawRoundedRectangle(&wt_card_rr, wt_card_br, 0.75 * u, None);
+                draw_txt(rt, tier.card_badge(), &r.tf_badge, wt_card_rr.rect, wt_card_br);
                 rt.DrawRoundedRectangle(
                     &th_rr,
                     if is_sel { &r.sun_gold } else { &r.card_border },
@@ -35078,15 +35107,31 @@ mod tests {
         sc.onboarding_active = true;
         sc.onboarding_step = 0;
 
-        // Step 0: Pick Nordic Aurora Glass (card 1, 100% Free suite + live wallpaper) + render
+        // Step 0: Verify ALL 3 Setup Guide cards are 100% Free, Light GPU, and ZERO widgets!
+        let expected_cards = [
+            (0u8, "artisan_orbital_mk2", LiveWallpaperTheme::AnimeMoonlitSilhouette),
+            (2u8, "artisan_kyoto_hinoki", LiveWallpaperTheme::MidnightKonbiniWindow),
+            (1u8, "artisan_prismatic_crystal", LiveWallpaperTheme::PaperTheaterLighthouse),
+        ];
+        for (card_idx, expected_suite, expected_wp) in expected_cards {
+            assert!(matches!(
+                sc.activate_zone(HitZone::OnboardPickStyle(card_idx), &mut cfg),
+                SettingsCommand::SuiteApplied
+            ));
+            assert_eq!(cfg.active_suite, expected_suite);
+            assert!(cfg.wallpaper_enabled);
+            assert_eq!(cfg.wallpaper_theme, expected_wp);
+            assert_eq!(
+                cfg.wallpaper_theme.weight_tier(),
+                WallpaperWeightTier::Light,
+                "Setup Guide must never pick a heavy live wallpaper!"
+            );
+            assert!(!cfg.widgets_enabled, "Setup Guide must disable desktop widgets");
+            assert!(!cfg.show_datetime && !cfg.show_music && !cfg.show_apps && !cfg.show_vitals && !cfg.show_cc);
+            assert!(cfg.ext_widgets.iter().all(|w| !w.enabled), "Setup Guide must disable all extended widgets");
+            assert!(cfg.custom_skins.iter().all(|s| !s.enabled), "Setup Guide must disable all custom skins");
+        }
         assert_eq!(sc.hit_test(350.0, 300.0), HitZone::OnboardPickStyle(1));
-        assert!(matches!(
-            sc.activate_zone(HitZone::OnboardPickStyle(1), &mut cfg),
-            SettingsCommand::SuiteApplied
-        ));
-        assert_eq!(cfg.active_suite, "artisan_prismatic_crystal");
-        assert!(cfg.wallpaper_enabled);
-        assert_eq!(cfg.wallpaper_theme, LiveWallpaperTheme::PaperTheaterLighthouse);
         assert!(sc.render_d2d(&cfg), "Onboarding Step 0 must render cleanly");
         if let Ok(d) = std::env::var("AUTUMN_SHADER_VERIFY_DIR") {
             let p = std::path::PathBuf::from(d);
@@ -40758,5 +40803,57 @@ mod tests {
             CoUninitialize();
         }
         sc.hwnd = HWND::default();
+    }
+
+    #[test]
+    fn verify_wallpaper_weight_tiers_ui_and_search() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let mut sc = SettingsController::new(HINSTANCE::default());
+        sc.win_w = 760;
+        sc.win_h = 640;
+        sc.u = 1.0;
+        sc.ensure_graphics_init();
+        assert!(sc.backbuf.ensure_size(760, 640));
+
+        let mut counts = (0usize, 0usize, 0usize);
+        for &th in &LiveWallpaperTheme::ALL_THEMES {
+            match th.weight_tier() {
+                WallpaperWeightTier::Light => counts.0 += 1,
+                WallpaperWeightTier::Balanced => counts.1 += 1,
+                WallpaperWeightTier::Heavy3D => counts.2 += 1,
+            }
+            assert!(!th.weight_tier().card_badge().is_empty());
+            assert!(!th.weight_tier().banner_label().is_empty());
+            assert!(!th.weight_tier().hardware_tip().is_empty());
+        }
+        assert!(counts.0 > 0 && counts.1 > 0 && counts.2 > 0);
+        assert_eq!(LiveWallpaperTheme::ObservableUniverse3D.weight_tier(), WallpaperWeightTier::Heavy3D);
+        assert_eq!(LiveWallpaperTheme::AnimeMoonlitSilhouette.weight_tier(), WallpaperWeightTier::Light);
+
+        sc.wp_filter = WallpaperGalleryFilter::All;
+        sc.wp_search_query = "heavy".to_string();
+        assert!(sc.filtered_wallpaper_themes().contains(&LiveWallpaperTheme::ObservableUniverse3D));
+        assert!(!sc.filtered_wallpaper_themes().contains(&LiveWallpaperTheme::AnimeMoonlitSilhouette));
+
+        sc.wp_search_query = "laptop".to_string();
+        assert!(sc.filtered_wallpaper_themes().contains(&LiveWallpaperTheme::AnimeMoonlitSilhouette));
+        assert!(!sc.filtered_wallpaper_themes().contains(&LiveWallpaperTheme::ObservableUniverse3D));
+
+        sc.wp_search_query.clear();
+        sc.wp_theme_scroll = 0;
+        sc.active_tab = StudioTab::Wallpaper;
+        let mut cfg = AppConfig::default();
+        cfg.wallpaper_enabled = true;
+        cfg.wallpaper_theme = LiveWallpaperTheme::ObservableUniverse3D;
+        sc.draft_cfg = cfg.clone();
+        sc.wallpaper_status = "Active • Live 3D".to_string();
+        assert!(sc.render_d2d(&cfg), "Wallpaper Studio weight tiers must render cleanly");
+
+        sc.release_idle_resources();
+        unsafe {
+            CoUninitialize();
+        }
     }
 }

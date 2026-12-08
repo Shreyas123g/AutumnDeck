@@ -4326,6 +4326,19 @@ impl VideoWallpaperEngine {
         self.sync_pacer_cadence();
 
         self.ensure_window();
+        if let Some(ref dev) = self.d3d_device {
+            if unsafe { dev.GetDeviceRemovedReason().is_err() } {
+                self.clear_sample_textures();
+                self.drop_swap_chain();
+                for pane in &mut self.sec_panes {
+                    pane.drop_swap_chain();
+                }
+                self.shader_renderer = None;
+                self.secondary_shader_renderer = None;
+                self.d3d_device = None;
+                self.device_has_video_support = false;
+            }
+        }
         if !self.ensure_d3d_device_and_swap_chain() {
             self.shader_err = true;
             return;
@@ -4517,25 +4530,34 @@ impl VideoWallpaperEngine {
             };
             let sec_sr_opt = &mut self.secondary_shader_renderer;
             sr.poll_desktop_input(mon_rect, dt, mouse_react);
-            let Ok(back_buf) = (unsafe { sc.GetBuffer::<ID3D11Texture2D>(0) }) else {
-                return;
-            };
-            if sr
-                .step_and_render(&dev, &back_buf, sw, sh, dt, step_cfg)
-                .is_err()
-            {
-                return;
-            }
-            if !waitable_h.0.is_null() {
-                let wait_ms = if force_current { 16 } else { 4 };
-                if unsafe { WaitForSingleObject(waitable_h, wait_ms) } != WAIT_OBJECT_0 {
-                    return;
+            let mut primary_ok = false;
+            let mut device_lost = false;
+            match unsafe { sc.GetBuffer::<ID3D11Texture2D>(0) } {
+                Err(_) => {
+                    device_lost = unsafe { dev.GetDeviceRemovedReason().is_err() };
+                }
+                Ok(back_buf) => {
+                    if sr
+                        .step_and_render(&dev, &back_buf, sw, sh, dt, step_cfg)
+                        .is_err()
+                    {
+                        device_lost = unsafe { dev.GetDeviceRemovedReason().is_err() };
+                    } else {
+                        let ready = if !waitable_h.0.is_null() {
+                            let wait_ms = if force_current { 16 } else { 4 };
+                            unsafe { WaitForSingleObject(waitable_h, wait_ms) == WAIT_OBJECT_0 }
+                        } else {
+                            true
+                        };
+                        if ready {
+                            let present_hr = unsafe { sc.Present(0, DXGI_PRESENT(0)) };
+                            primary_ok = present_hr.is_ok();
+                            device_lost = is_dxgi_device_lost_hr(present_hr.0);
+                        }
+                    }
                 }
             }
-            let present_hr = unsafe { sc.Present(0, DXGI_PRESENT(0)) };
-            let primary_ok = present_hr.is_ok();
-            let device_lost = is_dxgi_device_lost_hr(present_hr.0);
-            if primary_ok && !self.sec_panes.is_empty() {
+            if primary_ok && !device_lost && !self.sec_panes.is_empty() {
                 let sec_step_cfg = LiveShaderStepConfig {
                     theme: sec_active_theme,
                     ..step_cfg
@@ -4574,14 +4596,23 @@ impl VideoWallpaperEngine {
                                 sr.render_display_only(&dev, &sec_bb, pw, ph).is_ok()
                             };
                             if rendered {
-                                let _ = unsafe { sec_sc.Present(0, DXGI_PRESENT(0)) };
-                                pane.swap_chain_has_frame = true;
-                                pane.has_presented_frame = true;
-                                unsafe {
-                                    if !IsWindowVisible(pane.video_hwnd).as_bool() {
-                                        let _ = ShowWindow(pane.video_hwnd, SW_SHOW);
+                                let sec_hr = unsafe { sec_sc.Present(0, DXGI_PRESENT(0)) };
+                                if is_dxgi_device_lost_hr(sec_hr.0) {
+                                    device_lost = true;
+                                    break;
+                                }
+                                if sec_hr.is_ok() {
+                                    pane.swap_chain_has_frame = true;
+                                    pane.has_presented_frame = true;
+                                    unsafe {
+                                        if !IsWindowVisible(pane.video_hwnd).as_bool() {
+                                            let _ = ShowWindow(pane.video_hwnd, SW_SHOW);
+                                        }
                                     }
                                 }
+                            } else if unsafe { dev.GetDeviceRemovedReason().is_err() } {
+                                device_lost = true;
+                                break;
                             }
                         }
                     }
@@ -4666,7 +4697,9 @@ impl VideoWallpaperEngine {
         };
         if let Ok(mut sr) = LiveShaderRenderer::new(&dev) {
             if sr.ensure_theme(&dev, self.active_theme, self.theme_variant).is_ok() {
+                sr.set_cosmos_options(self.cosmos_show_info_hud, self.cosmos_show_scale_ruler, None);
                 self.shader_renderer = Some(sr);
+                self.shader_err = false;
                 if self.active_theme.uses_custom_photo_backdrop() {
                     let p = self.active_path.clone();
                     self.sync_shader_custom_backdrop(&p);
@@ -4679,6 +4712,11 @@ impl VideoWallpaperEngine {
                     .ensure_theme(&dev, self.secondary_active_theme, self.theme_variant)
                     .is_ok()
                 {
+                    sec_sr.set_cosmos_options(
+                        self.cosmos_show_info_hud,
+                        self.cosmos_show_scale_ruler,
+                        None,
+                    );
                     self.secondary_shader_renderer = Some(sec_sr);
                 }
             }

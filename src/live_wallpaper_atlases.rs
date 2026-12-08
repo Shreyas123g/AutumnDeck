@@ -376,6 +376,10 @@ impl InteractiveThemeState {
     }
 
     pub fn step_animation(&mut self, theme: LiveWallpaperTheme, dt: f32) {
+        let dt = if dt.is_finite() { dt.clamp(0.0, 0.25) } else { 1.0 / 60.0 };
+        if !self.focus_mix.is_finite() {
+            self.focus_mix = 0.0;
+        }
         let target = if self.selected_id.is_some() { 1.0 } else { 0.0 };
         let k = (1.0 - (-dt * 12.0).exp()).clamp(0.05, 1.0);
         self.focus_mix += (target - self.focus_mix) * k;
@@ -394,6 +398,12 @@ impl InteractiveThemeState {
         // Continuous 20-order-of-magnitude logarithmic zoom spring & Auto-Odyssey Tour for Observable Universe 3D
         if theme == LiveWallpaperTheme::ObservableUniverse3D {
             use crate::live_wallpaper_cosmos::COSMOS_Z_MAX;
+            if !self.cosmos_zoom.is_finite() {
+                self.cosmos_zoom = 0.0;
+            }
+            if !self.cosmos_zoom_target.is_finite() {
+                self.cosmos_zoom_target = 0.0;
+            }
             if self.cosmos_tour && self.selected_id.is_none() && !self.cosmos_scrubbing {
                 if self.cosmos_tour_pause > 0.0 {
                     self.cosmos_tour_pause = (self.cosmos_tour_pause - dt).max(0.0);
@@ -413,11 +423,13 @@ impl InteractiveThemeState {
             self.cosmos_zoom_target = self.cosmos_zoom_target.clamp(0.0, COSMOS_Z_MAX);
             let prev_z = self.cosmos_zoom;
             let zk = (1.0 - (-dt * if self.cosmos_scrubbing { 22.0 } else { 9.0 }).exp()).clamp(0.05, 1.0);
-            self.cosmos_zoom += (self.cosmos_zoom_target - self.cosmos_zoom) * zk;
+            self.cosmos_zoom = (self.cosmos_zoom + (self.cosmos_zoom_target - self.cosmos_zoom) * zk)
+                .clamp(0.0, COSMOS_Z_MAX);
             if (self.cosmos_zoom - self.cosmos_zoom_target).abs() < 0.0008 {
                 self.cosmos_zoom = self.cosmos_zoom_target;
             }
-            self.cosmos_zoom_vel = ((self.cosmos_zoom - prev_z) / dt.max(1e-4)).clamp(-6.0, 6.0);
+            let raw_vel = (self.cosmos_zoom - prev_z) / dt.max(1e-4);
+            self.cosmos_zoom_vel = if raw_vel.is_finite() { raw_vel.clamp(-6.0, 6.0) } else { 0.0 };
             self.cosmos_hud_timer += dt;
             if self.selected_id.is_none() && self.focus_mix <= 0.004 && !self.cosmos_hud_ready {
                 self.cosmos_hud_dirty = true;
@@ -445,6 +457,14 @@ impl InteractiveThemeState {
         use crate::live_wallpaper_cosmos::{
             cosmos_discovery_screen_uv, cosmos_ruler_v_to_z, COSMOS_DISCOVERIES_48, COSMOS_Z_MAX,
         };
+        if !raw_u.is_finite() || !raw_v.is_finite() {
+            return;
+        }
+        let raw_u = raw_u.clamp(0.0, 1.0);
+        let raw_v = raw_v.clamp(0.0, 1.0);
+        let elapsed_sec = if elapsed_sec.is_finite() { elapsed_sec } else { 0.0 };
+        let aspect = if aspect.is_finite() { aspect.clamp(0.5, 6.0) } else { 16.0 / 9.0 };
+        let dt = if dt.is_finite() { dt.clamp(0.0, 0.25) } else { 1.0 / 60.0 };
         if self.selected_id.is_some() {
             self.cosmos_scrubbing = false;
             self.cosmos_hover_id = None;
@@ -597,6 +617,13 @@ impl InteractiveThemeState {
         aspect: f32,
         cursor: (f32, f32, f32, f32),
     ) -> bool {
+        if !u.is_finite() || !v.is_finite() {
+            return false;
+        }
+        let u = u.clamp(0.0, 1.0);
+        let v = v.clamp(0.0, 1.0);
+        let elapsed_sec = if elapsed_sec.is_finite() { elapsed_sec } else { 0.0 };
+        let aspect = if aspect.is_finite() { aspect.clamp(0.5, 6.0) } else { 16.0 / 9.0 };
         match theme {
             LiveWallpaperTheme::InteractivePeriodicTable => {
                 // 1. Check top Quantum Bento category filter pills (`y ∈ 0.068..0.145, x ∈ 0.12..0.88`)
@@ -802,8 +829,9 @@ impl InteractiveThemeState {
                 }
                 // 4. Click any of the 48 real human space discoveries to open its 4K NASA/JWST Dossier!
                 let a = aspect.max(1.0);
+                const BASE_HIT_R: f32 = 0.088;
                 let mut hit: Option<(usize, f32, f32)> = None;
-                let mut best_d = 0.088f32;
+                let mut best_d = f32::MAX;
                 for i in 0..COSMOS_DISCOVERIES_48.len() {
                     if let Some((du, dv, _vis)) =
                         cosmos_discovery_screen_uv(i, self.cosmos_zoom, elapsed_sec, aspect, cursor)
@@ -814,9 +842,9 @@ impl InteractiveThemeState {
                         } else if i + 1 == COSMOS_DISCOVERIES_48.len() && self.cosmos_zoom > 19.1 {
                             0.24
                         } else {
-                            best_d
+                            BASE_HIT_R
                         };
-                        if d < max_r && (hit.is_none() || d < best_d) {
+                        if d < max_r && d < best_d {
                             best_d = d;
                             hit = Some((i, du, dv));
                         }
@@ -959,10 +987,36 @@ unsafe fn fill_radial_ellipse(
 }
 
 /// Renders using Direct2D + DirectWrite into a fresh RGBA8 pixel buffer (converting BGRA -> RGBA).
+/// Uses an RAII GDI guard so `HDC` and `HBITMAP` are ALWAYS released cleanly even on error paths.
 fn render_d2d_to_rgba<F>(w: u32, h: u32, draw: F) -> Result<Vec<u8>, String>
 where
     F: FnOnce(&ID2D1Factory, &ID2D1RenderTarget, &IDWriteFactory, f32, f32),
 {
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return Err(format!("Invalid D2D offscreen size: {}x{}", w, h));
+    }
+    struct GdiGuard {
+        hdc: windows::Win32::Graphics::Gdi::HDC,
+        hbmp: windows::Win32::Graphics::Gdi::HBITMAP,
+        old: windows::Win32::Graphics::Gdi::HGDIOBJ,
+    }
+    impl Drop for GdiGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.hdc.0.is_null() {
+                    if !self.old.0.is_null() {
+                        SelectObject(self.hdc, self.old);
+                    }
+                    if !self.hbmp.0.is_null() {
+                        let _ = DeleteObject(self.hbmp.into());
+                    }
+                    let _ = DeleteDC(self.hdc);
+                } else if !self.hbmp.0.is_null() {
+                    let _ = DeleteObject(self.hbmp.into());
+                }
+            }
+        }
+    }
     unsafe {
         let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
             .map_err(|e| format!("D2D factory: {}", e))?;
@@ -971,6 +1025,14 @@ where
         )
         .map_err(|e| format!("DW factory: {}", e))?;
         let hdc = CreateCompatibleDC(None);
+        if hdc.0.is_null() {
+            return Err("CreateCompatibleDC returned null".to_string());
+        }
+        let mut gdi = GdiGuard {
+            hdc,
+            hbmp: windows::Win32::Graphics::Gdi::HBITMAP::default(),
+            old: windows::Win32::Graphics::Gdi::HGDIOBJ::default(),
+        };
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -986,7 +1048,11 @@ where
         let mut bits: *mut c_void = std::ptr::null_mut();
         let hbmp = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
             .map_err(|e| format!("CreateDIBSection: {}", e))?;
-        let old = SelectObject(hdc, hbmp.into());
+        gdi.hbmp = hbmp;
+        if bits.is_null() {
+            return Err("CreateDIBSection returned null pixel buffer".to_string());
+        }
+        gdi.old = SelectObject(hdc, hbmp.into());
         let props = D2D1_RENDER_TARGET_PROPERTIES {
             r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             pixelFormat: D2D1_PIXEL_FORMAT {
@@ -1013,6 +1079,9 @@ where
         rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
         draw(&d2d, &rt, &dw, w as f32, h as f32);
         let _ = rt.EndDraw(None, None);
+        // Drop D2D render targets explicitly before GdiGuard releases the bound HDC/DIBSection
+        drop(rt);
+        drop(dc_rt);
 
         let len = (w as usize) * (h as usize) * 4;
         let bgra = std::slice::from_raw_parts(bits as *const u8, len);
@@ -1035,9 +1104,7 @@ where
                 rgba[i + 3] = a;
             }
         }
-        SelectObject(hdc, old);
-        let _ = DeleteObject(hbmp.into());
-        let _ = DeleteDC(hdc);
+        drop(gdi);
         Ok(rgba)
     }
 }

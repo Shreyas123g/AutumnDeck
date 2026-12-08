@@ -4006,6 +4006,47 @@ impl WallpaperGalleryFilter {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WallpaperWeightTier {
+    Light,
+    Balanced,
+    Heavy3D,
+}
+
+impl WallpaperWeightTier {
+    pub fn card_badge(self) -> &'static str {
+        match self {
+            Self::Light => "LIGHT",
+            Self::Balanced => "BALANCED",
+            Self::Heavy3D => "3D HEAVY",
+        }
+    }
+
+    pub fn banner_label(self) -> &'static str {
+        match self {
+            Self::Light => "LIGHT GPU",
+            Self::Balanced => "BALANCED GPU",
+            Self::Heavy3D => "3D HEAVY GPU",
+        }
+    }
+
+    pub fn hardware_tip(self) -> &'static str {
+        match self {
+            Self::Light => "Light GPU • Smooth on all laptops & integrated graphics",
+            Self::Balanced => "Balanced GPU • Smooth on modern laptops (Iris Xe / Radeon / dGPU)",
+            Self::Heavy3D => "3D Heavy • Best on dedicated GPU, or 30 FPS + Pause on Maximized",
+        }
+    }
+
+    pub fn search_keywords(self) -> &'static str {
+        match self {
+            Self::Light => "light laptop integrated igpu eco fast",
+            Self::Balanced => "balanced medium laptop",
+            Self::Heavy3D => "heavy 3d gpu demanding dgpu",
+        }
+    }
+}
+
 impl Default for LiveWallpaperTheme {
     fn default() -> Self {
         Self::None
@@ -4136,6 +4177,56 @@ impl LiveWallpaperTheme {
 
     pub fn uses_custom_photo_backdrop(self) -> bool {
         matches!(self, Self::ObservatoryRainGlass)
+    }
+
+    /// Classifies each live wallpaper's real GPU shader weight so laptop & iGPU users can spot
+    /// lightweight themes vs. raymarched / multi-pass 3D themes at a glance in Wallpaper Studio.
+    pub fn weight_tier(self) -> WallpaperWeightTier {
+        match self {
+            Self::None
+            | Self::PaperTheaterLighthouse
+            | Self::AnimeMoonlitSilhouette
+            | Self::AutumnShrinePond
+            | Self::MidnightRainyAlley
+            | Self::MidnightKonbiniWindow
+            | Self::AnimeSakuraMoon
+            | Self::SunsetSeaTrain
+            | Self::PixelNeonAlley
+            | Self::ObservatoryRainGlass
+            | Self::KyotoLanternShadowbox
+            | Self::FloatingSkyIslands
+            | Self::StorybookTreehouse
+            | Self::IsometricCozyDesk
+            | Self::FlutedCrystalLight
+            | Self::ChiseledBasRelief
+            | Self::CathedralRoseWindow
+            | Self::OrigamiFacetMesh => WallpaperWeightTier::Light,
+
+            Self::ObservableUniverse3D
+            | Self::LiveNightEarthGlobe
+            | Self::InteractiveSolarOrrery
+            | Self::CosmicNebulaStarfield
+            | Self::MatteClayLavaLamp
+            | Self::VelvetFluidInk
+            | Self::LivingTidepool
+            | Self::FerrofluidMonolith => WallpaperWeightTier::Heavy3D,
+
+            Self::InteractivePeriodicTable
+            | Self::ConstellationStarAtlas
+            | Self::SkeletonHorologyCalibre
+            | Self::TopographicElevation
+            | Self::AbyssalJellyfishRays
+            | Self::BokehCityOverlook
+            | Self::ForgedCarbonTitanium
+            | Self::NoirRooftopSearchlight
+            | Self::CampfireWoodsMist
+            | Self::SubmarinePortholeTrench
+            | Self::CyberHelmetVisor
+            | Self::EclipseQuietSea
+            | Self::MidnightOceanSwell
+            | Self::BasaltSandCymatics
+            | Self::KintsugiSumi => WallpaperWeightTier::Balanced,
+        }
     }
 
     pub fn is_living_art(self) -> bool {

@@ -82,9 +82,19 @@ fn load_d3d_compile() -> Option<D3DCompileFn> {
     addr.map(|p| unsafe { std::mem::transmute::<usize, D3DCompileFn>(p) })
 }
 
-fn hash_shader_key(source: &str, entry: &str, target: &str) -> u64 {
+fn hash_shader_key(source: &str, entry: &str, target: &str, opt_flags: u32) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
-    for chunk in [source.as_bytes(), b"\0", entry.as_bytes(), b"\0", target.as_bytes()] {
+    let flags_bytes = opt_flags.to_le_bytes();
+    for chunk in [
+        b"dxbc_v2\0".as_slice(),
+        source.as_bytes(),
+        b"\0",
+        entry.as_bytes(),
+        b"\0",
+        target.as_bytes(),
+        b"\0",
+        &flags_bytes,
+    ] {
         for &b in chunk {
             h ^= b as u64;
             h = h.wrapping_mul(0x100000001b3);
@@ -93,14 +103,36 @@ fn hash_shader_key(source: &str, entry: &str, target: &str) -> u64 {
     h
 }
 
+#[cfg(not(test))]
+fn disk_dxbc_cache_path(key: u64) -> Option<std::path::PathBuf> {
+    let dir = crate::config::app_data_dir().join("shader_cache");
+    Some(dir.join(format!("{:016x}.dxbc", key)))
+}
+
 fn compile_hlsl(source: &str, entry: &str, target: &str) -> Result<Vec<u8>, String> {
     static DXBC_CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<u64, Vec<u8>>>> =
         OnceLock::new();
     let cache = DXBC_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let key = hash_shader_key(source, entry, target);
+    // Keep peak GPU runtime shader speed while avoiding multi-second O3 FXC unroll hangs:
+    // - >12KB (Observable Universe 3D, Solar Orrery, Earth, etc.): O1 (0) -> ~1ms/frame runtime
+    // - <=12KB: O3 (1<<15) -> peak runtime speed, <150ms compile
+    // Persistent disk DXBC cache (`shader_cache/*.dxbc`) makes every repeat launch load in ~1ms!
+    let opt_flags: u32 = if source.len() > 12_000 { 0 } else { 1 << 15 };
+    let key = hash_shader_key(source, entry, target, opt_flags);
     if let Ok(guard) = cache.lock() {
         if let Some(hit) = guard.get(&key) {
             return Ok(hit.clone());
+        }
+    }
+    #[cfg(not(test))]
+    if let Some(path) = disk_dxbc_cache_path(key) {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if bytes.len() >= 32 && &bytes[0..4] == b"DXBC" {
+                if let Ok(mut guard) = cache.lock() {
+                    guard.insert(key, bytes.clone());
+                }
+                return Ok(bytes);
+            }
         }
     }
     let d3d_compile =
@@ -109,8 +141,6 @@ fn compile_hlsl(source: &str, entry: &str, target: &str) -> Result<Vec<u8>, Stri
     let target_c = CString::new(target).map_err(|_| "bad target".to_string())?;
     let mut code_blob: Option<ID3DBlob> = None;
     let mut err_blob: Option<ID3DBlob> = None;
-    // Use O1 (`0`) on very large multi-epoch shaders to avoid multi-second FXC unroll stalls on selection
-    let opt_flags: u32 = if source.len() > 18_000 { 0 } else { 1 << 15 };
     let hr = unsafe {
         d3d_compile(
             source.as_ptr() as *const c_void,
@@ -150,6 +180,18 @@ fn compile_hlsl(source: &str, entry: &str, target: &str) -> Result<Vec<u8>, Stri
         }
         std::slice::from_raw_parts(ptr, len).to_vec()
     };
+    #[cfg(not(test))]
+    if bytes.len() >= 32 && &bytes[0..4] == b"DXBC" {
+        if let Some(path) = disk_dxbc_cache_path(key) {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, &bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
     if let Ok(mut guard) = cache.lock() {
         guard.insert(key, bytes.clone());
     }
@@ -533,6 +575,15 @@ fn current_day_phase() -> f32 {
     (secs as f32) / 86_400.0
 }
 
+#[inline]
+fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback
+    }
+}
+
 impl LiveShaderRenderer {
     pub fn new(dev: &ID3D11Device) -> Result<Self, String> {
         let vs_bytes = compile_hlsl(COMMON_VS_HLSL, "VSMain", "vs_5_0")?;
@@ -744,7 +795,7 @@ impl LiveShaderRenderer {
     /// Zero-hook, anti-cheat safe desktop cursor & click tracker using `GetCursorPos` +
     /// `WindowFromPoint` (only activates clicks on desktop layer, never steals focus).
     pub fn poll_desktop_input(&mut self, mon_rect: RECT, dt: f32, mouse_react: bool) {
-        let dt_c = dt.clamp(0.004, 0.05);
+        let dt_c = finite_clamp(dt, 0.004, 0.05, 1.0 / 60.0);
         self.prev_cursor_uv = self.cursor_uv;
         self.click_pulse = (self.click_pulse - dt_c * 2.8).max(0.0);
 
@@ -886,7 +937,17 @@ impl LiveShaderRenderer {
         if self.orbit_vel.0.abs() < 0.001 && target_vx == 0.0 {
             self.orbit_vel.0 = 0.0;
         }
+        // Signed wrap modulo 400*PI (exact integer multiple of 2*PI for 1.0x, 0.45x & 0.70x shaders)
+        // preserving negative left-edge orbit values while preventing f32 drift over long uptime.
+        const ORBIT_WRAP: f32 = 400.0 * std::f32::consts::PI;
         self.orbit_pan.0 += self.orbit_vel.0 * dt_c;
+        if !self.orbit_pan.0.is_finite() {
+            self.orbit_pan.0 = 0.0;
+        } else if self.orbit_pan.0 > ORBIT_WRAP {
+            self.orbit_pan.0 -= ORBIT_WRAP;
+        } else if self.orbit_pan.0 < -ORBIT_WRAP {
+            self.orbit_pan.0 += ORBIT_WRAP;
+        }
         let edge_hint = if self.orbit_vel.0.abs() > 0.05 {
             (self.orbit_vel.0 / 1.65).clamp(-1.0, 1.0)
         } else {
@@ -923,6 +984,12 @@ impl LiveShaderRenderer {
         v: f32,
         aspect: f32,
     ) -> bool {
+        if !u.is_finite() || !v.is_finite() {
+            return false;
+        }
+        let u = u.clamp(0.0, 1.0);
+        let v = v.clamp(0.0, 1.0);
+        let aspect = finite_clamp(aspect, 0.5, 6.0, 16.0 / 9.0);
         self.push_ripple(u, v, 1.0);
         let cur = (
             self.cam_cursor_uv.0,
@@ -931,25 +998,41 @@ impl LiveShaderRenderer {
             self.orbit_pan.0,
         );
         self.interactive
-            .handle_click(theme, u, v, self.elapsed_sec, aspect.max(0.5), cur)
+            .handle_click(theme, u, v, self.elapsed_sec, aspect, cur)
     }
 
     pub fn push_ripple(&mut self, u: f32, v: f32, intensity: f32) {
+        if !u.is_finite() || !v.is_finite() {
+            return;
+        }
+        let u = u.clamp(0.0, 1.0);
+        let v = v.clamp(0.0, 1.0);
+        let intensity = finite_clamp(intensity, 0.0, 4.0, 1.0);
         let slot = self.ripple_cursor % 8;
         self.ripple_cursor = (self.ripple_cursor + 1) % 8;
-        self.uniforms.ripples[slot] = [u.clamp(0.0, 1.0), v.clamp(0.0, 1.0), self.elapsed_sec, intensity];
+        self.uniforms.ripples[slot] = [u, v, self.elapsed_sec, intensity];
         self.click_pulse = 1.0;
         self.uniforms.mouse_vel[3] = 1.0;
     }
 
     pub fn inject_synthetic_stroke(&mut self, u0: f32, v0: f32, u1: f32, v1: f32) {
+        if !u0.is_finite() || !v0.is_finite() || !u1.is_finite() || !v1.is_finite() {
+            return;
+        }
+        let (u0, v0) = (u0.clamp(0.0, 1.0), v0.clamp(0.0, 1.0));
+        let (u1, v1) = (u1.clamp(0.0, 1.0), v1.clamp(0.0, 1.0));
         self.prev_cursor_uv = (u0, v0);
         self.cursor_uv = (u1, v1);
         self.cam_cursor_uv = (u1, v1);
         self.cursor_active = 1.0;
         self.cursor_initialized = true;
         self.uniforms.mouse = [u1, v1, u0, v0];
-        self.uniforms.mouse_vel = [(u1 - u0) * 14.0, (v1 - v0) * 14.0, 1.0, self.click_pulse];
+        self.uniforms.mouse_vel = [
+            ((u1 - u0) * 14.0).clamp(-4.0, 4.0),
+            ((v1 - v0) * 14.0).clamp(-4.0, 4.0),
+            1.0,
+            self.click_pulse,
+        ];
         self.uniforms.pan = [self.orbit_pan.0, 0.0, u1, v1];
     }
 
@@ -1014,6 +1097,9 @@ impl LiveShaderRenderer {
         dt: f32,
         cfg: LiveShaderStepConfig,
     ) -> Result<(), String> {
+        if dst_w == 0 || dst_h == 0 {
+            return Err(format!("Zero display target dimensions: {}x{}", dst_w, dst_h));
+        }
         let want_high_res = (!cfg!(test) && (dst_w > 640 || dst_h > 400))
             || (cfg!(test) && dst_w >= 1280);
         self.ensure_theme_res(dev, cfg.theme, cfg.variant, want_high_res)?;
@@ -1021,8 +1107,8 @@ impl LiveShaderRenderer {
             return Err("GetImmediateContext failed".to_string());
         };
         let speed = (cfg.speed_pct.clamp(25, 200) as f32) / 100.0;
-        let dt_step = dt.clamp(0.004, 0.04) * speed;
-        self.last_aspect = (dst_w as f32 / dst_h.max(1) as f32).max(0.5);
+        let dt_step = finite_clamp(dt, 0.004, 0.04, 1.0 / 60.0) * speed;
+        self.last_aspect = (dst_w as f32 / dst_h.max(1) as f32).clamp(0.5, 6.0);
 
         self.interactive.step_animation(cfg.theme, dt_step);
         if self.interactive.overlay_dirty {
@@ -1119,7 +1205,16 @@ impl LiveShaderRenderer {
 
         let day_phase = current_day_phase();
         let has_custom_bg = if self.custom_bg_srv.is_some() { 1.0 } else { 0.0 };
-        let audio = if cfg.audio_react { cfg.audio_bands } else { [0.0; 4] };
+        let audio = if cfg.audio_react {
+            [
+                finite_clamp(cfg.audio_bands[0], 0.0, 2.0, 0.0),
+                finite_clamp(cfg.audio_bands[1], 0.0, 2.0, 0.0),
+                finite_clamp(cfg.audio_bands[2], 0.0, 2.0, 0.0),
+                finite_clamp(cfg.audio_bands[3], 0.0, 2.0, 0.0),
+            ]
+        } else {
+            [0.0; 4]
+        };
 
         unsafe {
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1135,6 +1230,9 @@ impl LiveShaderRenderer {
             let is_warmup = step_idx < warmup_n;
             let step_dt = if is_warmup { 1.0 / 60.0 } else { step_dt_normal };
             self.elapsed_sec += step_dt;
+            if !self.elapsed_sec.is_finite() {
+                self.elapsed_sec = 0.0;
+            }
             self.uniforms.res_time = [dst_w as f32, dst_h as f32, self.elapsed_sec, step_dt];
             self.uniforms.sim_res = [SIM_W as f32, SIM_H as f32, speed, (cfg.variant & 1) as f32];
             self.uniforms.audio = if is_warmup { [0.0; 4] } else { audio };
@@ -1145,7 +1243,10 @@ impl LiveShaderRenderer {
                 has_custom_bg,
             ];
             let (sim_a_ps, sim_b_ps, scene_art_srv, scene_mask_srv) = {
-                let act = self.active.as_ref().unwrap();
+                let act = self
+                    .active
+                    .as_ref()
+                    .ok_or_else(|| "no active theme shader".to_string())?;
                 (
                     act.sim_a.clone(),
                     act.sim_b.clone(),
@@ -1165,8 +1266,8 @@ impl LiveShaderRenderer {
                 );
                 ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
 
-                // Pass A -> sim_a write target
-                ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None]));
+                // Pass A -> sim_a write target (unbind all 6 SRV slots to guarantee zero RTV/SRV hazard)
+                ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None, None]));
                 ctx.OMSetRenderTargets(Some(&[Some(self.sim_a.write_rtv())]), None);
                 ctx.PSSetShader(&sim_a_ps, None);
                 ctx.PSSetShaderResources(
@@ -1180,7 +1281,7 @@ impl LiveShaderRenderer {
                     ]),
                 );
                 ctx.Draw(3, 0);
-                ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None]));
+                ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None, None]));
             }
             self.sim_a.swap();
 
@@ -1200,12 +1301,15 @@ impl LiveShaderRenderer {
                             ]),
                         );
                         ctx.Draw(3, 0);
-                        ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None]));
+                        ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None, None]));
                     }
                     self.sim_b.swap();
                 }
             }
             self.frame_idx = self.frame_idx.wrapping_add(1);
+        }
+        unsafe {
+            ctx.OMSetRenderTargets(Some(&[None]), None);
         }
 
         // Display Pass onto native resolution swapchain/target
@@ -1220,6 +1324,9 @@ impl LiveShaderRenderer {
         dst_w: u32,
         dst_h: u32,
     ) -> Result<(), String> {
+        if dst_w == 0 || dst_h == 0 {
+            return Err(format!("Zero display target dimensions: {}x{}", dst_w, dst_h));
+        }
         let Ok(ctx) = (unsafe { dev.GetImmediateContext() }) else {
             return Err("GetImmediateContext failed".to_string());
         };
@@ -1234,6 +1341,9 @@ impl LiveShaderRenderer {
         dst_w: u32,
         dst_h: u32,
     ) -> Result<(), String> {
+        if dst_w == 0 || dst_h == 0 {
+            return Err(format!("Zero display target dimensions: {}x{}", dst_w, dst_h));
+        }
         let Some(ref act) = self.active else {
             return Err("no active display shader".to_string());
         };
@@ -4727,5 +4837,181 @@ mod tests {
                 theme, probe, lum_under_mouse, lum_away
             );
         }
+    }
+
+    #[test]
+    fn heavy_stability_stress_test_all_live_interactive_themes() {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11CreateDevice, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_USAGE_STAGING,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+        let mut dev_opt = None;
+        let hr = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev_opt),
+                None,
+                None,
+            )
+        };
+        let dev = hr.ok().and(dev_opt).expect("Hardware D3D11 device required");
+        let ctx = unsafe { dev.GetImmediateContext().expect("GetImmediateContext") };
+
+        let mk_rt_and_stage = |w: u32, h: u32| -> (ID3D11Texture2D, ID3D11Texture2D) {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut rt = None;
+            unsafe { dev.CreateTexture2D(&desc, None, Some(&mut rt)).expect("Create RT tex") };
+            let st_desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..desc
+            };
+            let mut st = None;
+            unsafe { dev.CreateTexture2D(&st_desc, None, Some(&mut st)).expect("Create staging tex") };
+            (rt.unwrap(), st.unwrap())
+        };
+
+        let readback_bgra = |rt: &ID3D11Texture2D, st: &ID3D11Texture2D, w: u32, h: u32| -> Vec<u8> {
+            let mut out = vec![0u8; (w * h * 4) as usize];
+            unsafe {
+                let rt_res: ID3D11Resource = rt.cast().unwrap();
+                let st_res: ID3D11Resource = st.cast().unwrap();
+                ctx.CopyResource(&st_res, &rt_res);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&st_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).expect("Map staging");
+                let row = (w * 4) as usize;
+                let pitch = mapped.RowPitch as usize;
+                for y in 0..h as usize {
+                    let src = std::slice::from_raw_parts(
+                        (mapped.pData as *const u8).add(y * pitch),
+                        row,
+                    );
+                    out[y * row..(y + 1) * row].copy_from_slice(src);
+                }
+                ctx.Unmap(&st_res, 0);
+            }
+            out
+        };
+
+        let validate_frame = |label: &str, bgra: &[u8]| {
+            let mut max_rgb = 0u8;
+            let mut min_rgb = 255u8;
+            let mut bad_alpha = 0usize;
+            for px in bgra.chunks_exact(4) {
+                max_rgb = max_rgb.max(px[0]).max(px[1]).max(px[2]);
+                min_rgb = min_rgb.min(px[0]).min(px[1]).min(px[2]);
+                if px[3] != 255 {
+                    bad_alpha += 1;
+                }
+            }
+            assert!(max_rgb >= 8, "{}: solid black frame", label);
+            assert!(max_rgb > min_rgb, "{}: flat color frame", label);
+            assert_eq!(bad_alpha, 0, "{}: non-opaque alpha", label);
+        };
+
+        let mut sr = LiveShaderRenderer::new(&dev).expect("LiveShaderRenderer::new");
+        let (w, h) = (320u32, 180u32);
+        let (rt, st) = mk_rt_and_stage(w, h);
+
+        for &theme in &LiveWallpaperTheme::ALL_THEMES {
+            sr.ensure_theme_res(&dev, theme, 0, false).unwrap();
+            sr.push_ripple(f32::NAN, f32::INFINITY, f32::NAN);
+            sr.inject_synthetic_stroke(f32::NAN, -5.0, 2.0, f32::INFINITY);
+            let _ = sr.inject_interactive_click(theme, f32::NAN, 0.5, f32::NAN);
+            sr.inject_synthetic_stroke(0.18, 0.25, 0.72, 0.64);
+            let _ = sr.inject_interactive_click(theme, 0.50, 0.50, 16.0 / 9.0);
+
+            let hostile_cfg = LiveShaderStepConfig {
+                theme,
+                variant: 0,
+                speed_pct: 200,
+                mouse_react: true,
+                audio_react: true,
+                audio_bands: [f32::NAN, f32::INFINITY, -3.0, 1.0],
+            };
+            sr.step_and_render(&dev, &rt, w, h, f32::NAN, hostile_cfg).unwrap();
+
+            let cfg_v0 = LiveShaderStepConfig {
+                theme,
+                variant: 0,
+                speed_pct: 100,
+                mouse_react: true,
+                audio_react: true,
+                audio_bands: [0.65, 0.48, 0.35, 0.55],
+            };
+            for _ in 0..2 {
+                sr.step_and_render(&dev, &rt, w, h, 1.0 / 60.0, cfg_v0).unwrap();
+            }
+            validate_frame(&format!("{:?} v0", theme), &readback_bgra(&rt, &st, w, h));
+
+            let cfg_v1 = LiveShaderStepConfig { variant: 1, ..cfg_v0 };
+            sr.step_and_render(&dev, &rt, w, h, 1.0 / 30.0, cfg_v1).unwrap();
+            validate_frame(&format!("{:?} v1", theme), &readback_bgra(&rt, &st, w, h));
+        }
+
+        // Interactive torture across all interactive Free worlds + zero-dim safety + extreme aspect ratios
+        for &itheme in &[
+            LiveWallpaperTheme::ObservableUniverse3D,
+            LiveWallpaperTheme::LiveNightEarthGlobe,
+            LiveWallpaperTheme::InteractivePeriodicTable,
+            LiveWallpaperTheme::InteractiveSolarOrrery,
+            LiveWallpaperTheme::ConstellationStarAtlas,
+            LiveWallpaperTheme::IsometricCozyDesk,
+        ] {
+            sr.ensure_theme_res(&dev, itheme, 0, false).unwrap();
+            let icfg = LiveShaderStepConfig {
+                theme: itheme,
+                variant: 0,
+                speed_pct: 100,
+                mouse_react: true,
+                audio_react: true,
+                audio_bands: [0.4; 4],
+            };
+            for step in 0..6 {
+                let u = 0.20 + (step as f32) * 0.12;
+                let v = 0.30 + ((step % 3) as f32) * 0.20;
+                sr.set_test_camera(u, v, (step as f32) * 0.8);
+                let _ = sr.inject_interactive_click(itheme, u, v, 16.0 / 9.0);
+                sr.step_and_render(&dev, &rt, w, h, 1.0 / 60.0, icfg).unwrap();
+            }
+            validate_frame(&format!("{:?} post-interactive", itheme), &readback_bgra(&rt, &st, w, h));
+        }
+
+        let ok_cfg = LiveShaderStepConfig {
+            theme: LiveWallpaperTheme::AnimeMoonlitSilhouette,
+            variant: 0,
+            speed_pct: 100,
+            mouse_react: true,
+            audio_react: false,
+            audio_bands: [0.0; 4],
+        };
+        assert!(sr.step_and_render(&dev, &rt, 0, 180, 1.0 / 60.0, ok_cfg).is_err());
+        assert!(sr.render_display_only(&dev, &rt, 0, 0).is_err());
+        for &(ew, eh, tag) in &[(1024u32, 320u32, "ultrawide"), (360, 640, "portrait"), (64, 64, "tiny")] {
+            let (ert, est) = mk_rt_and_stage(ew, eh);
+            sr.step_and_render(&dev, &ert, ew, eh, 1.0 / 60.0, ok_cfg).unwrap();
+            validate_frame(tag, &readback_bgra(&ert, &est, ew, eh));
+        }
+        assert!(unsafe { dev.GetDeviceRemovedReason().is_ok() });
     }
 }

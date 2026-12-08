@@ -10111,6 +10111,7 @@ pub fn open_microsoft_store_page() {
 
 /// Opens Microsoft Store directly to the Downloads & Updates queue so paused/metered Store
 /// updates can be resumed in one click, falling back to AutumnDeck's Store product page.
+#[allow(dead_code)]
 pub fn open_microsoft_store_updates_page() {
     #[cfg(not(test))]
     {

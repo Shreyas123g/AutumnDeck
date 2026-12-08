@@ -37,7 +37,7 @@ use windows_future::{
 };
 
 use crate::config::{
-    self, is_msix_packaged, open_microsoft_store_updates_page, open_url_in_browser, to_wide,
+    self, is_msix_packaged, open_microsoft_store_page, open_url_in_browser, to_wide,
     GITHUB_RELEASES_URL,
 };
 
@@ -184,9 +184,8 @@ impl UpdateSnapshot {
             UpdateStage::Checking => "Checking...",
             UpdateStage::Available => match self.channel {
                 UpdateChannel::DevBuild => "Open Release",
-                UpdateChannel::Store | UpdateChannel::SetupExe | UpdateChannel::PortableZip => {
-                    "Update Now"
-                }
+                UpdateChannel::Store => "Update in Store",
+                UpdateChannel::SetupExe | UpdateChannel::PortableZip => "Update Now",
             },
             UpdateStage::Downloading => "Downloading...",
             UpdateStage::Applying => "Updating...",
@@ -1184,6 +1183,7 @@ fn bind_store_context_hwnd(ctx: &StoreContext, owner_hwnd: HWND) {
     }
 }
 
+#[allow(dead_code)]
 fn fetch_store_updates_blocking(
     owner_hwnd_raw: isize,
 ) -> Option<(u32, AgileReference<IVectorView<StorePackageUpdate>>)> {
@@ -1406,14 +1406,21 @@ impl UpdateManager {
                 self.start_check(owner_hwnd, false);
             }
             UpdateStage::StoreFallback => {
-                open_microsoft_store_updates_page();
+                open_microsoft_store_page();
             }
             UpdateStage::Available => match snap.channel {
                 UpdateChannel::DevBuild => {
                     open_url_in_browser(&snap.release_url);
                 }
                 UpdateChannel::Store => {
-                    self.start_store_install(owner_hwnd);
+                    // Check runs in-app as usual via StoreContext; clicking Update opens AutumnDeck
+                    // directly in the Microsoft Store app so the user can click Update cleanly.
+                    open_microsoft_store_page();
+                    if let Ok(mut st) = self.state.lock() {
+                        st.status_text =
+                            "Opened Microsoft Store — click Update to install".to_string();
+                    }
+                    Self::post_notify(self.notify_hwnd_raw, self.notify_msg);
                 }
                 UpdateChannel::SetupExe => {
                     self.start_setup_exe_install(snap);
@@ -1432,6 +1439,7 @@ impl UpdateManager {
     ///    `RequestDownload` with live `%` progress — never blocked by running MSIX files).
     /// 3. Once downloaded, cleanly signals `AutumnWatchdog.exe` to exit, registers Windows
     ///    `RegisterApplicationRestart("--settings")`, and triggers UI-thread Store deployment.
+    #[allow(dead_code)]
     fn start_store_install(&self, owner_hwnd: HWND) {
         {
             let Ok(mut st) = self.state.lock() else {
@@ -2294,6 +2302,23 @@ mod tests {
         assert_eq!(store_update_progress_pct(1.5, 1.0), 100);
         assert_eq!(store_update_progress_pct(f64::NAN, 0.33), 33);
         assert!(register_store_app_restart("--settings"));
+        assert!(config::MS_STORE_PDP_URI.starts_with("ms-windows-store://pdp/?productid="));
         assert!(config::MS_STORE_UPDATES_URI.starts_with("ms-windows-store://"));
+
+        // Store update check runs normally, and clicking Update redirects straight to Microsoft Store
+        let mgr = UpdateManager::new(HWND::default(), 0);
+        {
+            let mut st = mgr.state.lock().unwrap();
+            st.channel = UpdateChannel::Store;
+            st.stage = UpdateStage::Available;
+            st.available_version = Some("2.2.4".to_string());
+            st.status_text = "Store update v2.2.4 available".to_string();
+        }
+        assert_eq!(mgr.snapshot().action_button_label(), "Update in Store");
+        mgr.trigger_primary_action(HWND::default());
+        let after = mgr.snapshot();
+        assert_eq!(after.stage, UpdateStage::Available);
+        assert_eq!(mgr.take_store_ui_phase(), STORE_PHASE_NONE);
+        assert!(after.status_text.contains("Opened Microsoft Store"));
     }
 }

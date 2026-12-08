@@ -3972,6 +3972,7 @@ pub enum LiveWallpaperTheme {
     InteractiveSolarOrrery,
     IsometricCozyDesk,
     LiveNightEarthGlobe,
+    ObservableUniverse3D,
 }
 
 /// Filter pills inside the Studio Wallpaper Library so users can browse all live worlds cleanly.
@@ -4012,9 +4013,10 @@ impl Default for LiveWallpaperTheme {
 }
 
 impl LiveWallpaperTheme {
-    pub const ALL_THEMES: [LiveWallpaperTheme; 39] = [
-        // New interactive depth worlds (27) — featured first at the top of the gallery!
+    pub const ALL_THEMES: [LiveWallpaperTheme; 40] = [
+        // Featured Free interactive depth worlds (28) — front-and-center at the top of the gallery!
         Self::PaperTheaterLighthouse,
+        Self::ObservableUniverse3D,
         Self::InteractivePeriodicTable,
         Self::VelvetFluidInk,
         Self::MidnightKonbiniWindow,
@@ -4060,6 +4062,18 @@ impl LiveWallpaperTheme {
         self != Self::None
     }
 
+    /// Returns `(is_plus_atlas, slot_index)` for pre-baked instant gallery thumbnail sheets:
+    /// Free atlas (`assets/wp_thumbs_free.jpg`): `8 × 5` grid of `256 × 160` tiles (`40` Free themes).
+    pub fn thumb_atlas_slot(self) -> Option<(bool, usize)> {
+        if !self.is_shader() {
+            return None;
+        }
+        Self::ALL_THEMES
+            .iter()
+            .position(|&th| th == self)
+            .map(|idx| (false, idx))
+    }
+
     pub fn matches_filter(self, filter: WallpaperGalleryFilter) -> bool {
         match filter {
             WallpaperGalleryFilter::All => true,
@@ -4095,7 +4109,8 @@ impl LiveWallpaperTheme {
             ),
             WallpaperGalleryFilter::ThreeD => matches!(
                 self,
-                Self::LiveNightEarthGlobe
+                Self::ObservableUniverse3D
+                    | Self::LiveNightEarthGlobe
                     | Self::InteractiveSolarOrrery
                     | Self::ConstellationStarAtlas
                     | Self::CosmicNebulaStarfield
@@ -4188,6 +4203,7 @@ impl LiveWallpaperTheme {
             Self::InteractiveSolarOrrery => "interactive_solar_orrery",
             Self::IsometricCozyDesk => "isometric_cozy_desk",
             Self::LiveNightEarthGlobe => "live_night_earth_globe",
+            Self::ObservableUniverse3D => "observable_universe_3d",
         }
     }
 
@@ -4238,6 +4254,11 @@ impl LiveWallpaperTheme {
             "interactive_solar_orrery" | "solar_orrery" | "orrery" => Self::InteractiveSolarOrrery,
             "isometric_cozy_desk" | "isometric_desk" | "cozy_desk" => Self::IsometricCozyDesk,
             "live_night_earth_globe" | "night_earth" | "earth_globe" => Self::LiveNightEarthGlobe,
+            "observable_universe_3d"
+            | "observable_universe"
+            | "cosmos_3d"
+            | "cosmic_atlas"
+            | "universe_3d" => Self::ObservableUniverse3D,
             _ => Self::None,
         }
     }
@@ -4284,6 +4305,7 @@ impl LiveWallpaperTheme {
             Self::InteractiveSolarOrrery => "3D Solar System",
             Self::IsometricCozyDesk => "Isometric Cozy Desk",
             Self::LiveNightEarthGlobe => "3D Geo-Earth Globe",
+            Self::ObservableUniverse3D => "Observable Universe 3D",
         }
     }
 
@@ -4300,35 +4322,36 @@ impl LiveWallpaperTheme {
             Self::BasaltSandCymatics => "Raked zen basalt sand & brass waves",
             Self::FerrofluidMonolith => "Magnetic liquid metal in studio light",
             Self::FlutedCrystalLight => "Prismatic fluted glass on carved stone",
-            Self::LivingTidepool => "Organic coral PDE under shallow water",
+            Self::LivingTidepool => "Coral tidepool with water ripples",
             Self::ObservatoryRainGlass => "Refracting raindrops & mist on glass",
-            Self::PaperTheaterLighthouse => "4K Nordic basalt cliff, Fresnel tower & aurora sea",
-            Self::InteractivePeriodicTable => "Glass Bento capsules — click 118 quantum atoms",
-            Self::VelvetFluidInk => "Real-time GPU Navier-Stokes curling smoke",
+            Self::PaperTheaterLighthouse => "Nordic sea cliff, lighthouse & aurora",
+            Self::InteractivePeriodicTable => "Interactive table of all 118 elements",
+            Self::VelvetFluidInk => "Swirling velvet ink & interactive smoke",
             Self::OrigamiFacetMesh => "3D tilting low-poly facets & fold waves",
             Self::TopographicElevation => "Contour terrain, spotlight & sonar clicks",
-            Self::ChiseledBasRelief => "Sculpted bronze relief & grazing mouse light",
+            Self::ChiseledBasRelief => "Sculpted bronze relief & grazing light",
             Self::KyotoLanternShadowbox => "Layered Kyoto shadowbox & swaying lanterns",
-            Self::AbyssalJellyfishRays => "Bioluminescent depth jellyfish & sun shafts",
-            Self::CosmicNebulaStarfield => "3-layer 3D starfield & swirling nebula",
+            Self::AbyssalJellyfishRays => "Glowing deep-sea jellyfish & sun shafts",
+            Self::CosmicNebulaStarfield => "Layered 3D starfield & swirling nebula",
             Self::BokehCityOverlook => "Wipeable mist over layered city bokeh",
-            Self::ConstellationStarAtlas => "24 real J2000 3D constellations — pan & click",
-            Self::SkeletonHorologyCalibre => "Live multi-depth brass gears & balance wheel",
-            Self::SunsetSeaTrain => "4K stone sea viaduct, coastal train & waves",
-            Self::StorybookTreehouse => "Cartoon forest canopies, balloons & fireflies",
+            Self::ConstellationStarAtlas => "24 real 3D constellations, pan & click",
+            Self::SkeletonHorologyCalibre => "Live brass gears & sweeping balance wheel",
+            Self::SunsetSeaTrain => "Stone sea viaduct, coastal train & waves",
+            Self::StorybookTreehouse => "Forest canopies, balloons & fireflies",
             Self::PixelNeonAlley => "16-bit cyberpunk ramen alley & pixel rain",
-            Self::ForgedCarbonTitanium => "Macro woven carbon fiber & brushed steel",
+            Self::ForgedCarbonTitanium => "Woven carbon fiber & brushed titanium",
             Self::NoirRooftopSearchlight => "Ink comic rooftops & cursor searchlight",
             Self::CathedralRoseWindow => "Leaded stained glass & shifting sunbeams",
             Self::FloatingSkyIslands => "Painterly anime sky islands & wind trails",
-            Self::MatteClayLavaLamp => "3D matte clay blobs bouncing on cursor/bass",
+            Self::MatteClayLavaLamp => "3D matte clay blobs reacting to cursor",
             Self::CampfireWoodsMist => "Misty twilight pine woods & rising embers",
             Self::MidnightKonbiniWindow => "Wipeable fogged glass over rainy konbini",
             Self::SubmarinePortholeTrench => "Brass porthole, caustics & hull spotlight",
             Self::CyberHelmetVisor => "Curved sci-fi visor, HUD depth & rain",
-            Self::InteractiveSolarOrrery => "3D ray-traced planets & rings — click to inspect",
-            Self::IsometricCozyDesk => "3D mini room — click lamp or vinyl deck",
-            Self::LiveNightEarthGlobe => "4K WGS84 continents & city lights — click for time",
+            Self::InteractiveSolarOrrery => "3D planets & rings, click to inspect",
+            Self::IsometricCozyDesk => "3D desk room, click lamp or turntable",
+            Self::LiveNightEarthGlobe => "Live 3D Earth with day, night & cities",
+            Self::ObservableUniverse3D => "Zoom from Earth to the edge of space",
         }
     }
 
@@ -4342,38 +4365,39 @@ impl LiveWallpaperTheme {
             Self::AnimeSakuraMoon => "ANIME 2D",
             Self::MidnightOceanSwell => "OCEAN 3D",
             Self::KintsugiSumi => "FLUID",
-            Self::BasaltSandCymatics => "SAND PDE",
+            Self::BasaltSandCymatics => "ZEN SAND",
             Self::FerrofluidMonolith => "MAGNETIC",
             Self::FlutedCrystalLight => "OPTICS",
-            Self::LivingTidepool => "BIO PDE",
+            Self::LivingTidepool => "TIDEPOOL",
             Self::ObservatoryRainGlass => "GLASS",
-            Self::PaperTheaterLighthouse => "4K DIORAMA",
-            Self::InteractivePeriodicTable => "QUANTUM 118",
+            Self::PaperTheaterLighthouse => "DIORAMA",
+            Self::InteractivePeriodicTable => "ELEMENTS",
             Self::VelvetFluidInk => "FLUID SIM",
             Self::OrigamiFacetMesh => "ORIGAMI",
             Self::TopographicElevation => "TOPO 3D",
-            Self::ChiseledBasRelief => "BAS-RELIEF",
+            Self::ChiseledBasRelief => "RELIEF",
             Self::KyotoLanternShadowbox => "SHADOWBOX",
-            Self::AbyssalJellyfishRays => "DEEP BIO",
+            Self::AbyssalJellyfishRays => "DEEP SEA",
             Self::CosmicNebulaStarfield => "SPACE 3D",
-            Self::BokehCityOverlook => "BOKEH FOG",
-            Self::ConstellationStarAtlas => "3D SKY DOME",
+            Self::BokehCityOverlook => "BOKEH",
+            Self::ConstellationStarAtlas => "SKY DOME",
             Self::SkeletonHorologyCalibre => "HOROLOGY",
-            Self::SunsetSeaTrain => "4K ANIME",
+            Self::SunsetSeaTrain => "ANIME",
             Self::StorybookTreehouse => "CARTOON",
             Self::PixelNeonAlley => "PIXEL ART",
-            Self::ForgedCarbonTitanium => "MACRO PBR",
-            Self::NoirRooftopSearchlight => "COMIC NOIR",
+            Self::ForgedCarbonTitanium => "CARBON",
+            Self::NoirRooftopSearchlight => "NOIR",
             Self::CathedralRoseWindow => "STAINED",
-            Self::FloatingSkyIslands => "ANIME SKY",
+            Self::FloatingSkyIslands => "SKY",
             Self::MatteClayLavaLamp => "CLAY 3D",
             Self::CampfireWoodsMist => "CINEMA",
-            Self::MidnightKonbiniWindow => "LOFI ANIME",
+            Self::MidnightKonbiniWindow => "LO-FI",
             Self::SubmarinePortholeTrench => "DEEP SEA",
-            Self::CyberHelmetVisor => "SCI-FI HUD",
+            Self::CyberHelmetVisor => "SCI-FI",
             Self::InteractiveSolarOrrery => "SOLAR 3D",
             Self::IsometricCozyDesk => "ISO 3D",
-            Self::LiveNightEarthGlobe => "GEO 4K 3D",
+            Self::LiveNightEarthGlobe => "EARTH 3D",
+            Self::ObservableUniverse3D => "COSMOS",
         }
     }
 
@@ -4419,6 +4443,7 @@ impl LiveWallpaperTheme {
             Self::InteractiveSolarOrrery => ("NASA Deep Space", "Helios Gold"),
             Self::IsometricCozyDesk => ("Warm Lamp Night", "Soft Daylight"),
             Self::LiveNightEarthGlobe => ("Blue & Black Marble", "Polar Aurora"),
+            Self::ObservableUniverse3D => ("⏸ Manual Zoom", "▶ Play Odyssey"),
         }
     }
 
@@ -4502,6 +4527,8 @@ impl LiveWallpaperTheme {
             (Self::IsometricCozyDesk, _) => (0x18202B, 0x344658, 0x9AD8FF),
             (Self::LiveNightEarthGlobe, 0) => (0x060A14, 0x12203A, 0xFFC25C),
             (Self::LiveNightEarthGlobe, _) => (0x061018, 0x102A3C, 0x5CE8D4),
+            (Self::ObservableUniverse3D, 0) => (0x060A18, 0x182C54, 0x4CE4FF),
+            (Self::ObservableUniverse3D, _) => (0x0B081C, 0x361E5A, 0xFFB85C),
             (Self::None, _) => (0x181A20, 0x282C34, 0xF2A65A),
         }
     }
@@ -4843,6 +4870,14 @@ pub struct AppConfig {
     pub wallpaper_theme_speed_pct: u8,
     pub wallpaper_mouse_react: bool,
     pub wallpaper_audio_react: bool,
+    /// Observable Universe 3D: show top-left logarithmic scale telemetry HUD.
+    pub cosmos_show_info_hud: bool,
+    /// Observable Universe 3D: show right-edge interactive cosmic scale ruler & zoom controls.
+    pub cosmos_show_scale_ruler: bool,
+    /// Observable Universe 3D: target quick-jump epoch index (`0..=6`) from Studio controls.
+    pub cosmos_jump_epoch: u8,
+    /// Monotonic counter incremented when the user clicks a Cosmos quick-jump stage in Studio.
+    pub cosmos_jump_seq: u32,
     pub game_mode_pause: bool,
     pub start_minimized: bool,
     pub onboarding_done: bool,
@@ -7479,6 +7514,10 @@ impl Default for AppConfig {
             wallpaper_theme_speed_pct: 100,
             wallpaper_mouse_react: true,
             wallpaper_audio_react: true,
+            cosmos_show_info_hud: true,
+            cosmos_show_scale_ruler: true,
+            cosmos_jump_epoch: 0,
+            cosmos_jump_seq: 0,
             game_mode_pause: true,
             start_minimized: true,
             onboarding_done: false,
@@ -10395,6 +10434,8 @@ fn parse_config_body(text: &str, is_v5: bool) -> (AppConfig, Option<usize>, bool
                 }
                 "wallpaper_mouse_react" => cfg.wallpaper_mouse_react = parse_bool(val),
                 "wallpaper_audio_react" => cfg.wallpaper_audio_react = parse_bool(val),
+                "cosmos_show_info_hud" => cfg.cosmos_show_info_hud = parse_bool(val),
+                "cosmos_show_scale_ruler" => cfg.cosmos_show_scale_ruler = parse_bool(val),
                 "soundscape_track" => cfg.soundscape_track = SoundscapeTrack::from_str(val),
                 "soundscape_volume_pct" => {
                     if let Ok(v) = val.parse::<u8>() {
@@ -11228,6 +11269,14 @@ pub fn serialize_config_ini(cfg: &AppConfig) -> String {
     out.push_str(&format!(
         "wallpaper_audio_react={}\n",
         b(cfg.wallpaper_audio_react)
+    ));
+    out.push_str(&format!(
+        "cosmos_show_info_hud={}\n",
+        b(cfg.cosmos_show_info_hud)
+    ));
+    out.push_str(&format!(
+        "cosmos_show_scale_ruler={}\n",
+        b(cfg.cosmos_show_scale_ruler)
     ));
     out.push_str(&format!("soundscape_track={}\n", cfg.soundscape_track.as_str()));
     out.push_str(&format!(
@@ -13100,7 +13149,7 @@ ext_elem_0_4=0,0,100,0,0x778899,100,1
 
     #[test]
     fn live_wallpaper_themes_ini_roundtrip_and_metadata() {
-        assert_eq!(LiveWallpaperTheme::ALL_THEMES.len(), 39);
+        assert_eq!(LiveWallpaperTheme::ALL_THEMES.len(), 40);
         assert!(LiveWallpaperTheme::ObservatoryRainGlass.uses_custom_photo_backdrop());
         assert_eq!(
             LiveWallpaperTheme::ALL_THEMES

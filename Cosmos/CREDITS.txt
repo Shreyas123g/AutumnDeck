@@ -1,0 +1,57 @@
+AutumnDeck (Free Edition) — Observable Universe 3D Image Credits & Verified Licenses
+All assets strictly verified Public Domain (NASA/STScI/JPL/SDO/LRO/WMAP) or CC BY 2.0/3.0/4.0 (ESA/ESO/Hubble/EHT).
+Zero agency logos, zero non-commercial (NC), zero share-alike (SA) restrictions.
+
+cosmos_atlas_2k.jpg (WMAP CMB + 8 deep-space plates) | File:WMAP 2012.png | Credit: NASA / WMAP Science Team | License: Public domain
+earth_day_2k.jpg | File:Land shallow topo 2048.jpg | Credit: NASA Earth Observatory (Blue Marble Next Generation) | License: Public domain
+earth_night_2k.jpg | File:BlackMarble20161km.jpg | Credit: NASA Earth Observatory (Black Marble 2016) | License: Public domain
+andromeda_m31.jpg | File:Andromeda galaxy.jpg | Credit: NASA / JPL-Caltech / STScI | License: Public domain
+whirlpool_m51.jpg | File:Messier51.jpg | Credit: NASA, ESA, S. Beckwith (STScI) | License: CC BY 3.0
+sombrero_m104.jpg | File:M104 ngc4594 sombrero galaxy hi-res.jpg | Credit: NASA & The Hubble Heritage Team (STScI) | License: Public domain
+orion_m42.jpg | File:Orion Nebula - Hubble 2006 mosaic 18000.jpg | Credit: NASA, ESA, M. Robberto (STScI) | License: Public domain
+pillars_m16.jpg | File:Pillars of Creation (NIRCam Image).jpg | Credit: NASA, ESA, CSA, STScI (JWST) | License: Public domain
+carina_cliffs.jpg | File:Cosmic Cliffs in Carina Nebula (NIRCam).png | Credit: NASA, ESA, CSA, STScI (JWST) | License: Public domain
+crab_m1.jpg | File:Crab Nebula.jpg | Credit: NASA, ESA, J. Hester & A. Loll (ASU) | License: Public domain
+ring_m57.jpg | File:Ring Nebula (NIRCam Image).png | Credit: ESA/Webb, NASA, CSA | License: Public domain
+eht_m87.jpg | File:Black hole - Messier 87 crop max res.jpg | Credit: Event Horizon Telescope Collaboration | License: CC BY 4.0
+eht_sgra.jpg | File:EHT Saggitarius A black hole.tif | Credit: Event Horizon Telescope Collaboration | License: CC BY 4.0
+jwst_smacs0723.jpg | File:Webb's First Deep Field.jpg | Credit: NASA, ESA, CSA, STScI (JWST) | License: Public domain
+wmap_cmb_card.jpg | File:WMAP 2012.png | Credit: NASA / WMAP Science Team | License: Public domain
+betelgeuse_alma.jpg | File:Betelgeuse captured by ALMA.jpg | Credit: ALMA (ESO/NAOJ/NRAO)/E. O’Gorman/P. Kervella | License: CC BY 4.0
+ceres_dawn.jpg | File:Ceres - RC3 - Haulani Crater (22381131691) (cropped).jpg | Credit: Justin Cowart | License: Public domain
+cygnus_x1_chandra.jpg | File:Artist's impression of Cygnus X-1.jpg | Credit: NASA, ESA, Martin Kornmesser (ESA/Hubble) | License: CC BY 4.0
+earth_apollo17.jpg | File:The Earth seen from Apollo 17.jpg | Credit: NASA/Apollo 17 crew; taken by either Harrison Schmitt or Ron Evans | License: Public domain
+gaia_bh1_nasa.jpg | File:Black Hole Desktop & Phone Wallpapers (SVS14146 - BH accretion disk viz desktop).png | Credit: NASA's Scientific Visualization Studio - KBR Wyle Services, LLC/Scott Wiessinger, University of Maryland College Park/Barb Mattson, Universi | License: Public domain
+geo_goes_earth.jpg | File:Earth Western Hemisphere.jpg | Credit: Reto Stöckli (land surface, shallow water, clouds) Robert Simmon (enhancements: ocean color, compositing, 3D globes, animation) Data and tec | License: Public domain
+heliopause_bowshock.jpg | File:52706main hstorion lg.jpg | Credit: NASA | License: Public domain
+hubble_orbit.jpg | File:HST-SM4.jpeg | Credit: Ruffnax (Crew of STS-125) | License: Public domain
+hudf_galaxies.jpg | File:Hubble ultra deep field.jpg | Credit: NASA and the European Space Agency. | License: Public domain
+iss_orbit.jpg | File:International Space Station after undocking of STS-132.jpg | Credit: NASA/Crew of STS-132 | License: Public domain
+jupiter_hubble.jpg | File:Jupiter and its shrunken Great Red Spot.jpg | Credit: NASA, ESA, and A. Simon (Goddard Space Flight Center) | License: Public domain
+jwst_jades_field.jpg | File:The Hubble eXtreme Deep Field.jpg | Credit: NASA, ESA, G. Illingworth, D. Magee, and P. Oesch (University of California, Santa Cruz), R. Bouwens (Leiden University), and the HUDF09 Tea | License: Public domain
+jwst_mirror.jpg | File:Webb’s Golden Mirror Wings Open One Last Time on Earth - 51171849867.jpg | Credit: Chris Gunn | License: Public domain
+k2_18b_nasa.jpg | File:Esa-hubble-k2-18a impression.jpg | Credit: ESA/Hubble, M. Kornmesser | License: CC BY 4.0
+kepler186f_nasa.jpg | File:Kepler186f-ArtistConcept-20140417.jpg | Credit: NASA Ames/SETI Institute/JPL-Caltech | License: Public domain
+lmc_galaxy.jpg | File:Large.mc.arp.750pix.jpg | Credit: NASA/Ames Research Center | License: Public domain
+mars_globe.jpg | File:Mars Hubble.jpg | Credit: NASA and The Hubble Heritage Team (STScI/AURA) | License: Public domain
+mercury_messenger.jpg | File:Mercury in true color.jpg | Credit: NASA/Johns Hopkins University Applied Physics Laboratory/Arizona State University/Carnegie Institution of Washington | License: Public domain
+milky_way_spitzer.jpg | File:Milky Way Arch.jpg | Credit: Bruno Gilli/ESO | License: CC BY 4.0
+moon_lro.jpg | File:Moon right-view (Clementine dataset).png | Credit: NASA/Goddard Space Flight Center Scientific Visualization Studio | License: Public domain
+neptune_voyager.jpg | File:Neptune Full.jpg | Credit: NASA | License: Public domain
+new_horizons_arrokoth.jpg | File:UltimaThule CA06 color vertical (rotated).png | Credit: NASA/Johns Hopkins University Applied Physics Laboratory/Southwest Research Institute/Roman Tkachenko. | License: Public domain
+oort_comet.jpg | File:Hubble snaps icy Comet ISON.jpg | Credit: NASA, ESA, and the Hubble Heritage Team (STScI/AURA) | License: Public domain
+pale_blue_dot.jpg | File:Pale Blue Dot.png | Credit: Voyager 1 | License: Public domain
+pleiades_m45.jpg | File:Pleiades large.jpg | Credit: NASA, ESA, AURA/Caltech, Palomar Observatory The science team consists of: D. Soderblom and E. Nelan (STScI), F. Benedict and B. Arthur (U.  | License: Public domain
+pluto_nh.jpg | File:Pluto in True Color - High-Res.jpg | Credit: NASA/Johns Hopkins University Applied Physics Laboratory/Southwest Research Institute/Alex Parker | License: Public domain
+proxima_hubble.jpg | File:New shot of Proxima Centauri, our nearest neighbour.jpg | Credit: ESA/Hubble & NASA | License: CC BY 4.0
+quasar_hubble.jpg | File:M87 jet.jpg | Credit: NASA and The Hubble Heritage Team (STScI/AURA) | License: Public domain
+saturn_cassini.jpg | File:Saturn during Equinox.jpg | Credit: NASA / JPL / Space Science Institute | License: Public domain
+sirius_hubble.jpg | File:Sirius A and B Hubble photo.jpg | Credit: NASA, ESA, H. Bond (STScI), and M. Barstow (University of Leicester) | License: Public domain
+sun_sdo.jpg | File:The Sun by the Atmospheric Imaging Assembly of NASA's Solar Dynamics Observatory - 20100819.jpg | Credit: NASA/SDO (AIA) | License: Public domain
+supercluster_hubble.jpg | File:MACS J0717.5+3745.jpg | Credit: Judy Schmidt ( photos · photo sets ) | License: CC BY 2.0
+trappist1_nasa.jpg | File:Artist’s impression of the TRAPPIST 1 planetary system.tif | Credit: ESO/M. Kornmesser | License: CC BY 4.0
+uranus_voyager.jpg | File:Uranus2.jpg | Credit: NASA/JPL-Caltech | License: Public domain
+venus_globe.jpg | File:Venus-real color.jpg | Credit: NASA or Ricardo Nunes | License: Public domain
+void_hubble.jpg | File:Barnard 68.jpg | Credit: ESO | License: CC BY 4.0
+voyager_golden_record.jpg | File:The Sounds of Earth - GPN-2000-001976.jpg | Credit: NASA | License: Public domain
+voyager_spacecraft.jpg | File:Voyager.jpg | Credit: NASA/JPL-Caltech | License: Public domain

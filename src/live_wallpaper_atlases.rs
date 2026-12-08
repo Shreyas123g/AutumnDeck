@@ -27,7 +27,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_LIGHT,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -286,6 +287,28 @@ pub struct InteractiveThemeState {
     pub desk_vinyl_on: bool,
     pub overlay_dirty: bool,
     pub last_minute_key: u32,
+    // Observable Universe 3D (`LiveWallpaperTheme::ObservableUniverse3D`) continuous logarithmic zoom & HUD state
+    pub cosmos_zoom: f32,
+    pub cosmos_zoom_target: f32,
+    pub cosmos_zoom_vel: f32,
+    pub cosmos_tour: bool,
+    pub cosmos_tour_dir: f32,
+    pub cosmos_tour_pause: f32,
+    pub cosmos_scrubbing: bool,
+    pub cosmos_hover_id: Option<u32>,
+    pub cosmos_hover_uv: (f32, f32),
+    pub cosmos_hud_ready: bool,
+    pub cosmos_hud_dirty: bool,
+    pub cosmos_hud_timer: f32,
+    pub cosmos_hud_last_z: f32,
+    pub cosmos_hud_last_hover: Option<u32>,
+    pub cosmos_hud_last_yaw: f32,
+    pub cosmos_hud_last_pitch: f32,
+    pub cosmos_hud_last_tour: bool,
+    pub cosmos_show_info_hud: bool,
+    pub cosmos_show_scale_ruler: bool,
+    pub cosmos_hud_last_info: bool,
+    pub cosmos_hud_last_ruler: bool,
 }
 
 impl Default for InteractiveThemeState {
@@ -299,6 +322,27 @@ impl Default for InteractiveThemeState {
             desk_vinyl_on: true,
             overlay_dirty: false,
             last_minute_key: 0,
+            cosmos_zoom: 0.0,
+            cosmos_zoom_target: 0.0,
+            cosmos_zoom_vel: 0.0,
+            cosmos_tour: false,
+            cosmos_tour_dir: 1.0,
+            cosmos_tour_pause: 0.0,
+            cosmos_scrubbing: false,
+            cosmos_hover_id: None,
+            cosmos_hover_uv: (0.5, 0.5),
+            cosmos_hud_ready: false,
+            cosmos_hud_dirty: true,
+            cosmos_hud_timer: 1.0,
+            cosmos_hud_last_z: -1.0,
+            cosmos_hud_last_hover: None,
+            cosmos_hud_last_yaw: -99.0,
+            cosmos_hud_last_pitch: -99.0,
+            cosmos_hud_last_tour: false,
+            cosmos_show_info_hud: true,
+            cosmos_show_scale_ruler: true,
+            cosmos_hud_last_info: true,
+            cosmos_hud_last_ruler: true,
         }
     }
 }
@@ -312,6 +356,23 @@ impl InteractiveThemeState {
         self.desk_lamp_day = false;
         self.desk_vinyl_on = true;
         self.overlay_dirty = true;
+        self.cosmos_zoom = 0.0;
+        self.cosmos_zoom_target = 0.0;
+        self.cosmos_zoom_vel = 0.0;
+        self.cosmos_tour = false;
+        self.cosmos_tour_dir = 1.0;
+        self.cosmos_tour_pause = 0.0;
+        self.cosmos_scrubbing = false;
+        self.cosmos_hover_id = None;
+        self.cosmos_hover_uv = (0.5, 0.5);
+        self.cosmos_hud_ready = false;
+        self.cosmos_hud_dirty = true;
+        self.cosmos_hud_timer = 1.0;
+        self.cosmos_hud_last_z = -1.0;
+        self.cosmos_hud_last_hover = None;
+        self.cosmos_hud_last_yaw = -99.0;
+        self.cosmos_hud_last_pitch = -99.0;
+        self.cosmos_hud_last_tour = false;
     }
 
     pub fn step_animation(&mut self, theme: LiveWallpaperTheme, dt: f32) {
@@ -329,6 +390,123 @@ impl InteractiveThemeState {
                 self.last_minute_key = mkey;
                 self.overlay_dirty = true;
             }
+        }
+        // Continuous 20-order-of-magnitude logarithmic zoom spring & Auto-Odyssey Tour for Observable Universe 3D
+        if theme == LiveWallpaperTheme::ObservableUniverse3D {
+            use crate::live_wallpaper_cosmos::COSMOS_Z_MAX;
+            if self.cosmos_tour && self.selected_id.is_none() && !self.cosmos_scrubbing {
+                if self.cosmos_tour_pause > 0.0 {
+                    self.cosmos_tour_pause = (self.cosmos_tour_pause - dt).max(0.0);
+                } else {
+                    self.cosmos_zoom_target += self.cosmos_tour_dir * dt * 0.56;
+                    if self.cosmos_zoom_target >= COSMOS_Z_MAX {
+                        self.cosmos_zoom_target = COSMOS_Z_MAX;
+                        self.cosmos_tour_dir = -1.0;
+                        self.cosmos_tour_pause = 3.8;
+                    } else if self.cosmos_zoom_target <= 0.0 {
+                        self.cosmos_zoom_target = 0.0;
+                        self.cosmos_tour_dir = 1.0;
+                        self.cosmos_tour_pause = 3.8;
+                    }
+                }
+            }
+            self.cosmos_zoom_target = self.cosmos_zoom_target.clamp(0.0, COSMOS_Z_MAX);
+            let prev_z = self.cosmos_zoom;
+            let zk = (1.0 - (-dt * if self.cosmos_scrubbing { 22.0 } else { 9.0 }).exp()).clamp(0.05, 1.0);
+            self.cosmos_zoom += (self.cosmos_zoom_target - self.cosmos_zoom) * zk;
+            if (self.cosmos_zoom - self.cosmos_zoom_target).abs() < 0.0008 {
+                self.cosmos_zoom = self.cosmos_zoom_target;
+            }
+            self.cosmos_zoom_vel = ((self.cosmos_zoom - prev_z) / dt.max(1e-4)).clamp(-6.0, 6.0);
+            self.cosmos_hud_timer += dt;
+            if self.selected_id.is_none() && self.focus_mix <= 0.004 && !self.cosmos_hud_ready {
+                self.cosmos_hud_dirty = true;
+            }
+        }
+    }
+
+    /// Updates continuous right-edge Scale Ruler drag scrubbing, bare-desktop keyboard zoom (`+`/`-`/`PgUp`/`PgDn`),
+    /// and hovered discovery beacon tracking for `ObservableUniverse3D`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_cosmos_input(
+        &mut self,
+        raw_u: f32,
+        raw_v: f32,
+        lbtn_down: bool,
+        over_desktop: bool,
+        inside_mon: bool,
+        zoom_in_held: bool,
+        zoom_out_held: bool,
+        elapsed_sec: f32,
+        aspect: f32,
+        cursor: (f32, f32, f32, f32),
+        dt: f32,
+    ) {
+        use crate::live_wallpaper_cosmos::{
+            cosmos_discovery_screen_uv, cosmos_ruler_v_to_z, COSMOS_DISCOVERIES_48, COSMOS_Z_MAX,
+        };
+        if self.selected_id.is_some() {
+            self.cosmos_scrubbing = false;
+            self.cosmos_hover_id = None;
+            return;
+        }
+        // 1. Continuous click-and-drag scrubbing on right-edge Glass Scale Ruler (only when visible!)
+        if !self.cosmos_show_scale_ruler {
+            self.cosmos_scrubbing = false;
+        } else if self.cosmos_scrubbing {
+            if !lbtn_down {
+                self.cosmos_scrubbing = false;
+            } else {
+                self.cosmos_zoom_target = cosmos_ruler_v_to_z(raw_v);
+            }
+        } else if lbtn_down
+            && inside_mon
+            && over_desktop
+            && raw_u >= 0.928
+            && (0.12..=0.78).contains(&raw_v)
+        {
+            self.cosmos_scrubbing = true;
+            self.cosmos_tour = false;
+            self.cosmos_zoom_target = cosmos_ruler_v_to_z(raw_v);
+        }
+
+        // 2. Bare-desktop keyboard zoom (`+`/`PgUp` zooms in toward Earth; `-`/`PgDn` zooms out toward CMB)
+        if zoom_in_held && !zoom_out_held {
+            self.cosmos_tour = false;
+            self.cosmos_zoom_target = (self.cosmos_zoom_target - dt * 2.4).clamp(0.0, COSMOS_Z_MAX);
+        } else if zoom_out_held && !zoom_in_held {
+            self.cosmos_tour = false;
+            self.cosmos_zoom_target = (self.cosmos_zoom_target + dt * 2.4).clamp(0.0, COSMOS_Z_MAX);
+        }
+
+        // 3. Track nearest hovered clickable discovery beacon across all 48 real human discoveries
+        let mut best_hover: Option<(u32, f32, f32)> = None;
+        if inside_mon && over_desktop && !self.cosmos_scrubbing && raw_u < 0.92 {
+            let a = aspect.max(1.0);
+            let mut best_d = 0.068f32;
+            for i in 0..COSMOS_DISCOVERIES_48.len() {
+                if let Some((du, dv, _vis)) =
+                    cosmos_discovery_screen_uv(i, self.cosmos_zoom, elapsed_sec, aspect, cursor)
+                {
+                    let d = (((raw_u - du) * a).powi(2) + (raw_v - dv).powi(2)).sqrt();
+                    if d < best_d {
+                        best_d = d;
+                        best_hover = Some((i as u32, du, dv));
+                    }
+                }
+            }
+        }
+        if let Some((hid, hu, hv)) = best_hover {
+            if self.cosmos_hover_id != Some(hid) {
+                self.cosmos_hud_dirty = true;
+            }
+            self.cosmos_hover_id = Some(hid);
+            self.cosmos_hover_uv = (hu, hv);
+        } else {
+            if self.cosmos_hover_id.is_some() {
+                self.cosmos_hud_dirty = true;
+            }
+            self.cosmos_hover_id = None;
         }
     }
 
@@ -356,12 +534,39 @@ impl InteractiveThemeState {
                 let id_f = self.selected_id.map(|v| (v + 1) as f32).unwrap_or(0.0);
                 [self.focus_uv.0, self.focus_uv.1, id_f, self.focus_mix]
             }
+            LiveWallpaperTheme::ObservableUniverse3D => {
+                let id_f = if let Some(v) = self.selected_id {
+                    (v + 1) as f32
+                } else if self.cosmos_hud_ready && self.focus_mix <= 0.004 {
+                    -1.0
+                } else {
+                    0.0
+                };
+                [self.focus_uv.0, self.focus_uv.1, id_f, self.focus_mix]
+            }
             _ => [0.5, 0.5, 0.0, 0.0],
         }
     }
 
-    /// Returns exact `(K/L/M/N, O/P/Q/shell_count)` electron shell occupancy for the selected element (`1..=118`).
+    /// Returns exact `(K/L/M/N, O/P/Q/shell_count)` electron shell occupancy for Periodic Table,
+    /// or `(cosmos_zoom/tour/scrub/vel, hover_u/hover_v/hover_on/0)` for `ObservableUniverse3D`.
     pub fn pack_periodic_shells(&self, theme: LiveWallpaperTheme) -> ([f32; 4], [f32; 4]) {
+        if theme == LiveWallpaperTheme::ObservableUniverse3D {
+            return (
+                [
+                    self.cosmos_zoom,
+                    if self.cosmos_tour { 1.0 } else { 0.0 },
+                    if self.cosmos_scrubbing { 1.0 } else { 0.0 },
+                    self.cosmos_zoom_vel,
+                ],
+                [
+                    self.cosmos_hover_uv.0,
+                    self.cosmos_hover_uv.1,
+                    if self.cosmos_hover_id.is_some() { 1.0 } else { 0.0 },
+                    if self.cosmos_show_scale_ruler { 1.0 } else { 0.0 },
+                ],
+            );
+        }
         if theme != LiveWallpaperTheme::InteractivePeriodicTable {
             return ([0.0; 4], [0.0; 4]);
         }
@@ -529,6 +734,99 @@ impl InteractiveThemeState {
                 }
                 if self.selected_id.is_some() {
                     self.selected_id = None;
+                    return true;
+                }
+                false
+            }
+            LiveWallpaperTheme::ObservableUniverse3D => {
+                use crate::live_wallpaper_cosmos::{
+                    cosmos_discovery_screen_uv, cosmos_ruler_v_to_z, COSMOS_DISCOVERIES_48,
+                    COSMOS_EPOCH_STOPS, COSMOS_Z_MAX,
+                };
+                // 1. If a Discovery Dossier modal is open, clicking anywhere closes it cleanly
+                if self.selected_id.is_some() {
+                    self.selected_id = None;
+                    return true;
+                }
+                // 2. Right-edge Glass Logarithmic Scale Ruler click / epoch snap (`u >= 0.928, v ∈ 0.12..0.78`, only when enabled!)
+                if self.cosmos_show_scale_ruler && u >= 0.928 && (0.12..=0.78).contains(&v) {
+                    let mut target_z = cosmos_ruler_v_to_z(v);
+                    for &(ez, _, _) in &COSMOS_EPOCH_STOPS {
+                        let ev = 0.14 + (0.76 - 0.14) * (ez / COSMOS_Z_MAX);
+                        if (v - ev).abs() < 0.017 {
+                            target_z = ez;
+                            break;
+                        }
+                    }
+                    self.cosmos_tour = false;
+                    self.cosmos_scrubbing = true;
+                    self.cosmos_zoom_target = target_z.clamp(0.0, COSMOS_Z_MAX);
+                    self.cosmos_hud_dirty = true;
+                    return true;
+                }
+                // 3. Right-edge `[+]` / `[−]` / `[▶/⏸]` Glass HUD Controls (only when scale ruler is enabled!)
+                if self.cosmos_show_scale_ruler && u >= 0.928 && (0.78..=0.90).contains(&v) {
+                    let a = aspect.max(1.0);
+                    let btns = [0.800f32, 0.836, 0.872];
+                    let mut hit_btn = None;
+                    for (bi, &by) in btns.iter().enumerate() {
+                        let d = (((u - 0.966) * a).powi(2) + (v - by).powi(2)).sqrt();
+                        if d < 0.032 {
+                            hit_btn = Some(bi);
+                            break;
+                        }
+                    }
+                    if let Some(bi) = hit_btn {
+                        match bi {
+                            0 => {
+                                // `[+]` Zoom In toward Earth
+                                self.cosmos_tour = false;
+                                self.cosmos_zoom_target =
+                                    (self.cosmos_zoom_target - 1.55).clamp(0.0, COSMOS_Z_MAX);
+                            }
+                            1 => {
+                                // `[−]` Zoom Out toward 93B ly CMB
+                                self.cosmos_tour = false;
+                                self.cosmos_zoom_target =
+                                    (self.cosmos_zoom_target + 1.55).clamp(0.0, COSMOS_Z_MAX);
+                            }
+                            _ => {
+                                // `[▶/⏸]` Toggle Auto-Odyssey Cosmic Tour
+                                self.cosmos_tour = !self.cosmos_tour;
+                                self.cosmos_tour_pause = 0.0;
+                            }
+                        }
+                        self.cosmos_hud_dirty = true;
+                        return true;
+                    }
+                }
+                // 4. Click any of the 48 real human space discoveries to open its 4K NASA/JWST Dossier!
+                let a = aspect.max(1.0);
+                let mut hit: Option<(usize, f32, f32)> = None;
+                let mut best_d = 0.088f32;
+                for i in 0..COSMOS_DISCOVERIES_48.len() {
+                    if let Some((du, dv, _vis)) =
+                        cosmos_discovery_screen_uv(i, self.cosmos_zoom, elapsed_sec, aspect, cursor)
+                    {
+                        let d = (((u - du) * a).powi(2) + (v - dv).powi(2)).sqrt();
+                        let max_r = if i == 0 && self.cosmos_zoom < 0.65 {
+                            0.36
+                        } else if i + 1 == COSMOS_DISCOVERIES_48.len() && self.cosmos_zoom > 19.1 {
+                            0.24
+                        } else {
+                            best_d
+                        };
+                        if d < max_r && (hit.is_none() || d < best_d) {
+                            best_d = d;
+                            hit = Some((i, du, dv));
+                        }
+                    }
+                }
+                if let Some((idx, du, dv)) = hit {
+                    self.selected_id = Some(idx as u32);
+                    self.focus_uv = (du.clamp(0.32, 0.65), dv.clamp(0.30, 0.68));
+                    self.cosmos_hud_ready = false;
+                    self.overlay_dirty = true;
                     return true;
                 }
                 false
@@ -1101,13 +1399,347 @@ pub fn bake_interactive_overlay_rgba(
                 draw_metric_row(410.0 * s, "STANDARD TIME ZONE", &format!("{} (Live Sync)", tz_str), accent);
                 draw_metric_row(506.0 * s, "LOCAL SOLAR ILLUMINATION", if is_daytime { "Daylit Hemisphere" } else { "Night-Side City Lights" }, accent);
             }
+            LiveWallpaperTheme::ObservableUniverse3D => {
+                use crate::live_wallpaper_cosmos::COSMOS_DISCOVERIES_48;
+                let idx = (selected_id as usize).min(COSMOS_DISCOVERIES_48.len() - 1);
+                let d = &COSMOS_DISCOVERIES_48[idx];
+                let accent = d.accent_hex;
+                draw_bento_frame(accent, 0x0A1224, 0x040812);
+
+                let cx = w * 0.245;
+                let cy = h * 0.485;
+                let pr = 166.0 * s;
+                fill_radial_ellipse(
+                    rt,
+                    cx,
+                    cy,
+                    pr * 1.48,
+                    pr * 1.48,
+                    &[
+                        D2D1_GRADIENT_STOP { position: 0.0, color: rgb_f(accent, 0.22) },
+                        D2D1_GRADIENT_STOP { position: 0.68, color: rgb_f(0x162C52, 0.08) },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: rgb_f(0x040812, 0.0) },
+                    ],
+                );
+                if let Ok(ring_b) = rt.CreateSolidColorBrush(&rgb_f(accent, 0.36), None) {
+                    rt.DrawEllipse(
+                        &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: pr * 1.10, radiusY: pr * 1.10 },
+                        &ring_b,
+                        1.6 * s,
+                        None,
+                    );
+                }
+                let plate_caption = if d.photo_file.is_empty() {
+                    "3D LOGARITHMIC SCALE TELEMETRY"
+                } else {
+                    "NASA / ESA ARCHIVE PHOTO"
+                };
+                if let Some(tf_cap) = make_tf(dw, w!("Cascadia Mono"), 17.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER) {
+                    draw_txt(
+                        rt,
+                        plate_caption,
+                        &tf_cap,
+                        D2D_RECT_F { left: 34.0 * s, top: cy + pr * 1.16, right: w * 0.455, bottom: cy + pr * 1.16 + 32.0 * s },
+                        rgb_f(accent, 0.90),
+                    );
+                }
+
+                let rx0 = w * 0.465;
+                let rx1 = w - 52.0 * s;
+                let scale_exp = if d.log10_dist_m < 0.0 {
+                    if idx == 0 { 6.8 } else if d.frame == 1 { 8.8 } else { 20.4 }
+                } else {
+                    d.log10_dist_m
+                };
+                if let Some(tf_tag) = make_tf(dw, w!("Cascadia Mono"), 19.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING) {
+                    draw_txt(
+                        rt,
+                        &format!("DISCOVERY {:02}/{}  •  SCALE 10^{:.1} m", idx + 1, COSMOS_DISCOVERIES_48.len(), scale_exp),
+                        &tf_tag,
+                        D2D_RECT_F { left: rx0, top: 68.0 * s, right: rx1, bottom: 102.0 * s },
+                        rgb_f(accent, 0.95),
+                    );
+                }
+                let title_sz = if d.name.len() > 24 {
+                    44.0 * s
+                } else if d.name.len() > 18 {
+                    52.0 * s
+                } else {
+                    62.0 * s
+                };
+                if let Some(tf_t) = make_tf(dw, w!("Segoe UI Variable Display"), title_sz, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING) {
+                    draw_txt(
+                        rt,
+                        &d.name.to_uppercase(),
+                        &tf_t,
+                        D2D_RECT_F { left: rx0, top: 102.0 * s, right: rx1, bottom: 184.0 * s },
+                        rgb_f(0xFFFFFF, 1.0),
+                    );
+                }
+                if let Some(tf_sub) = make_tf(dw, w!("Segoe UI Variable Text"), 25.0 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING) {
+                    draw_txt(
+                        rt,
+                        d.category,
+                        &tf_sub,
+                        D2D_RECT_F { left: rx0, top: 184.0 * s, right: rx1, bottom: 228.0 * s },
+                        rgb_f(0xB8D2F0, 0.94),
+                    );
+                }
+
+                let draw_cosmos_row = |y_top: f32, label: &str, value: &str| {
+                    let r_row = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: rx0, top: y_top, right: rx1, bottom: y_top + 76.0 * s },
+                        radiusX: 15.0 * s,
+                        radiusY: 15.0 * s,
+                    };
+                    if let Ok(rbg) = rt.CreateSolidColorBrush(&rgb_f(0x131F36, 0.78), None) {
+                        rt.FillRoundedRectangle(&r_row, &rbg);
+                    }
+                    if let Ok(rbd) = rt.CreateSolidColorBrush(&rgb_f(accent, 0.25), None) {
+                        rt.DrawRoundedRectangle(&r_row, &rbd, 1.3 * s, None);
+                    }
+                    if let Some(tf_k) = make_tf(dw, w!("Cascadia Mono"), 16.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING) {
+                        draw_txt(rt, label, &tf_k, D2D_RECT_F { left: rx0 + 20.0 * s, top: y_top + 8.0 * s, right: rx1 - 16.0 * s, bottom: y_top + 32.0 * s }, rgb_f(0x88A8CE, 0.92));
+                    }
+                    let val_sz = if value.len() > 54 {
+                        18.5 * s
+                    } else if value.len() > 42 {
+                        21.0 * s
+                    } else if value.len() > 32 {
+                        23.5 * s
+                    } else {
+                        26.0 * s
+                    };
+                    if let Some(tf_v) = make_tf(dw, w!("Segoe UI Variable Display"), val_sz, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING) {
+                        draw_txt(rt, value, &tf_v, D2D_RECT_F { left: rx0 + 20.0 * s, top: y_top + 32.0 * s, right: rx1 - 16.0 * s, bottom: y_top + 70.0 * s }, rgb_f(0xF6FAFF, 0.99));
+                    }
+                };
+
+                draw_cosmos_row(250.0 * s, "DISCOVERY & MISSION", d.discoverer);
+                draw_cosmos_row(340.0 * s, "TRUE DISTANCE & SCALE", d.distance_str);
+                draw_cosmos_row(430.0 * s, "LIGHT-TRAVEL TIME", d.light_time);
+                draw_cosmos_row(520.0 * s, "SCIENTIFIC SIGNIFICANCE", d.scale_fact);
+
+                if let Some(tf_cr) = make_tf(dw, w!("Cascadia Mono"), 16.5 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING) {
+                    draw_txt(
+                        rt,
+                        &format!("CREDIT: {}", d.credit),
+                        &tf_cr,
+                        D2D_RECT_F { left: rx0 + 4.0 * s, top: 618.0 * s, right: rx1, bottom: 652.0 * s },
+                        rgb_f(0x8EA8C8, 0.88),
+                    );
+                }
+                if let Some(tf_hint) = make_tf(dw, w!("Cascadia Mono"), 15.5 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER) {
+                    draw_txt(
+                        rt,
+                        "CLICK ANYWHERE ON DESKTOP TO CLOSE DOSSIER  •  DRAG RIGHT SCALE RULER TO EXPLORE 20 ORDERS OF MAGNITUDE",
+                        &tf_hint,
+                        D2D_RECT_F { left: 48.0 * s, top: 722.0 * s, right: w - 48.0 * s, bottom: 758.0 * s },
+                        rgb_f(0x708CAE, 0.78),
+                    );
+                }
+            }
             _ => {}
         }
     })?;
     if matches!(theme, LiveWallpaperTheme::InteractiveSolarOrrery) {
         composite_solar_planet_preview(&mut rgba, ow, oh, selected_id);
+    } else if matches!(theme, LiveWallpaperTheme::ObservableUniverse3D) {
+        crate::live_wallpaper_cosmos::composite_cosmos_discovery_preview(&mut rgba, ow, oh, selected_id);
     }
     Ok((rgba, ow, oh))
+}
+
+/// Bakes the ultra-minimalist Christopher Nolan / *Interstellar* IMAX 70mm film telemetry HUD
+/// (`tOverlay` when no Discovery Dossier modal is open).
+#[allow(clippy::too_many_arguments)]
+pub fn bake_cosmos_hud_rgba(
+    zoom_z: f32,
+    tour_active: bool,
+    show_info_hud: bool,
+    show_scale_ruler: bool,
+    hover_id: Option<u32>,
+    elapsed_sec: f32,
+    aspect: f32,
+    cursor: (f32, f32, f32, f32),
+    high_res: bool,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    use crate::live_wallpaper_cosmos::{
+        cosmos_discovery_screen_uv, cosmos_scale_readout, COSMOS_DISCOVERIES_48,
+        COSMOS_EPOCH_STOPS, COSMOS_Z_MAX,
+    };
+    let (hw, hh) = if high_res { (1600u32, 900u32) } else { (1280u32, 720u32) };
+    let (epoch_title, rad_str, lt_str) = cosmos_scale_readout(zoom_z);
+    let log_m = 7.20 + zoom_z;
+
+    let rgba = render_d2d_to_rgba(hw, hh, |_d2d, rt, dw, w, h| unsafe {
+        let s = h / 900.0;
+        let draw_film_txt = |txt: &str, tf: &IDWriteTextFormat, rc: D2D_RECT_F, col: D2D1_COLOR_F| {
+            let sh = D2D_RECT_F {
+                left: rc.left + 1.4 * s,
+                top: rc.top + 1.4 * s,
+                right: rc.right + 1.4 * s,
+                bottom: rc.bottom + 1.4 * s,
+            };
+            draw_txt(rt, txt, tf, sh, rgb_f(0x010205, 0.88));
+            draw_txt(rt, txt, tf, rc, col);
+        };
+
+        if show_info_hud {
+            let x_bar = w * 0.026;
+            let y_top = h * 0.036;
+            let accent_hex = if tour_active { 0xF5C97B } else { 0xDFC492 };
+            if let Ok(ab) = rt.CreateSolidColorBrush(&rgb_f(accent_hex, 0.82), None) {
+                rt.DrawLine(
+                    Vector2 { X: x_bar, Y: y_top + 4.0 * s },
+                    Vector2 { X: x_bar, Y: y_top + 74.0 * s },
+                    &ab,
+                    1.8 * s,
+                    None,
+                );
+            }
+
+            let tx0 = x_bar + 16.0 * s;
+            let tx1 = w * 0.44;
+            if let Some(tf_ey) = make_tf(dw, w!("Cascadia Mono"), 12.2 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING) {
+                draw_film_txt(
+                    &format!("SCALE 10^{:.1} m   ·   RADIUS {}   ·   {}", log_m, rad_str.to_uppercase(), lt_str.to_uppercase()),
+                    &tf_ey,
+                    D2D_RECT_F { left: tx0, top: y_top, right: tx1, bottom: y_top + 22.0 * s },
+                    rgb_f(accent_hex, 0.86),
+                );
+            }
+            if let Some(tf_ep) = make_tf(dw, w!("Segoe UI Variable Display"), 28.0 * s, DWRITE_FONT_WEIGHT_LIGHT, DWRITE_TEXT_ALIGNMENT_LEADING) {
+                draw_film_txt(
+                    epoch_title,
+                    &tf_ep,
+                    D2D_RECT_F { left: tx0 - 1.0 * s, top: y_top + 20.0 * s, right: tx1, bottom: y_top + 56.0 * s },
+                    rgb_f(0xF8F5EE, 0.96),
+                );
+            }
+            if let Some(tf_rd) = make_tf(dw, w!("Cascadia Mono"), 11.0 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING) {
+                let sub_line = if tour_active {
+                    "AUTO-ODYSSEY CINEMA TOUR  ·  CLICK ANY OBJECT TO INSPECT"
+                } else if show_scale_ruler {
+                    "DRAG RIGHT SCALE TO TRAVERSE 20 ORDERS OF MAGNITUDE  ·  CLICK ANY BODY"
+                } else {
+                    "USE AUTUMNDECK APP TO PLAY / JUMP SCALES  ·  CLICK ANY BODY"
+                };
+                draw_film_txt(
+                    sub_line,
+                    &tf_rd,
+                    D2D_RECT_F { left: tx0, top: y_top + 56.0 * s, right: tx1 + 80.0 * s, bottom: y_top + 76.0 * s },
+                    rgb_f(0x9AA9BE, 0.72),
+                );
+            }
+        }
+
+        if show_scale_ruler {
+            let ruler_short = [
+                "EARTH",
+                "MOON",
+                "SOLAR SYSTEM",
+                "VOYAGER",
+                "NEBULAE",
+                "MILKY WAY",
+                "CMB · 93B LY",
+            ];
+            let mut nearest_ei = 0usize;
+            let mut nearest_dz = 999.0f32;
+            for (ei, &(ez, _, _)) in COSMOS_EPOCH_STOPS.iter().enumerate() {
+                let dz = (zoom_z - ez).abs();
+                if dz < nearest_dz {
+                    nearest_dz = dz;
+                    nearest_ei = ei;
+                }
+            }
+            if let Some(tf_rl) = make_tf(dw, w!("Cascadia Mono"), 11.4 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING) {
+                for (ei, &(ez, _, _)) in COSMOS_EPOCH_STOPS.iter().enumerate() {
+                    let ev = 0.14 + (0.76 - 0.14) * (ez / COSMOS_Z_MAX);
+                    let py = ev * h;
+                    let active = ei == nearest_ei;
+                    let right_x = w * 0.946;
+                    let left_x = w * 0.830;
+                    if active {
+                        if let Ok(tbr) = rt.CreateSolidColorBrush(&rgb_f(0xF5D28B, 0.85), None) {
+                            rt.DrawLine(
+                                Vector2 { X: right_x + 2.0 * s, Y: py },
+                                Vector2 { X: right_x + 11.0 * s, Y: py },
+                                &tbr,
+                                1.2 * s,
+                                None,
+                            );
+                        }
+                    }
+                    let rc = D2D_RECT_F { left: left_x, top: py - 11.0 * s, right: right_x - 2.0 * s, bottom: py + 11.0 * s };
+                    draw_film_txt(
+                        ruler_short[ei],
+                        &tf_rl,
+                        rc,
+                        if active { rgb_f(0xF7DFAC, 0.96) } else { rgb_f(0x9BAAC0, 0.50) },
+                    );
+                }
+            }
+        }
+
+        if zoom_z >= 15.2 {
+            let hx = w * 0.50;
+            let hy = h * 0.485;
+            if let Some(tf_h) = make_tf(dw, w!("Cascadia Mono"), 10.6 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER) {
+                draw_film_txt(
+                    "EARTH",
+                    &tf_h,
+                    D2D_RECT_F { left: hx - 64.0 * s, top: hy + 16.0 * s, right: hx + 64.0 * s, bottom: hy + 34.0 * s },
+                    rgb_f(0x8FE6FF, 0.72),
+                );
+            }
+        }
+
+        if let Some(hid) = hover_id {
+            let idx = (hid as usize).min(COSMOS_DISCOVERIES_48.len() - 1);
+            if let Some((du, dv, _vis)) = cosmos_discovery_screen_uv(idx, zoom_z, elapsed_sec, aspect, cursor) {
+                let d = &COSMOS_DISCOVERIES_48[idx];
+                let px = du * w;
+                let py = dv * h;
+                let title_up = d.name.to_uppercase();
+                let short_dist = d.distance_str.split("  •  ").next().unwrap_or(d.distance_str);
+                let sub_txt = format!("{}   ·   CLICK TO INSPECT", short_dist.to_uppercase());
+                let box_w = ((title_up.len().max(sub_txt.len()) as f32) * 8.0 * s + 24.0 * s).clamp(180.0 * s, 360.0 * s);
+                let go_left = du > 0.62;
+                let lx0 = if go_left { (px - 34.0 * s - box_w).max(20.0 * s) } else { (px + 34.0 * s).min(w * 0.84 - box_w) };
+                let ly0 = (py - 24.0 * s).clamp(h * 0.14, h * 0.78);
+
+                if let Ok(lbr) = rt.CreateSolidColorBrush(&rgb_f(0xF5D28B, 0.78), None) {
+                    let ax = if go_left { lx0 + box_w } else { lx0 };
+                    rt.DrawLine(Vector2 { X: px, Y: py }, Vector2 { X: ax, Y: ly0 + 18.0 * s }, &lbr, 1.15 * s, None);
+                    rt.DrawEllipse(
+                        &D2D1_ELLIPSE { point: Vector2 { X: px, Y: py }, radiusX: 9.0 * s, radiusY: 9.0 * s },
+                        &lbr,
+                        1.15 * s,
+                        None,
+                    );
+                }
+                let align = if go_left { DWRITE_TEXT_ALIGNMENT_TRAILING } else { DWRITE_TEXT_ALIGNMENT_LEADING };
+                if let Some(tf_n) = make_tf(dw, w!("Segoe UI Variable Display"), 18.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, align) {
+                    draw_film_txt(
+                        &title_up,
+                        &tf_n,
+                        D2D_RECT_F { left: lx0, top: ly0, right: lx0 + box_w, bottom: ly0 + 24.0 * s },
+                        rgb_f(0xFBF9F4, 0.98),
+                    );
+                }
+                if let Some(tf_s) = make_tf(dw, w!("Cascadia Mono"), 11.2 * s, DWRITE_FONT_WEIGHT_NORMAL, align) {
+                    draw_film_txt(
+                        &sub_txt,
+                        &tf_s,
+                        D2D_RECT_F { left: lx0, top: ly0 + 24.0 * s, right: lx0 + box_w, bottom: ly0 + 42.0 * s },
+                        rgb_f(0xF5D28B, 0.90),
+                    );
+                }
+            }
+        }
+    })?;
+    Ok((rgba, hw, hh))
 }
 
 /// Composites a photographic 2x2 supersampled raytraced 3D planet + Z-sorted tilted ring system
@@ -1386,6 +2018,9 @@ pub fn bake_procedural_scene_pair(
         }
         LiveWallpaperTheme::LiveNightEarthGlobe => {
             Ok(Some(crate::live_wallpaper_geo_earth::bake_geo_earth_4k(high_res)?))
+        }
+        LiveWallpaperTheme::ObservableUniverse3D => {
+            Ok(Some(crate::live_wallpaper_cosmos::bake_cosmos_4k(high_res)?))
         }
         LiveWallpaperTheme::SunsetSeaTrain => {
             Ok(Some(hd::bake_sunset_sea_train_hd(high_res)?))

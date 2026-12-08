@@ -52,6 +52,7 @@ Source: "..\AutumnWatchdog.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\AutumnXamlTap.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "..\assets\AutumnDeck.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\Autumn_Sanctuary_Starter.mp4"; DestDir: "{app}\Wallpapers"; Flags: ignoreversion
+Source: "..\Cosmos\*"; DestDir: "{app}\Cosmos"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\assets\audio\*.wav"; DestDir: "{app}\Audio"; Flags: ignoreversion
 
 [Icons]

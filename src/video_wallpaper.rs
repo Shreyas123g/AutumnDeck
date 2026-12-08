@@ -1412,6 +1412,9 @@ pub struct VideoWallpaperEngine {
     theme_speed_pct: u8,
     mouse_react: bool,
     audio_react: bool,
+    cosmos_show_info_hud: bool,
+    cosmos_show_scale_ruler: bool,
+    last_cosmos_jump_seq: u32,
     audio_bands: [f32; 4],
     last_shader_tick: Option<Instant>,
     shader_err: bool,
@@ -1512,6 +1515,9 @@ impl VideoWallpaperEngine {
             theme_speed_pct: 100,
             mouse_react: true,
             audio_react: true,
+            cosmos_show_info_hud: true,
+            cosmos_show_scale_ruler: true,
+            last_cosmos_jump_seq: 0,
             audio_bands: [0.0; 4],
             last_shader_tick: None,
             shader_err: false,
@@ -1816,9 +1822,9 @@ impl VideoWallpaperEngine {
             } else if self.paused_by_cover {
                 "Paused — Holding Frame (0% GPU)"
             } else if self.shader_renderer.is_some() {
-                "Active • D3D11 GPU Physics"
+                "Active • Live 3D"
             } else {
-                "Compiling GPU Physics Shader..."
+                "Loading Live Wallpaper..."
             }
         } else if self.active_path.is_empty() || !Path::new(&self.active_path).exists() {
             "No Wallpaper File Found"
@@ -1902,6 +1908,21 @@ impl VideoWallpaperEngine {
         self.theme_speed_pct = cfg.wallpaper_theme_speed_pct.clamp(25, 200);
         self.mouse_react = cfg.wallpaper_mouse_react;
         self.audio_react = cfg.wallpaper_audio_react;
+        let cosmos_changed = self.cosmos_show_info_hud != cfg.cosmos_show_info_hud
+            || self.cosmos_show_scale_ruler != cfg.cosmos_show_scale_ruler
+            || self.last_cosmos_jump_seq != cfg.cosmos_jump_seq;
+        self.cosmos_show_info_hud = cfg.cosmos_show_info_hud;
+        self.cosmos_show_scale_ruler = cfg.cosmos_show_scale_ruler;
+        let pending_jump = if self.last_cosmos_jump_seq != cfg.cosmos_jump_seq {
+            self.last_cosmos_jump_seq = cfg.cosmos_jump_seq;
+            if (cfg.cosmos_jump_epoch as usize) < 7 {
+                Some(cfg.cosmos_jump_epoch)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let prev_fps_cap = self.fps_cap;
         self.fps_cap = cfg.wallpaper_fps_cap;
         if prev_fps_cap != self.fps_cap {
@@ -1938,11 +1959,23 @@ impl VideoWallpaperEngine {
             self.active_path = cfg.wallpaper_path.clone();
             if need_init {
                 self.start_shader_theme(cfg);
+                if let Some(ref mut sr) = self.shader_renderer {
+                    sr.set_cosmos_options(self.cosmos_show_info_hud, self.cosmos_show_scale_ruler, pending_jump);
+                }
+                if let Some(ref mut ssr) = self.secondary_shader_renderer {
+                    ssr.set_cosmos_options(self.cosmos_show_info_hud, self.cosmos_show_scale_ruler, pending_jump);
+                }
             } else {
                 if sec_changed {
                     self.ensure_window();
                 }
                 self.sync_secondary_shader_renderer(cfg);
+                if let Some(ref mut sr) = self.shader_renderer {
+                    sr.set_cosmos_options(self.cosmos_show_info_hud, self.cosmos_show_scale_ruler, pending_jump);
+                }
+                if let Some(ref mut ssr) = self.secondary_shader_renderer {
+                    ssr.set_cosmos_options(self.cosmos_show_info_hud, self.cosmos_show_scale_ruler, pending_jump);
+                }
                 if cfg.wallpaper_theme.uses_custom_photo_backdrop() && path_changed {
                     self.sync_shader_custom_backdrop(&cfg.wallpaper_path);
                 }
@@ -1950,6 +1983,7 @@ impl VideoWallpaperEngine {
                     self.update_pause_for_cover(false);
                 }
                 if variant_changed
+                    || cosmos_changed
                     || path_changed
                     || sec_theme_changed
                     || sec_changed
@@ -4310,6 +4344,7 @@ impl VideoWallpaperEngine {
                 self.shader_err = true;
                 return;
             }
+            sr.set_cosmos_options(self.cosmos_show_info_hud, self.cosmos_show_scale_ruler, None);
         }
         if cfg.wallpaper_theme.uses_custom_photo_backdrop() {
             self.sync_shader_custom_backdrop(&cfg.wallpaper_path);

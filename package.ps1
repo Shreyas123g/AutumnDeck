@@ -55,6 +55,10 @@ try {
         New-Item -ItemType Directory -Path $wpStage | Out-Null
         Copy-Item $starterMp4 $wpStage
     }
+    $cosmosSrc = Join-Path $PSScriptRoot "Cosmos"
+    if (Test-Path $cosmosSrc) {
+        Copy-Item $cosmosSrc (Join-Path $stageDir "Cosmos") -Recurse -Force
+    }
     $audioSrc = Join-Path $PSScriptRoot "assets\audio"
     if (Test-Path $audioSrc) {
         $audioStage = Join-Path $stageDir "Audio"

@@ -170,6 +170,47 @@ fn shader_thumb_key(theme: LiveWallpaperTheme, variant: u8) -> String {
     format!("shader://{}/{}", theme.as_str(), variant & 1)
 }
 
+/// Instant (<0.1ms) static-photo thumbnail slicer for all 40 Free Wallpaper Studio gallery cards.
+/// Decodes the embedded pre-baked JPEG sprite sheet once on first open (`assets/wp_thumbs_free.jpg`)
+/// so scrolling the gallery never spins up background D3D11 shader compilation or shows slow dots!
+fn prebaked_shader_thumb_bgra(theme: LiveWallpaperTheme) -> Option<(u32, u32, Vec<u8>)> {
+    use std::sync::OnceLock;
+    const TILE_W: u32 = 256;
+    const TILE_H: u32 = 160;
+    const COLS: usize = 8;
+
+    let (_is_plus, slot) = theme.thumb_atlas_slot()?;
+    static FREE_THUMBS: OnceLock<Option<(Vec<u8>, u32, u32)>> = OnceLock::new();
+    let cached = FREE_THUMBS.get_or_init(|| {
+        const FREE_BYTES: &[u8] = include_bytes!("../assets/wp_thumbs_free.jpg");
+        crate::live_wallpaper_shaders::decode_embedded_rgba(FREE_BYTES).ok()
+    });
+
+    let (rgba, aw, ah) = cached.as_ref()?;
+    let col = (slot % COLS) as u32;
+    let row = (slot / COLS) as u32;
+    let x0 = col * TILE_W;
+    let y0 = row * TILE_H;
+    if x0 + TILE_W > *aw || y0 + TILE_H > *ah {
+        return None;
+    }
+
+    let mut bgra = vec![0u8; (TILE_W * TILE_H * 4) as usize];
+    for y in 0..TILE_H {
+        let src_row = (((y0 + y) * *aw + x0) * 4) as usize;
+        let dst_row = (y * TILE_W * 4) as usize;
+        for x in 0..(TILE_W as usize) {
+            let si = src_row + x * 4;
+            let di = dst_row + x * 4;
+            bgra[di] = rgba[si + 2];
+            bgra[di + 1] = rgba[si + 1];
+            bgra[di + 2] = rgba[si];
+            bgra[di + 3] = 255;
+        }
+    }
+    Some((TILE_W, TILE_H, bgra))
+}
+
 impl WallpaperThumbCache {
     fn new() -> Self {
         Self {
@@ -278,6 +319,31 @@ impl WallpaperThumbCache {
                     }
                 }
                 continue;
+            }
+            // Instant frame-1 synchronous path for all pre-baked shader gallery photo thumbnails!
+            if let Some(rest) = key.strip_prefix("shader://") {
+                let theme = LiveWallpaperTheme::from_str(rest.split('/').next().unwrap_or(""));
+                if let Some((w, h, bgra)) = prebaked_shader_thumb_bgra(theme) {
+                    let props = D2D1_BITMAP_PROPERTIES {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                    };
+                    if let Ok(bmp) = unsafe {
+                        rt.CreateBitmap(
+                            D2D_SIZE_U { width: w, height: h },
+                            Some(bgra.as_ptr() as *const c_void),
+                            w * 4,
+                            &props,
+                        )
+                    } {
+                        self.bitmaps.insert(key, bmp);
+                    }
+                    continue;
+                }
             }
             if !self.in_flight.contains(&key) {
                 self.ensure_worker();
@@ -2946,6 +3012,10 @@ enum HitZone {
     ToggleWallpaperMouseReact,
     ToggleWallpaperAudioReact,
     SetWallpaperThemeVariant(u8),
+    ToggleCosmosInfoHud,
+    ToggleCosmosScaleRuler,
+    ToggleCosmosTourPlay,
+    CosmosJumpEpoch(u8),
     BtnResetWallpaperSim,
     ScrollWpUp,
     ScrollWpDown,
@@ -12494,6 +12564,34 @@ impl SettingsController {
                 self.applied_flash = true;
                 SettingsCommand::WallpaperConfigUpdated
             }
+            HitZone::ToggleCosmosInfoHud => {
+                self.draft_cfg.cosmos_show_info_hud = !self.draft_cfg.cosmos_show_info_hud;
+                cfg.cosmos_show_info_hud = self.draft_cfg.cosmos_show_info_hud;
+                self.applied_flash = true;
+                SettingsCommand::WallpaperConfigUpdated
+            }
+            HitZone::ToggleCosmosScaleRuler => {
+                self.draft_cfg.cosmos_show_scale_ruler = !self.draft_cfg.cosmos_show_scale_ruler;
+                cfg.cosmos_show_scale_ruler = self.draft_cfg.cosmos_show_scale_ruler;
+                self.applied_flash = true;
+                SettingsCommand::WallpaperConfigUpdated
+            }
+            HitZone::ToggleCosmosTourPlay => {
+                let next = if (self.draft_cfg.wallpaper_theme_variant & 1) == 1 { 0 } else { 1 };
+                self.draft_cfg.wallpaper_theme_variant = next;
+                cfg.wallpaper_theme_variant = next;
+                self.applied_flash = true;
+                SettingsCommand::WallpaperConfigUpdated
+            }
+            HitZone::CosmosJumpEpoch(ei) => {
+                let seq = cfg.cosmos_jump_seq.wrapping_add(1).max(1);
+                self.draft_cfg.cosmos_jump_epoch = ei;
+                self.draft_cfg.cosmos_jump_seq = seq;
+                cfg.cosmos_jump_epoch = ei;
+                cfg.cosmos_jump_seq = seq;
+                self.applied_flash = true;
+                SettingsCommand::WallpaperConfigUpdated
+            }
             HitZone::BtnResetWallpaperSim => {
                 self.applied_flash = true;
                 SettingsCommand::ResetWallpaperSim
@@ -12539,6 +12637,10 @@ impl SettingsController {
                 merged.wallpaper_theme_speed_pct = self.draft_cfg.wallpaper_theme_speed_pct;
                 merged.wallpaper_mouse_react = self.draft_cfg.wallpaper_mouse_react;
                 merged.wallpaper_audio_react = self.draft_cfg.wallpaper_audio_react;
+                merged.cosmos_show_info_hud = self.draft_cfg.cosmos_show_info_hud;
+                merged.cosmos_show_scale_ruler = self.draft_cfg.cosmos_show_scale_ruler;
+                merged.cosmos_jump_epoch = self.draft_cfg.cosmos_jump_epoch;
+                merged.cosmos_jump_seq = self.draft_cfg.cosmos_jump_seq;
                 *cfg = merged.clone();
                 self.draft_cfg = merged;
                 self.applied_flash = true;
@@ -15901,10 +16003,48 @@ impl SettingsController {
                         return HitZone::SelectLiveWallpaperTheme(filtered_wps[idx]);
                     }
                 }
-                if in_rect(x, y, 38.0, 444.0, 722.0, 482.0) {
-                    return HitZone::ToggleWallpaperPauseMax;
+                let is_cosmos = self.draft_cfg.wallpaper_theme == LiveWallpaperTheme::ObservableUniverse3D;
+                if is_cosmos {
+                    if in_rect(x, y, 38.0, 444.0, 258.0, 482.0) {
+                        return HitZone::ToggleWallpaperPauseMax;
+                    }
+                    if in_rect(x, y, 266.0, 444.0, 490.0, 482.0) {
+                        return HitZone::ToggleCosmosInfoHud;
+                    }
+                    if in_rect(x, y, 498.0, 444.0, 722.0, 482.0) {
+                        return HitZone::ToggleCosmosScaleRuler;
+                    }
+                    if in_rect(x, y, 38.0, 490.0, 178.0, 526.0) {
+                        return HitZone::ToggleWallpaperMouseReact;
+                    }
+                    if in_rect(x, y, 186.0, 490.0, 334.0, 526.0) {
+                        return HitZone::ToggleCosmosTourPlay;
+                    }
+                    let jump_epochs: [u8; 5] = [0, 2, 4, 5, 6];
+                    for (ji, &ei) in jump_epochs.iter().enumerate() {
+                        let jx0 = 342.0 + (ji as f32) * 77.0;
+                        if in_rect(x, y, jx0, 490.0, jx0 + 72.0, 526.0) {
+                            return HitZone::CosmosJumpEpoch(ei);
+                        }
+                    }
+                    if in_rect(x, y, 96.0, 534.0, 162.0, 562.0) {
+                        return HitZone::WallpaperFpsCap(WallpaperFpsCap::Fps60);
+                    }
+                    if in_rect(x, y, 168.0, 534.0, 234.0, 562.0) {
+                        return HitZone::WallpaperFpsCap(WallpaperFpsCap::Fps30);
+                    }
+                    if in_rect(x, y, 246.0, 532.0, 584.0, 564.0) {
+                        return HitZone::Slider(SliderKind::WallpaperSpeed);
+                    }
+                    if in_rect(x, y, 594.0, 534.0, 722.0, 562.0) {
+                        return HitZone::BtnResetWallpaperSim;
+                    }
+                } else {
+                    if in_rect(x, y, 38.0, 444.0, 722.0, 482.0) {
+                        return HitZone::ToggleWallpaperPauseMax;
+                    }
                 }
-                if self.draft_cfg.wallpaper_theme.is_shader() {
+                if !is_cosmos && self.draft_cfg.wallpaper_theme.is_shader() {
                     if in_rect(x, y, 38.0, 490.0, 200.0, 526.0) {
                         return HitZone::ToggleWallpaperMouseReact;
                     }
@@ -28934,9 +29074,9 @@ impl SettingsController {
                 "MEDIA LOAD ERROR"
             } else if cur_is_shader {
                 if self.draft_cfg.wallpaper_theme.is_living_art() {
-                    "INTERACTIVE LIVING ART"
+                    "LIVING ART"
                 } else {
-                    "INTERACTIVE GPU PHYSICS"
+                    "INTERACTIVE 3D"
                 }
             } else if cur_is_image {
                 "IMAGE WALLPAPER"
@@ -29221,7 +29361,7 @@ impl SettingsController {
                         );
                     }
                 }
-                let b_rr = rrect(th_x0 + 4.0, th_y0 + 4.0, th_x0 + 68.0, th_y0 + 18.0, 4.0, u);
+                let b_rr = rrect(th_x0 + 4.0, th_y0 + 4.0, th_x0 + 78.0, th_y0 + 18.0, 4.0, u);
                 if let Some(ref bbg) = solid(rt, rgb_u8(10, 14, 18, 0.80)) {
                     rt.FillRoundedRectangle(&b_rr, bbg);
                 }
@@ -29287,20 +29427,121 @@ impl SettingsController {
         rt.FillRoundedRectangle(&pb, &r.card_bg);
         rt.DrawRoundedRectangle(&pb, &r.card_border, 1.0 * u, None);
 
-        draw_inline_toggle(
-            rt,
-            r,
-            u,
-            38.0,
-            444.0,
-            722.0,
-            482.0,
-            "Pause on Maximized (Hold Frame)",
-            self.draft_cfg.wallpaper_pause_maximized,
-            self.hovered == HitZone::ToggleWallpaperPauseMax,
-        );
+        let is_cosmos = self.draft_cfg.wallpaper_theme == LiveWallpaperTheme::ObservableUniverse3D;
+        if is_cosmos {
+            // Row 1: Pause Maximized | Top-Left Scale Info (Image 2) | Right Scale Ruler (Image 3)
+            draw_compact_toggle(
+                rt, r, u, 38.0, 444.0, 258.0, 482.0,
+                "Pause Maximized",
+                self.draft_cfg.wallpaper_pause_maximized,
+                self.hovered == HitZone::ToggleWallpaperPauseMax,
+            );
+            draw_compact_toggle(
+                rt, r, u, 266.0, 444.0, 490.0, 482.0,
+                "Scale Info HUD",
+                self.draft_cfg.cosmos_show_info_hud,
+                self.hovered == HitZone::ToggleCosmosInfoHud,
+            );
+            draw_compact_toggle(
+                rt, r, u, 498.0, 444.0, 722.0, 482.0,
+                "Scale Ruler Bar",
+                self.draft_cfg.cosmos_show_scale_ruler,
+                self.hovered == HitZone::ToggleCosmosScaleRuler,
+            );
+
+            // Row 2: Mouse React | ▶ Play / ⏸ Pause Odyssey Tour | 5 Quick-Jump Cosmic Scale Chips!
+            draw_compact_toggle(
+                rt, r, u, 38.0, 490.0, 178.0, 526.0,
+                "Mouse React",
+                self.draft_cfg.wallpaper_mouse_react,
+                self.hovered == HitZone::ToggleWallpaperMouseReact,
+            );
+            let tour_playing = (self.draft_cfg.wallpaper_theme_variant & 1) == 1;
+            let play_hov = self.hovered == HitZone::ToggleCosmosTourPlay;
+            let play_rr = rrect(186.0, 490.0, 334.0, 526.0, 8.0, u);
+            rt.FillRoundedRectangle(
+                &play_rr,
+                if tour_playing {
+                    &r.sun_gold
+                } else if play_hov {
+                    &r.card_hover
+                } else {
+                    &r.amber_dim
+                },
+            );
+            rt.DrawRoundedRectangle(
+                &play_rr,
+                if tour_playing || play_hov { &r.sun_gold } else { &r.card_border },
+                1.0 * u,
+                None,
+            );
+            draw_txt(
+                rt,
+                if tour_playing { "⏸  Pause Tour" } else { "▶  Play Tour" },
+                &r.tf_badge,
+                play_rr.rect,
+                if tour_playing { &r.dark_ink } else { &r.sun_gold },
+            );
+
+            let jump_items: [(u8, &str); 5] = [
+                (0, "Earth"),
+                (2, "Solar"),
+                (4, "Nebulae"),
+                (5, "Milky Way"),
+                (6, "93B ly"),
+            ];
+            for (ji, &(ei, jlbl)) in jump_items.iter().enumerate() {
+                let jx0 = 342.0 + (ji as f32) * 77.0;
+                let jrr = rrect(jx0, 490.0, jx0 + 72.0, 526.0, 7.5, u);
+                let is_sel = self.draft_cfg.cosmos_jump_epoch == ei && self.draft_cfg.cosmos_jump_seq > 0;
+                let is_hov = self.hovered == HitZone::CosmosJumpEpoch(ei);
+                rt.FillRoundedRectangle(
+                    &jrr,
+                    if is_hov {
+                        &r.sun_gold
+                    } else if is_sel {
+                        &r.amber_dim
+                    } else {
+                        &r.card_active
+                    },
+                );
+                rt.DrawRoundedRectangle(
+                    &jrr,
+                    if is_hov || is_sel { &r.sun_gold } else { &r.card_border },
+                    0.95 * u,
+                    None,
+                );
+                draw_txt(
+                    rt,
+                    jlbl,
+                    &r.tf_badge,
+                    jrr.rect,
+                    if is_hov {
+                        &r.dark_ink
+                    } else if is_sel {
+                        &r.sun_gold
+                    } else {
+                        &r.cream
+                    },
+                );
+            }
+        } else {
+            draw_inline_toggle(
+                rt,
+                r,
+                u,
+                38.0,
+                444.0,
+                722.0,
+                482.0,
+                "Pause on Maximized (Hold Frame)",
+                self.draft_cfg.wallpaper_pause_maximized,
+                self.hovered == HitZone::ToggleWallpaperPauseMax,
+            );
+        }
 
         if cur_is_shader {
+            if !is_cosmos {
             // Row 2: Mouse React | Audio React | 2 Curated Theme Mood Variant Pills
             draw_compact_toggle(
                 rt,
@@ -29357,6 +29598,7 @@ impl SettingsController {
                     vrr.rect,
                     if is_sel { &r.dark_ink } else { &r.cream },
                 );
+            }
             }
 
             // Row 3: FPS Cap (60 / 30) | Motion Speed Slider | Reset Sim Button
@@ -29542,7 +29784,9 @@ impl SettingsController {
             || self.draft_cfg.wallpaper_theme_variant != cfg.wallpaper_theme_variant
             || self.draft_cfg.wallpaper_theme_speed_pct != cfg.wallpaper_theme_speed_pct
             || self.draft_cfg.wallpaper_mouse_react != cfg.wallpaper_mouse_react
-            || self.draft_cfg.wallpaper_audio_react != cfg.wallpaper_audio_react;
+            || self.draft_cfg.wallpaper_audio_react != cfg.wallpaper_audio_react
+            || self.draft_cfg.cosmos_show_info_hud != cfg.cosmos_show_info_hud
+            || self.draft_cfg.cosmos_show_scale_ruler != cfg.cosmos_show_scale_ruler;
         let f_msg = if self.applied_flash {
             "✓ Wallpaper engine updated"
         } else if dirty {
@@ -40232,21 +40476,18 @@ mod tests {
             sc.win_h = LOGICAL_H as i32;
             sc.ensure_graphics_init();
             assert!(sc.backbuf.ensure_size(sc.win_w, sc.win_h));
-            assert!(sc.render_d2d(&cfg), "First render queues GPU shader thumbnails");
+            assert!(sc.render_d2d(&cfg), "First render must upload pre-baked static photo thumbnails immediately");
 
-            let deadline = Instant::now() + Duration::from_secs(14);
             let k0 = shader_thumb_key(LiveWallpaperTheme::ALL_THEMES[0], 0);
+            let k1 = shader_thumb_key(LiveWallpaperTheme::ALL_THEMES[1], 0);
             let k3 = shader_thumb_key(LiveWallpaperTheme::ALL_THEMES[3], 0);
-            while Instant::now() < deadline {
-                if sc.wp_thumbs.drain_ready() {
-                    let _ = sc.render_d2d(&cfg);
-                    if sc.wp_thumbs.get(&k0).is_some() && sc.wp_thumbs.get(&k3).is_some() {
-                        break;
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(40));
-            }
-            assert!(sc.render_d2d(&cfg), "Final render with GPU shader thumbs must succeed");
+            assert!(
+                sc.wp_thumbs.get(&k0).is_some()
+                    && sc.wp_thumbs.get(&k1).is_some()
+                    && sc.wp_thumbs.get(&k3).is_some(),
+                "Pre-baked gallery thumbnails must be ready synchronously on frame 1 with zero loading delay"
+            );
+            assert!(sc.render_d2d(&cfg), "Final render with instant photo thumbs must succeed");
 
             if let Ok(d) = std::env::var("AUTUMN_SHADER_VERIFY_DIR") {
                 let p = std::path::PathBuf::from(d);
@@ -40285,12 +40526,12 @@ mod tests {
             assert!(sc.backbuf.ensure_size(sc.win_w, sc.win_h));
             assert!(sc.render_d2d(&cfg), "Settings tab with 3 balanced tool tiles must render");
 
-            // 2. Wallpaper Library 5-Category Filter Pills + Live Search Bar across 39 Worlds
+            // 2. Wallpaper Library 5-Category Filter Pills + Live Search Bar across 40 Worlds
             sc.active_tab = StudioTab::Wallpaper;
             assert_eq!(sc.hit_test(56.0, 219.0), HitZone::SetWallpaperFilter(WallpaperGalleryFilter::All));
             assert_eq!(sc.hit_test(115.0, 219.0), HitZone::SetWallpaperFilter(WallpaperGalleryFilter::Anime));
             let _ = sc.activate_zone(HitZone::SetWallpaperFilter(WallpaperGalleryFilter::All), &mut cfg);
-            assert_eq!(sc.filtered_wallpaper_themes().len(), 39);
+            assert_eq!(sc.filtered_wallpaper_themes().len(), 40);
 
             assert_eq!(sc.hit_test(450.0, 219.0), HitZone::SearchWpFocus);
             let _ = sc.activate_zone(HitZone::SearchWpFocus, &mut cfg);
@@ -40301,6 +40542,24 @@ mod tests {
             let _ = sc.activate_zone(HitZone::ClearSearchWp, &mut cfg);
             assert!(sc.wp_search_query.is_empty());
             assert!(sc.render_d2d(&cfg), "Wallpaper tab with filter pills & search must render cleanly");
+
+            // 3. Observable Universe 3D free in-app controls: HUD, Scale Ruler, Play/Pause & Quick-Jump
+            cfg.wallpaper_theme = LiveWallpaperTheme::ObservableUniverse3D;
+            sc.draft_cfg.wallpaper_theme = LiveWallpaperTheme::ObservableUniverse3D;
+            assert_eq!(sc.hit_test(350.0, 463.0), HitZone::ToggleCosmosInfoHud);
+            assert_eq!(sc.hit_test(600.0, 463.0), HitZone::ToggleCosmosScaleRuler);
+            assert_eq!(sc.hit_test(260.0, 508.0), HitZone::ToggleCosmosTourPlay);
+            assert_eq!(sc.hit_test(680.0, 508.0), HitZone::CosmosJumpEpoch(6));
+            let _ = sc.activate_zone(HitZone::ToggleCosmosInfoHud, &mut cfg);
+            let _ = sc.activate_zone(HitZone::ToggleCosmosScaleRuler, &mut cfg);
+            let _ = sc.activate_zone(HitZone::ToggleCosmosTourPlay, &mut cfg);
+            let _ = sc.activate_zone(HitZone::CosmosJumpEpoch(6), &mut cfg);
+            assert!(!cfg.cosmos_show_info_hud);
+            assert!(!cfg.cosmos_show_scale_ruler);
+            assert_eq!(cfg.wallpaper_theme_variant, 1);
+            assert_eq!(cfg.cosmos_jump_epoch, 6);
+            assert!(cfg.cosmos_jump_seq >= 1);
+            assert!(sc.render_d2d(&cfg), "Wallpaper tab with Observable Universe 3D controls must render cleanly");
 
             sc.release_idle_resources();
             CoUninitialize();

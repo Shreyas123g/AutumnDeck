@@ -89,7 +89,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DeregisterShellHookWindow, DestroyIcon, DestroyMenu, DestroyWindow,
     EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GetAncestor, GetClassLongPtrW,
     GetClassNameW, GetCursorPos, GetDlgItem, GetForegroundWindow, GetLastActivePopup,
-    GetMenuItemCount, GetMenuItemInfoW, GetWindow, GetWindowLongW, GetWindowRect,
+    GetMenuItemCount, GetMenuItemInfoW, GetWindow, GetWindowLongW, GetWindowPlacement,
+    GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, LoadCursorW, PostMessageW, PrivateExtractIconsW, RegisterClassExW,
     RegisterShellHookWindow, RegisterWindowMessageW, SendMessageTimeoutW, SetCursor,
@@ -97,13 +98,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TrackPopupMenu, UpdateLayeredWindow, ASFW_ANY, GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM,
     GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HICON, HMENU, HWND_TOPMOST, ICON_BIG, ICON_SMALL2,
     IDC_ARROW, IDC_HAND, MENUITEMINFOW, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MIIM_ID, MIIM_STRING, SC_CLOSE, SC_MAXIMIZE,
-    SC_MINIMIZE, SC_RESTORE,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MIIM_ID, MIIM_STRING, SC_CLOSE, SHOW_WINDOW_CMD,
     SMTO_ABORTIFHUNG, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TPM_TOPALIGN, ULW_ALPHA,
-    WM_APP, WM_CLOSE, WM_GETICON, WM_NULL, WM_SYSCOMMAND, WNDCLASSEXW, WS_EX_LAYERED,
+    WINDOWPLACEMENT, WM_APP, WM_CLOSE, WM_GETICON, WM_NULL, WM_SYSCOMMAND, WNDCLASSEXW,
+    WPF_RESTORETOMAXIMIZED, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
 };
 use windows_core::BOOL;
@@ -9253,35 +9254,20 @@ impl MacDockEngine {
                         IDM_DOCK_MAX_RESTORE => {
                             if let Some(w) = windows.first() {
                                 keep_focus = true;
-                                if w.is_iconic || IsZoomed(w.hwnd).as_bool() {
+                                if w.is_iconic || IsIconic(w.hwnd).as_bool() {
+                                    bring_window_to_front(w.hwnd);
+                                } else if IsZoomed(w.hwnd).as_bool() {
                                     let _ = ShowWindowAsync(w.hwnd, SW_RESTORE);
-                                    let _ = PostMessageW(
-                                        Some(w.hwnd),
-                                        WM_SYSCOMMAND,
-                                        WPARAM(SC_RESTORE as usize),
-                                        LPARAM(0),
-                                    );
+                                    bring_window_to_front(w.hwnd);
                                 } else {
-                                    let _ = ShowWindowAsync(w.hwnd, SW_MAXIMIZE);
-                                    let _ = PostMessageW(
-                                        Some(w.hwnd),
-                                        WM_SYSCOMMAND,
-                                        WPARAM(SC_MAXIMIZE as usize),
-                                        LPARAM(0),
-                                    );
+                                    let _ = ShowWindowAsync(w.hwnd, SW_SHOWMAXIMIZED);
+                                    bring_window_to_front(w.hwnd);
                                 }
-                                bring_window_to_front(w.hwnd);
                             }
                         }
                         IDM_DOCK_MINIMIZE => {
                             for w in windows {
                                 let _ = ShowWindowAsync(w.hwnd, SW_MINIMIZE);
-                                let _ = PostMessageW(
-                                    Some(w.hwnd),
-                                    WM_SYSCOMMAND,
-                                    WPARAM(SC_MINIMIZE as usize),
-                                    LPARAM(0),
-                                );
                             }
                         }
                         IDM_DOCK_CLOSE_WIN => {
@@ -14629,22 +14615,42 @@ fn close_window_gracefully(hwnd: HWND) -> bool {
     }
 }
 
+/// Issue #20: Select the exact `ShowWindowAsync` command when restoring a minimized (`IsIconic`)
+/// window. When `WPF_RESTORETOMAXIMIZED` is set in `WINDOWPLACEMENT.flags`, the window was
+/// maximized prior to minimizing and MUST be restored via `SW_SHOWMAXIMIZED` (never followed by
+/// a trailing `WM_SYSCOMMAND(SC_RESTORE)` which would immediately un-maximize it to half-screen!).
+#[inline]
+fn choose_iconic_restore_cmd(wp_flags: u32) -> SHOW_WINDOW_CMD {
+    if (wp_flags & WPF_RESTORETOMAXIMIZED.0) != 0 {
+        SW_SHOWMAXIMIZED
+    } else {
+        SW_RESTORE
+    }
+}
+
 fn bring_window_to_front(hwnd: HWND) {
     unsafe {
         if hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
             return;
         }
         // Only restore minimized windows; never pass SW_SHOWNORMAL to a zoomed window!
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-            if IsIconic(hwnd).as_bool() {
-                let _ = PostMessageW(
-                    Some(hwnd),
-                    WM_SYSCOMMAND,
-                    WPARAM(SC_RESTORE as usize),
-                    LPARAM(0),
-                );
-            }
+        // Issue #20: Send a SINGLE async restore command (`SW_SHOWMAXIMIZED` when
+        // `WPF_RESTORETOMAXIMIZED` is set, else `SW_RESTORE`). Never post a trailing
+        // `WM_SYSCOMMAND(SC_RESTORE)` or `SwitchToThisWindow` while the async restore is still
+        // pending, because that second `SC_RESTORE` arrives after the window restores maximized
+        // and immediately un-maximizes it back to its half-screen normal rect!
+        let was_iconic = IsIconic(hwnd).as_bool();
+        if was_iconic {
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            let restore_cmd = if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                choose_iconic_restore_cmd(wp.flags.0)
+            } else {
+                SW_RESTORE
+            };
+            let _ = ShowWindowAsync(hwnd, restore_cmd);
         }
         let popup = GetLastActivePopup(hwnd);
         let target = if !popup.0.is_null()
@@ -14678,9 +14684,11 @@ fn bring_window_to_front(hwnd: HWND) {
         if cur_tid != 0 && fg_tid != 0 && fg_tid != cur_tid {
             let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
-        // Official Windows Alt+Tab activation fallback: reliably restores minimized windows and
-        // activates UWP/Electron/background apps even from our WS_EX_NOACTIVATE dock & thumb popup!
-        if IsIconic(hwnd).as_bool() || GetForegroundWindow() != target {
+        // Official Windows Alt+Tab activation fallback for already-restored UWP/Electron/background
+        // windows that rejected SetForegroundWindow. Skipped when `was_iconic` because
+        // `SwitchToThisWindow` posts `WM_SYSCOMMAND(SC_RESTORE)` whenever `IsIconic` is still true
+        // before `ShowWindowAsync` finishes on the target thread, which would un-maximize the window!
+        if !was_iconic && GetForegroundWindow() != target {
             SwitchToThisWindow(target, true);
         }
     }
@@ -26656,5 +26664,135 @@ mod tests {
             pane.layout[0].inline_alpha < 0.05 && pane.layout[1].inline_alpha < 0.05,
             "Non-hovered slots must remain compact under HoverExpandMorph"
         );
+    }
+
+    #[test]
+    fn issue20_minimized_maximized_window_restores_full_maximized() {
+        use std::sync::mpsc;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DefWindowProcW, DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+            WM_QUIT, WS_OVERLAPPEDWINDOW,
+        };
+
+        assert_eq!(
+            choose_iconic_restore_cmd(WPF_RESTORETOMAXIMIZED.0),
+            SW_SHOWMAXIMIZED
+        );
+        assert_eq!(choose_iconic_restore_cmd(0), SW_RESTORE);
+
+        let (tx, rx) = mpsc::channel::<usize>();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let h_thread = std::thread::spawn(move || unsafe {
+            unsafe extern "system" fn issue20_wndproc(
+                h: HWND,
+                m: u32,
+                w: WPARAM,
+                l: LPARAM,
+            ) -> LRESULT {
+                DefWindowProcW(h, m, w, l)
+            }
+            let cls = to_wide("AutumnDeckIssue20TestWin");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(issue20_wndproc),
+                lpszClassName: PCWSTR(cls.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(cls.as_ptr()),
+                WS_OVERLAPPEDWINDOW,
+                120,
+                120,
+                560,
+                420,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create Issue #20 test window");
+            let _ = tx.send(hwnd.0 as usize);
+            let mut msg = MSG::default();
+            loop {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        let _ = DestroyWindow(hwnd);
+                        return;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if stop_rx.try_recv().is_ok() {
+                    let _ = DestroyWindow(hwnd);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let hwnd = HWND(rx.recv_timeout(Duration::from_secs(5)).expect("hwnd") as *mut c_void);
+        unsafe {
+            let _ = ShowWindowAsync(hwnd, SW_SHOWMAXIMIZED);
+            for _ in 0..40 {
+                if IsZoomed(hwnd).as_bool() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(IsZoomed(hwnd).as_bool());
+
+            let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+            for _ in 0..40 {
+                if IsIconic(hwnd).as_bool() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(IsIconic(hwnd).as_bool());
+
+            bring_window_to_front(hwnd);
+            for _ in 0..50 {
+                if !IsIconic(hwnd).as_bool() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(80));
+            assert!(!IsIconic(hwnd).as_bool());
+            assert!(
+                IsZoomed(hwnd).as_bool(),
+                "Issue #20: Maximized window minimized to dock MUST restore full-screen MAXIMIZED"
+            );
+
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            for _ in 0..40 {
+                if !IsZoomed(hwnd).as_bool() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+            for _ in 0..40 {
+                if IsIconic(hwnd).as_bool() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            bring_window_to_front(hwnd);
+            for _ in 0..50 {
+                if !IsIconic(hwnd).as_bool() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            assert!(!IsIconic(hwnd).as_bool());
+            assert!(!IsZoomed(hwnd).as_bool());
+        }
+        let _ = stop_tx.send(());
+        let _ = h_thread.join();
     }
 }

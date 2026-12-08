@@ -193,7 +193,8 @@ pub fn resolve_effective_track(
             LiveWallpaperTheme::AutumnShrinePond
             | LiveWallpaperTheme::KyotoLanternShadowbox
             | LiveWallpaperTheme::AnimeSakuraMoon => SoundscapeTrack::SakuraKotoGarden,
-            LiveWallpaperTheme::LiveNightEarthGlobe
+            LiveWallpaperTheme::ObservableUniverse3D
+            | LiveWallpaperTheme::LiveNightEarthGlobe
             | LiveWallpaperTheme::InteractiveSolarOrrery
             | LiveWallpaperTheme::ConstellationStarAtlas
             | LiveWallpaperTheme::CosmicNebulaStarfield => SoundscapeTrack::StarlightDrift,

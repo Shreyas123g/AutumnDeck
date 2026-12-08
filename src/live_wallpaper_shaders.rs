@@ -39,7 +39,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetCursorPos, GetParent, WindowFromPoint,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetParent, WindowFromPoint,
 };
 
 use crate::config::LiveWallpaperTheme;
@@ -82,13 +82,35 @@ fn load_d3d_compile() -> Option<D3DCompileFn> {
     addr.map(|p| unsafe { std::mem::transmute::<usize, D3DCompileFn>(p) })
 }
 
+fn hash_shader_key(source: &str, entry: &str, target: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for chunk in [source.as_bytes(), b"\0", entry.as_bytes(), b"\0", target.as_bytes()] {
+        for &b in chunk {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
 fn compile_hlsl(source: &str, entry: &str, target: &str) -> Result<Vec<u8>, String> {
+    static DXBC_CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<u64, Vec<u8>>>> =
+        OnceLock::new();
+    let cache = DXBC_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key = hash_shader_key(source, entry, target);
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return Ok(hit.clone());
+        }
+    }
     let d3d_compile =
         load_d3d_compile().ok_or_else(|| "d3dcompiler_47.dll unavailable".to_string())?;
     let entry_c = CString::new(entry).map_err(|_| "bad entry".to_string())?;
     let target_c = CString::new(target).map_err(|_| "bad target".to_string())?;
     let mut code_blob: Option<ID3DBlob> = None;
     let mut err_blob: Option<ID3DBlob> = None;
+    // Use O1 (`0`) on very large multi-epoch shaders to avoid multi-second FXC unroll stalls on selection
+    let opt_flags: u32 = if source.len() > 18_000 { 0 } else { 1 << 15 };
     let hr = unsafe {
         d3d_compile(
             source.as_ptr() as *const c_void,
@@ -98,7 +120,7 @@ fn compile_hlsl(source: &str, entry: &str, target: &str) -> Result<Vec<u8>, Stri
             null(),
             entry_c.as_ptr(),
             target_c.as_ptr(),
-            1 << 15, // D3DCOMPILE_OPTIMIZATION_LEVEL3
+            opt_flags,
             0,
             &mut code_blob,
             &mut err_blob,
@@ -128,6 +150,9 @@ fn compile_hlsl(source: &str, entry: &str, target: &str) -> Result<Vec<u8>, Stri
         }
         std::slice::from_raw_parts(ptr, len).to_vec()
     };
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, bytes.clone());
+    }
     Ok(bytes)
 }
 
@@ -269,7 +294,7 @@ static SCENE_MIDNIGHT_KONBINI_JPG: &[u8] =
 static SCENE_MIDNIGHT_KONBINI_MASK: &[u8] =
     include_bytes!("../assets/live_scenes/midnight_konbini_mask.png");
 
-fn decode_embedded_rgba(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+pub(crate) fn decode_embedded_rgba(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     unsafe {
         let co_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         let did_init = co_hr.is_ok();
@@ -696,6 +721,11 @@ impl LiveShaderRenderer {
             if self.active_variant != variant {
                 self.active_variant = variant;
                 self.interactive.overlay_dirty = true;
+                if theme == LiveWallpaperTheme::ObservableUniverse3D {
+                    self.interactive.cosmos_tour = (variant & 1) == 1;
+                    self.interactive.cosmos_tour_pause = 0.0;
+                    self.interactive.cosmos_hud_dirty = true;
+                }
             }
             return Ok(());
         }
@@ -704,6 +734,10 @@ impl LiveShaderRenderer {
         self.active_variant = variant;
         self.active_high_res = high_res;
         self.reset_simulation(dev);
+        if theme == LiveWallpaperTheme::ObservableUniverse3D {
+            self.interactive.cosmos_tour = (variant & 1) == 1;
+            self.interactive.cosmos_hud_dirty = true;
+        }
         Ok(())
     }
 
@@ -739,6 +773,42 @@ impl LiveShaderRenderer {
         self.step_cursor_kinematics(raw_u, raw_v, over_desktop, inside_mon, dt_c);
 
         let lbtn_down = unsafe { (GetAsyncKeyState(VK_LBUTTON_CODE) as u16 & 0x8000) != 0 };
+        if let Some(ref act) = self.active {
+            if act.theme == LiveWallpaperTheme::ObservableUniverse3D {
+                let fg_desktop = unsafe { is_hwnd_desktop_layer(GetForegroundWindow()) };
+                let (zoom_in_held, zoom_out_held) = if fg_desktop {
+                    unsafe {
+                        let key = |vk: i32| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
+                        // `+` (`0xBB` / numpad `0x6B`) or `PageUp` (`0x21`) zooms IN toward Earth
+                        let zi = key(0xBB) || key(0x6B) || key(0x21);
+                        // `-` (`0xBD` / numpad `0x6D`) or `PageDown` (`0x22`) zooms OUT toward 93B ly CMB
+                        let zo = key(0xBD) || key(0x6D) || key(0x22);
+                        (zi, zo)
+                    }
+                } else {
+                    (false, false)
+                };
+                let cur = (
+                    self.cam_cursor_uv.0,
+                    self.cam_cursor_uv.1,
+                    self.cursor_active * if mouse_react { 1.0 } else { 0.0 },
+                    self.orbit_pan.0,
+                );
+                self.interactive.update_cosmos_input(
+                    raw_u,
+                    raw_v,
+                    lbtn_down,
+                    over_desktop,
+                    inside_mon,
+                    zoom_in_held,
+                    zoom_out_held,
+                    self.elapsed_sec,
+                    self.last_aspect,
+                    cur,
+                    dt_c,
+                );
+            }
+        }
         if lbtn_down && !self.prev_lbtn_down && inside_mon && over_desktop {
             self.push_ripple(raw_u, raw_v, 1.0);
             if let Some(ref act) = self.active {
@@ -770,6 +840,13 @@ impl LiveShaderRenderer {
         dt_c: f32,
     ) {
         let modal_open = self.interactive.selected_id.is_some();
+        let is_cosmos = self
+            .active
+            .as_ref()
+            .map(|a| a.theme == LiveWallpaperTheme::ObservableUniverse3D)
+            .unwrap_or(false);
+        let cosmos_ruler_on = is_cosmos && self.interactive.cosmos_show_scale_ruler;
+        let cosmos_lock = cosmos_ruler_on && (self.interactive.cosmos_scrubbing || raw_u > 0.91);
         let mut target_vx = 0.0f32;
         if inside_mon {
             if !self.cursor_initialized {
@@ -782,7 +859,7 @@ impl LiveShaderRenderer {
                 self.cursor_uv.0 += (raw_u - self.cursor_uv.0) * fast_s;
                 self.cursor_uv.1 += (raw_v - self.cursor_uv.1) * fast_s;
 
-                if over_desktop && !modal_open {
+                if over_desktop && !modal_open && !cosmos_lock {
                     // Silky critically-damped camera tracking so 3D spheres & star domes glide cleanly
                     let cam_s = (1.0 - (-dt_c * 8.5).exp()).clamp(0.05, 0.65);
                     self.cam_cursor_uv.0 += (raw_u - self.cam_cursor_uv.0) * cam_s;
@@ -793,7 +870,7 @@ impl LiveShaderRenderer {
                     let max_spd = 1.65f32;
                     if raw_u < margin {
                         target_vx = -((margin - raw_u) / margin).clamp(0.0, 1.0).powf(1.5) * max_spd;
-                    } else if raw_u > 1.0 - margin {
+                    } else if raw_u > 1.0 - margin && !cosmos_ruler_on {
                         target_vx = ((raw_u - (1.0 - margin)) / margin).clamp(0.0, 1.0).powf(1.5) * max_spd;
                     }
                 }
@@ -876,6 +953,33 @@ impl LiveShaderRenderer {
         self.uniforms.pan = [self.orbit_pan.0, 0.0, u1, v1];
     }
 
+    pub fn set_cosmos_options(
+        &mut self,
+        show_info_hud: bool,
+        show_scale_ruler: bool,
+        jump_epoch: Option<u8>,
+    ) {
+        if self.interactive.cosmos_show_info_hud != show_info_hud
+            || self.interactive.cosmos_show_scale_ruler != show_scale_ruler
+        {
+            self.interactive.cosmos_show_info_hud = show_info_hud;
+            self.interactive.cosmos_show_scale_ruler = show_scale_ruler;
+            if !show_scale_ruler {
+                self.interactive.cosmos_scrubbing = false;
+            }
+            self.interactive.cosmos_hud_dirty = true;
+        }
+        if let Some(ei) = jump_epoch {
+            use crate::live_wallpaper_cosmos::{COSMOS_EPOCH_STOPS, COSMOS_Z_MAX};
+            if let Some(&(ez, _, _)) = COSMOS_EPOCH_STOPS.get(ei as usize) {
+                self.interactive.cosmos_zoom_target = ez.clamp(0.0, COSMOS_Z_MAX);
+                self.interactive.cosmos_tour_pause = 0.0;
+                self.interactive.selected_id = None;
+                self.interactive.cosmos_hud_dirty = true;
+            }
+        }
+    }
+
     #[cfg(test)]
     pub fn set_test_camera(&mut self, cam_u: f32, cam_v: f32, pan_x: f32) {
         self.cursor_uv = (cam_u, cam_v);
@@ -888,6 +992,16 @@ impl LiveShaderRenderer {
         self.uniforms.mouse_vel = [0.0, 0.0, 1.0, 0.0];
         let hint = if cam_u < 0.065 { -0.85 } else if cam_u > 0.935 { 0.85 } else { 0.0 };
         self.uniforms.pan = [pan_x, hint, cam_u, cam_v];
+    }
+
+    #[cfg(test)]
+    pub fn set_test_cosmos_zoom(&mut self, z: f32) {
+        let zc = z.clamp(0.0, crate::live_wallpaper_cosmos::COSMOS_Z_MAX);
+        self.interactive.cosmos_zoom = zc;
+        self.interactive.cosmos_zoom_target = zc;
+        self.interactive.cosmos_zoom_vel = 0.0;
+        self.interactive.cosmos_tour = false;
+        self.interactive.cosmos_hud_dirty = true;
     }
 
     /// Steps stateful GPU ping-pong physics and renders native display resolution onto `dst_tex`.
@@ -926,6 +1040,54 @@ impl LiveShaderRenderer {
                 }
             } else {
                 self.overlay_srv = None;
+                self.interactive.cosmos_hud_ready = false;
+            }
+        }
+        // Live Cosmic Telemetry Pill, Right-Edge Ruler Labels & Collision-Free Discovery Callouts (`ObservableUniverse3D`)
+        if cfg.theme == LiveWallpaperTheme::ObservableUniverse3D
+            && self.interactive.selected_id.is_none()
+            && self.interactive.focus_mix <= 0.004
+        {
+            let mw = self.cursor_active * if cfg.mouse_react { 1.0 } else { 0.0 };
+            let cur = (self.cam_cursor_uv.0, self.cam_cursor_uv.1, mw, self.orbit_pan.0);
+            let yaw = self.elapsed_sec * 0.032 + (cur.0 - 0.5) * 1.40 * cur.2 + cur.3;
+            let pitch = (0.34 + (cur.1 - 0.5) * 0.95 * cur.2).clamp(-1.15, 1.25);
+            let changed = (self.interactive.cosmos_zoom - self.interactive.cosmos_hud_last_z).abs() > 0.035
+                || self.interactive.cosmos_hover_id != self.interactive.cosmos_hud_last_hover
+                || (yaw - self.interactive.cosmos_hud_last_yaw).abs() > 0.032
+                || (pitch - self.interactive.cosmos_hud_last_pitch).abs() > 0.032
+                || self.interactive.cosmos_tour != self.interactive.cosmos_hud_last_tour
+                || self.interactive.cosmos_show_info_hud != self.interactive.cosmos_hud_last_info
+                || self.interactive.cosmos_show_scale_ruler != self.interactive.cosmos_hud_last_ruler;
+            if self.interactive.cosmos_hud_dirty
+                || !self.interactive.cosmos_hud_ready
+                || (self.interactive.cosmos_hud_timer >= 0.14 && changed)
+            {
+                if let Ok((rgba, hw, hh)) = crate::live_wallpaper_atlases::bake_cosmos_hud_rgba(
+                    self.interactive.cosmos_zoom,
+                    self.interactive.cosmos_tour,
+                    self.interactive.cosmos_show_info_hud,
+                    self.interactive.cosmos_show_scale_ruler,
+                    self.interactive.cosmos_hover_id,
+                    self.elapsed_sec,
+                    self.last_aspect,
+                    cur,
+                    self.active_high_res,
+                ) {
+                    if let Ok(srv) = create_rgba_srv(dev, &rgba, hw, hh) {
+                        self.overlay_srv = Some(srv);
+                        self.interactive.cosmos_hud_ready = true;
+                        self.interactive.cosmos_hud_dirty = false;
+                        self.interactive.cosmos_hud_timer = 0.0;
+                        self.interactive.cosmos_hud_last_z = self.interactive.cosmos_zoom;
+                        self.interactive.cosmos_hud_last_hover = self.interactive.cosmos_hover_id;
+                        self.interactive.cosmos_hud_last_yaw = yaw;
+                        self.interactive.cosmos_hud_last_pitch = pitch;
+                        self.interactive.cosmos_hud_last_tour = self.interactive.cosmos_tour;
+                        self.interactive.cosmos_hud_last_info = self.interactive.cosmos_show_info_hud;
+                        self.interactive.cosmos_hud_last_ruler = self.interactive.cosmos_show_scale_ruler;
+                    }
+                }
             }
         }
         self.uniforms.interact = self.interactive.pack_uniform(cfg.theme);
@@ -3912,6 +4074,42 @@ mod tests {
         assert!(st_desk.handle_click(LiveWallpaperTheme::IsometricCozyDesk, 0.64, 0.55, 1.0, aspect, cur0));
         assert!(!st_desk.desk_vinyl_on);
 
+        // 5b. Observable Universe 3D: scale ruler scrub, [+]/[-]/[▶] buttons & 48 discovery clicks across 20 orders of magnitude!
+        {
+            use crate::live_wallpaper_cosmos::{
+                cosmos_discovery_screen_uv, COSMOS_DISCOVERIES_48, COSMOS_Z_MAX,
+            };
+            let mut st_cos = InteractiveThemeState::default();
+            assert_eq!(st_cos.cosmos_zoom, 0.0);
+            // Click [-] zoom-out button (`u=0.966, v=0.836`)
+            assert!(st_cos.handle_click(LiveWallpaperTheme::ObservableUniverse3D, 0.966, 0.836, 0.5, aspect, cur0));
+            assert!(st_cos.cosmos_zoom_target > 1.2);
+            // Click [+] zoom-in button (`u=0.966, v=0.800`) returns back toward Earth
+            assert!(st_cos.handle_click(LiveWallpaperTheme::ObservableUniverse3D, 0.966, 0.800, 0.5, aspect, cur0));
+            assert!(st_cos.cosmos_zoom_target < 0.1);
+            // Click [▶] Auto-Odyssey Tour button (`u=0.966, v=0.872`)
+            assert!(st_cos.handle_click(LiveWallpaperTheme::ObservableUniverse3D, 0.966, 0.872, 0.5, aspect, cur0));
+            assert!(st_cos.cosmos_tour);
+            // Click bottom of right-edge Scale Ruler -> snaps to CMB (`COSMOS_Z_MAX`) and stops tour
+            assert!(st_cos.handle_click(LiveWallpaperTheme::ObservableUniverse3D, 0.966, 0.758, 0.5, aspect, cur0));
+            assert!(!st_cos.cosmos_tour);
+            assert!(st_cos.cosmos_zoom_target > 19.4 && st_cos.cosmos_zoom_target <= COSMOS_Z_MAX);
+            // Jump to Pillars of Creation (idx 31) ideal zoom and click its exact screen beacon
+            let pillars_idx = COSMOS_DISCOVERIES_48
+                .iter()
+                .position(|d| d.name.contains("Pillars of Creation"))
+                .expect("Pillars of Creation discovery");
+            st_cos.cosmos_zoom = COSMOS_DISCOVERIES_48[pillars_idx].z_ideal;
+            st_cos.cosmos_zoom_target = st_cos.cosmos_zoom;
+            let (pu, pv, _) = cosmos_discovery_screen_uv(pillars_idx, st_cos.cosmos_zoom, 1.0, aspect, cur0)
+                .expect("Pillars of Creation must be visible at z_ideal");
+            assert!(st_cos.handle_click(LiveWallpaperTheme::ObservableUniverse3D, pu, pv, 1.0, aspect, cur0));
+            assert_eq!(st_cos.selected_id, Some(pillars_idx as u32));
+            // Clicking anywhere closes Dossier modal
+            assert!(st_cos.handle_click(LiveWallpaperTheme::ObservableUniverse3D, 0.15, 0.20, 1.0, aspect, cur0));
+            assert_eq!(st_cos.selected_id, None);
+        }
+
         // 6. Verify GPU Periodic Table click popup renders cleanly and differs strongly at center!
         let render_clicked = |theme: LiveWallpaperTheme, click_uv: Option<(f32, f32)>, w: u32, h: u32| -> Vec<u8> {
             let mut dev_opt: Option<ID3D11Device> = None;
@@ -4136,6 +4334,189 @@ mod tests {
                 let bgra = render_clicked(th, clk, 960, 540);
                 write_bgra_bmp(&dir.join(format!("{}.bmp", name)), &bgra, 960, 540);
             }
+        }
+    }
+
+    #[test]
+    fn bake_wp_thumbs_atlas_when_requested() {
+        let Ok(out_dir_str) = std::env::var("AUTUMN_BAKE_WP_THUMBS_DIR") else {
+            return;
+        };
+        let out_dir = std::path::PathBuf::from(out_dir_str);
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        let mut dev_opt: Option<ID3D11Device> = None;
+        let mut ctx_opt: Option<ID3D11DeviceContext> = None;
+        let hw_ok = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev_opt),
+                None,
+                Some(&mut ctx_opt),
+            )
+            .is_ok()
+        };
+        if !hw_ok {
+            unsafe {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev_opt),
+                    None,
+                    Some(&mut ctx_opt),
+                )
+                .expect("WARP D3D11 device");
+            }
+        }
+        let dev = dev_opt.unwrap();
+        let ctx = ctx_opt.unwrap();
+
+        let (tw, th) = (256u32, 160u32);
+        let rt_desc = D3D11_TEXTURE2D_DESC {
+            Width: tw,
+            Height: th,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut rt_opt = None;
+        unsafe { dev.CreateTexture2D(&rt_desc, None, Some(&mut rt_opt)).unwrap(); }
+        let rt = rt_opt.unwrap();
+        let st_desc = D3D11_TEXTURE2D_DESC {
+            Width: tw,
+            Height: th,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut st_opt = None;
+        unsafe { dev.CreateTexture2D(&st_desc, None, Some(&mut st_opt)).unwrap(); }
+        let st_tex = st_opt.unwrap();
+
+        let mut ren = LiveShaderRenderer::new(&dev).unwrap();
+        for &theme in LiveWallpaperTheme::ALL_THEMES.iter() {
+            let (is_plus, slot) = theme.thumb_atlas_slot().expect("shader slot");
+            ren.ensure_theme_res(&dev, theme, 0, false).unwrap();
+            let cfg = LiveShaderStepConfig {
+                theme,
+                variant: 0,
+                speed_pct: 100,
+                mouse_react: false,
+                audio_react: false,
+                audio_bands: [0.22, 0.30, 0.25, 0.18],
+            };
+            if theme == LiveWallpaperTheme::ObservableUniverse3D {
+                // Clean pure cinematic Earth globe without tiny HUD text in small gallery thumbnail!
+                ren.set_cosmos_options(false, false, None);
+                ren.set_test_camera(0.5, 0.5, -1.25);
+                ren.set_test_cosmos_zoom(0.0);
+            }
+            for _ in 0..12 {
+                ren.step_and_render(&dev, &rt, tw, th, 1.0 / 30.0, cfg).unwrap();
+            }
+            let mut out = vec![0u8; (tw * th * 4) as usize];
+            unsafe {
+                let s_res: ID3D11Resource = rt.cast().unwrap();
+                let d_res: ID3D11Resource = st_tex.cast().unwrap();
+                ctx.CopyResource(&d_res, &s_res);
+                ctx.Flush();
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&d_res, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+                for y in 0..(th as usize) {
+                    std::ptr::copy_nonoverlapping(
+                        (m.pData as *const u8).add(y * m.RowPitch as usize),
+                        out.as_mut_ptr().add(y * (tw as usize) * 4),
+                        (tw as usize) * 4,
+                    );
+                }
+                ctx.Unmap(&d_res, 0);
+            }
+            let prefix = if is_plus { "plus" } else { "free" };
+            write_bgra_bmp(&out_dir.join(format!("{}_{:02}_{}.bmp", prefix, slot, theme.as_str())), &out, tw, th);
+        }
+
+        // Also render 1280x720 Dossier Modal checks for The Moon (Luna) & Saturn to confirm real NASA imagery!
+        let (vw, vh) = (1280u32, 720u32);
+        let rt2_desc = D3D11_TEXTURE2D_DESC {
+            Width: vw, Height: vh, MipLevels: 1, ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0, MiscFlags: 0,
+        };
+        let mut rt2_opt = None;
+        unsafe { dev.CreateTexture2D(&rt2_desc, None, Some(&mut rt2_opt)).unwrap(); }
+        let rt2 = rt2_opt.unwrap();
+        let st2_desc = D3D11_TEXTURE2D_DESC {
+            Width: vw, Height: vh, MipLevels: 1, ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING, BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, MiscFlags: 0,
+        };
+        let mut st2_opt = None;
+        unsafe { dev.CreateTexture2D(&st2_desc, None, Some(&mut st2_opt)).unwrap(); }
+        let st2 = st2_opt.unwrap();
+
+        ren.ensure_theme_res(&dev, LiveWallpaperTheme::ObservableUniverse3D, 0, true).unwrap();
+        let ccfg = LiveShaderStepConfig {
+            theme: LiveWallpaperTheme::ObservableUniverse3D,
+            variant: 0,
+            speed_pct: 100,
+            mouse_react: false,
+            audio_react: false,
+            audio_bands: [0.0; 4],
+        };
+        for &(name, z_val, sid) in &[
+            ("verify_dossier_moon", 1.68f32, 4u32),
+            ("verify_dossier_saturn", 5.42f32, 13u32),
+        ] {
+            ren.interactive.selected_id = Some(sid);
+            ren.interactive.focus_uv = (0.50, 0.50);
+            ren.interactive.focus_mix = 1.0;
+            ren.interactive.overlay_dirty = true;
+            ren.interactive.cosmos_hud_ready = false;
+            ren.set_cosmos_options(true, true, None);
+            ren.set_test_camera(0.5, 0.5, 0.0);
+            ren.set_test_cosmos_zoom(z_val);
+            for _ in 0..4 {
+                ren.step_and_render(&dev, &rt2, vw, vh, 1.0 / 24.0, ccfg).unwrap();
+            }
+            let mut out = vec![0u8; (vw * vh * 4) as usize];
+            unsafe {
+                let s_res: ID3D11Resource = rt2.cast().unwrap();
+                let d_res: ID3D11Resource = st2.cast().unwrap();
+                ctx.CopyResource(&d_res, &s_res);
+                ctx.Flush();
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&d_res, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+                for y in 0..(vh as usize) {
+                    std::ptr::copy_nonoverlapping(
+                        (m.pData as *const u8).add(y * m.RowPitch as usize),
+                        out.as_mut_ptr().add(y * (vw as usize) * 4),
+                        (vw as usize) * 4,
+                    );
+                }
+                ctx.Unmap(&d_res, 0);
+            }
+            write_bgra_bmp(&out_dir.join(format!("{}.bmp", name)), &out, vw, vh);
         }
     }
 

@@ -11,6 +11,7 @@ mod horology_widgets;
 mod liquid_backdrop;
 mod live_wallpaper_atlases;
 mod live_wallpaper_bakers_hd;
+mod live_wallpaper_cosmos;
 mod live_wallpaper_geo_earth;
 mod live_wallpaper_shaders;
 mod live_wallpaper_shaders_ext;

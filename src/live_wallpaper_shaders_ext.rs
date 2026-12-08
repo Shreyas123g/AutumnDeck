@@ -21,6 +21,9 @@ pub fn ext_theme_shader_spec(
         LiveWallpaperTheme::SkeletonHorologyCalibre => Some((HLSL_SKELETON_HOROLOGY, false, 4, 1)),
         LiveWallpaperTheme::SunsetSeaTrain => Some((HLSL_SUNSET_SEA_TRAIN, false, 10, 1)),
         LiveWallpaperTheme::StorybookTreehouse => Some((HLSL_STORYBOOK_TREEHOUSE, false, 6, 1)),
+        LiveWallpaperTheme::ObservableUniverse3D => {
+            Some((crate::live_wallpaper_cosmos::HLSL_OBSERVABLE_UNIVERSE_3D, false, 4, 1))
+        }
         other => crate::live_wallpaper_shaders_ext2::ext2_theme_shader_spec(other),
     }
 }

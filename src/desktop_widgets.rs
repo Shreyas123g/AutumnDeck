@@ -952,35 +952,407 @@ pub fn enumerate_installed_apps() -> Vec<InstalledAppInfo> {
     }
 }
 
-/// Launches either a regular file/URI shortcut or a `shell:AppsFolder\<AUMID>` modern app cleanly.
+fn shell_launch_parts(target: &str) -> (&str, Option<&str>) {
+    if target
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("shell:"))
+    {
+        ("explorer.exe", Some(target))
+    } else {
+        (target, None)
+    }
+}
+
+/// Existing synchronous launcher, used outside dock input handlers.
 pub fn launch_app_path(app_path: &str) {
     let portable = crate::config::resolve_portable_app_path(app_path);
     let trimmed = portable.trim();
     if trimmed.is_empty() {
         return;
     }
+    let (file, params) = shell_launch_parts(trimmed);
+    let file = to_wide(file);
+    let params = params.map(to_wide);
     unsafe {
-        if trimmed.to_ascii_lowercase().starts_with("shell:") {
-            let arg = to_wide(trimmed);
-            let _ = ShellExecuteW(
-                None,
-                w!("open"),
-                w!("explorer.exe"),
-                PCWSTR(arg.as_ptr()),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-        } else {
-            let p = to_wide(trimmed);
-            let _ = ShellExecuteW(
-                None,
-                w!("open"),
-                PCWSTR(p.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(file.as_ptr()),
+            params
+                .as_ref()
+                .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+// Serialize shell activations off the window thread. An unresponsive shell extension
+// cannot block input or cause an unbounded number of worker threads or queued requests.
+const DOCK_LAUNCH_BACKLOG: usize = 32;
+type LaunchSender = std::sync::mpsc::SyncSender<String>;
+type LaunchReceiver = std::sync::mpsc::Receiver<String>;
+static DOCK_LAUNCHER: Mutex<Option<LaunchSender>> = Mutex::new(None);
+
+fn submit_dock_launch(
+    worker: &Mutex<Option<LaunchSender>>,
+    target: String,
+    start: impl FnOnce(LaunchReceiver) -> std::io::Result<()>,
+) -> Result<(), &'static str> {
+    use std::sync::mpsc::{sync_channel, TrySendError};
+    // This lock only covers startup and nonblocking enqueue, never ShellExecuteExW.
+    let mut slot = worker.lock().map_err(|_| "launch queue unavailable")?;
+    let target = if let Some(tx) = slot.as_ref() {
+        match tx.try_send(target) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Full(_)) => return Err("launch queue full"),
+            Err(TrySendError::Disconnected(target)) => target,
         }
+    } else {
+        target
+    };
+    let (tx, rx) = sync_channel(DOCK_LAUNCH_BACKLOG);
+    start(rx).map_err(|_| "could not start shell worker")?;
+    tx.try_send(target)
+        .map_err(|_| "shell worker unavailable")?;
+    *slot = Some(tx);
+    Ok(())
+}
+
+/// Drive-qualified local links only; never turn URLs, UNC paths, devices or streams
+/// into direct launches. The filesystem checks below additionally reject reparse paths.
+fn plain_drive_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() > 3
+        && b[0].is_ascii_alphabetic()
+        && &b[1..3] == b":\\"
+        && !path[3..].contains([':', '/', '\0'])
+}
+
+fn velopack_local_exe(target: &Path, local_app_data: &Path, app_id: &str) -> bool {
+    let (Some(file), Some(current)) = (target.file_name(), target.parent()) else {
+        return false;
+    };
+    let Some(install) = current.parent() else {
+        return false;
+    };
+    let Some(id) = install.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && install
+            .parent()
+            .zip(local_app_data.to_str())
+            .is_some_and(|(p, local)| p.to_str().is_some_and(|p| p.eq_ignore_ascii_case(local)))
+        && current
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("current"))
+        && file.eq_ignore_ascii_case(format!("{id}.exe"))
+        && app_id.eq_ignore_ascii_case(&format!("velopack.{id}"))
+}
+
+fn canonical_unmarked_file(path: &str) -> bool {
+    if !plain_drive_path(path) {
+        return false;
+    }
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    // A launch from the EXE would no longer see the shortcut's zone information.
+    // Preserve the normal shell flow on marked, redirected or unreadable inputs.
+    if !std::fs::metadata(format!("{path}:Zone.Identifier"))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return false;
+    }
+    std::fs::canonicalize(path).is_ok_and(|abs| {
+        abs.to_str().is_some_and(|s| {
+            s.strip_prefix(r"\\?\")
+                .unwrap_or(s)
+                .eq_ignore_ascii_case(path)
+        })
+    })
+}
+
+fn plain_link_flags(flags: u32) -> bool {
+    // [MS-SHLLINK] HasLinkTargetIDList, HasLinkInfo, HasName, HasRelativePath,
+    // HasWorkingDir, HasIconLocation, IsUnicode, HasExpIcon. All other flags
+    // (including args, RunAsUser, Darwin, expandable target and shim) stay in the shell.
+    const ORDINARY: u32 = 0x40DF;
+    const REQUIRED: u32 = 0x0013; // ID list, LinkInfo, working directory
+    flags & !ORDINARY == 0 && flags & REQUIRED == REQUIRED
+}
+
+/// Purely inspect a local, unmarked .lnk. Recognize the ordinary Velopack shape
+/// before taking the direct ShellExecute path; do not Resolve or rewrite shortcuts.
+unsafe fn direct_velopack_shortcut(shortcut: &str) -> Option<(String, String)> {
+    use windows::core::GUID;
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::StructuredStorage::{
+        PropVariantClear, PropVariantToStringAlloc,
+    };
+    use windows::Win32::System::Com::{IPersistFile, STGM_READ};
+    use windows::Win32::UI::Shell::{
+        IShellLinkDataList, IShellLinkW, PropertiesSystem::IPropertyStore, SHGetPathFromIDListW,
+        ShellLink, SLGP_RAWPATH,
+    };
+
+    let path = Path::new(shortcut);
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+        || !canonical_unmarked_file(shortcut)
+    {
+        return None;
+    }
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+    let wide = to_wide(shortcut);
+    link.cast::<IPersistFile>()
+        .ok()?
+        .Load(PCWSTR(wide.as_ptr()), STGM_READ)
+        .ok()?;
+    if !plain_link_flags(link.cast::<IShellLinkDataList>().ok()?.GetFlags().ok()?)
+        || link.GetShowCmd().ok()? != SW_SHOWNORMAL
+        || link.GetHotkey().ok()? != 0
+    {
+        return None;
+    }
+
+    fn read_wide(buffer: &[u16]) -> Option<String> {
+        String::from_utf16(&buffer[..buffer.iter().position(|&n| n == 0)?]).ok()
+    }
+    let mut buf = [0; 260];
+    link.GetArguments(&mut buf).ok()?;
+    if buf[0] != 0 {
+        return None;
+    }
+    buf.fill(0);
+    link.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+        .ok()?;
+    let target = read_wide(&buf)?;
+    let pidl = link.GetIDList().ok()?;
+    if pidl.is_null() {
+        return None;
+    }
+    buf.fill(0);
+    let filesystem_target = SHGetPathFromIDListW(pidl, &mut buf).as_bool();
+    CoTaskMemFree(Some(pidl.cast()));
+    if !filesystem_target || !read_wide(&buf)?.eq_ignore_ascii_case(&target) {
+        return None;
+    }
+    buf.fill(0);
+    link.GetWorkingDirectory(&mut buf).ok()?;
+    let work_dir = read_wide(&buf)?;
+    let exe_parent = Path::new(&target).parent()?.to_str()?;
+    if !work_dir.eq_ignore_ascii_case(exe_parent) {
+        return None;
+    }
+
+    const APP_ID: GUID = GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3);
+    const LINK_METADATA: GUID = GUID::from_u128(0x46588AE2_4CBC_4338_BBFC_139326986DCE);
+    const VOLUME_ID: GUID = GUID::from_u128(0x446D16B1_8DAD_4870_A748_402EA43D788C);
+    let props: IPropertyStore = link.cast().ok()?;
+    let count = props.GetCount().ok()?;
+    if !(1..=3).contains(&count) {
+        return None;
+    }
+    for i in 0..count {
+        let mut key = PROPERTYKEY::default();
+        props.GetAt(i, &mut key).ok()?;
+        if !((key.fmtid == APP_ID && key.pid == 5)
+            || (key.fmtid == LINK_METADATA && key.pid == 4)
+            || (key.fmtid == VOLUME_ID && key.pid == 104))
+        {
+            return None;
+        }
+    }
+    let mut value = props
+        .GetValue(&PROPERTYKEY {
+            fmtid: APP_ID,
+            pid: 5,
+        })
+        .ok()?;
+    let app_id = PropVariantToStringAlloc(&value);
+    let _ = PropVariantClear(&mut value);
+    let ptr = app_id.ok()?;
+    if ptr.is_null() {
+        return None;
+    }
+    let app_id = ptr.to_string();
+    CoTaskMemFree(Some(ptr.0.cast()));
+    if !velopack_local_exe(Path::new(&target), Path::new(&local), &app_id.ok()?)
+        || !canonical_unmarked_file(&target)
+    {
+        return None;
+    }
+    Some((target, work_dir))
+}
+
+pub(crate) fn queue_dock_app_launch(path: &str) {
+    if path.trim().is_empty() {
+        return;
+    }
+    if let Err(detail) = submit_dock_launch(&DOCK_LAUNCHER, path.to_owned(), |rx| {
+        std::thread::Builder::new()
+            .name("dock-shell".into())
+            .spawn(move || {
+                use windows::Win32::System::Com::COINIT_DISABLE_OLE1DDE;
+                use windows::Win32::UI::Shell::{
+                    ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+                };
+                unsafe {
+                    if CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+                        .is_err()
+                    {
+                        crate::diagnostics::record_event(
+                            "DOCK_LAUNCH",
+                            "shell COM initialization failed",
+                        );
+                        return;
+                    }
+                    for target in rx {
+                        let portable = crate::config::resolve_portable_app_path(&target);
+                        let direct = direct_velopack_shortcut(portable.trim());
+                        let (file, params, directory) =
+                            if let Some((file, working_dir)) = direct.as_ref() {
+                                (file.as_str(), None, Some(working_dir.as_str()))
+                            } else {
+                                let (file, params) = shell_launch_parts(portable.trim());
+                                (file, params, None)
+                            };
+                        let file = to_wide(file);
+                        let params = params.map(to_wide);
+                        let directory = directory.map(to_wide);
+                        // A worker without a message loop must let the shell finish its DDE
+                        // handoff before returning. This does not wait for the launched app to exit.
+                        let mut info = SHELLEXECUTEINFOW {
+                            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+                            fMask: SEE_MASK_NOASYNC,
+                            lpVerb: w!("open"),
+                            lpFile: PCWSTR(file.as_ptr()),
+                            lpParameters: params
+                                .as_ref()
+                                .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
+                            lpDirectory: directory
+                                .as_ref()
+                                .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
+                            nShow: SW_SHOWNORMAL.0,
+                            ..Default::default()
+                        };
+                        if let Err(error) = ShellExecuteExW(&mut info) {
+                            crate::diagnostics::record_event(
+                                "DOCK_LAUNCH",
+                                &format!("shell error {}", error.code()),
+                            );
+                        }
+                    }
+                    CoUninitialize();
+                }
+            })
+            .map(|_| ())
+    }) {
+        crate::diagnostics::record_event("DOCK_LAUNCH", detail);
+    }
+}
+
+#[cfg(test)]
+mod dock_launch_tests {
+    use super::*;
+
+    #[test]
+    fn shell_route_preserves_shortcuts_uris_and_apps_folder_ids() {
+        for target in [
+            r"C:\Program Files\My App\App.lnk",
+            "ms-settings:display",
+            "example.exe",
+            "\u{1F4BE}App",
+        ] {
+            assert_eq!(shell_launch_parts(target), (target, None));
+        }
+        for target in [
+            r"shell:AppsFolder\Vendor.App!Main",
+            "SHELL:RecycleBinFolder",
+        ] {
+            assert_eq!(shell_launch_parts(target), ("explorer.exe", Some(target)));
+        }
+    }
+
+    #[test]
+    fn direct_launch_requires_known_local_installation_and_plain_flags() {
+        let local = Path::new(r"C:\Users\me\AppData\Local");
+        let valid = Path::new(r"C:\Users\me\AppData\Local\rustyfiles\current\rustyfiles.exe");
+        assert!(plain_drive_path(valid.to_str().unwrap()));
+        assert!(velopack_local_exe(valid, local, "Velopack.RustyFiles"));
+        assert!(!velopack_local_exe(valid, local, "Microsoft.App!Main"));
+        assert!(!velopack_local_exe(
+            Path::new(r"C:\Users\me\AppData\Local\rustyfiles\current\other.exe"),
+            local,
+            "Velopack.RustyFiles"
+        ));
+        assert!(!velopack_local_exe(
+            Path::new(r"C:\Users\me\AppData\Local\Program\rustyfiles\current\rustyfiles.exe"),
+            local,
+            "Velopack.RustyFiles"
+        ));
+        for unsafe_path in [
+            r"\\server\share\x.exe",
+            r"C:relative.exe",
+            r"C:\x.exe:stream",
+            r"C:/x.exe",
+            r"\\?\C:\x.exe",
+        ] {
+            assert!(!plain_drive_path(unsafe_path));
+        }
+        assert!(plain_link_flags(0x40DB)); // Actual ordinary Windows-pinned shortcut.
+        for special in [0x20, 0x200, 0x1000, 0x2000, 0x20000] {
+            assert!(!plain_link_flags(0x40DB | special));
+        }
+        assert!(!plain_link_flags(0x40CB)); // Missing working directory.
+    }
+
+    #[test]
+    fn saturated_queue_returns_without_spawning_more_workers() {
+        let (tx, _never_drain) = std::sync::mpsc::sync_channel(1);
+        tx.try_send("initial".into()).unwrap();
+        let slot = Mutex::new(Some(tx));
+        assert_eq!(
+            submit_dock_launch(&slot, "another".into(), |_| panic!("extra worker")),
+            Err("launch queue full")
+        );
+    }
+
+    #[test]
+    fn blocked_shell_does_not_hold_the_dock_or_reorder_launches() {
+        use std::sync::mpsc::channel;
+        let slot = Mutex::new(None);
+        let (entered_tx, entered_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let (done_tx, done_rx) = channel();
+        submit_dock_launch(&slot, "first".into(), |rx| {
+            std::thread::spawn(move || {
+                let first = rx.recv().unwrap();
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                done_tx.send((first, rx.recv().unwrap())).unwrap();
+            });
+            Ok(())
+        })
+        .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The shell is intentionally blocked until AFTER submit returns.
+        submit_dock_launch(&slot, "second".into(), |_| panic!("extra worker")).unwrap();
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("first".into(), "second".into()),
+        );
     }
 }
 

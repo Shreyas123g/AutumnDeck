@@ -4380,11 +4380,11 @@ impl MacDockEngine {
                         || (docked_open && (in_band_raw || in_thumb || in_bridge || in_stacked_bar))
                 }
                 MacDockHideMode::SmartAutoHide => {
-                    !has_maximized_or_fullscreen_on_monitor(pane.mon_rect)
-                        || self.menu_open
+                    self.menu_open
                         || tray_ov_open
                         || on_edge
                         || (docked_open && (in_band_raw || in_thumb || in_bridge || in_stacked_bar))
+                        || !has_maximized_or_fullscreen_on_monitor(pane.mon_rect)
                 }
             }
         };
@@ -6474,14 +6474,10 @@ impl MacDockEngine {
         if triggered_hover {
             self.panes[pi].dirty_paint = true;
         }
-        let dock_frame_gap = Duration::from_millis(
-            AppConfig::anim_frame_ms_for(cfg.dock_anim_fps())
-                .saturating_sub(2)
-                .max(6) as u64,
-        );
-        if (!was_in && !self.panes[pi].window_shown)
-            || (triggered_hover && self.last_tick.elapsed() >= dock_frame_gap)
-        {
+        // Only reveal a hidden dock inline. Hover changes on a visible dock are
+        // coalesced by the animation timer so a click queued behind mouse move
+        // doesn't have to wait for a window scan and a compositor update.
+        if !was_in && !self.panes[pi].window_shown {
             self.tick(cfg);
         }
         let Some(pi) = self.pane_idx_for_hwnd(hwnd) else {
@@ -6787,8 +6783,16 @@ impl MacDockEngine {
         self.panes[pi].click_ripple_axis = self.panes[pi].cursor_axis_norm;
         self.panes[pi].click_ripple_t = 0.0;
         self.panes[pi].dirty_paint = true;
-        if hit.is_some() {
-            self.tick(cfg);
+        // App activation happens on button-up. Don't enumerate windows or repaint every
+        // monitor in button-down before the message loop can deliver that release.
+        // The dock timer picks up the dirty pane and click ripple.
+        if let Some(idx) = hit {
+            if !matches!(
+                self.slots.get(idx),
+                Some(DockSlotKind::PinnedApp { .. } | DockSlotKind::RunningApp { .. })
+            ) {
+                self.tick(cfg);
+            }
         }
     }
 
@@ -7566,14 +7570,14 @@ impl MacDockEngine {
                 } else if shift_held && !target.is_empty() {
                     self.pop_until
                         .insert(id_key, Instant::now() + Duration::from_millis(180));
-                    launch_app_path(&target);
+                    crate::desktop_widgets::queue_dock_app_launch(&target);
                 } else if windows.is_empty() {
                     if !within_dblclk {
                         if cfg.mac_dock_bounce {
                             self.bounce_until
                                 .insert(id_key, Instant::now() + Duration::from_millis(2400));
                         }
-                        launch_app_path(&path);
+                        crate::desktop_widgets::queue_dock_app_launch(&path);
                     }
                 } else if windows.len() >= 2 {
                     if within_dblclk
@@ -7631,7 +7635,7 @@ impl MacDockEngine {
                 } else if shift_held && !target.is_empty() {
                     self.pop_until
                         .insert(id_key, Instant::now() + Duration::from_millis(180));
-                    launch_app_path(&target);
+                    crate::desktop_widgets::queue_dock_app_launch(&target);
                 } else if windows.len() >= 2 {
                     if within_dblclk
                         || (self.thumb_popup.visible
@@ -14655,6 +14659,14 @@ fn bring_window_to_front(hwnd: HWND) {
         } else {
             hwnd
         };
+        // An accepted cross-thread activation is asynchronous. Don't immediately
+        // recheck GetForegroundWindow or join input queues on a successful request.
+        // Keep the legacy fallback for Windows focus restrictions and pending restores.
+        if !IsIconic(hwnd).as_bool()
+            && (GetForegroundWindow() == target || SetForegroundWindow(target).as_bool())
+        {
+            return;
+        }
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let fg = GetForegroundWindow();
         let fg_tid = if !fg.0.is_null() {
@@ -25453,6 +25465,56 @@ mod tests {
         // 3. Dismiss instantly when Explorer closes or cloaks its overflow window.
         assert!(should_hide_tray_overflow_overlay(false, true, false, 1, false, 11, true, 500));
         assert!(should_hide_tray_overflow_overlay(false, true, false, 1, false, 0, true, 500));
+    }
+
+    #[test]
+    fn app_press_defers_dock_tick_but_keeps_drag_and_ripple_state() {
+        let mut cfg = AppConfig::default();
+        cfg.mac_dock_enabled = true;
+        let mut eng = MacDockEngine::new(HINSTANCE::default());
+        let mut pane = DockMonitorPane::new(RECT::default(), true);
+        let hwnd = HWND(0x7777 as *mut c_void);
+        pane.hwnd = hwnd;
+        pane.dirty_paint = false;
+        let rect = D2D_RECT_F { left: 0.0, top: 0.0, right: 40.0, bottom: 40.0 };
+        pane.layout.push(DockLayoutSlot {
+            slot_idx: 0,
+            is_divider: false,
+            is_spacer: false,
+            center_x: 20.0,
+            center_y: 20.0,
+            icon_size: 32.0,
+            slot_rect: rect,
+            hit_rect: rect,
+            label: "Test app".into(),
+            inline_text: String::new(),
+            inline_alpha: 0.0,
+            dot_count: 0,
+            has_windows: false,
+            is_active: false,
+            is_flashing: false,
+        });
+        eng.panes.push(pane);
+        eng.slots.push(DockSlotKind::PinnedApp {
+            name: "Test app".into(),
+            path: "test-app.exe".into(),
+            windows: Vec::new(),
+        });
+        cfg.mac_dock_pinned.push(crate::config::AppShortcut {
+            name: "Test app".into(),
+            path: "test-app.exe".into(),
+            offset_x: 0,
+            offset_y: 0,
+        });
+        let last_tick = eng.last_tick;
+        eng.handle_lbutton_down(hwnd, 20.0, 20.0, &cfg);
+        assert_eq!(eng.last_tick, last_tick, "input must not run the render/sync tick");
+        assert_eq!(eng.panes[0].pressed_idx, Some(0));
+        assert_eq!(eng.panes[0].click_ripple_t, 0.0);
+        assert!(eng.panes[0].dirty_paint);
+        assert!(eng.pinned_drag.is_some());
+        assert!(eng.desired_timer_ms_with_fps(&cfg, 60) > 0);
+        eng.panes[0].hwnd = HWND::default();
     }
 
     #[test]

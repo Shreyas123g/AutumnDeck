@@ -7,8 +7,8 @@
 </p>
 
 <p align="center">
-  <strong>Native Windows 11 Taskbar Styler, Interactive PBR Docks, Modular Desktop Widgets &amp; Live Wallpaper Suite</strong><br/>
-  Built from scratch in <strong>Rust + Win32 + Direct2D + DirectComposition</strong> for near-zero memory footprint (&lt;50 MB RAM) and zero Chromium/Electron bloat.
+  <strong>Spatial Photo 3D Live Wallpapers, Native Windows 11 Taskbar Styler, Interactive PBR Docks, Multi-Monitor Studio &amp; Modular Desktop Widgets</strong><br/>
+  Turn any 4K photo into a 3D depth wallpaper with a behind-subject clock, customize your taskbar/dock &amp; widgets, and run it all natively in <strong>Rust + Win32 + Direct2D + Direct3D 11</strong> — zero Electron/Chromium bloat.
 </p>
 
 <p align="center">
@@ -24,7 +24,7 @@
   <tr>
     <td align="center" width="50%">
       <img src="assets/screenshots/showcase-alpine-topbar.jpg" alt="Paired Top Menu Bar and Pure Dock on Windows 11" width="100%" /><br/>
-      <sub><b>Top Menu Bar &amp; Pure Dock</b> — Paired macOS-style top bar, system tray, floating clock &amp; dock</sub>
+      <sub><b>Top Menu Bar &amp; Pure Dock</b> — Paired Liquid Glass top bar, system tray, floating clock &amp; dock</sub>
     </td>
     <td align="center" width="50%">
       <img src="assets/screenshots/showcase-custom-rainmeter.jpg" alt="Frameless Rainmeter Ageo Script Clock and Ocean Wave Visualizer" width="100%" /><br/>
@@ -45,9 +45,14 @@
 
 ---
 
-## Theme Previews (96 Taskbar & Dock Themes)
+## Theme Previews (102 Taskbar & Dock Themes)
 
-Browse and filter all **96 themes** across **9 folders** instantly in-app using the built-in **Live Theme Search** bar in Taskbar Studio, Desktop Widgets, and Suite Gallery.
+Browse and filter all **102 themes** across **10 folders** instantly in-app using the built-in **Live Theme Search** bar in Taskbar Studio, Desktop Widgets, and Suite Gallery.
+
+<p align="center">
+  <img src="assets/screenshots/themes-liquid-glass-docks.png" alt="AutumnDeck Liquid Glass Docks — 6 New Refractive Glass Themes" width="100%" /><br/>
+  <sub><b>Liquid Glass Docks (6 New Themes)</b> — Liquid Lens Clear, Liquid Obsidian Dark, Frosted Glass Light/Dark, Adaptive Liquid Tint &amp; Spatial Optical Glass</sub>
+</p>
 
 <p align="center">
   <img src="assets/screenshots/themes-clean-minimal.png" alt="AutumnDeck Clean & Minimal Docks — All 20 Themes" width="100%" /><br/>
@@ -56,7 +61,7 @@ Browse and filter all **96 themes** across **9 folders** instantly in-app using 
 
 <p align="center">
   <img src="assets/screenshots/themes-interactive-os.png" alt="AutumnDeck Interactive & OS Docks" width="100%" /><br/>
-  <sub><b>Interactive &amp; OS Docks</b> — macOS Glass, Cyberpunk HUD, Vaporwave, Kumiko Wood, Aero Glass &amp; Dynamic Island</sub>
+  <sub><b>Interactive &amp; OS Docks</b> — Cupertino Glass, Cyberpunk HUD, Vaporwave, Kumiko Wood, Aero Glass &amp; Dynamic Island</sub>
 </p>
 
 <p align="center">
@@ -88,8 +93,21 @@ Search across all **19 Desktop Widgets** and filter every widget's **Clock (40)*
 ---
 
 ## Features
-- **Native Windows 11 Taskbar Styler:** Blur, Acrylic, Clear, Split Pill, Unified Pill, and **Autumn Crystal** via lightweight XAML TAP composition, with an in-app **HSV Color Picker** and automatic Light/Dark mode system-tray contrast protection.
-- **Interactive & PBR Realistic Docks:** **96 curated themes** across **9 folders** (including **Artisan Collector**: *Tourbillon Noir*, *Kyoto Hinoki Atelier*, *Orbital Telemetry MK-II*, *Prismatic Crystal*, *Obsidian & 24K Gold*, and *Alabaster & Brass*, plus **20 Clean & Minimal** macOS Liquid Glass themes), **Live Theme Search**, Paired Top Menu Bar with built-in interactive **Quick Settings, Wi-Fi, Bluetooth, Mobile Hotspot, Volume & Calendar Popovers**, **24–96 px Dock Icon Scaling**, custom per-item dock icons (`Right-Click → Change Icon...`), Frame Padding / Icon Spacing / Edge Offset sliders, **32 pinned apps**, locale-independent **Show Hidden Icons (`^`)**, and 12 baked PBR surface materials.
+- **Spatial Photo 3D (Turn Any Photo Into a Living 3D Wallpaper):**
+  - **Instant Offline 3D Depth:** Pick any 4K photo and AutumnDeck automatically separates foreground and background locally — no internet, cloud uploads, or extra downloads required.
+  - **Behind-Subject 3D Clock & Sculpted Date:** Place a crisp clock and toggleable date tucked naturally behind mountains, skylines, people, or anime characters.
+  - **Smart Auto-Match & 1-Click Remix:** Automatically picks a matching clock layout, font, and custom **Liquid Clock Art** palette sampled straight from your photo; hit **Remix** anytime for fresh looks tailored to that photo.
+  - **Cinematic Photo Transitions (Free):** Smooth GPU transitions including **Subject Sketch**, **Katana Slice**, **Prism Shatter**, **Auto (Smart)**, and more — with a **▶** live preview button right in the Effects tab.
+- **41+ Interactive Live Worlds, Video Loops & Ambient Soundscapes:**
+  - Explore built-in interactive 3D worlds — including **Observable Universe 3D**, **Quantum Periodic Lab**, **Aurora Cliffside Beacon**, and **40+ anime, cozy, nature & physics scenes** — or play `.mp4`/`.mkv`/`.webm` video loops with **Performance Mode (`Smooth` / `Balanced` / `Eco`)** and **10 built-in Ambient Soundscapes** (plus custom MP3/WAV/M4A/FLAC audio looping with auto-mute when music/media plays).
+- **Free Direct Multi-Monitor Studio (Dock, Wallpaper & Widgets):**
+  - **Visual Monitor Picker:** See all connected monitors inside AutumnDeck and click any screen to customize it directly.
+  - **Sync All or Per-Monitor Control:** Toggle **Sync All** to update every display together, or switch it off to customize your **Dock, Wallpaper, Themes, and Desktop Widgets** independently per display — with **Mirror (0 extra GPU)**, **Independent Display 2**, **Ultrawide Span**, and optional pause for covered widgets.
+- **Window Minimize & Restore Animations:**
+  - Smooth GPU **Genie**, **Paper Fold**, **Vortex**, **CRT Snap**, **Scale**, and **Fade** effects when minimizing or restoring apps from the dock or native window titlebar — customizable speed, intensity, and toggleable per action with zero XAML tap required.
+- **Native Windows 11 Taskbar Styler & Master On/Off Switch:**
+  - Blur, Acrylic, Clear, Split Pill, Unified Pill, and **Autumn Crystal** via lightweight XAML TAP composition, with an in-app **HSV Color Picker**, automatic Light/Dark tray contrast protection, and a **1-click Taskbar / Dock On-Off switch** in the header and tray to instantly restore your standard Windows taskbar without losing your theme.
+- **Interactive & PBR Realistic Docks:** **102 curated themes** across **10 folders** (including the new **Liquid Glass Docks** — *Liquid Lens Clear*, *Liquid Obsidian Dark*, *Frosted Glass Light/Dark*, *Adaptive Liquid Tint*, and *Spatial Optical Glass*, plus **Artisan Collector** and **20 Clean & Minimal** themes), **Live Theme Search**, Paired Top Menu Bar (off by default when picking a dock, toggleable anytime) with built-in interactive **Quick Settings, Wi-Fi, Bluetooth, Mobile Hotspot, Volume & Calendar Popovers**, **24–96 px Dock Icon Scaling**, custom per-item dock icons (`Right-Click → Change Icon...`), Frame Padding / Icon Spacing / Edge Offset sliders, **32 pinned apps**, locale-independent **Show Hidden Icons (`^`)**, optional **Admin Mode** for elevated apps like Task Manager (standalone builds), and 12 baked PBR surface materials.
 - **Modular Desktop Widgets, Custom Skins & Pen & Canvas 2.0:**
   - **Live Widget & Theme Search** across all 19 Desktop Widgets, **38 Custom Frameless Skins** (with **11 1-click Skin Packs**), and every widget's Clock (40), Music (39), and Extended (35) theme galleries
   - Clock & Script Date, Tourbillon Skeleton & Kyoto Calligraphy Clocks
@@ -99,7 +117,6 @@ Search across all **19 Desktop Widgets** and filter every widget's **Clock (40)*
   - Control Center, Notes & To-Do, Pomodoro, Quick Apps & Extended Utility Suite (19 widgets total)
   - **10 Photorealistic Haute Horlogerie Themes** across all 19 widgets with distinct physical silhouettes, machined bezels, dial textures, and per-part material overrides
   - Full per-element Move, Scale, Rotate, Font Picker, **in-Studio Color Picker**, **Reset Style vs Discard**, and Live Chameleon wallpaper color matching
-- **Live Wallpaper Engine & Performance Mode:** Hardware-accelerated DXGI Flip-Model SwapChain (triple-buffered with non-low-latency B-frame lookahead, **Auto / 60 / 30 FPS** cap, and async Chameleon GPU readback) for `.mp4`/`.mkv`/`.webm` video loops and `.png`/`.jpg`/`.webp` static wallpapers, background non-blocking telemetry worker, offscreen widget caching, and **Performance Mode (`Smooth` / `Balanced Auto-Eco` / `Eco`)**.
 - **78 Curated Suites & True Portable Mode:** **9 curated Suite Gallery folders** (including **Artisan Collector** and **18 Photorealistic Horology** flagship setups) with live Suite Search, 1-click switching, **Export / Import Setup (`.autumn`)**, and **True Portable Mode** (`portable.txt` / `--portable` storing everything inside `.\Data\`) under App Settings (`⚙`).
 
 ---
@@ -112,11 +129,32 @@ Search across all **19 Desktop Widgets** and filter every widget's **Clock (40)*
 
 ## Download & Installation
 
-### Option 1: Microsoft Store (Recommended — Digitally Signed & Auto-Updating)
+### Option 1: Microsoft Store (Recommended — Free, Digitally Signed & Auto-Updating)
 [![Download from Microsoft Store](https://get.microsoft.com/images/en-us%20dark.svg)](https://apps.microsoft.com/detail/9P6NTH74WSMD)
 
-- **Official Microsoft Signed Package:** 100% clean install with zero Windows SmartScreen or Smart App Control warnings.
+- **Free Signed Base App:** Same full desktop suite as the GitHub edition, digitally signed by Microsoft (zero Windows SmartScreen or Smart App Control warnings) with automatic updates.
 - **Instant 1-Click Install:** Or open `ms-windows-store://pdp/?productid=9P6NTH74WSMD` directly.
+
+### Free Edition vs. Optional AutumnDeck Plus (Microsoft Store Add-On)
+
+Every core customization feature—all **102 taskbar/dock themes**, **19 desktop widgets**, **38 custom skins**, **78 suites**, **full multi-monitor controls**, **window minimize animations**, **41 live worlds**, and **Spatial Photo 3D** with transitions—is **100% free** on both GitHub and Microsoft Store.
+
+Inside the Microsoft Store edition, you can optionally purchase **AutumnDeck Plus** (a one-time add-on with 20-second live in-app previews) to support ongoing development and unlock extra visual/audio content:
+
+| Feature | Free Edition (GitHub & Store) | AutumnDeck Plus (Optional Store Add-On) |
+| :--- | :---: | :---: |
+| **102 Taskbar & Dock Themes (incl. Liquid Glass Docks)** | Included | Included |
+| **19 Modular Widgets, 38 Custom Skins & 78 Suites** | Included | Included |
+| **Full Per-Monitor Studio & Window Minimize Effects** | Included | Included |
+| **Spatial Photo 3D (Single 4K Photo + All Transitions)** | Included | Included |
+| **41 Built-in Live Worlds, Video Loops & 10 Soundscapes** | Included | Included |
+| **22 Exclusive Living Art & 3D Worlds** *(Mars Explorer 3D, Neon Penthouse 3D, Coral Reef 3D, Chrono Astrolabe, Anime & Nature 2.5D)* | — | Included |
+| **8 Signature Living World Makeover Packs** *(Lo-Fi Tokyo Study, Cloud Castle Garden, Crimson Moon Ronin, Golden Hour Classroom, Midnight Tokyo Rain, Northern Lights Fjord, Enchanted Starlight & Seaside Windmill)* | — | Included |
+| **Spatial 3D Living Playlist** *(Auto-cycle 4K photo folders from 5s to 1h or on unlock, with shuffle & transitions)* | — | Included |
+| **19 Original Studio Soundtracks** *(Seamless lo-fi, piano, koto, flute & ambient loops paired to Plus worlds)* | — | Included |
+
+> [!NOTE]
+> **Standalone GitHub builds** also include **True Portable Mode** (`portable.txt`) and optional **Admin Mode** for elevated apps like Task Manager (Microsoft Store sandbox policy does not allow self-elevation).
 
 ---
 
@@ -125,11 +163,10 @@ Search across all **19 Desktop Widgets** and filter every widget's **Clock (40)*
 > Standalone GitHub builds are **unsigned**, so Windows SmartScreen may show an *"Unknown publisher"* prompt on first run (click **More info → Run anyway**). If you prefer an officially signed build with zero SmartScreen warnings, use **[Option 1: Microsoft Store](https://apps.microsoft.com/detail/9P6NTH74WSMD)**.
 
 1. Download from **[GitHub Releases](https://github.com/Shreyas123g/AutumnDeck/releases)**:
-   - **Portable Edition (Unsigned):** `AutumnDeck-2.2.3-Portable.zip` (extract anywhere and run `AutumnDeck.exe` — includes `portable.txt` to store settings inside `.\Data\`, and updates Portable → Portable in-app).
-   - **Installer (Unsigned):** `AutumnDeck-Setup-2.2.3.exe` (updates Setup `.exe` → Setup `.exe` in-app).
-   - **MSIX Package (Unsigned):** `AutumnDeck_2.2.3.0_x64.msix`
+   - **Installer (Recommended Standalone):** `AutumnDeck-Setup-2.2.5.exe` (updates Setup `.exe` → Setup `.exe` in-app).
+   - **Portable Edition:** `AutumnDeck-Portable-2.2.5.zip` (extract anywhere and run `AutumnDeck.exe` — includes `portable.txt` to store settings inside `.\Data\`, and updates Portable → Portable in-app).
 2. Right-click the **AutumnDeck** tray icon (or press `Ctrl + Alt + T`) to open **AutumnDeck Studio**.
-3. Open **`⚙` App Settings** in the top-right header to toggle **Launch at Windows Login**, configure **Auto-Updates**, or **Export / Import Setup**.
+3. Open **`⚙` App Settings** in the top-right header to toggle **Start with Windows**, configure **Auto-Updates**, or **Export / Import Setup**.
 
 #### Security & Transparency
 Standalone GitHub releases are **unsigned**; the Microsoft Store edition is digitally signed by Microsoft. All binaries are compiled transparently from open-source Rust code with zero telemetry and zero third-party bundled software. Full privacy details: [PRIVACY.md](PRIVACY.md).
@@ -161,7 +198,7 @@ AutumnDeck runs **offline with zero telemetry** and never scans personal folders
 | :--- | :--- | :--- | :--- |
 | **Core** | Taskbar & Window Hooks (Win32 / UIA) | Active | Reads window icons/titles & dock pins locally in memory to render your dock/taskbar. |
 | **Core** | Local Config & Portable Shortcuts | Active | Stores settings in `%APPDATA%\AutumnDeck\config.ini` (or `.\Data\config.ini` + `.\Data\Shortcuts\` in Portable Mode). |
-| **Opt-In** | Live Wallpaper & Browse Media | **Off** | 12 built-in offline DX11 Live Themes; external media files load only when manually selected via **Browse Media...**. |
+| **Opt-In** | Spatial Photo 3D & Live Wallpapers | **Off** | 41 built-in offline DX11 Live Worlds + bundled offline Depth Anything V2 Small (Apache 2.0) model for Spatial Photo 3D; personal photos/videos load only when you pick them. |
 | **Opt-In** | Audio Visualizer / Audio React | **Off** | Local WASAPI loopback FFT levels in RAM only; zero recording or disk writes. |
 | **Optional** | Auto-Check Updates | **On** (toggleable) | Checks GitHub `latest.json` (or Microsoft Store API on Store builds) for new versions; can be turned **Off** anytime in `⚙` App Settings. |
 | **Opt-In** | Weather Widget | **Off** | HTTPS lookup (`ipwho.is` + `open-meteo.com`) runs only if you enable the Weather widget. |

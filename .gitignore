@@ -4,6 +4,8 @@
 *.exe
 *.dll
 *.old.*
+*.old_*
+*.running_*.bak
 *.new.*
 *.obj
 *.lib
@@ -21,6 +23,8 @@ verify_modular_widgets.*
 modular_verify_*.png
 Themes/
 Plus/
+Models/
+*.onnx
 Data/
 github recovery code/
 scratch/

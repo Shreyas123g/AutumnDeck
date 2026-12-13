@@ -12,8 +12,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/showcase-liquid-glass-dock.jpg" alt="AutumnDeck OS26 Liquid Glass Dock and Floating Search on Windows 11" width="100%" /><br/>
-  <strong>▶ <a href="https://github.com/Shreyas123g/AutumnDeck/blob/main/assets/screenshots/autumndeck-demo.mp4">Watch 13-Second Live Showcase Video (MP4)</a></strong>
+  <img src="assets/screenshots/showcase-liquid-glass-dock.jpg" alt="AutumnDeck OS26 Liquid Glass Dock and Floating Search on Windows 11" width="100%" />
 </p>
 
 ---

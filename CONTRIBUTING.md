@@ -1,20 +1,35 @@
-# Submitting a Setup to the AutumnDeck Catalog
+# Contributing a Skin to the AutumnDeck Online Catalog
 
-Thanks for sharing your desktop setup!
+Anyone can submit an original floating desktop skin (clock, music player, audio visualizer, system monitor, weather readout, or minimalist widget) to appear in **AutumnDeck → Studio → Custom → Online**.
 
-## Requirements
+## 1. Skin Folder Layout
 
-1. **Original work only** — do not upload third-party copyrighted skins or assets you do not have permission to share.
-2. **Safe settings only** — `setup.ini` may only include declarative AutumnDeck visual settings (no executables, scripts, DLLs, or shell commands).
-3. **Target the `catalog` branch** (not `main`) when opening your Pull Request.
+Create a lowercase kebab-case folder under `skins/<your-skin-id>/`:
 
-## Steps
+```text
+skins/my-cool-clock/
+  skin.ini          # Required — Rainmeter-compatible declarative skin
+  preview.jpg       # Required — JPEG preview (~696x330)
+  @Resources/       # Optional — only .png, .jpg, .ttf, .otf, or .inc files
+```
 
-1. Create a folder: `packs/<your-pack-id>/` (lowercase letters, numbers, and hyphens only).
-2. Add two files inside it:
-   - `setup.ini` — your exported AutumnDeck setup profile (`schema=5`, UTF-8, LF line endings).
-   - `preview.jpg` — a clean 16:9 screenshot of your setup (`~800 px` wide, under `150 KB`).
-3. Compute the SHA-256 hash of `setup.ini`:
-   - PowerShell: `Get-FileHash .\packs\<your-pack-id>\setup.ini -Algorithm SHA256`
-4. Add one entry to `catalog.json` pointing to `https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/packs/<your-pack-id>/...` with the exact `sha256`.
-5. Open a Pull Request against branch **`catalog`** of `Shreyas123g/AutumnDeck`.
+## 2. Supported Declarative Features
+
+AutumnDeck renders skins natively with Direct2D & DirectWrite and supports:
+
+- **Sections:** `[Rainmeter]` (`SkinWidth`, `SkinHeight`, `Update`), `[Metadata]` (`Name`, `Author`, `Information`), `[Variables]`, and `@Include`
+- **Live Customizer Hooks:** define `TextColor=R,G,B` and `AccentColor=R,G,B` in `[Variables]` and reference `#TextColor#` / `#AccentColor#` across your meters so users can recolor your skin live from the Customizer bar
+- **Measures:** `Time`, `CPU`, `Memory` / `PhysicalMemory`, `Battery` / `PowerPlugin`, `Uptime`, `FreeDiskSpace`, `Calc`, `String`, `Weather` / `AutumnWeather`, plus built-in safe shims for `Plugin=NowPlaying` (`Title`, `Artist`, `State`, `Progress`, `Cover`) and `Plugin=AudioLevel` (`Band`, `RMS`)
+- **Meters:** `String`, `Image`, `Shape` (`Rectangle`, `Ellipse`, `Line`, `Arc`), `Bar`, `Roundline`, `Rotator`
+- **Safe Click Actions:** media transport commands (`[!CommandMeasure <m> "PlayPause" | "Next" | "Previous"]`)
+
+## 3. Strict Security Policy
+
+Submissions containing any of the following will be rejected automatically:
+- Native `.dll` plugins, `.exe` binaries, `.ps1`/`.bat`/`.vbs`/`.js` scripts, or `.lua` scripts
+- Shell execution actions or external non-catalog URLs
+- Copied or re-uploaded copyrighted Rainmeter skins without original creator license
+
+## 4. Update `catalog.json`
+
+Compute the uppercase SHA-256 of your LF-normalized `skin.ini` (and any files listed in `assets`) and add an entry to `"skins"` in `catalog.json` (schema `2`), then open a pull request targeting the **`catalog`** branch.

@@ -1,104 +1,96 @@
 {
-    "schema":  1,
-    "updated":  "2026-12-25",
-    "packs":  [
-                  {
-                      "id":  "zen-morning-mist",
-                      "name":  "Zen Morning Mist",
-                      "author":  "AutumnDeck Studio",
-                      "category":  "Calm \u0026 Nature",
-                      "description":  "Serene Japanese sage mist widgets with soft glass contrast and clean bottom dock.",
-                      "min_version":  "2.2.8",
-                      "tags":  [
-                                   "calm",
-                                   "nature",
-                                   "widgets",
-                                   "green",
-                                   "minimal"
-                               ],
-                      "preview_url":  "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/packs/zen-morning-mist/preview.jpg",
-                      "ini_url":  "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/packs/zen-morning-mist/setup.ini",
-                      "sha256":  "AC28D0294EEDC1735AB17A7E4EB3B7FE31578C0692816B255083A35681669234",
-                      "plus_only":  false,
-                      "source_url":  "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/packs/zen-morning-mist"
-                  },
-                  {
-                      "id":  "nordic-glacial-ice",
-                      "name":  "Nordic Glacial Ice",
-                      "author":  "AutumnDeck Studio",
-                      "category":  "Glass \u0026 Frost",
-                      "description":  "Faceted glacial ice palette with cool cyan highlights, vitals, and snow hover FX.",
-                      "min_version":  "2.2.8",
-                      "tags":  [
-                                   "frost",
-                                   "ice",
-                                   "snow",
-                                   "widgets",
-                                   "glass"
-                               ],
-                      "preview_url":  "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/packs/nordic-glacial-ice/preview.jpg",
-                      "ini_url":  "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/packs/nordic-glacial-ice/setup.ini",
-                      "sha256":  "0CC349FE4059A4E3115228C7AADF07C63504B4DD034BF8471205D8502B8AAD20",
-                      "plus_only":  false,
-                      "source_url":  "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/packs/nordic-glacial-ice"
-                  },
-                  {
-                      "id":  "cupertino-aqua-glass",
-                      "name":  "Cupertino Aqua Glass",
-                      "author":  "AutumnDeck Studio",
-                      "category":  "Glass \u0026 Minimal",
-                      "description":  "Translucent Aqua floating dock paired with spotlight search, clock, and control center.",
-                      "min_version":  "2.2.8",
-                      "tags":  [
-                                   "liquid-glass",
-                                   "aqua",
-                                   "dock",
-                                   "minimal"
-                               ],
-                      "preview_url":  "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/packs/cupertino-aqua-glass/preview.jpg",
-                      "ini_url":  "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/packs/cupertino-aqua-glass/setup.ini",
-                      "sha256":  "B4CE446213C8EAD22C5A9908E2F179096B598B0EF131076233E19E7724F1B0F5",
-                      "plus_only":  false,
-                      "source_url":  "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/packs/cupertino-aqua-glass"
-                  },
-                  {
-                      "id":  "katana-monochrome-glass",
-                      "name":  "Katana Monochrome Glass",
-                      "author":  "AutumnDeck Studio",
-                      "category":  "Dark Minimal",
-                      "description":  "Smoked monochrome glass dock, top status strip, ring-pill vitals, and clean typography.",
-                      "min_version":  "2.2.8",
-                      "tags":  [
-                                   "dark",
-                                   "monochrome",
-                                   "minimal",
-                                   "topbar",
-                                   "dock"
-                               ],
-                      "preview_url":  "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/packs/katana-monochrome-glass/preview.jpg",
-                      "ini_url":  "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/packs/katana-monochrome-glass/setup.ini",
-                      "sha256":  "AB2BF4D16FB878BCA45E24BE4107574AB60ADA5E619ABA8EF88E66F4DF7F5F75",
-                      "plus_only":  false,
-                      "source_url":  "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/packs/katana-monochrome-glass"
-                  },
-                  {
-                      "id":  "ghost-optical-camo",
-                      "name":  "Ghost Optical Camo",
-                      "author":  "AutumnDeck Studio",
-                      "category":  "Borderless",
-                      "description":  "Stealth borderless floor dock with minimal watermark clock and open wallpaper canvas.",
-                      "min_version":  "2.2.8",
-                      "tags":  [
-                                   "stealth",
-                                   "borderless",
-                                   "minimal",
-                                   "dark"
-                               ],
-                      "preview_url":  "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/packs/ghost-optical-camo/preview.jpg",
-                      "ini_url":  "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/packs/ghost-optical-camo/setup.ini",
-                      "sha256":  "EDEF834D997AE0B4FFED5D78E438BAA01BD8EA30C117CFF0ECC285AADA9D7417",
-                      "plus_only":  false,
-                      "source_url":  "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/packs/ghost-optical-camo"
-                  }
-              ]
+  "schema": 2,
+  "updated": "2026-12-25",
+  "skins": [
+    {
+      "id": "cyber-grid-chrono",
+      "name": "Cyber Grid Chrono",
+      "author": "AutumnDeck Studio",
+      "category": "Clock",
+      "description": "Split-tone digital clock with glowing accent spine, live seconds readout, and sweeping progress bar.",
+      "min_version": "2.2.8",
+      "tags": ["clock", "digital", "cyber", "minimal", "customizable"],
+      "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/cyber-grid-chrono/preview.jpg",
+      "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/cyber-grid-chrono/skin.ini",
+      "sha256": "E06B9BBAA62C28888042B605271D0DF2D9B01BC59D0A11237F080C8E084B9225",
+      "assets": [],
+      "plus_only": false,
+      "source_url": "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/skins/cyber-grid-chrono"
+    },
+    {
+      "id": "orbital-arc-vitals",
+      "name": "Orbital Arc Vitals",
+      "author": "AutumnDeck Studio",
+      "category": "System",
+      "description": "Triple live telemetry rings for CPU, Memory, and Battery with crisp centered percentages.",
+      "min_version": "2.2.8",
+      "tags": ["cpu", "ram", "battery", "rings", "vitals"],
+      "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/orbital-arc-vitals/preview.jpg",
+      "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/orbital-arc-vitals/skin.ini",
+      "sha256": "A404C055BFE25A5CD2699B2C20E9D9433EA1342EF4B078D1BCDB5DE1EBBA2FA4",
+      "assets": [],
+      "plus_only": false,
+      "source_url": "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/skins/orbital-arc-vitals"
+    },
+    {
+      "id": "monolith-spectrum",
+      "name": "Monolith Spectrum",
+      "author": "AutumnDeck Studio",
+      "category": "Visualizer",
+      "description": "12-band real-time audio spectrum bars paired with live Now Playing track and artist labels.",
+      "min_version": "2.2.8",
+      "tags": ["visualizer", "audio", "music", "spectrum", "bars"],
+      "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/monolith-spectrum/preview.jpg",
+      "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/monolith-spectrum/skin.ini",
+      "sha256": "7BD15B4B92B06A71D5D6D72C67BFE1D0DB201BD2AD552F3C431662FC86012F18",
+      "assets": [],
+      "plus_only": false,
+      "source_url": "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/skins/monolith-spectrum"
+    },
+    {
+      "id": "minimal-now-playing",
+      "name": "Minimal Now Playing",
+      "author": "AutumnDeck Studio",
+      "category": "Music",
+      "description": "Compact glass media card with live album art, progress bar, and clickable Previous/Play/Next controls.",
+      "min_version": "2.2.8",
+      "tags": ["music", "player", "media", "cover", "controls"],
+      "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/minimal-now-playing/preview.jpg",
+      "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/minimal-now-playing/skin.ini",
+      "sha256": "86AACA21DDB52380726D906600DF42E18B057225F24B5200E0015B26C55E4115",
+      "assets": [],
+      "plus_only": false,
+      "source_url": "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/skins/minimal-now-playing"
+    },
+    {
+      "id": "editorial-ink-weather",
+      "name": "Editorial Ink Weather",
+      "author": "AutumnDeck Studio",
+      "category": "Weather",
+      "description": "Borderless editorial serif temperature and city widget with vertical accent rule, date, and time.",
+      "min_version": "2.2.8",
+      "tags": ["weather", "serif", "minimal", "clean", "typography"],
+      "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/editorial-ink-weather/preview.jpg",
+      "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/editorial-ink-weather/skin.ini",
+      "sha256": "699634B6AF45D616D11A2391AC451FF0E5BD24FB8C1958A7E5A65AB6169C2A90",
+      "assets": [],
+      "plus_only": false,
+      "source_url": "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/skins/editorial-ink-weather"
+    },
+    {
+      "id": "kyoto-vertical-time",
+      "name": "Kyoto Vertical Time",
+      "author": "AutumnDeck Studio",
+      "category": "Clock",
+      "description": "Stacked vertical hour and minute monolith split by an accent dot rule with date and battery readout.",
+      "min_version": "2.2.8",
+      "tags": ["clock", "vertical", "minimal", "japanese", "clean"],
+      "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/kyoto-vertical-time/preview.jpg",
+      "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/kyoto-vertical-time/skin.ini",
+      "sha256": "CF7EF213B367013E6CC63C69177C76F82967900409C696A932D924F8B950ADAC",
+      "assets": [],
+      "plus_only": false,
+      "source_url": "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/skins/kyoto-vertical-time"
+    }
+  ]
 }

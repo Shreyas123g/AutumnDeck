@@ -1,6 +1,9 @@
 * text=auto eol=lf
 *.ini text eol=lf
+*.inc text eol=lf
 *.json text eol=lf
 *.md text eol=lf
 *.jpg binary
 *.png binary
+*.ttf binary
+*.otf binary

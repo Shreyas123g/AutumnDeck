@@ -3,13 +3,169 @@
   "updated": "2026-12-25",
   "skins": [
     {
+      "id": "walnut-vinyl-deck",
+      "name": "Walnut Vinyl Deck",
+      "author": "AutumnDeck Studio",
+      "category": "Music",
+      "description": "Oiled American walnut and gunmetal turntable with 33 RPM spinning vinyl, live circular album art, chrome tonearm, and transport buttons.",
+      "min_version": "2.2.8",
+      "tags": [
+        "music",
+        "vinyl",
+        "turntable",
+        "walnut",
+        "audiophile",
+        "player"
+      ],
+      "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/walnut-vinyl-deck/preview.jpg",
+      "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/walnut-vinyl-deck/skin.ini",
+      "sha256": "682F2DEDB27FC78C561861DDB76E025F02B59B0922ACE3A964E26F0FF1AABE2A",
+      "assets": [
+        {
+          "path": "assets/chassis.png",
+          "url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/walnut-vinyl-deck/assets/chassis.png",
+          "sha256": "21B685DEA25ECDBF81B6C6FE61A5BE016AB12E2AF55F6B3CEF964FA15BDC708A"
+        },
+        {
+          "path": "assets/spindle.png",
+          "url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/walnut-vinyl-deck/assets/spindle.png",
+          "sha256": "0556740F951191111457376BFDED571D94FDCF7618C13517781E5C58D0B8EC4E"
+        },
+        {
+          "path": "assets/tonearm.png",
+          "url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/walnut-vinyl-deck/assets/tonearm.png",
+          "sha256": "8D2899E0561E395D3093F3D24B076E3B30D4E7FA9D8F532AD39B53E447E74170"
+        },
+        {
+          "path": "assets/vinyl.png",
+          "url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/walnut-vinyl-deck/assets/vinyl.png",
+          "sha256": "449910E9A677CFDAC6D27152E04A21FEE6C81EEE4859B57A7B202DA6B411C224"
+        }
+      ],
+      "plus_only": false,
+      "source_url": "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/skins/walnut-vinyl-deck"
+    },
+    {
+      "id": "atelier-flip-clock",
+      "name": "Atelier Flip Clock",
+      "author": "AutumnDeck Studio",
+      "category": "Clock",
+      "description": "Machined obsidian-titanium and champagne-brass mechanical split-flap desk clock with live date and local weather nameplate.",
+      "min_version": "2.2.8",
+      "tags": [
+        "clock",
+        "flip-clock",
+        "mechanical",
+        "leica",
+        "minimal",
+        "weather"
+      ],
+      "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/atelier-flip-clock/preview.jpg",
+      "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/atelier-flip-clock/skin.ini",
+      "sha256": "5862A65594C551505B2EA154392237500A528AAEC1C928673E0A9A67DAD709BD",
+      "assets": [
+        {
+          "path": "assets/chassis.png",
+          "url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/atelier-flip-clock/assets/chassis.png",
+          "sha256": "30F127E66A57F9E38614DB19009FF6378CA44247B8231B5DB38A6D5B59DEA3F7"
+        },
+        {
+          "path": "assets/digits10.png",
+          "url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/atelier-flip-clock/assets/digits10.png",
+          "sha256": "D8CEFB8569514575E9D8FE0C4677E72BBD0F7FC47626477503BE8384CE5CA08C"
+        }
+      ],
+      "plus_only": false,
+      "source_url": "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/skins/atelier-flip-clock"
+    },
+    {
+      "id": "amber-nixie-chrono",
+      "name": "Amber Nixie Chrono",
+      "author": "AutumnDeck Studio",
+      "category": "Clock",
+      "description": "Hand-oiled dark walnut plinth with four glowing borosilicate glass Nixie vacuum tubes, neon colon bulb, and engraved copper date plaque.",
+      "min_version": "2.2.8",
+      "tags": [
+        "clock",
+        "nixie",
+        "vacuum-tube",
+        "walnut",
+        "retro",
+        "warm"
+      ],
+      "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/amber-nixie-chrono/preview.jpg",
+      "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/amber-nixie-chrono/skin.ini",
+      "sha256": "DAAF40258A0048FF48DE4B83BC19616627047B4E39745F8DF4379C9AE34ADCBE",
+      "assets": [
+        {
+          "path": "assets/base.png",
+          "url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/amber-nixie-chrono/assets/base.png",
+          "sha256": "D1B76F40D6F40627CB28847B6E4C883A6A95B481CE035F30CCC9249248E5065E"
+        },
+        {
+          "path": "assets/nixie_digits10.png",
+          "url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/amber-nixie-chrono/assets/nixie_digits10.png",
+          "sha256": "04D507BDA8148E3BC75785FD91D79B641DFBDC59E4479B22202EB2AB50D31434"
+        }
+      ],
+      "plus_only": false,
+      "source_url": "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/skins/amber-nixie-chrono"
+    },
+    {
+      "id": "braun-studio-vitals",
+      "name": "Braun Studio Vitals",
+      "author": "AutumnDeck Studio",
+      "category": "System",
+      "description": "Dieter Rams warm-stone aluminum studio instrument with recessed analog CPU, RAM, and Battery needles behind glass plus live weather.",
+      "min_version": "2.2.8",
+      "tags": [
+        "system",
+        "braun",
+        "dieter-rams",
+        "analog",
+        "weather",
+        "cpu",
+        "ram",
+        "battery"
+      ],
+      "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/braun-studio-vitals/preview.jpg",
+      "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/braun-studio-vitals/skin.ini",
+      "sha256": "421A6B3A93D5B4EFF2003D76B7CDFBE3B5EF45F3963104CA117963820BF1B1F7",
+      "assets": [
+        {
+          "path": "assets/chassis.png",
+          "url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/braun-studio-vitals/assets/chassis.png",
+          "sha256": "D54EF0C588915510EA592B01E091E98A57C9AC120B69182C395176F656B36AC3"
+        },
+        {
+          "path": "assets/dial_glass.png",
+          "url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/braun-studio-vitals/assets/dial_glass.png",
+          "sha256": "F38F85DB5A9079C6650FFE3329479BBDC50F12628B5310BB8538506E131A1393"
+        },
+        {
+          "path": "assets/needle.png",
+          "url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/braun-studio-vitals/assets/needle.png",
+          "sha256": "1ADD2E2039AEF8711EACF8A94AFB28C644C09F1993C4DCDADBB60A077D6A2C82"
+        }
+      ],
+      "plus_only": false,
+      "source_url": "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/skins/braun-studio-vitals"
+    },
+    {
       "id": "pulse-telemetry-deck",
       "name": "Pulse Telemetry Deck",
       "author": "AutumnDeck Studio",
       "category": "System",
       "description": "Live scrolling CPU and Memory sparklines layered over an area histogram with SSD usage and uptime.",
       "min_version": "2.2.8",
-      "tags": ["cpu", "ram", "graph", "sparkline", "histogram", "telemetry"],
+      "tags": [
+        "cpu",
+        "ram",
+        "graph",
+        "sparkline",
+        "histogram",
+        "telemetry"
+      ],
       "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/pulse-telemetry-deck/preview.jpg",
       "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/pulse-telemetry-deck/skin.ini",
       "sha256": "E1C33806B4F547F7120BBE9C3813D9756A9B6C9D233D46BCC743DAF692660C00",
@@ -24,7 +180,13 @@
       "category": "Clock",
       "description": "Luxury horology dial with 12-hour precision indices, gradient bezel, date aperture, and live analog hands.",
       "min_version": "2.2.8",
-      "tags": ["clock", "analog", "watch", "minimal", "luxury"],
+      "tags": [
+        "clock",
+        "analog",
+        "watch",
+        "minimal",
+        "luxury"
+      ],
       "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/horizon-chronometer/preview.jpg",
       "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/horizon-chronometer/skin.ini",
       "sha256": "6BF99BE790889FFECE58E454A8A6CF42A5778DF417EC29E8CA77118208F601FA",
@@ -39,7 +201,13 @@
       "category": "Clock",
       "description": "Borderless gradient-shaded display clock with diagonal accent triangle, highlighted date, and AM/PM badge.",
       "min_version": "2.2.8",
-      "tags": ["clock", "editorial", "gradient", "typography", "clean"],
+      "tags": [
+        "clock",
+        "editorial",
+        "gradient",
+        "typography",
+        "clean"
+      ],
       "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/prism-editorial-clock/preview.jpg",
       "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/prism-editorial-clock/skin.ini",
       "sha256": "1174E877EFF0E1671EC9773BB8D7D348C42D00C47A874E84B07132AEE80C46FD",
@@ -54,7 +222,13 @@
       "category": "Utility",
       "description": "Interactive vertical shortcut rail with hover highlights and 1-click safe launchers for This PC, Browser, Downloads, Music, Bin, and Settings.",
       "min_version": "2.2.8",
-      "tags": ["dock", "launcher", "shortcuts", "utility", "interactive"],
+      "tags": [
+        "dock",
+        "launcher",
+        "shortcuts",
+        "utility",
+        "interactive"
+      ],
       "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/quick-launch-rail/preview.jpg",
       "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/quick-launch-rail/skin.ini",
       "sha256": "A580C8CFE30B8341D39328CCE0A9774237F74CF0C82F102A2A55F69481D802E1",
@@ -69,7 +243,13 @@
       "category": "Visualizer",
       "description": "Symmetric 16-band mirrored audio equalizer with horizon spine, live track metadata, and clickable playback controls.",
       "min_version": "2.2.8",
-      "tags": ["visualizer", "audio", "music", "wave", "controls"],
+      "tags": [
+        "visualizer",
+        "audio",
+        "music",
+        "wave",
+        "controls"
+      ],
       "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/mirrored-pulse-wave/preview.jpg",
       "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/mirrored-pulse-wave/skin.ini",
       "sha256": "44DD82ACF24C1F2169E9FCB98572644C5DCCA7E46744BD487298E01350AEC1A8",
@@ -84,7 +264,13 @@
       "category": "Weather",
       "description": "Atmospheric weather card with vector horizon arc, sunlit gradient orb, live temperature, city, and local clock.",
       "min_version": "2.2.8",
-      "tags": ["weather", "clock", "arc", "gradient", "minimal"],
+      "tags": [
+        "weather",
+        "clock",
+        "arc",
+        "gradient",
+        "minimal"
+      ],
       "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/solstice-horizon-weather/preview.jpg",
       "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/solstice-horizon-weather/skin.ini",
       "sha256": "00842CFD15F8D19CB1F20B7D5A45D75C12B2D8F2CD74B136402D9D2E4710FFA6",
@@ -99,7 +285,13 @@
       "category": "Clock",
       "description": "Split-tone digital clock with glowing accent spine, live seconds readout, and sweeping progress bar.",
       "min_version": "2.2.8",
-      "tags": ["clock", "digital", "cyber", "minimal", "customizable"],
+      "tags": [
+        "clock",
+        "digital",
+        "cyber",
+        "minimal",
+        "customizable"
+      ],
       "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/cyber-grid-chrono/preview.jpg",
       "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/cyber-grid-chrono/skin.ini",
       "sha256": "E06B9BBAA62C28888042B605271D0DF2D9B01BC59D0A11237F080C8E084B9225",
@@ -114,7 +306,13 @@
       "category": "System",
       "description": "Triple live telemetry rings for CPU, Memory, and Battery with crisp centered percentages.",
       "min_version": "2.2.8",
-      "tags": ["cpu", "ram", "battery", "rings", "vitals"],
+      "tags": [
+        "cpu",
+        "ram",
+        "battery",
+        "rings",
+        "vitals"
+      ],
       "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/orbital-arc-vitals/preview.jpg",
       "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/orbital-arc-vitals/skin.ini",
       "sha256": "A404C055BFE25A5CD2699B2C20E9D9433EA1342EF4B078D1BCDB5DE1EBBA2FA4",
@@ -129,7 +327,13 @@
       "category": "Visualizer",
       "description": "12-band real-time audio spectrum bars paired with live Now Playing track and artist labels.",
       "min_version": "2.2.8",
-      "tags": ["visualizer", "audio", "music", "spectrum", "bars"],
+      "tags": [
+        "visualizer",
+        "audio",
+        "music",
+        "spectrum",
+        "bars"
+      ],
       "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/monolith-spectrum/preview.jpg",
       "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/monolith-spectrum/skin.ini",
       "sha256": "7BD15B4B92B06A71D5D6D72C67BFE1D0DB201BD2AD552F3C431662FC86012F18",
@@ -144,7 +348,13 @@
       "category": "Music",
       "description": "Compact glass media card with live album art, progress bar, and clickable Previous/Play/Next controls.",
       "min_version": "2.2.8",
-      "tags": ["music", "player", "media", "cover", "controls"],
+      "tags": [
+        "music",
+        "player",
+        "media",
+        "cover",
+        "controls"
+      ],
       "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/minimal-now-playing/preview.jpg",
       "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/minimal-now-playing/skin.ini",
       "sha256": "86AACA21DDB52380726D906600DF42E18B057225F24B5200E0015B26C55E4115",
@@ -159,7 +369,13 @@
       "category": "Weather",
       "description": "Borderless editorial serif temperature and city widget with vertical accent rule, date, and time.",
       "min_version": "2.2.8",
-      "tags": ["weather", "serif", "minimal", "clean", "typography"],
+      "tags": [
+        "weather",
+        "serif",
+        "minimal",
+        "clean",
+        "typography"
+      ],
       "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/editorial-ink-weather/preview.jpg",
       "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/editorial-ink-weather/skin.ini",
       "sha256": "699634B6AF45D616D11A2391AC451FF0E5BD24FB8C1958A7E5A65AB6169C2A90",
@@ -174,7 +390,13 @@
       "category": "Clock",
       "description": "Stacked vertical hour and minute monolith split by an accent dot rule with date and battery readout.",
       "min_version": "2.2.8",
-      "tags": ["clock", "vertical", "minimal", "japanese", "clean"],
+      "tags": [
+        "clock",
+        "vertical",
+        "minimal",
+        "japanese",
+        "clean"
+      ],
       "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/kyoto-vertical-time/preview.jpg",
       "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/kyoto-vertical-time/skin.ini",
       "sha256": "CF7EF213B367013E6CC63C69177C76F82967900409C696A932D924F8B950ADAC",

@@ -150,6 +150,19 @@
       ],
       "plus_only": false,
       "source_url": "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/skins/braun-studio-vitals"
+    },
+    {
+      "id": "music-card-template",
+      "name": "Music Card Template",
+      "author": "Shreyas",
+      "category": "Music",
+      "description": "",
+      "min_version": "2.2.8",
+      "tags": ["music"],
+      "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/music-card-template/preview.jpg",
+      "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/music-card-template/skin.ini",
+      "sha256": "401870de5848bcbdb7500f0f7d44c3e0c9075be4766ff9537c5e8a7aab9b3ba3",
+      "plus_only": false
     }
   ]
 }

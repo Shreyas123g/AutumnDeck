@@ -6,21 +6,19 @@ No native code, `.dll` plugins, or `.lua` scripts required — AutumnDeck render
 
 ---
 
-## Two Ways to Submit
+## Ways to Submit
 
-### Option A — Drag-and-Drop Issue (No Git required)
-1. Package your skin folder (`skin.ini`, optional `assets/` PNGs/fonts, and a `preview.jpg` around `696x330`).
-2. Open a **[New GitHub Issue](https://github.com/Shreyas123g/AutumnDeck/issues/new)** titled `Skin Submission: <Your Skin Name>`.
-3. Attach your `.zip` and a screenshot, and confirm:
-   - `[x] I created this skin or have permission to share it (no copyrighted artwork or fonts without a license).`
-4. We review it and publish it to the catalog. After 1–2 clean submissions, repeat creators can be marked **Trusted** for faster approvals.
+### Option A — In-App Submit (Easiest)
+1. Open **AutumnDeck → Custom → Online → Submit**.
+2. Pick your skin folder, click **Test on Desktop** to inspect live rendering on Windows, fill in Name/Author/Category, and confirm the submission rules.
+3. Click **Continue with GitHub** — AutumnDeck automatically renders your `696x246` preview, computes SHA-256 checksums, forks the catalog, and opens a Pull Request waiting for approval.
 
-### Option B — Direct Pull Request (Fastest)
+### Option B — Direct Pull Request
 1. Add your skin under `skins/<kebab-case-id>/`:
    ```text
    skins/my-cool-clock/
      skin.ini          # Required — AutumnDeck declarative skin layout
-     preview.jpg       # Required — JPEG preview (~696x330)
+     preview.jpg       # Required — JPEG preview (696x246)
      assets/           # Optional — .png, .jpg, .ttf, .otf, or .inc files (no @ in URLs)
    ```
 2. Add your entry (with uppercase SHA-256 of LF-normalized `skin.ini` and every file in `assets/`) to `catalog.json` (`schema: 2`).
@@ -39,6 +37,21 @@ No native code, `.dll` plugins, or `.lua` scripts required — AutumnDeck render
 
 - **Metadata & Layout:** `[Rainmeter]` (`SkinWidth`, `SkinHeight`, `Update`, `Author`, `MouseOverAction`), `[Metadata]` (`Name`, `Author`, `Information`), `[Variables]`, `@Include`, relative coords (`r`/`R`), math formulas, `#CRLF#`
 - **Live Color Customizer Hooks:** Define `TextColor=R,G,B` and `AccentColor=R,G,B` in `[Variables]` and use `#TextColor#` / `#AccentColor#` across meters so users can recolor your skin live in AutumnDeck
+- **Creator-Defined Skin Options (`[AutumnDeckOptions]`):** Declare safe custom controls right inside `skin.ini` — AutumnDeck renders them automatically in an **Options** modal for your skin and saves per-user overrides live:
+  ```ini
+  [Variables]
+  HourFormat=%H
+  HideWeather=0
+  BarHeight=6
+  GlowColor=242,177,56
+
+  [AutumnDeckOptions]
+  HourFormat=Select|24h:%H,12h:%I|%H|Clock Format
+  HideWeather=Toggle|0|Hide Weather Readout
+  BarHeight=Slider|2,16,6,2|Bar Height
+  GlowColor=Color|242,177,56|Glow Color
+  ```
+  Supported control types: `Toggle|0_or_1|Label`, `Select|Label1:Val1,Label2:Val2|Default|Label`, `Slider|min,max,default,step|Label`, and `Color|R,G,B|Label`.
 - **Measures:**
   - `Time` (`Format=%H:%M`, `%A`, `%B`, `%d`, etc.), `CPU`, `PhysicalMemory` / `Memory`, `Battery` / `PowerPlugin`, `Uptime`, `FreeDiskSpace`, `NetIn`, `NetOut`, `Calc`, `String`, `SysInfo`
   - `Weather` (`WeatherType=TempC | TempF | City | Condition`)

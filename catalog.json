@@ -19,7 +19,7 @@
       ],
       "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/walnut-vinyl-deck/preview.jpg",
       "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/walnut-vinyl-deck/skin.ini",
-      "sha256": "682F2DEDB27FC78C561861DDB76E025F02B59B0922ACE3A964E26F0FF1AABE2A",
+      "sha256": "13A6571B0E4A129CC1D4CF5F16771E3E5C5A3653131C4CDD692CFB9D3C15CDAB",
       "assets": [
         {
           "path": "assets/chassis.png",
@@ -62,7 +62,7 @@
       ],
       "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/atelier-flip-clock/preview.jpg",
       "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/atelier-flip-clock/skin.ini",
-      "sha256": "5862A65594C551505B2EA154392237500A528AAEC1C928673E0A9A67DAD709BD",
+      "sha256": "BAE73E29D296F301A1CC0332261CC0CDAC4219F1BC354A0938EC5A264AD1C605",
       "assets": [
         {
           "path": "assets/chassis.png",
@@ -95,7 +95,7 @@
       ],
       "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/amber-nixie-chrono/preview.jpg",
       "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/amber-nixie-chrono/skin.ini",
-      "sha256": "DAAF40258A0048FF48DE4B83BC19616627047B4E39745F8DF4379C9AE34ADCBE",
+      "sha256": "0D80777D01B1CFB7C8FC0381D56EC4AF6C6375C47C50AB4BB227B8985BA95FB3",
       "assets": [
         {
           "path": "assets/base.png",
@@ -130,7 +130,7 @@
       ],
       "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/braun-studio-vitals/preview.jpg",
       "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/braun-studio-vitals/skin.ini",
-      "sha256": "421A6B3A93D5B4EFF2003D76B7CDFBE3B5EF45F3963104CA117963820BF1B1F7",
+      "sha256": "AF075435037485E78EE81703C6751A43B5DEB2675E09F137ED4EF74B19ED3302",
       "assets": [
         {
           "path": "assets/chassis.png",
@@ -150,19 +150,6 @@
       ],
       "plus_only": false,
       "source_url": "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/skins/braun-studio-vitals"
-    },
-    {
-      "id": "minimal-clock-template",
-      "name": "Minimal Clock Template",
-      "author": "shreyas",
-      "category": "Clock",
-      "description": "",
-      "min_version": "2.2.8",
-      "tags": ["clock"],
-      "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/minimal-clock-template/preview.jpg",
-      "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/minimal-clock-template/skin.ini",
-      "sha256": "4c4c66e575987f771e7bf4a922edccaa7bc1434b0515dd3fc50cb9f9b95125aa",
-      "plus_only": false
     }
   ]
 }

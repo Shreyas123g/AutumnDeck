@@ -164,22 +164,6 @@
       "avatar_sha256": "D60DD32DB0DB4033B5C432E0235070A591D0CB936EE43A6270D8698D3A81FDB7"
     },
     {
-      "id": "music-card-template",
-      "name": "Music Card Template",
-      "author": "Shreyas",
-      "category": "Music",
-      "description": "",
-      "min_version": "2.2.8",
-      "tags": [
-        "music"
-      ],
-      "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/music-card-template/preview.jpg",
-      "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/music-card-template/skin.ini",
-      "sha256": "401870de5848bcbdb7500f0f7d44c3e0c9075be4766ff9537c5e8a7aab9b3ba3",
-      "plus_only": false,
-      "author_handle": "shreyas"
-    },
-    {
       "id": "minimal-clock-template",
       "name": "Minimal Clock Template",
       "author": "Shreyas",
@@ -189,7 +173,9 @@
       "category": "Clock",
       "description": "",
       "min_version": "2.2.8",
-      "tags": ["clock"],
+      "tags": [
+        "clock"
+      ],
       "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/minimal-clock-template/preview.jpg",
       "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/minimal-clock-template/skin.ini",
       "sha256": "4c4c66e575987f771e7bf4a922edccaa7bc1434b0515dd3fc50cb9f9b95125aa",

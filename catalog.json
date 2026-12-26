@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "updated": "2026-12-25",
+  "updated": "2026-12-26",
   "skins": [
     {
       "id": "walnut-vinyl-deck",
@@ -43,7 +43,10 @@
         }
       ],
       "plus_only": false,
-      "source_url": "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/skins/walnut-vinyl-deck"
+      "source_url": "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/skins/walnut-vinyl-deck",
+      "author_handle": "autumndeck-studio",
+      "avatar_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/creators/autumndeck-studio.jpg",
+      "avatar_sha256": "D60DD32DB0DB4033B5C432E0235070A591D0CB936EE43A6270D8698D3A81FDB7"
     },
     {
       "id": "atelier-flip-clock",
@@ -76,7 +79,10 @@
         }
       ],
       "plus_only": false,
-      "source_url": "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/skins/atelier-flip-clock"
+      "source_url": "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/skins/atelier-flip-clock",
+      "author_handle": "autumndeck-studio",
+      "avatar_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/creators/autumndeck-studio.jpg",
+      "avatar_sha256": "D60DD32DB0DB4033B5C432E0235070A591D0CB936EE43A6270D8698D3A81FDB7"
     },
     {
       "id": "amber-nixie-chrono",
@@ -109,7 +115,10 @@
         }
       ],
       "plus_only": false,
-      "source_url": "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/skins/amber-nixie-chrono"
+      "source_url": "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/skins/amber-nixie-chrono",
+      "author_handle": "autumndeck-studio",
+      "avatar_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/creators/autumndeck-studio.jpg",
+      "avatar_sha256": "D60DD32DB0DB4033B5C432E0235070A591D0CB936EE43A6270D8698D3A81FDB7"
     },
     {
       "id": "braun-studio-vitals",
@@ -149,7 +158,10 @@
         }
       ],
       "plus_only": false,
-      "source_url": "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/skins/braun-studio-vitals"
+      "source_url": "https://github.com/Shreyas123g/AutumnDeck/tree/catalog/skins/braun-studio-vitals",
+      "author_handle": "autumndeck-studio",
+      "avatar_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/creators/autumndeck-studio.jpg",
+      "avatar_sha256": "D60DD32DB0DB4033B5C432E0235070A591D0CB936EE43A6270D8698D3A81FDB7"
     },
     {
       "id": "music-card-template",
@@ -158,11 +170,14 @@
       "category": "Music",
       "description": "",
       "min_version": "2.2.8",
-      "tags": ["music"],
+      "tags": [
+        "music"
+      ],
       "preview_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/music-card-template/preview.jpg",
       "ini_url": "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/skins/music-card-template/skin.ini",
       "sha256": "401870de5848bcbdb7500f0f7d44c3e0c9075be4766ff9537c5e8a7aab9b3ba3",
-      "plus_only": false
+      "plus_only": false,
+      "author_handle": "shreyas"
     }
   ]
 }

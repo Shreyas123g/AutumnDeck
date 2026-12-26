@@ -11,12 +11,15 @@ from pathlib import Path
 
 RAW_PREFIX = "https://raw.githubusercontent.com/Shreyas123g/AutumnDeck/catalog/"
 MAX_FILE_BYTES = 2 * 1024 * 1024
+MAX_AVATAR_BYTES = 200 * 1024
 ALLOWED_ASSET_EXTS = {".png", ".jpg", ".jpeg", ".ttf", ".otf", ".inc"}
+ALLOWED_AVATAR_EXTS = {".png", ".jpg", ".jpeg"}
 BLOCKED_EXTS = {
     ".dll", ".exe", ".bat", ".ps1", ".vbs", ".js", ".lua",
     ".cmd", ".scr", ".msi", ".py", ".sh", ".com", ".jar",
 }
 SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$")
+SAFE_HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 HEX64_RE = re.compile(r"^[0-9A-Fa-f]{64}$")
 BAD_INI_RE = re.compile(
     r"(?im)(^\s*Measure\s*=\s*Script\b|^\s*Plugin\s*=\s*RunCommand\b|\bShellExecute\b)"
@@ -54,7 +57,7 @@ def main() -> None:
     if not catalog_path.is_file():
         fail("catalog.json not found")
 
-    # 1. Scan skins/ directory for any forbidden files or oversized binaries
+    # 1. Scan skins/ and creators/ directories for forbidden files or oversized binaries
     skins_dir = root / "skins"
     if skins_dir.is_dir():
         for fp in skins_dir.rglob("*"):
@@ -65,6 +68,20 @@ def main() -> None:
                 fail(f"Forbidden file type in skins/: {fp.relative_to(root)}")
             if fp.stat().st_size > MAX_FILE_BYTES:
                 fail(f"File exceeds 2 MB limit: {fp.relative_to(root)}")
+
+    creators_dir = root / "creators"
+    if creators_dir.is_dir():
+        for fp in creators_dir.rglob("*"):
+            if not fp.is_file():
+                continue
+            ext = fp.suffix.lower()
+            if ext in BLOCKED_EXTS or ext not in ALLOWED_AVATAR_EXTS:
+                fail(f"Disallowed file type in creators/: {fp.relative_to(root)}")
+            if fp.stat().st_size > MAX_AVATAR_BYTES:
+                fail(f"Creator avatar exceeds 200 KB limit: {fp.relative_to(root)}")
+            hdr = fp.read_bytes()[:8]
+            if not (hdr[:3] == b"\xff\xd8\xff" or hdr == b"\x89PNG\r\n\x1a\n"):
+                fail(f"Creator avatar is not a valid JPEG/PNG: {fp.relative_to(root)}")
 
     # 2. Validate catalog.json schema & every entry
     data = json.loads(catalog_path.read_text(encoding="utf-8"))
@@ -130,6 +147,32 @@ def main() -> None:
                 continue
             if EXT_URL_RE.search(stripped) and RAW_PREFIX not in stripped:
                 fail(f"{sid}: external URL disallowed in skin.ini: {stripped}")
+
+        # Validate optional creator handle & DP avatar
+        author_handle = entry.get("author_handle")
+        if author_handle:
+            if not isinstance(author_handle, str) or not SAFE_HANDLE_RE.match(author_handle):
+                fail(f"{sid}: invalid author_handle: {author_handle!r}")
+
+        avatar_url = entry.get("avatar_url")
+        avatar_sha = entry.get("avatar_sha256")
+        if avatar_url:
+            if not is_safe_url(avatar_url) or not avatar_url.startswith(RAW_PREFIX + "creators/"):
+                fail(f"{sid}: disallowed avatar_url: {avatar_url}")
+            av_path = url_to_local(root, avatar_url)
+            if not av_path.is_file():
+                fail(f"{sid}: avatar missing: {av_path.relative_to(root)}")
+            if av_path.stat().st_size > MAX_AVATAR_BYTES:
+                fail(f"{sid}: avatar exceeds 200 KB")
+            av_hdr = av_path.read_bytes()[:8]
+            if not (av_hdr[:3] == b"\xff\xd8\xff" or av_hdr == b"\x89PNG\r\n\x1a\n"):
+                fail(f"{sid}: avatar is not a valid JPEG/PNG")
+            if avatar_sha:
+                if not isinstance(avatar_sha, str) or not HEX64_RE.match(avatar_sha):
+                    fail(f"{sid}: invalid avatar_sha256: {avatar_sha!r}")
+                actual_av_sha = sha256_upper(av_path)
+                if actual_av_sha != avatar_sha.upper():
+                    fail(f"{sid}: avatar_sha256 mismatch (expected {avatar_sha}, got {actual_av_sha})")
 
         # Validate optional assets
         for asset in entry.get("assets", []):

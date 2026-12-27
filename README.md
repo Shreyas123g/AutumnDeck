@@ -12,6 +12,14 @@
 </p>
 
 <p align="center">
+  <strong>GPL-3.0</strong> &nbsp;·&nbsp;
+  <strong>Zero Electron / Zero Telemetry</strong> &nbsp;·&nbsp;
+  <strong><code>19.7 MB</code> native exe</strong> (<code>8.5 MB</code> zipped) &nbsp;·&nbsp;
+  <strong><code>34.9 MB</code> Portable ZIP</strong> (incl. offline <code>27 MB</code> Depth AI model + Cosmos pack)<br/>
+  <sub><b>Safe try:</b> extract the <a href="https://github.com/Shreyas123g/AutumnDeck/releases/latest">Portable ZIP</a> and run <code>AutumnDeck.exe</code> — keeps settings in <code>.\Data\</code> via <code>portable.txt</code>, modifies no Windows system files, and exits cleanly.</sub>
+</p>
+
+<p align="center">
   <img src="assets/screenshots/banner-autumndeck-v229.webp" alt="AutumnDeck v2.2.9 — Sunset Torii 3D Depth Clock, Dynamic Notch, Spotlight Search, and Observable Universe 3D live zoom" width="100%" />
 </p>
 

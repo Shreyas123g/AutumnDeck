@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/showcase-liquid-glass-dock.jpg" alt="AutumnDeck OS26 Liquid Glass Dock and Floating Search on Windows 11" width="100%" />
+  <img src="assets/screenshots/showcase-hero-torii.jpg" alt="AutumnDeck Dynamic Notch, Spatial Photo 3D behind-subject clock, and Liquid Glass Dock over a sunset Torii gate" width="100%" />
 </p>
 
 ---

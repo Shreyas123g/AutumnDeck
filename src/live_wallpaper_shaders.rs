@@ -109,12 +109,12 @@ fn disk_dxbc_cache_path(key: u64) -> Option<std::path::PathBuf> {
     Some(dir.join(format!("{:016x}.dxbc", key)))
 }
 
-fn compile_hlsl(source: &str, entry: &str, target: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn compile_hlsl(source: &str, entry: &str, target: &str) -> Result<Vec<u8>, String> {
     static DXBC_CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<u64, Vec<u8>>>> =
         OnceLock::new();
     let cache = DXBC_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     // Keep peak GPU runtime shader speed while avoiding multi-second O3 FXC unroll hangs:
-    // - >12KB (Observable Universe 3D, Solar Orrery, Earth, etc.): O1 (0) -> ~1ms/frame runtime
+    // - >12KB (Observable Universe 3D, Solar Orrery, Earth, Mars, etc.): O1 (0) -> ~1ms/frame runtime
     // - <=12KB: O3 (1<<15) -> peak runtime speed, <150ms compile
     // Persistent disk DXBC cache (`shader_cache/*.dxbc`) makes every repeat launch load in ~1ms!
     let opt_flags: u32 = if source.len() > 12_000 { 0 } else { 1 << 15 };
@@ -216,6 +216,7 @@ struct ShaderUniforms {
     pan: [f32; 4],          // x = 360+ orbit yaw rad, y = edge-pan dir/vel hint, zw = damped cam cursor uv
     shells0: [f32; 4],      // K, L, M, N exact electron shell counts (Periodic Table)
     shells1: [f32; 4],      // O, P, Q exact electron counts + total shell count (1..=7)
+    span_rect: [f32; 4],    // multi-monitor Ultrawide Span UV sub-rect (u0, v0, du, dv)
 }
 
 impl Default for ShaderUniforms {
@@ -232,6 +233,7 @@ impl Default for ShaderUniforms {
             pan: [0.0, 0.0, 0.5, 0.5],
             shells0: [0.0; 4],
             shells1: [0.0; 4],
+            span_rect: [0.0, 0.0, 1.0, 1.0],
         }
     }
 }
@@ -469,6 +471,59 @@ fn load_scene_srvs(
     theme: LiveWallpaperTheme,
     high_res: bool,
 ) -> Result<(Option<ID3D11ShaderResourceView>, Option<ID3D11ShaderResourceView>), String> {
+    #[cfg(feature = "store-plus")]
+    if let Some(stem) = theme.plus_scene_id() {
+        if let Some(dir) = crate::store_addon::resolve_plus_pack_dir("Scenes") {
+            let art_path = dir.join(format!("{}.jpg", stem));
+            let mask_path = dir.join(format!("{}_mask.png", stem));
+            if let Ok(art_bytes) = std::fs::read(&art_path) {
+                if let Ok((art_rgba, aw, ah)) = decode_embedded_rgba(&art_bytes) {
+                    let art_srv = create_rgba_srv(dev, &art_rgba, aw, ah)?;
+                    let mask_srv = if let Ok(mask_bytes) = std::fs::read(&mask_path) {
+                        if let Ok((mask_rgba, mw, mh)) = decode_embedded_rgba(&mask_bytes) {
+                            create_rgba_srv(dev, &mask_rgba, mw, mh).ok()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let mask_srv = match mask_srv {
+                        Some(m) => m,
+                        None => {
+                            let neutral = vec![0u8, 0, 0, 128].repeat(16 * 16);
+                            create_rgba_srv(dev, &neutral, 16, 16)?
+                        }
+                    };
+                    return Ok((Some(art_srv), Some(mask_srv)));
+                }
+            }
+        }
+        // Graceful fallback gradient texture if external Store Plus assets aren't installed locally
+        let (c0, c1, c2) = theme.preview_palette(0);
+        let (r0, g0, b0) = (((c0 >> 16) & 0xFF) as f32, ((c0 >> 8) & 0xFF) as f32, (c0 & 0xFF) as f32);
+        let (r1, g1, b1) = (((c1 >> 16) & 0xFF) as f32, ((c1 >> 8) & 0xFF) as f32, (c1 & 0xFF) as f32);
+        let (r2, g2, b2) = (((c2 >> 16) & 0xFF) as f32, ((c2 >> 8) & 0xFF) as f32, (c2 & 0xFF) as f32);
+        let (fw, fh) = (128u32, 72u32);
+        let mut rgba = vec![0u8; (fw * fh * 4) as usize];
+        for y in 0..fh {
+            let fy = y as f32 / (fh - 1) as f32;
+            for x in 0..fw {
+                let fx = x as f32 / (fw - 1) as f32;
+                let glow = (1.0 - ((fx - 0.5).hypot(fy - 0.42) * 1.9)).clamp(0.0, 1.0).powi(2);
+                let i = ((y * fw + x) * 4) as usize;
+                rgba[i] = (r0 * (1.0 - fy) + r1 * fy + r2 * glow * 0.45).clamp(0.0, 255.0) as u8;
+                rgba[i + 1] = (g0 * (1.0 - fy) + g1 * fy + g2 * glow * 0.45).clamp(0.0, 255.0) as u8;
+                rgba[i + 2] = (b0 * (1.0 - fy) + b1 * fy + b2 * glow * 0.45).clamp(0.0, 255.0) as u8;
+                rgba[i + 3] = 255;
+            }
+        }
+        let art_srv = create_rgba_srv(dev, &rgba, fw, fh)?;
+        let neutral = vec![0u8, 0, 0, 128].repeat(16 * 16);
+        let mask_srv = create_rgba_srv(dev, &neutral, 16, 16)?;
+        return Ok((Some(art_srv), Some(mask_srv)));
+    }
+
     let pair = match theme {
         LiveWallpaperTheme::AutumnShrinePond => {
             Some((SCENE_AUTUMN_SHRINE_JPG, SCENE_AUTUMN_SHRINE_MASK))
@@ -511,6 +566,32 @@ pub struct LiveShaderStepConfig {
     pub audio_bands: [f32; 4],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+struct SpatialClockCacheKey {
+    min_key: u32,
+    use_24h: bool,
+    clk_w: u32,
+    clk_h: u32,
+    style: u8,
+    layout: u8,
+    pos: u8,
+    scale_pct: u8,
+    x_pct: u8,
+    y_pct: u8,
+    used_ai: bool,
+    show_date: bool,
+    np_hash: u64,
+}
+
+fn hash_now_playing_str(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 pub struct LiveShaderRenderer {
     vs: ID3D11VertexShader,
     cbuf: ID3D11Buffer,
@@ -540,6 +621,20 @@ pub struct LiveShaderRenderer {
     interactive: crate::live_wallpaper_atlases::InteractiveThemeState,
     overlay_srv: Option<ID3D11ShaderResourceView>,
     last_aspect: f32,
+    spatial_active: bool,
+    spatial_renderer: Option<crate::spatial_photo_engine::SpatialGpuRenderer>,
+    spatial_analysis: Option<crate::spatial_photo_engine::SpatialSceneAnalysis>,
+    spatial_controls: crate::spatial_photo_engine::SpatialUserControls,
+    spatial_use_24h: bool,
+    spatial_now_playing: String,
+    spatial_clock_key: SpatialClockCacheKey,
+    spatial_last_mouse_react: bool,
+    spatial_last_audio_bass: f32,
+    spatial_photo_hash: u64,
+    spatial_ai_notify: (HWND, u32),
+    spatial_last_click_uv: (f32, f32),
+    display_span_rect: [f32; 4],
+    display_virtual_dims: Option<(u32, u32)>,
 }
 
 fn is_hwnd_desktop_layer(hwnd: HWND) -> bool {
@@ -664,7 +759,214 @@ impl LiveShaderRenderer {
             interactive: crate::live_wallpaper_atlases::InteractiveThemeState::default(),
             overlay_srv: None,
             last_aspect: 16.0 / 9.0,
+            spatial_active: false,
+            spatial_renderer: None,
+            spatial_analysis: None,
+            spatial_controls: crate::spatial_photo_engine::SpatialUserControls::default(),
+            spatial_use_24h: false,
+            spatial_now_playing: String::new(),
+            spatial_clock_key: SpatialClockCacheKey::default(),
+            spatial_last_mouse_react: true,
+            spatial_last_audio_bass: 0.0,
+            spatial_photo_hash: 0,
+            spatial_ai_notify: (HWND::default(), 0),
+            spatial_last_click_uv: (0.5, 0.5),
+            display_span_rect: [0.0, 0.0, 1.0, 1.0],
+            display_virtual_dims: None,
         })
+    }
+
+    /// Sets the active Ultrawide Span UV sub-rect `(u0, v0, du, dv)` and virtual canvas resolution
+    /// for seamless multi-monitor rendering across both Live Shaders and Spatial Photo 3D.
+    pub fn set_display_span(&mut self, uv_rect: [f32; 4], virtual_dims: Option<(u32, u32)>) {
+        self.display_span_rect = uv_rect;
+        self.display_virtual_dims = virtual_dims;
+        if let Some(ref mut sr) = self.spatial_renderer {
+            sr.set_display_span(uv_rect, virtual_dims);
+        }
+    }
+
+    pub fn set_spatial_ai_notify(&mut self, hwnd: HWND, msg: u32) {
+        self.spatial_ai_notify = (hwnd, msg);
+    }
+
+    pub fn set_spatial_options(
+        &mut self,
+        ctrl: crate::spatial_photo_engine::SpatialUserControls,
+        use_24h: bool,
+    ) {
+        self.spatial_controls = ctrl;
+        self.spatial_use_24h = use_24h;
+    }
+
+    pub fn set_spatial_now_playing(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if self.spatial_now_playing != trimmed {
+            self.spatial_now_playing.clear();
+            self.spatial_now_playing.push_str(trimmed);
+        }
+    }
+
+    pub fn spatial_detected_label(&self) -> Option<String> {
+        if !self.spatial_active {
+            return None;
+        }
+        let an = self.spatial_analysis.as_ref()?;
+        let base = if self.spatial_controls.fx_off {
+            "Clean 3D".to_string()
+        } else if let Some(ov) = self.spatial_controls.override_archetype {
+            format!("{} (Manual)", ov.display_name())
+        } else {
+            format!("Auto FX: {}", an.archetype.display_name())
+        };
+        let art_suffix = if self.spatial_controls.clock_enabled {
+            let art_name = an.effective_clock_art(&self.spatial_controls).display_name();
+            if self.spatial_controls.auto_director {
+                let look = an.active_auto_look(&self.spatial_controls);
+                format!(" • Auto: {} • {}", look.layout_name(), art_name)
+            } else {
+                format!(" • {}", art_name)
+            }
+        } else {
+            String::new()
+        };
+        if an.using_neural_depth {
+            Some(format!("{}{} • HD 3D", base, art_suffix))
+        } else {
+            Some(format!("{}{}", base, art_suffix))
+        }
+    }
+
+    pub fn apply_completed_neural_depth(
+        &mut self,
+        dev: &ID3D11Device,
+        completed: &crate::ai_depth::CompletedNeuralDepth,
+    ) -> bool {
+        if !self.spatial_active
+            || !self.spatial_controls.ai_depth_enabled
+            || self.spatial_photo_hash != completed.content_hash
+        {
+            return false;
+        }
+        let (Some(ref mut an), Some(ref mut sr)) =
+            (&mut self.spatial_analysis, &mut self.spatial_renderer)
+        else {
+            return false;
+        };
+        an.apply_external_depth_map(&completed.depth_luma, completed.w, completed.h);
+        if sr.update_depth_and_fill(dev, an).is_err() {
+            return false;
+        }
+        // Force immediate styled depth-clock re-render against the upgraded neural depth map
+        self.spatial_clock_key = SpatialClockCacheKey::default();
+        true
+    }
+
+    fn upload_spatial_photo_internal(
+        &mut self,
+        dev: &ID3D11Device,
+        path_key: &str,
+        bgra: &[u8],
+        w: u32,
+        h: u32,
+    ) -> Result<(), String> {
+        if self.spatial_renderer.is_none() {
+            self.spatial_renderer = Some(crate::spatial_photo_engine::SpatialGpuRenderer::new(dev)?);
+        }
+        let Ok(ctx) = (unsafe { dev.GetImmediateContext() }) else {
+            return Err("Spatial GetImmediateContext failed".to_string());
+        };
+        let content_hash = crate::ai_depth::compute_photo_content_hash(bgra, w, h);
+        let mut analysis = crate::spatial_photo_engine::analyze_photo_bgra(bgra, w, h);
+        if self.spatial_controls.ai_depth_enabled && crate::ai_depth::is_model_installed() {
+            if let Some((luma, dw, dh)) = crate::ai_depth::load_cached_neural_depth(content_hash) {
+                analysis.apply_external_depth_map(&luma, dw, dh);
+            } else if !cfg!(test) {
+                let _ = crate::ai_depth::request_async_neural_depth(
+                    bgra,
+                    w,
+                    h,
+                    content_hash,
+                    self.spatial_ai_notify.0,
+                    self.spatial_ai_notify.1,
+                );
+            }
+        }
+        let clk_w = w.clamp(640, 1920);
+        let clk_h = h.clamp(360, 1080);
+        let (t_str, d_str, min_key) =
+            crate::spatial_photo_engine::format_local_clock_strings(self.spatial_use_24h);
+        let qz = analysis.resolved_quiet_zone(&self.spatial_controls);
+        let eff_style = analysis.effective_clock_style(&self.spatial_controls);
+        let eff_layout = analysis.effective_clock_layout(&self.spatial_controls);
+        let eff_pos = analysis.effective_clock_pos(&self.spatial_controls);
+        let eff_scale_pct = analysis.effective_clock_scale_pct(&self.spatial_controls);
+        let date_arg = if self.spatial_controls.clock_date_enabled {
+            d_str.as_str()
+        } else {
+            ""
+        };
+        let np_str = if self.spatial_controls.show_now_playing {
+            self.spatial_now_playing.as_str()
+        } else {
+            ""
+        };
+        let clk_buf = crate::spatial_photo_engine::render_spatial_depth_clock_v3_bgra(
+            clk_w,
+            clk_h,
+            &t_str,
+            date_arg,
+            np_str,
+            &qz,
+            eff_style,
+            eff_layout,
+            eff_scale_pct,
+        )
+        .ok();
+        let clk_arg = clk_buf.as_ref().map(|b| (b.as_slice(), clk_w, clk_h));
+        let trans_opt = {
+            let is_photo_switch = !self.custom_bg_path.is_empty()
+                && self.custom_bg_path != "__spatial_fallback__"
+                && path_key != "__spatial_fallback__"
+                && !self.custom_bg_path.eq_ignore_ascii_case(path_key);
+            if is_photo_switch && self.spatial_controls.transition_style < 8 {
+                Some(self.spatial_controls.transition_style)
+            } else {
+                None
+            }
+        };
+        if let Some(ref mut sr) = self.spatial_renderer {
+            sr.upload_scene_with_transition(
+                dev,
+                &ctx,
+                bgra,
+                w,
+                h,
+                &analysis,
+                clk_arg,
+                trans_opt,
+            )?;
+        }
+        let used_ai = analysis.using_neural_depth;
+        self.spatial_analysis = Some(analysis);
+        self.spatial_photo_hash = content_hash;
+        self.spatial_clock_key = SpatialClockCacheKey {
+            min_key,
+            use_24h: self.spatial_use_24h,
+            clk_w,
+            clk_h,
+            style: eff_style,
+            layout: eff_layout,
+            pos: eff_pos,
+            scale_pct: eff_scale_pct,
+            x_pct: self.spatial_controls.clock_x_pct,
+            y_pct: self.spatial_controls.clock_y_pct,
+            used_ai,
+            show_date: self.spatial_controls.clock_date_enabled,
+            np_hash: hash_now_playing_str(np_str),
+        };
+        self.custom_bg_path = path_key.to_string();
+        Ok(())
     }
 
     pub fn set_custom_backdrop_bgra(
@@ -678,6 +980,11 @@ impl LiveShaderRenderer {
         if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
             self.clear_custom_backdrop();
             return;
+        }
+        if self.spatial_active {
+            if self.upload_spatial_photo_internal(dev, path_key, bgra, w, h).is_ok() {
+                return;
+            }
         }
         let desc = D3D11_TEXTURE2D_DESC {
             Width: w,
@@ -720,10 +1027,24 @@ impl LiveShaderRenderer {
         &self.custom_bg_path
     }
 
+    pub fn trigger_spatial_transition_preview(&mut self, dev: &ID3D11Device, style: u8) -> bool {
+        if !self.spatial_active {
+            return false;
+        }
+        let (Some(ref mut sr), Some(ref an)) = (&mut self.spatial_renderer, &self.spatial_analysis)
+        else {
+            return false;
+        };
+        sr.trigger_preview_transition(dev, an, style)
+    }
+
     pub fn reset_simulation(&mut self, dev: &ID3D11Device) {
         if let Ok(ctx) = unsafe { dev.GetImmediateContext() } {
             self.sim_a.clear_zero(&ctx);
             self.sim_b.clear_zero(&ctx);
+            if let Some(ref mut sr) = self.spatial_renderer {
+                sr.reset_sim(&ctx);
+            }
         }
         self.frame_idx = 0;
         self.elapsed_sec = 0.0;
@@ -754,6 +1075,30 @@ impl LiveShaderRenderer {
         variant: u8,
         high_res: bool,
     ) -> Result<(), String> {
+        if theme == LiveWallpaperTheme::SpatialPhotoStudio {
+            self.spatial_active = true;
+            self.active = None;
+            self.active_variant = variant;
+            self.active_high_res = high_res;
+            if self.spatial_renderer.is_none() {
+                self.spatial_renderer =
+                    Some(crate::spatial_photo_engine::SpatialGpuRenderer::new(dev)?);
+            }
+            let needs_scene = self
+                .spatial_renderer
+                .as_ref()
+                .map(|sr| !sr.has_scene())
+                .unwrap_or(true)
+                || self.spatial_analysis.is_none();
+            if needs_scene {
+                let (fw, fh) = if high_res { (1280u32, 720u32) } else { (640u32, 360u32) };
+                let fallback =
+                    crate::spatial_photo_engine::synthesize_fallback_twilight_photo_bgra(fw, fh);
+                self.upload_spatial_photo_internal(dev, "__spatial_fallback__", &fallback, fw, fh)?;
+            }
+            return Ok(());
+        }
+        self.spatial_active = false;
         let same_theme = self
             .active
             .as_ref()
@@ -976,7 +1321,6 @@ impl LiveShaderRenderer {
         ];
     }
 
-    #[cfg(test)]
     pub fn inject_interactive_click(
         &mut self,
         theme: LiveWallpaperTheme,
@@ -1011,6 +1355,7 @@ impl LiveShaderRenderer {
         let slot = self.ripple_cursor % 8;
         self.ripple_cursor = (self.ripple_cursor + 1) % 8;
         self.uniforms.ripples[slot] = [u, v, self.elapsed_sec, intensity];
+        self.spatial_last_click_uv = (u, v);
         self.click_pulse = 1.0;
         self.uniforms.mouse_vel[3] = 1.0;
     }
@@ -1109,6 +1454,130 @@ impl LiveShaderRenderer {
         let speed = (cfg.speed_pct.clamp(25, 200) as f32) / 100.0;
         let dt_step = finite_clamp(dt, 0.004, 0.04, 1.0 / 60.0) * speed;
         self.last_aspect = (dst_w as f32 / dst_h.max(1) as f32).clamp(0.5, 6.0);
+
+        if cfg.theme == LiveWallpaperTheme::SpatialPhotoStudio {
+            self.elapsed_sec += dt_step;
+            if !self.elapsed_sec.is_finite() {
+                self.elapsed_sec = 0.0;
+            }
+            let bass = if cfg.audio_react {
+                finite_clamp(cfg.audio_bands[0], 0.0, 1.5, 0.0)
+            } else {
+                0.0
+            };
+            self.spatial_last_mouse_react = cfg.mouse_react;
+            self.spatial_last_audio_bass = bass;
+            // Refresh live Direct2D Depth Clock when minute, 12/24h, style, pos, scale, or neural depth changes!
+            if self.spatial_controls.clock_enabled {
+                let (t_str, d_str, min_key) =
+                    crate::spatial_photo_engine::format_local_clock_strings(self.spatial_use_24h);
+                let clk_w = dst_w.clamp(640, 1920);
+                let clk_h = dst_h.clamp(360, 1080);
+                let used_ai = self
+                    .spatial_analysis
+                    .as_ref()
+                    .map(|a| a.using_neural_depth)
+                    .unwrap_or(false);
+                let date_arg = if self.spatial_controls.clock_date_enabled {
+                    d_str.as_str()
+                } else {
+                    ""
+                };
+                let np_str = if self.spatial_controls.show_now_playing {
+                    self.spatial_now_playing.as_str()
+                } else {
+                    ""
+                };
+                let (eff_style, eff_layout, eff_pos, eff_scale_pct) = self
+                    .spatial_analysis
+                    .as_ref()
+                    .map(|an| {
+                        (
+                            an.effective_clock_style(&self.spatial_controls),
+                            an.effective_clock_layout(&self.spatial_controls),
+                            an.effective_clock_pos(&self.spatial_controls),
+                            an.effective_clock_scale_pct(&self.spatial_controls),
+                        )
+                    })
+                    .unwrap_or((
+                        self.spatial_controls.clock_style,
+                        self.spatial_controls.clock_layout,
+                        self.spatial_controls.clock_pos,
+                        self.spatial_controls.clock_scale_pct,
+                    ));
+                let key = SpatialClockCacheKey {
+                    min_key,
+                    use_24h: self.spatial_use_24h,
+                    clk_w,
+                    clk_h,
+                    style: eff_style,
+                    layout: eff_layout,
+                    pos: eff_pos,
+                    scale_pct: eff_scale_pct,
+                    x_pct: self.spatial_controls.clock_x_pct,
+                    y_pct: self.spatial_controls.clock_y_pct,
+                    used_ai,
+                    show_date: self.spatial_controls.clock_date_enabled,
+                    np_hash: hash_now_playing_str(np_str),
+                };
+                if key != self.spatial_clock_key {
+                    if let (Some(ref an), Some(ref mut sr)) =
+                        (&self.spatial_analysis, &mut self.spatial_renderer)
+                    {
+                        let qz = an.resolved_quiet_zone(&self.spatial_controls);
+                        if let Ok(clk_buf) =
+                            crate::spatial_photo_engine::render_spatial_depth_clock_v3_bgra(
+                                clk_w,
+                                clk_h,
+                                &t_str,
+                                date_arg,
+                                np_str,
+                                &qz,
+                                eff_style,
+                                eff_layout,
+                                eff_scale_pct,
+                            )
+                        {
+                            let _ = sr.update_clock_layer(dev, Some((&clk_buf, clk_w, clk_h)));
+                            self.spatial_clock_key = key;
+                        }
+                    }
+                }
+            }
+            let mut rtv_opt = None;
+            unsafe {
+                dev.CreateRenderTargetView(dst_tex, None, Some(&mut rtv_opt))
+                    .map_err(|e| format!("Spatial CreateRTV: {}", e))?;
+            }
+            let rtv = rtv_opt.ok_or_else(|| "null spatial rtv".to_string())?;
+            if let (Some(ref mut sr), Some(ref an)) =
+                (&mut self.spatial_renderer, &self.spatial_analysis)
+            {
+                let mouse_act = if cfg.mouse_react { self.cursor_active } else { 0.0 };
+                let click_amp = if cfg.mouse_react { self.click_pulse } else { 0.0 };
+                sr.set_display_span(self.display_span_rect, self.display_virtual_dims);
+                sr.set_click_impulse(
+                    self.spatial_last_click_uv.0,
+                    self.spatial_last_click_uv.1,
+                    click_amp,
+                );
+                sr.render_to_rtv(
+                    &ctx,
+                    &rtv,
+                    dst_w,
+                    dst_h,
+                    an,
+                    &self.spatial_controls,
+                    self.elapsed_sec,
+                    dt_step,
+                    self.cam_cursor_uv,
+                    self.prev_cursor_uv,
+                    mouse_act,
+                    bass,
+                );
+            }
+            return Ok(());
+        }
 
         self.interactive.step_animation(cfg.theme, dt_step);
         if self.interactive.overlay_dirty {
@@ -1242,6 +1711,7 @@ impl LiveShaderRenderer {
                 day_phase,
                 has_custom_bg,
             ];
+            self.uniforms.span_rect = [0.0, 0.0, 1.0, 1.0];
             let (sim_a_ps, sim_b_ps, scene_art_srv, scene_mask_srv) = {
                 let act = self
                     .active
@@ -1264,6 +1734,7 @@ impl LiveShaderRenderer {
                     0,
                     0,
                 );
+                ctx.VSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
                 ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
 
                 // Pass A -> sim_a write target (unbind all 6 SRV slots to guarantee zero RTV/SRV hazard)
@@ -1330,6 +1801,40 @@ impl LiveShaderRenderer {
         let Ok(ctx) = (unsafe { dev.GetImmediateContext() }) else {
             return Err("GetImmediateContext failed".to_string());
         };
+        if self.spatial_active {
+            let mut rtv_opt = None;
+            unsafe {
+                dev.CreateRenderTargetView(dst_tex, None, Some(&mut rtv_opt))
+                    .map_err(|e| format!("Spatial display-only CreateRTV: {}", e))?;
+            }
+            let rtv = rtv_opt.ok_or_else(|| "null spatial display rtv".to_string())?;
+            if let (Some(ref mut sr), Some(ref an)) =
+                (&mut self.spatial_renderer, &self.spatial_analysis)
+            {
+                let mouse_act = if self.spatial_last_mouse_react {
+                    self.cursor_active
+                } else {
+                    0.0
+                };
+                sr.set_display_span(self.display_span_rect, self.display_virtual_dims);
+                sr.render_display_only_to_rtv(
+                    &ctx,
+                    &rtv,
+                    dst_w,
+                    dst_h,
+                    an,
+                    &self.spatial_controls,
+                    self.elapsed_sec,
+                    1.0 / 60.0,
+                    self.cam_cursor_uv,
+                    self.prev_cursor_uv,
+                    mouse_act,
+                    self.spatial_last_audio_bass,
+                );
+                return Ok(());
+            }
+            return Err("no active spatial photo scene".to_string());
+        }
         self.render_display_pass(dev, &ctx, dst_tex, dst_w, dst_h)
     }
 
@@ -1353,8 +1858,10 @@ impl LiveShaderRenderer {
                 .map_err(|e| format!("CreateRTV display: {}", e))?;
         }
         let rtv = rtv_opt.ok_or_else(|| "null display rtv".to_string())?;
-        self.uniforms.res_time[0] = dst_w as f32;
-        self.uniforms.res_time[1] = dst_h as f32;
+        let (eff_w, eff_h) = self.display_virtual_dims.unwrap_or((dst_w, dst_h));
+        self.uniforms.res_time[0] = eff_w.max(1) as f32;
+        self.uniforms.res_time[1] = eff_h.max(1) as f32;
+        self.uniforms.span_rect = self.display_span_rect;
         let vp = D3D11_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
@@ -1374,6 +1881,7 @@ impl LiveShaderRenderer {
             );
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.VSSetShader(&self.vs, None);
+            ctx.VSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
             ctx.PSSetSamplers(
                 0,
                 Some(&[Some(self.samp_clamp.clone()), Some(self.samp_wrap.clone())]),
@@ -1551,8 +2059,14 @@ fn compile_theme_pipeline(
         LiveWallpaperTheme::LivingTidepool => (HLSL_LIVING_TIDEPOOL, true, 340, 2),
         LiveWallpaperTheme::ObservatoryRainGlass => (HLSL_OBSERVATORY_RAIN, false, 8, 1),
         LiveWallpaperTheme::None => return Err("LiveWallpaperTheme::None has no shader".to_string()),
-        other => crate::live_wallpaper_shaders_ext::ext_theme_shader_spec(other)
-            .ok_or_else(|| format!("LiveWallpaperTheme::{:?} has no shader", other))?,
+        other => {
+            #[cfg(feature = "store-plus")]
+            let spec = crate::live_wallpaper_shaders_ext::ext_theme_shader_spec(other)
+                .or_else(|| crate::live_wallpaper_plus::plus_theme_shader_spec(other));
+            #[cfg(not(feature = "store-plus"))]
+            let spec = crate::live_wallpaper_shaders_ext::ext_theme_shader_spec(other);
+            spec.ok_or_else(|| format!("LiveWallpaperTheme::{:?} has no shader", other))?
+        }
     };
     let full_src = format!("{}\n{}", HLSL_COMMON_HEADER, src);
     let mk_ps = |entry: &str| -> Result<ID3D11PixelShader, String> {
@@ -1586,6 +2100,10 @@ fn compile_theme_pipeline(
 // ============================================================================
 
 const COMMON_VS_HLSL: &str = r#"
+cbuffer VSParams : register(b0) {
+    float4 _vsPad0[18];
+    float4 uSpanRect;
+};
 struct VSOut {
     float4 pos : SV_POSITION;
     float2 uv  : TEXCOORD0;
@@ -1594,7 +2112,8 @@ VSOut VSMain(uint id : SV_VertexID) {
     VSOut o;
     float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? -3.0 : 1.0);
     o.pos = float4(p, 0.0, 1.0);
-    o.uv  = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    float2 baseUv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    o.uv  = uSpanRect.xy + baseUv * uSpanRect.zw;
     return o;
 }
 "#;
@@ -1612,6 +2131,7 @@ cbuffer SimParams : register(b0) {
     float4 uPan;       // x = 360+ orbit yaw rad, y = edge-pan hint, zw = damped cam cursor uv
     float4 uShells0;   // K, L, M, N exact electron shell counts
     float4 uShells1;   // O, P, Q exact electron counts + total active shell count (1..=7)
+    float4 uSpanRect;  // multi-monitor Ultrawide Span UV sub-rect (u0, v0, du, dv)
 };
 
 Texture2D<float4> tSimA      : register(t0);
@@ -4005,6 +4525,216 @@ float4 PSDisplay(PSIn inp) : SV_TARGET {
 }
 "#;
 
+pub const STUDIO_PREVIEW_W: u32 = 1280;
+pub const STUDIO_PREVIEW_H: u32 = 720;
+
+/// Reusable offscreen D3D11 shader preview engine dedicated exclusively to AutumnDeck Studio's
+/// in-app live preview modal (never attaches to the desktop and never modifies live wallpaper).
+pub struct StudioLivePreviewRenderer {
+    dev: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    rt_tex: ID3D11Texture2D,
+    st_tex: ID3D11Texture2D,
+    renderer: LiveShaderRenderer,
+    width: u32,
+    height: u32,
+    last_theme: LiveWallpaperTheme,
+    last_variant: u8,
+    custom_photo_path: String,
+}
+
+#[cfg_attr(not(feature = "store-plus"), allow(dead_code))]
+impl StudioLivePreviewRenderer {
+    pub fn new() -> Result<Self, String> {
+        let width = STUDIO_PREVIEW_W;
+        let height = STUDIO_PREVIEW_H;
+        let mut dev_opt: Option<ID3D11Device> = None;
+        let mut ctx_opt: Option<ID3D11DeviceContext> = None;
+        unsafe {
+            if D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev_opt),
+                None,
+                Some(&mut ctx_opt),
+            )
+            .is_err()
+            {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev_opt),
+                    None,
+                    Some(&mut ctx_opt),
+                )
+                .map_err(|e| format!("D3D11CreateDevice studio preview: {}", e))?;
+            }
+        }
+        let dev = dev_opt.ok_or_else(|| "Studio preview D3D11 device missing".to_string())?;
+        let ctx = ctx_opt.ok_or_else(|| "Studio preview D3D11 context missing".to_string())?;
+
+        let rt_desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut rt_opt = None;
+        unsafe {
+            dev.CreateTexture2D(&rt_desc, None, Some(&mut rt_opt))
+                .map_err(|e| format!("Studio preview CreateTexture2D RT: {}", e))?;
+        }
+        let rt_tex = rt_opt.ok_or_else(|| "Studio preview RT texture null".to_string())?;
+
+        let st_desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut st_opt = None;
+        unsafe {
+            dev.CreateTexture2D(&st_desc, None, Some(&mut st_opt))
+                .map_err(|e| format!("Studio preview CreateTexture2D staging: {}", e))?;
+        }
+        let st_tex = st_opt.ok_or_else(|| "Studio preview staging texture null".to_string())?;
+
+        let renderer = LiveShaderRenderer::new(&dev)?;
+        Ok(Self {
+            dev,
+            ctx,
+            rt_tex,
+            st_tex,
+            renderer,
+            width,
+            height,
+            last_theme: LiveWallpaperTheme::None,
+            last_variant: 0,
+            custom_photo_path: String::new(),
+        })
+    }
+
+    pub fn set_custom_photo(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            self.custom_photo_path.clear();
+            self.renderer.clear_custom_backdrop();
+            return;
+        }
+        if self.custom_photo_path.eq_ignore_ascii_case(trimmed) {
+            return;
+        }
+        if let Some((bgra, w, h)) = crate::video_wallpaper::load_static_image_bgra(trimmed, 1920, 1080) {
+            self.renderer
+                .set_custom_backdrop_bgra(&self.dev, trimmed, &bgra, w, h);
+            self.custom_photo_path = trimmed.to_string();
+        }
+    }
+
+    pub fn update_mouse(&mut self, u: f32, v: f32, inside: bool, dt: f32) {
+        self.renderer
+            .step_cursor_kinematics(u.clamp(0.0, 1.0), v.clamp(0.0, 1.0), inside, inside, dt);
+    }
+
+    pub fn click(&mut self, theme: LiveWallpaperTheme, u: f32, v: f32) -> bool {
+        let aspect = (self.width as f32) / (self.height.max(1) as f32);
+        self.renderer
+            .inject_interactive_click(theme, u.clamp(0.0, 1.0), v.clamp(0.0, 1.0), aspect)
+    }
+
+    pub fn set_cosmos_options(
+        &mut self,
+        show_info_hud: bool,
+        show_scale_ruler: bool,
+        jump_epoch: Option<u8>,
+    ) {
+        self.renderer
+            .set_cosmos_options(show_info_hud, show_scale_ruler, jump_epoch);
+    }
+
+    pub fn reset(&mut self) {
+        self.renderer.reset_simulation(&self.dev);
+    }
+
+    pub fn render_frame(
+        &mut self,
+        theme: LiveWallpaperTheme,
+        variant: u8,
+        dt: f32,
+        audio_bands: [f32; 4],
+        out_bgra: &mut Vec<u8>,
+    ) -> Result<(u32, u32), String> {
+        let v = variant & 1;
+        if theme != self.last_theme || v != self.last_variant {
+            self.renderer.reset_simulation(&self.dev);
+            self.last_theme = theme;
+            self.last_variant = v;
+        }
+        let has_audio = audio_bands.iter().any(|&a| a > 0.01);
+        let cfg = LiveShaderStepConfig {
+            theme,
+            variant: v,
+            speed_pct: 100,
+            mouse_react: true,
+            audio_react: has_audio,
+            audio_bands,
+        };
+        self.renderer
+            .step_and_render(&self.dev, &self.rt_tex, self.width, self.height, dt, cfg)?;
+
+        let byte_len = (self.width as usize) * (self.height as usize) * 4;
+        if out_bgra.len() != byte_len {
+            out_bgra.resize(byte_len, 255);
+        }
+        unsafe {
+            let s_res: ID3D11Resource = self
+                .rt_tex
+                .cast()
+                .map_err(|e| format!("rt cast: {}", e))?;
+            let d_res: ID3D11Resource = self
+                .st_tex
+                .cast()
+                .map_err(|e| format!("st cast: {}", e))?;
+            self.ctx.CopyResource(&d_res, &s_res);
+            self.ctx.Flush();
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx
+                .Map(&d_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| format!("Map staging: {}", e))?;
+            let row_bytes = (self.width as usize) * 4;
+            for y in 0..(self.height as usize) {
+                std::ptr::copy_nonoverlapping(
+                    (mapped.pData as *const u8).add(y * mapped.RowPitch as usize),
+                    out_bgra.as_mut_ptr().add(y * row_bytes),
+                    row_bytes,
+                );
+            }
+            self.ctx.Unmap(&d_res, 0);
+        }
+        Ok((self.width, self.height))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4012,6 +4742,15 @@ mod tests {
     #[test]
     fn all_six_live_wallpaper_shaders_compile_and_render_distinct_frames() {
         for &theme in &LiveWallpaperTheme::ALL_THEMES {
+            #[cfg(not(feature = "store-plus"))]
+            if theme.is_plus_only() {
+                assert!(
+                    render_offscreen_theme_bgra(theme, 0, 320, 180, 1).is_err(),
+                    "Free build must exclude Plus shader {:?}",
+                    theme
+                );
+                continue;
+            }
             let bgra = render_offscreen_theme_bgra(theme, 0, 320, 180, 12)
                 .unwrap_or_else(|e| panic!("Theme {:?} failed GPU compile/render: {}", theme, e));
             assert_eq!(bgra.len(), 320 * 180 * 4);
@@ -4140,6 +4879,30 @@ mod tests {
         let mut st_tok = InteractiveThemeState::default();
         assert!(st_tok.handle_click(LiveWallpaperTheme::LiveNightEarthGlobe, tok_u, tok_v, 0.0, aspect, cur_asia));
         assert_eq!(st_tok.selected_id, Some(22));
+
+        // 4a. 3D Mars Explorer (Store Plus): click Valles Marineris & Olympus Mons + 360-deg orbit
+        #[cfg(feature = "store-plus")]
+        {
+            let (vm_u, vm_v, vm_z) = crate::live_wallpaper_plus::mars_landmark_screen_uv(0, 0.0, aspect, cur0)
+                .expect("Valles Marineris visible in default Mars hero hemisphere");
+            assert!(vm_z > 0.65);
+            let mut st_mars = InteractiveThemeState::default();
+            assert!(st_mars.handle_click(LiveWallpaperTheme::MarsExplorer3D, vm_u, vm_v, 0.0, aspect, cur0));
+            assert_eq!(st_mars.selected_id, Some(0));
+            let (om_u, om_v, om_z) = crate::live_wallpaper_plus::mars_landmark_screen_uv(1, 0.0, aspect, cur0)
+                .expect("Olympus Mons visible in default Mars hero hemisphere");
+            assert!(om_z > 0.40);
+            let mut st_om = InteractiveThemeState::default();
+            assert!(st_om.handle_click(LiveWallpaperTheme::MarsExplorer3D, om_u, om_v, 0.0, aspect, cur0));
+            assert_eq!(st_om.selected_id, Some(1));
+            let cur_mars_east = (0.5f32, 0.50f32, 1.0f32, -2.74f32);
+            let (jez_u, jez_v, jez_z) = crate::live_wallpaper_plus::mars_landmark_screen_uv(8, 0.0, aspect, cur_mars_east)
+                .expect("Jezero Crater must rotate to front hemisphere under 360-deg orbit");
+            assert!(jez_z > 0.70);
+            let mut st_jez = InteractiveThemeState::default();
+            assert!(st_jez.handle_click(LiveWallpaperTheme::MarsExplorer3D, jez_u, jez_v, 0.0, aspect, cur_mars_east));
+            assert_eq!(st_jez.selected_id, Some(8));
+        }
 
         // 4b. Verify infinite edge-orbit accumulation (> 2*PI rad) & zero snap-back when over dock
         {
@@ -4386,25 +5149,141 @@ mod tests {
                 out
             };
 
-            let cases: &[(&str, LiveWallpaperTheme, Option<u32>, (f32, f32), Option<(f32, f32, f32)>)] = &[
-                ("01_geo_earth_4k", LiveWallpaperTheme::LiveNightEarthGlobe, None, (0.5, 0.5), None),
-                ("01b_geo_earth_rotated_asia", LiveWallpaperTheme::LiveNightEarthGlobe, None, (0.5, 0.5), Some((0.5, 0.55, -2.44))),
-                ("02_geo_earth_city", LiveWallpaperTheme::LiveNightEarthGlobe, Some(6), (0.50, 0.50), None),
-                ("03_aurora_cliffside_beacon", LiveWallpaperTheme::PaperTheaterLighthouse, None, (0.5, 0.5), None),
-                ("04_periodic_bento_lab", LiveWallpaperTheme::InteractivePeriodicTable, None, (0.5, 0.5), None),
-                ("05_periodic_technetium_43", LiveWallpaperTheme::InteractivePeriodicTable, Some(43), (0.50, 0.50), None),
-                ("05b_periodic_carbon_6", LiveWallpaperTheme::InteractivePeriodicTable, Some(6), (0.50, 0.50), None),
-                ("05c_periodic_hydrogen_1", LiveWallpaperTheme::InteractivePeriodicTable, Some(1), (0.50, 0.50), None),
-                ("06_solar_3d_system", LiveWallpaperTheme::InteractiveSolarOrrery, None, (0.5, 0.5), None),
-                ("07_solar_3d_saturn", LiveWallpaperTheme::InteractiveSolarOrrery, Some(5), (0.50, 0.50), None),
-                ("08_stellarium_3d_dome", LiveWallpaperTheme::ConstellationStarAtlas, None, (0.5, 0.5), None),
-                ("08b_stellarium_edge_cygnus", LiveWallpaperTheme::ConstellationStarAtlas, None, (0.5, 0.5), Some((0.965, 0.30, 0.35))),
-                ("09_stellarium_3d_orion", LiveWallpaperTheme::ConstellationStarAtlas, Some(0), (0.50, 0.50), None),
-                ("10_sunset_sea_viaduct_4k", LiveWallpaperTheme::SunsetSeaTrain, None, (0.5, 0.5), None),
-            ];
-            for &(name, th, sid, fuv, cam) in cases {
-                let bgra = render_4k_case(th, sid, fuv, cam);
-                write_bgra_bmp(&dir.join(format!("{}.bmp", name)), &bgra, vw, vh);
+            let cosmos_only = std::env::var("AUTUMN_VERIFY_COSMOS_ONLY").is_ok();
+            if !cosmos_only {
+                let cases: &[(&str, LiveWallpaperTheme, Option<u32>, (f32, f32), Option<(f32, f32, f32)>)] = &[
+                    ("01_geo_earth_4k", LiveWallpaperTheme::LiveNightEarthGlobe, None, (0.5, 0.5), None),
+                    ("01b_geo_earth_rotated_asia", LiveWallpaperTheme::LiveNightEarthGlobe, None, (0.5, 0.5), Some((0.5, 0.55, -2.44))),
+                    ("02_geo_earth_city", LiveWallpaperTheme::LiveNightEarthGlobe, Some(6), (0.50, 0.50), None),
+                    ("03_aurora_cliffside_beacon", LiveWallpaperTheme::PaperTheaterLighthouse, None, (0.5, 0.5), None),
+                    ("04_periodic_bento_lab", LiveWallpaperTheme::InteractivePeriodicTable, None, (0.5, 0.5), None),
+                    ("05_periodic_technetium_43", LiveWallpaperTheme::InteractivePeriodicTable, Some(43), (0.50, 0.50), None),
+                    ("05b_periodic_carbon_6", LiveWallpaperTheme::InteractivePeriodicTable, Some(6), (0.50, 0.50), None),
+                    ("05c_periodic_hydrogen_1", LiveWallpaperTheme::InteractivePeriodicTable, Some(1), (0.50, 0.50), None),
+                    ("06_solar_3d_system", LiveWallpaperTheme::InteractiveSolarOrrery, None, (0.5, 0.5), None),
+                    ("07_solar_3d_saturn", LiveWallpaperTheme::InteractiveSolarOrrery, Some(5), (0.50, 0.50), None),
+                    ("08_stellarium_3d_dome", LiveWallpaperTheme::ConstellationStarAtlas, None, (0.5, 0.5), None),
+                    ("08b_stellarium_edge_cygnus", LiveWallpaperTheme::ConstellationStarAtlas, None, (0.5, 0.5), Some((0.965, 0.30, 0.35))),
+                    ("09_stellarium_3d_orion", LiveWallpaperTheme::ConstellationStarAtlas, Some(0), (0.50, 0.50), None),
+                    ("10_sunset_sea_viaduct_4k", LiveWallpaperTheme::SunsetSeaTrain, None, (0.5, 0.5), None),
+                    ("11_mars_3d_globe", LiveWallpaperTheme::MarsExplorer3D, None, (0.5, 0.5), None),
+                    ("11b_mars_3d_syrtis_jezero", LiveWallpaperTheme::MarsExplorer3D, None, (0.5, 0.5), Some((0.5, 0.50, -2.74))),
+                    ("12_mars_3d_olympus_card", LiveWallpaperTheme::MarsExplorer3D, Some(1), (0.50, 0.50), None),
+                ];
+                for &(name, th, sid, fuv, cam) in cases {
+                    let bgra = render_4k_case(th, sid, fuv, cam);
+                    write_bgra_bmp(&dir.join(format!("{}.bmp", name)), &bgra, vw, vh);
+                }
+            }
+
+            // Full 1080p visual verification across ALL 20 orders of magnitude of Observable Universe 3D!
+            {
+                use crate::live_wallpaper_cosmos::COSMOS_DISCOVERIES_48;
+                let pillars_id = COSMOS_DISCOVERIES_48
+                    .iter()
+                    .position(|d| d.name.contains("Pillars of Creation"))
+                    .unwrap_or(31) as u32;
+                let cmb_id = (COSMOS_DISCOVERIES_48.len() - 1) as u32;
+
+                let mut dev_opt: Option<ID3D11Device> = None;
+                let mut ctx_opt: Option<ID3D11DeviceContext> = None;
+                unsafe {
+                    if D3D11CreateDevice(
+                        None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(),
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION,
+                        Some(&mut dev_opt), None, Some(&mut ctx_opt),
+                    ).is_err() {
+                        D3D11CreateDevice(
+                            None, D3D_DRIVER_TYPE_WARP, HMODULE::default(),
+                            D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION,
+                            Some(&mut dev_opt), None, Some(&mut ctx_opt),
+                        ).expect("WARP");
+                    }
+                }
+                let dev = dev_opt.unwrap();
+                let ctx = ctx_opt.unwrap();
+                let rt_desc = D3D11_TEXTURE2D_DESC {
+                    Width: vw, Height: vh, MipLevels: 1, ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                    CPUAccessFlags: 0, MiscFlags: 0,
+                };
+                let mut rt_opt = None;
+                unsafe { dev.CreateTexture2D(&rt_desc, None, Some(&mut rt_opt)).unwrap(); }
+                let rt = rt_opt.unwrap();
+                let st_desc = D3D11_TEXTURE2D_DESC {
+                    Width: vw, Height: vh, MipLevels: 1, ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_STAGING, BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, MiscFlags: 0,
+                };
+                let mut st_opt = None;
+                unsafe { dev.CreateTexture2D(&st_desc, None, Some(&mut st_opt)).unwrap(); }
+                let st_tex = st_opt.unwrap();
+
+                let mut ren = LiveShaderRenderer::new(&dev).unwrap();
+                ren.ensure_theme_res(&dev, LiveWallpaperTheme::ObservableUniverse3D, 0, true).unwrap();
+                let cfg = LiveShaderStepConfig {
+                    theme: LiveWallpaperTheme::ObservableUniverse3D,
+                    variant: 0,
+                    speed_pct: 100,
+                    mouse_react: false,
+                    audio_react: false,
+                    audio_bands: [0.0; 4],
+                };
+                let cosmos_shots: &[(&str, f32, Option<u32>, f32, bool, bool)] = &[
+                    ("13_cosmos_01_earth_leo", 0.00, None, 0.0, true, true),
+                    ("13_cosmos_01b_earth_pacific_seam_check", 0.00, None, -2.95, true, true),
+                    ("13_cosmos_01c_earth_pure_cinema", 0.00, None, -1.35, false, false),
+                    ("13_cosmos_02_moon_scale", 1.68, None, 0.0, true, true),
+                    ("13_cosmos_03_solar_system", 5.35, None, 0.0, true, true),
+                    ("13_cosmos_04_voyager_oort", 6.60, None, 0.0, true, true),
+                    ("13_cosmos_05_orion_nebulae", 12.25, None, 0.0, true, true),
+                    ("13_cosmos_06_milky_way", 13.65, None, 0.0, true, true),
+                    ("13_cosmos_07_local_group_m87", 16.65, None, 0.0, true, true),
+                    ("13_cosmos_07b_cosmic_web", 18.25, None, 0.0, true, true),
+                    ("13_cosmos_08_cmb_universe", 19.82, None, 0.0, true, true),
+                    ("14_cosmos_dossier_pillars", 12.68, Some(pillars_id), 0.0, true, true),
+                    ("14b_cosmos_dossier_cmb", 19.82, Some(cmb_id), 0.0, true, true),
+                ];
+                for &(name, z_val, sid, pan_x, show_info, show_ruler) in cosmos_shots {
+                    ren.interactive.selected_id = None;
+                    ren.interactive.focus_mix = 0.0;
+                    ren.interactive.cosmos_hud_ready = false;
+                    ren.set_test_camera(0.5, 0.5, pan_x);
+                    ren.set_cosmos_options(show_info, show_ruler, None);
+                    ren.set_test_cosmos_zoom(z_val);
+                    if let Some(id) = sid {
+                        ren.interactive.selected_id = Some(id);
+                        ren.interactive.focus_uv = (0.50, 0.50);
+                        ren.interactive.focus_mix = 1.0;
+                        ren.interactive.overlay_dirty = true;
+                    } else {
+                        ren.interactive.overlay_dirty = false;
+                        ren.interactive.cosmos_hud_dirty = true;
+                    }
+                    for _ in 0..8 {
+                        ren.step_and_render(&dev, &rt, vw, vh, 1.0 / 24.0, cfg).unwrap();
+                    }
+                    let mut out = vec![0u8; (vw * vh * 4) as usize];
+                    unsafe {
+                        let s_res: ID3D11Resource = rt.cast().unwrap();
+                        let d_res: ID3D11Resource = st_tex.cast().unwrap();
+                        ctx.CopyResource(&d_res, &s_res);
+                        ctx.Flush();
+                        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                        ctx.Map(&d_res, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+                        for y in 0..(vh as usize) {
+                            std::ptr::copy_nonoverlapping(
+                                (m.pData as *const u8).add(y * m.RowPitch as usize),
+                                out.as_mut_ptr().add(y * (vw as usize) * 4),
+                                (vw as usize) * 4,
+                            );
+                        }
+                        ctx.Unmap(&d_res, 0);
+                    }
+                    write_bgra_bmp(&dir.join(format!("{}.bmp", name)), &out, vw, vh);
+                }
             }
         }
 
@@ -4808,6 +5687,13 @@ mod tests {
         };
 
         let themes: &[(LiveWallpaperTheme, (f32, f32))] = &[
+            (LiveWallpaperTheme::GhibliWindmillCoast, (0.82, 0.26)),
+            (LiveWallpaperTheme::AnimeGirlLofiRainRoom, (0.82, 0.26)),
+            (LiveWallpaperTheme::AnimeGirlStarlitRooftop, (0.82, 0.26)),
+            (LiveWallpaperTheme::AnimeGirlShrineLanterns, (0.82, 0.26)),
+            (LiveWallpaperTheme::AnimeBoyCrimsonRonin, (0.82, 0.26)),
+            (LiveWallpaperTheme::DeepSkyMilkyWay3D, (0.82, 0.26)),
+            (LiveWallpaperTheme::LivingPhotoFxStudio, (0.82, 0.26)),
             (LiveWallpaperTheme::AutumnShrinePond, (0.82, 0.26)),
             (LiveWallpaperTheme::AnimeMoonlitSilhouette, (0.82, 0.26)),
             (LiveWallpaperTheme::MidnightRainyAlley, (0.82, 0.26)),
@@ -4816,9 +5702,12 @@ mod tests {
             (LiveWallpaperTheme::TopographicElevation, (0.82, 0.26)),
             (LiveWallpaperTheme::SubmarinePortholeTrench, (0.50, 0.50)),
             (LiveWallpaperTheme::NoirRooftopSearchlight, (0.82, 0.26)),
-            (LiveWallpaperTheme::ObservatoryRainGlass, (0.82, 0.26)),
         ];
         for &(theme, probe) in themes {
+            #[cfg(not(feature = "store-plus"))]
+            if theme.is_plus_only() {
+                continue;
+            }
             let off = render(theme, false, (0.5, 0.5));
             let on_a = render(theme, true, probe);
             let on_b = render(theme, true, (0.18, 0.78));
@@ -4839,8 +5728,56 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "store-plus")]
+    #[test]
+    fn studio_live_preview_renderer_steps_variants_mouse_and_clicks() {
+        let mut preview = StudioLivePreviewRenderer::new().expect("StudioLivePreviewRenderer::new");
+        let mut frame_a = Vec::new();
+        let mut frame_b = Vec::new();
+
+        preview.update_mouse(0.30, 0.45, true, 1.0 / 30.0);
+        let (w, h) = preview
+            .render_frame(
+                LiveWallpaperTheme::GargantuaBlackHole3D,
+                0,
+                1.0 / 30.0,
+                [0.25, 0.18, 0.14, 0.20],
+                &mut frame_a,
+            )
+            .expect("render Plus GargantuaBlackHole3D v0");
+        assert_eq!((w, h), (STUDIO_PREVIEW_W, STUDIO_PREVIEW_H));
+        assert_eq!(frame_a.len(), (w * h * 4) as usize);
+
+        let _ = preview.click(LiveWallpaperTheme::GargantuaBlackHole3D, 0.52, 0.50);
+        preview.update_mouse(0.68, 0.35, true, 1.0 / 30.0);
+        let _ = preview
+            .render_frame(
+                LiveWallpaperTheme::GargantuaBlackHole3D,
+                1,
+                1.0 / 30.0,
+                [0.45, 0.30, 0.25, 0.35],
+                &mut frame_b,
+            )
+            .expect("render Plus GargantuaBlackHole3D v1");
+        assert_ne!(frame_a, frame_b, "Variant + interactive input must visibly update preview frames");
+
+        // Switch into LivingPhotoFxStudio safely with empty photo fallback
+        preview.set_custom_photo("");
+        let (pw, ph) = preview
+            .render_frame(
+                LiveWallpaperTheme::LivingPhotoFxStudio,
+                0,
+                1.0 / 30.0,
+                [0.10, 0.08, 0.05, 0.08],
+                &mut frame_a,
+            )
+            .expect("render LivingPhotoFxStudio fallback");
+        assert_eq!((pw, ph), (STUDIO_PREVIEW_W, STUDIO_PREVIEW_H));
+    }
+
     #[test]
     fn heavy_stability_stress_test_all_live_interactive_themes() {
+        use std::time::Instant;
         use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
         use windows::Win32::Graphics::Direct3D11::{
             D3D11CreateDevice, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -4862,7 +5799,7 @@ mod tests {
                 None,
             )
         };
-        let dev = hr.ok().and(dev_opt).expect("Hardware D3D11 device required");
+        let dev = hr.ok().and(dev_opt).expect("Hardware D3D11 device required for stability stress test");
         let ctx = unsafe { dev.GetImmediateContext().expect("GetImmediateContext") };
 
         let mk_rt_and_stage = |w: u32, h: u32| -> (ID3D11Texture2D, ID3D11Texture2D) {
@@ -4914,6 +5851,7 @@ mod tests {
         };
 
         let validate_frame = |label: &str, bgra: &[u8]| {
+            assert!(!bgra.is_empty(), "{}: empty buffer", label);
             let mut max_rgb = 0u8;
             let mut min_rgb = 255u8;
             let mut bad_alpha = 0usize;
@@ -4924,23 +5862,51 @@ mod tests {
                     bad_alpha += 1;
                 }
             }
-            assert!(max_rgb >= 8, "{}: solid black frame", label);
-            assert!(max_rgb > min_rgb, "{}: flat color frame", label);
-            assert_eq!(bad_alpha, 0, "{}: non-opaque alpha", label);
+            assert!(
+                max_rgb >= 8,
+                "{}: rendered frame is solid black (max_rgb={})",
+                label, max_rgb
+            );
+            assert!(
+                max_rgb > min_rgb,
+                "{}: rendered frame collapsed to a single flat color ({})",
+                label, max_rgb
+            );
+            assert_eq!(
+                bad_alpha, 0,
+                "{}: {} pixels had non-opaque alpha != 255",
+                label, bad_alpha
+            );
         };
 
         let mut sr = LiveShaderRenderer::new(&dev).expect("LiveShaderRenderer::new");
         let (w, h) = (320u32, 180u32);
         let (rt, st) = mk_rt_and_stage(w, h);
+        let mut timings: Vec<(LiveWallpaperTheme, f64, f64)> = Vec::new();
 
+        // PHASE A: Exhaustive ALL themes — compile, variant 0 + 1, NaN/Inf torture, synthetic strokes, clicks, pixel check
         for &theme in &LiveWallpaperTheme::ALL_THEMES {
-            sr.ensure_theme_res(&dev, theme, 0, false).unwrap();
+            #[cfg(not(feature = "store-plus"))]
+            if theme.is_plus_only() {
+                continue;
+            }
+            let t_init = Instant::now();
+            sr.ensure_theme_res(&dev, theme, 0, false)
+                .unwrap_or_else(|e| panic!("ensure_theme_res {:?} failed: {}", theme, e));
+            let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
+
+            // Inject hostile NaN / Inf / out-of-bounds inputs to verify zero poisoning
             sr.push_ripple(f32::NAN, f32::INFINITY, f32::NAN);
             sr.inject_synthetic_stroke(f32::NAN, -5.0, 2.0, f32::INFINITY);
             let _ = sr.inject_interactive_click(theme, f32::NAN, 0.5, f32::NAN);
+            let _ = sr.inject_interactive_click(theme, -0.5, 1.5, 0.0);
+
+            // Clean interactive strokes + clicks across corners & center
             sr.inject_synthetic_stroke(0.18, 0.25, 0.72, 0.64);
             let _ = sr.inject_interactive_click(theme, 0.50, 0.50, 16.0 / 9.0);
+            let _ = sr.inject_interactive_click(theme, 0.02, 0.98, 16.0 / 9.0);
 
+            // Step variant 0 with hostile dt & audio, then normal frames + timing
             let hostile_cfg = LiveShaderStepConfig {
                 theme,
                 variant: 0,
@@ -4949,9 +5915,10 @@ mod tests {
                 audio_react: true,
                 audio_bands: [f32::NAN, f32::INFINITY, -3.0, 1.0],
             };
-            sr.step_and_render(&dev, &rt, w, h, f32::NAN, hostile_cfg).unwrap();
+            sr.step_and_render(&dev, &rt, w, h, f32::NAN, hostile_cfg)
+                .unwrap_or_else(|e| panic!("hostile step {:?} failed: {}", theme, e));
 
-            let cfg_v0 = LiveShaderStepConfig {
+            let normal_cfg_v0 = LiveShaderStepConfig {
                 theme,
                 variant: 0,
                 speed_pct: 100,
@@ -4959,25 +5926,77 @@ mod tests {
                 audio_react: true,
                 audio_bands: [0.65, 0.48, 0.35, 0.55],
             };
-            for _ in 0..2 {
-                sr.step_and_render(&dev, &rt, w, h, 1.0 / 60.0, cfg_v0).unwrap();
+            let t_draw = Instant::now();
+            for f in 0..4 {
+                sr.inject_synthetic_stroke(0.2 + 0.12 * f as f32, 0.35, 0.32 + 0.12 * f as f32, 0.55);
+                sr.step_and_render(&dev, &rt, w, h, 1.0 / 60.0, normal_cfg_v0)
+                    .unwrap_or_else(|e| panic!("v0 step {:?} f={} failed: {}", theme, f, e));
             }
-            validate_frame(&format!("{:?} v0", theme), &readback_bgra(&rt, &st, w, h));
+            let bgra_v0 = readback_bgra(&rt, &st, w, h);
+            let draw_ms = t_draw.elapsed().as_secs_f64() * 1000.0 / 4.0;
+            validate_frame(&format!("{:?} v0", theme), &bgra_v0);
 
-            let cfg_v1 = LiveShaderStepConfig { variant: 1, ..cfg_v0 };
-            sr.step_and_render(&dev, &rt, w, h, 1.0 / 30.0, cfg_v1).unwrap();
-            validate_frame(&format!("{:?} v1", theme), &readback_bgra(&rt, &st, w, h));
+            // Step variant 1 + verify frame health
+            let normal_cfg_v1 = LiveShaderStepConfig {
+                theme,
+                variant: 1,
+                speed_pct: 125,
+                mouse_react: true,
+                audio_react: true,
+                audio_bands: [0.35, 0.72, 0.60, 0.45],
+            };
+            for _ in 0..2 {
+                sr.step_and_render(&dev, &rt, w, h, 1.0 / 30.0, normal_cfg_v1)
+                    .unwrap_or_else(|e| panic!("v1 step {:?} failed: {}", theme, e));
+            }
+            let bgra_v1 = readback_bgra(&rt, &st, w, h);
+            validate_frame(&format!("{:?} v1", theme), &bgra_v1);
+
+            timings.push((theme, init_ms, draw_ms));
         }
 
-        // Interactive torture across all interactive Free worlds + zero-dim safety + extreme aspect ratios
+        // PHASE B: Deep Interactive Torture across all interactive overlay / 3D data worlds
+        // 1. Observable Universe 3D: sweep all 20 orders of magnitude, HUD toggles, ruler & dossier clicks
+        sr.ensure_theme_res(&dev, LiveWallpaperTheme::ObservableUniverse3D, 0, false).unwrap();
+        let cosmos_cfg = LiveShaderStepConfig {
+            theme: LiveWallpaperTheme::ObservableUniverse3D,
+            variant: 0,
+            speed_pct: 100,
+            mouse_react: true,
+            audio_react: false,
+            audio_bands: [0.0; 4],
+        };
+        for zi in 0..=20 {
+            let z = zi as f32;
+            sr.set_test_cosmos_zoom(z);
+            sr.set_cosmos_options(zi % 2 == 0, zi % 3 != 0, None);
+            sr.step_and_render(&dev, &rt, w, h, 1.0 / 60.0, cosmos_cfg).unwrap();
+            let _ = sr.inject_interactive_click(LiveWallpaperTheme::ObservableUniverse3D, 0.50, 0.50, 16.0 / 9.0);
+            sr.step_and_render(&dev, &rt, w, h, 1.0 / 60.0, cosmos_cfg).unwrap();
+            // Dismiss dossier if opened
+            let _ = sr.inject_interactive_click(LiveWallpaperTheme::ObservableUniverse3D, 0.10, 0.10, 16.0 / 9.0);
+        }
+        // Test right-edge ruler click + [+], [-], [▶/⏸] buttons
+        sr.set_cosmos_options(true, true, None);
+        for &(cu, cv) in &[(0.96, 0.35), (0.966, 0.800), (0.966, 0.836), (0.966, 0.872)] {
+            let _ = sr.inject_interactive_click(LiveWallpaperTheme::ObservableUniverse3D, cu, cv, 16.0 / 9.0);
+            sr.step_and_render(&dev, &rt, w, h, 1.0 / 60.0, cosmos_cfg).unwrap();
+        }
+        validate_frame("ObservableUniverse3D post-torture", &readback_bgra(&rt, &st, w, h));
+
+        // 2. LiveNightEarthGlobe, InteractivePeriodicTable, InteractiveSolarOrrery, ConstellationStarAtlas, MarsExplorer3D, IsometricCozyDesk
         for &itheme in &[
-            LiveWallpaperTheme::ObservableUniverse3D,
             LiveWallpaperTheme::LiveNightEarthGlobe,
             LiveWallpaperTheme::InteractivePeriodicTable,
             LiveWallpaperTheme::InteractiveSolarOrrery,
             LiveWallpaperTheme::ConstellationStarAtlas,
+            LiveWallpaperTheme::MarsExplorer3D,
             LiveWallpaperTheme::IsometricCozyDesk,
         ] {
+            #[cfg(not(feature = "store-plus"))]
+            if itheme.is_plus_only() {
+                continue;
+            }
             sr.ensure_theme_res(&dev, itheme, 0, false).unwrap();
             let icfg = LiveShaderStepConfig {
                 theme: itheme,
@@ -4987,9 +6006,10 @@ mod tests {
                 audio_react: true,
                 audio_bands: [0.4; 4],
             };
-            for step in 0..6 {
-                let u = 0.20 + (step as f32) * 0.12;
-                let v = 0.30 + ((step % 3) as f32) * 0.20;
+            // Sweep orbit camera + grid of interactive clicks to trigger overlays & dismiss cleanly
+            for step in 0..8 {
+                let u = 0.15 + (step as f32) * 0.10;
+                let v = 0.25 + ((step % 3) as f32) * 0.22;
                 sr.set_test_camera(u, v, (step as f32) * 0.8);
                 let _ = sr.inject_interactive_click(itheme, u, v, 16.0 / 9.0);
                 sr.step_and_render(&dev, &rt, w, h, 1.0 / 60.0, icfg).unwrap();
@@ -4997,6 +6017,38 @@ mod tests {
             validate_frame(&format!("{:?} post-interactive", itheme), &readback_bgra(&rt, &st, w, h));
         }
 
+        // PHASE C: Rapid theme-switching torture + extreme aspect ratios + zero-dim error safety
+        let rapid_seq = [
+            LiveWallpaperTheme::AnimeMoonlitSilhouette,
+            LiveWallpaperTheme::VelvetFluidInk,
+            LiveWallpaperTheme::ObservableUniverse3D,
+            LiveWallpaperTheme::PaperTheaterLighthouse,
+            LiveWallpaperTheme::LivingTidepool,
+            LiveWallpaperTheme::MidnightKonbiniWindow,
+            LiveWallpaperTheme::LiveNightEarthGlobe,
+            LiveWallpaperTheme::GargantuaBlackHole3D,
+            LiveWallpaperTheme::SunsetSeaTrain,
+            LiveWallpaperTheme::MatteClayLavaLamp,
+            LiveWallpaperTheme::FerrofluidMonolith,
+            LiveWallpaperTheme::InteractivePeriodicTable,
+        ];
+        for (i, &th) in rapid_seq.iter().enumerate() {
+            #[cfg(not(feature = "store-plus"))]
+            if th.is_plus_only() {
+                continue;
+            }
+            let rcfg = LiveShaderStepConfig {
+                theme: th,
+                variant: (i & 1) as u8,
+                speed_pct: 100,
+                mouse_react: true,
+                audio_react: true,
+                audio_bands: [0.3, 0.2, 0.1, 0.2],
+            };
+            sr.step_and_render(&dev, &rt, w, h, 1.0 / 60.0, rcfg).unwrap();
+        }
+
+        // Zero-dimension guards must return Err safely (never crash or poison state)
         let ok_cfg = LiveShaderStepConfig {
             theme: LiveWallpaperTheme::AnimeMoonlitSilhouette,
             variant: 0,
@@ -5006,12 +6058,111 @@ mod tests {
             audio_bands: [0.0; 4],
         };
         assert!(sr.step_and_render(&dev, &rt, 0, 180, 1.0 / 60.0, ok_cfg).is_err());
+        assert!(sr.step_and_render(&dev, &rt, 320, 0, 1.0 / 60.0, ok_cfg).is_err());
         assert!(sr.render_display_only(&dev, &rt, 0, 0).is_err());
+
+        // Extreme aspect ratios: Ultrawide 1024x320, Portrait 360x640, Tiny 64x64
         for &(ew, eh, tag) in &[(1024u32, 320u32, "ultrawide"), (360, 640, "portrait"), (64, 64, "tiny")] {
             let (ert, est) = mk_rt_and_stage(ew, eh);
-            sr.step_and_render(&dev, &ert, ew, eh, 1.0 / 60.0, ok_cfg).unwrap();
-            validate_frame(tag, &readback_bgra(&ert, &est, ew, eh));
+            for &th in &[
+                LiveWallpaperTheme::AnimeMoonlitSilhouette,
+                LiveWallpaperTheme::LiveNightEarthGlobe,
+                LiveWallpaperTheme::ObservableUniverse3D,
+                LiveWallpaperTheme::PaperTheaterLighthouse,
+            ] {
+                let ecfg = LiveShaderStepConfig { theme: th, ..ok_cfg };
+                sr.step_and_render(&dev, &ert, ew, eh, 1.0 / 60.0, ecfg)
+                    .unwrap_or_else(|e| panic!("{} {:?} failed: {}", tag, th, e));
+                validate_frame(&format!("{} {:?}", tag, th), &readback_bgra(&ert, &est, ew, eh));
+            }
         }
-        assert!(unsafe { dev.GetDeviceRemovedReason().is_ok() });
+
+        // Verify D3D11 device stayed 100% healthy throughout the entire heavy torture suite
+        assert!(
+            unsafe { dev.GetDeviceRemovedReason().is_ok() },
+            "D3D11 device must never TDR / disconnect during heavy live theme stress test"
+        );
+
+        // Print sorted GPU timing profile (visible with --nocapture)
+        timings.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        eprintln!(
+            "STRESS_OK: {} themes verified (top 10 GPU frame times at {}x{}):",
+            timings.len(),
+            w,
+            h
+        );
+        for (th, init_ms, draw_ms) in timings.iter().take(10) {
+            eprintln!(
+                "  {:<28} tier={:<8} init={:6.1}ms  draw={:5.2}ms",
+                format!("{:?}", th),
+                th.weight_tier().card_badge(),
+                init_ms,
+                draw_ms
+            );
+        }
+    }
+
+    #[cfg(feature = "store-plus")]
+    #[test]
+    fn flagship_v230_plus_3d_worlds_compile_render_and_verify() {
+        let worlds = [
+            LiveWallpaperTheme::CyberpunkRainPenthouse3D,
+            LiveWallpaperTheme::DeepOceanCoralReef3D,
+            LiveWallpaperTheme::ChronoAstrolabeVault3D,
+        ];
+        let dump_dir = std::env::var("AUTUMN_V230_WORLD_DUMP_DIR").ok().map(std::path::PathBuf::from);
+        if let Some(ref d) = dump_dir {
+            let _ = std::fs::create_dir_all(d);
+        }
+
+        for &theme in &worlds {
+            assert!(theme.is_plus_only(), "{:?} must be Plus-exclusive", theme);
+            for variant in [0u8, 1u8] {
+                let (rw, rh) = if dump_dir.is_some() { (1280u32, 720u32) } else { (320u32, 180u32) };
+                let bgra = render_offscreen_theme_bgra(theme, variant, rw, rh, 18)
+                    .unwrap_or_else(|e| panic!("Flagship {:?} v{} failed GPU compile/render: {}", theme, variant, e));
+                assert_eq!(bgra.len(), (rw * rh * 4) as usize);
+
+                let mut min_l = 255u8;
+                let mut max_l = 0u8;
+                let mut max_chroma = 0u8;
+                for px in bgra.chunks_exact(4).step_by(5) {
+                    let b = px[0];
+                    let g = px[1];
+                    let r = px[2];
+                    let l = ((r as u32 * 54 + g as u32 * 183 + b as u32 * 19) >> 8) as u8;
+                    min_l = min_l.min(l);
+                    max_l = max_l.max(l);
+                    let chroma = r.max(g).max(b).saturating_sub(r.min(g).min(b));
+                    max_chroma = max_chroma.max(chroma);
+                }
+                assert!(
+                    max_l.saturating_sub(min_l) >= 40,
+                    "Flagship {:?} v{} lacks lighting contrast (min_l={}, max_l={})",
+                    theme,
+                    variant,
+                    min_l,
+                    max_l
+                );
+                assert!(
+                    max_chroma >= 35,
+                    "Flagship {:?} v{} lacks color richness (max_chroma={})",
+                    theme,
+                    variant,
+                    max_chroma
+                );
+
+                if let Some(ref d) = dump_dir {
+                    let path = d.join(format!("{}_v{}.bmp", theme.as_str(), variant));
+                    write_bgra_bmp(&path, &bgra, rw, rh);
+                    if variant == 0 {
+                        let thumb = render_offscreen_theme_bgra(theme, 0, 256, 160, 18)
+                            .unwrap_or_else(|e| panic!("Thumb {:?}: {}", theme, e));
+                        let tpath = d.join(format!("thumb_{}.bmp", theme.as_str()));
+                        write_bgra_bmp(&tpath, &thumb, 256, 160);
+                    }
+                }
+            }
+        }
     }
 }

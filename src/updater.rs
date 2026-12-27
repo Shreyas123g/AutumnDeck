@@ -15,10 +15,22 @@ use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+#[cfg(feature = "store-plus")]
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+#[cfg(not(feature = "store-plus"))]
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+#[cfg(feature = "store-plus")]
+use std::sync::{Arc, Condvar, Mutex};
+#[cfg(not(feature = "store-plus"))]
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "store-plus")]
+use std::time::Duration;
 
+#[cfg(feature = "store-plus")]
 use windows::core::{w, AgileReference, Interface, PCWSTR};
+#[cfg(not(feature = "store-plus"))]
+use windows::core::{w, PCWSTR};
+#[cfg(feature = "store-plus")]
 use windows::Services::Store::{
     StoreContext, StorePackageUpdate, StorePackageUpdateResult, StorePackageUpdateState,
     StorePackageUpdateStatus,
@@ -28,11 +40,17 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
     KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
 };
+#[cfg(feature = "store-plus")]
 use windows::Win32::UI::Shell::{ShellExecuteW, IInitializeWithWindow};
+#[cfg(not(feature = "store-plus"))]
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
+#[cfg(feature = "store-plus")]
 use windows_collections::IVectorView;
+#[cfg(feature = "store-plus")]
 use windows_future::{
-    AsyncOperationProgressHandler, AsyncOperationWithProgressCompletedHandler, AsyncStatus,
+    AsyncOperationCompletedHandler, AsyncOperationProgressHandler,
+    AsyncOperationWithProgressCompletedHandler, AsyncStatus, IAsyncOperation,
     IAsyncOperationWithProgress,
 };
 
@@ -53,7 +71,6 @@ pub const LATEST_RELEASE_REDIRECT_URL: &str =
 const INNO_UNINSTALL_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{C3A9E27D-6B41-48F5-9E12-7D3A5B1F804A}_is1";
 /// Minimum interval (24 hours) between automatic periodic background update checks.
-#[allow(dead_code)]
 pub const AUTO_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 /// Short debounce (2 minutes) when the user opens Studio repeatedly in the same session so
 /// every app open checks promptly without hammering Store or GitHub on rapid tray clicks.
@@ -336,7 +353,6 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     }
 }
 
-#[allow(dead_code)]
 pub fn should_run_auto_check(auto_enabled: bool, last_epoch: u64, now_epoch: u64) -> bool {
     if !auto_enabled {
         return false;
@@ -721,7 +737,6 @@ impl Sha256 {
     }
 }
 
-#[cfg(test)]
 pub fn sha256_bytes(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
@@ -919,7 +934,11 @@ unsafe fn winhttp_query_string_header(req: *mut c_void, info_level: u32) -> Opti
     }
 }
 
-fn winhttp_get_small_text(url: &str, timeout_ms: i32) -> Result<(u32, String), String> {
+pub(crate) fn winhttp_get_small_bytes(
+    url: &str,
+    max_bytes: usize,
+    timeout_ms: i32,
+) -> Result<(u32, Vec<u8>), String> {
     let (host, port, path) = parse_https_url(url).ok_or_else(|| "Invalid HTTPS URL".to_string())?;
     unsafe {
         let sess = winhttp_open_session(timeout_ms)?;
@@ -946,9 +965,10 @@ fn winhttp_get_small_text(url: &str, timeout_ms: i32) -> Result<(u32, String), S
             return Err("Offline or connection timed out".to_string());
         }
         if WinHttpReceiveResponse(req.0, null_mut()) == 0 {
-            return Err("No response from update server".to_string());
+            return Err("No response from server".to_string());
         }
         let status = winhttp_query_status(req.0);
+        let cap = max_bytes.clamp(1024, 4 * 1024 * 1024);
         let mut out = Vec::new();
         loop {
             let mut avail = 0u32;
@@ -965,12 +985,114 @@ fn winhttp_get_small_text(url: &str, timeout_ms: i32) -> Result<(u32, String), S
                 break;
             }
             out.extend_from_slice(&chunk[..got as usize]);
-            if out.len() > 256 * 1024 {
+            if out.len() > cap {
+                out.truncate(cap);
                 break;
             }
         }
-        Ok((status, String::from_utf8_lossy(&out).into_owned()))
+        Ok((status, out))
     }
+}
+
+pub(crate) fn winhttp_request_bytes(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    max_bytes: usize,
+    timeout_ms: i32,
+) -> Result<(u32, Vec<u8>), String> {
+    let (host, port, path) = parse_https_url(url).ok_or_else(|| "Invalid HTTPS URL".to_string())?;
+    unsafe {
+        let sess = winhttp_open_session(timeout_ms)?;
+        let host_w = to_wide(&host);
+        let conn = WinHttpHandle(WinHttpConnect(sess.0, host_w.as_ptr(), port, 0));
+        if conn.0.is_null() {
+            return Err("Network connect failed".to_string());
+        }
+        let verb_w = to_wide(method);
+        let path_w = to_wide(&path);
+        let req = WinHttpHandle(WinHttpOpenRequest(
+            conn.0,
+            verb_w.as_ptr(),
+            path_w.as_ptr(),
+            null(),
+            null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        ));
+        if req.0.is_null() {
+            return Err("HTTP request open failed".to_string());
+        }
+        let mut hdr_block = String::new();
+        for (k, v) in headers {
+            hdr_block.push_str(k);
+            hdr_block.push_str(": ");
+            hdr_block.push_str(v);
+            hdr_block.push_str("\r\n");
+        }
+        let hdr_w = if hdr_block.is_empty() {
+            None
+        } else {
+            Some(to_wide(&hdr_block))
+        };
+        let (hdr_ptr, hdr_len) = match &hdr_w {
+            Some(w) => (w.as_ptr(), (w.len().saturating_sub(1)) as u32),
+            None => (null(), 0),
+        };
+        let (body_ptr, body_len) = match body {
+            Some(b) if !b.is_empty() => (b.as_ptr() as *mut c_void, b.len() as u32),
+            _ => (null_mut(), 0),
+        };
+        if WinHttpSendRequest(
+            req.0,
+            hdr_ptr,
+            hdr_len,
+            body_ptr,
+            body_len,
+            body_len,
+            0,
+        ) == 0
+        {
+            return Err("Offline or connection timed out".to_string());
+        }
+        if WinHttpReceiveResponse(req.0, null_mut()) == 0 {
+            return Err("No response from server".to_string());
+        }
+        let status = winhttp_query_status(req.0);
+        let cap = max_bytes.clamp(1024, 4 * 1024 * 1024);
+        let mut out = Vec::new();
+        loop {
+            let mut avail = 0u32;
+            if WinHttpQueryDataAvailable(req.0, &mut avail) == 0 || avail == 0 {
+                break;
+            }
+            let chunk_len = (avail as usize).min(16 * 1024);
+            let mut chunk = vec![0u8; chunk_len];
+            let mut got = 0u32;
+            if WinHttpReadData(
+                req.0,
+                chunk.as_mut_ptr() as *mut c_void,
+                chunk_len as u32,
+                &mut got,
+            ) == 0
+                || got == 0
+            {
+                break;
+            }
+            out.extend_from_slice(&chunk[..got as usize]);
+            if out.len() > cap {
+                out.truncate(cap);
+                break;
+            }
+        }
+        Ok((status, out))
+    }
+}
+
+pub(crate) fn winhttp_get_small_text(url: &str, timeout_ms: i32) -> Result<(u32, String), String> {
+    let (status, bytes) = winhttp_get_small_bytes(url, 256 * 1024, timeout_ms)?;
+    Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 fn winhttp_get_redirect_location(url: &str, timeout_ms: i32) -> Result<String, String> {
@@ -1019,7 +1141,7 @@ fn winhttp_get_redirect_location(url: &str, timeout_ms: i32) -> Result<String, S
     }
 }
 
-fn winhttp_download_file<F: FnMut(u8)>(
+pub(crate) fn winhttp_download_file<F: FnMut(u8)>(
     url: &str,
     dest_path: &Path,
     timeout_ms: i32,
@@ -1125,16 +1247,57 @@ fn fetch_github_manifest() -> Result<ReleaseManifest, String> {
 // ============================================================================
 
 enum StoreCheckResult {
+    #[cfg(feature = "store-plus")]
     UpToDate,
+    #[cfg(feature = "store-plus")]
     UpdateAvailable { version_label: String },
     Fallback(String),
 }
 
+#[cfg(feature = "store-plus")]
+fn await_store_update_op<T>(
+    op: IAsyncOperation<T>,
+    timeout: Duration,
+) -> windows::core::Result<T>
+where
+    T: windows_core::RuntimeType + Clone + 'static,
+{
+    let signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let sig_cb = Arc::clone(&signal);
+    let handler = AsyncOperationCompletedHandler::<T>::new(move |_op, _status| {
+        crate::diagnostics::guard_ffi(
+            "updater::await_store_update_op",
+            || Ok(()),
+            || {
+                if let Ok(mut done) = sig_cb.0.lock() {
+                    *done = true;
+                    sig_cb.1.notify_all();
+                }
+                Ok(())
+            },
+        )
+    });
+    op.SetCompleted(&handler)?;
+    if let Ok(guard) = signal.0.lock() {
+        let _ = signal.1.wait_timeout_while(guard, timeout, |done| !*done);
+    }
+    if op.Status().ok() != Some(AsyncStatus::Completed) {
+        let _ = op.Cancel();
+        return Err(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::ERROR_TIMEOUT.to_hresult(),
+        ));
+    }
+    op.GetResults()
+}
+
+#[cfg(feature = "store-plus")]
 fn check_store_updates_blocking(owner_hwnd_raw: isize) -> StoreCheckResult {
     use windows::Services::Store::StoreContext;
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+    // Background Store checks have no message loop — initialize MTA so WinRT async completion
+    // callbacks never deadlock waiting for STA marshaling.
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
     let res = (|| -> windows::core::Result<StoreCheckResult> {
         let ctx = StoreContext::GetDefault()?;
         if owner_hwnd_raw != 0 {
@@ -1144,7 +1307,8 @@ fn check_store_updates_blocking(owner_hwnd_raw: isize) -> StoreCheckResult {
                 }
             }
         }
-        let updates = ctx.GetAppAndOptionalStorePackageUpdatesAsync()?.join()?;
+        let op = ctx.GetAppAndOptionalStorePackageUpdatesAsync()?;
+        let updates = await_store_update_op(op, Duration::from_secs(12))?;
         let count = updates.Size()?;
         if count == 0 {
             return Ok(StoreCheckResult::UpToDate);
@@ -1173,6 +1337,12 @@ fn check_store_updates_blocking(owner_hwnd_raw: isize) -> StoreCheckResult {
     }
 }
 
+#[cfg(not(feature = "store-plus"))]
+fn check_store_updates_blocking(_owner_hwnd_raw: isize) -> StoreCheckResult {
+    StoreCheckResult::Fallback("Updates managed via Microsoft Store".to_string())
+}
+
+#[cfg(feature = "store-plus")]
 fn bind_store_context_hwnd(ctx: &StoreContext, owner_hwnd: HWND) {
     if !owner_hwnd.0.is_null() {
         if let Ok(init_win) = ctx.cast::<IInitializeWithWindow>() {
@@ -1183,17 +1353,19 @@ fn bind_store_context_hwnd(ctx: &StoreContext, owner_hwnd: HWND) {
     }
 }
 
+#[cfg(feature = "store-plus")]
 #[allow(dead_code)]
 fn fetch_store_updates_blocking(
     owner_hwnd_raw: isize,
 ) -> Option<(u32, AgileReference<IVectorView<StorePackageUpdate>>)> {
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
     let res = (|| -> windows::core::Result<(u32, AgileReference<IVectorView<StorePackageUpdate>>)> {
         let ctx = StoreContext::GetDefault()?;
         bind_store_context_hwnd(&ctx, HWND(owner_hwnd_raw as *mut c_void));
-        let updates = ctx.GetAppAndOptionalStorePackageUpdatesAsync()?.join()?;
+        let op = ctx.GetAppAndOptionalStorePackageUpdatesAsync()?;
+        let updates = await_store_update_op(op, Duration::from_secs(12))?;
         let count = updates.Size()?;
         let agile = AgileReference::new(&updates)?;
         Ok((count, agile))
@@ -1217,7 +1389,9 @@ pub struct UpdateManager {
     quit_requested: Arc<AtomicBool>,
     epoch_dirty: Arc<AtomicBool>,
     store_ui_phase: Arc<AtomicU8>,
+    #[cfg(feature = "store-plus")]
     store_pending_owner: Arc<AtomicIsize>,
+    #[cfg(feature = "store-plus")]
     store_pending_updates: Arc<Mutex<Option<AgileReference<IVectorView<StorePackageUpdate>>>>>,
 }
 
@@ -1231,7 +1405,9 @@ impl UpdateManager {
             quit_requested: Arc::new(AtomicBool::new(false)),
             epoch_dirty: Arc::new(AtomicBool::new(false)),
             store_ui_phase: Arc::new(AtomicU8::new(STORE_PHASE_NONE)),
+            #[cfg(feature = "store-plus")]
             store_pending_owner: Arc::new(AtomicIsize::new(0)),
+            #[cfg(feature = "store-plus")]
             store_pending_updates: Arc::new(Mutex::new(None)),
         }
     }
@@ -1307,11 +1483,13 @@ impl UpdateManager {
                     if let Ok(mut st) = state_arc.lock() {
                         st.checked_at_epoch = Some(now);
                         match outcome {
+                            #[cfg(feature = "store-plus")]
                             StoreCheckResult::UpToDate => {
                                 st.stage = UpdateStage::UpToDate;
                                 st.available_version = None;
                                 st.status_text = format!("Up to date (v{} • Store)", CURRENT_VERSION);
                             }
+                            #[cfg(feature = "store-plus")]
                             StoreCheckResult::UpdateAvailable { version_label } => {
                                 st.stage = UpdateStage::Available;
                                 st.available_version = Some(version_label.clone());
@@ -1439,6 +1617,7 @@ impl UpdateManager {
     ///    `RequestDownload` with live `%` progress — never blocked by running MSIX files).
     /// 3. Once downloaded, cleanly signals `AutumnWatchdog.exe` to exit, registers Windows
     ///    `RegisterApplicationRestart("--settings")`, and triggers UI-thread Store deployment.
+    #[cfg(feature = "store-plus")]
     #[allow(dead_code)]
     fn start_store_install(&self, owner_hwnd: HWND) {
         {
@@ -1490,6 +1669,7 @@ impl UpdateManager {
         });
     }
 
+    #[cfg(feature = "store-plus")]
     fn effective_store_owner_hwnd(&self, fallback_hwnd: HWND) -> HWND {
         let saved = self.store_pending_owner.load(Ordering::Acquire);
         if saved != 0 {
@@ -1503,6 +1683,7 @@ impl UpdateManager {
 
     /// **Must be called on the Win32 STA UI thread** (from `WM_APP_UPDATE_STATE`).
     /// Downloads Store update packages first without deploying, streaming live `%` progress.
+    #[cfg(feature = "store-plus")]
     pub fn run_store_download_on_ui_thread(&self, fallback_hwnd: HWND, force_interactive: bool) {
         let updates = self
             .store_pending_updates
@@ -1543,37 +1724,43 @@ impl UpdateManager {
                 StorePackageUpdateResult,
                 StorePackageUpdateStatus,
             >::new(move |_op, status_ref| {
-                if let Some(s) = status_ref.as_ref() {
-                    let pct = store_update_progress_pct(
-                        s.TotalDownloadProgress,
-                        s.PackageDownloadProgress,
-                    );
-                    let mut changed = false;
-                    if let Ok(mut st) = state_prog.lock() {
-                        let new_txt = match s.PackageUpdateState {
-                            StorePackageUpdateState::Deploying => {
-                                "Installing Microsoft Store update...".to_string()
+                crate::diagnostics::guard_ffi(
+                    "updater::dl_progress",
+                    || Ok(()),
+                    || {
+                        if let Some(s) = status_ref.as_ref() {
+                            let pct = store_update_progress_pct(
+                                s.TotalDownloadProgress,
+                                s.PackageDownloadProgress,
+                            );
+                            let mut changed = false;
+                            if let Ok(mut st) = state_prog.lock() {
+                                let new_txt = match s.PackageUpdateState {
+                                    StorePackageUpdateState::Deploying => {
+                                        "Installing Microsoft Store update...".to_string()
+                                    }
+                                    _ if pct > 0 => format!("Downloading Store update... {}%", pct),
+                                    _ => "Downloading Store update...".to_string(),
+                                };
+                                if st.progress_pct != pct || st.status_text != new_txt {
+                                    st.stage = if s.PackageUpdateState == StorePackageUpdateState::Deploying
+                                    {
+                                        UpdateStage::Applying
+                                    } else {
+                                        UpdateStage::Downloading
+                                    };
+                                    st.progress_pct = pct;
+                                    st.status_text = new_txt;
+                                    changed = true;
+                                }
                             }
-                            _ if pct > 0 => format!("Downloading Store update... {}%", pct),
-                            _ => "Downloading Store update...".to_string(),
-                        };
-                        if st.progress_pct != pct || st.status_text != new_txt {
-                            st.stage = if s.PackageUpdateState == StorePackageUpdateState::Deploying
-                            {
-                                UpdateStage::Applying
-                            } else {
-                                UpdateStage::Downloading
-                            };
-                            st.progress_pct = pct;
-                            st.status_text = new_txt;
-                            changed = true;
+                            if changed {
+                                Self::post_notify(notify_hwnd, notify_msg);
+                            }
                         }
-                    }
-                    if changed {
-                        Self::post_notify(notify_hwnd, notify_msg);
-                    }
-                }
-                Ok(())
+                        Ok(())
+                    },
+                )
             });
             let _ = op.SetProgress(&prog_handler);
 
@@ -1583,63 +1770,69 @@ impl UpdateManager {
                 StorePackageUpdateResult,
                 StorePackageUpdateStatus,
             >::new(move |op_ref, async_status| {
-                let overall = if async_status == AsyncStatus::Completed {
-                    op_ref
-                        .as_ref()
-                        .and_then(|o| o.GetResults().ok())
-                        .and_then(|r| r.OverallState().ok())
-                } else {
-                    None
-                };
-                match overall {
-                    Some(StorePackageUpdateState::Completed) => {
-                        if let Ok(mut st) = state_done.lock() {
-                            st.stage = UpdateStage::Applying;
-                            st.progress_pct = 100;
-                            st.status_text = "Installing Microsoft Store update...".to_string();
+                crate::diagnostics::guard_ffi(
+                    "updater::dl_completed",
+                    || Ok(()),
+                    || {
+                        let overall = if async_status == AsyncStatus::Completed {
+                            op_ref
+                                .as_ref()
+                                .and_then(|o| o.GetResults().ok())
+                                .and_then(|r| r.OverallState().ok())
+                        } else {
+                            None
+                        };
+                        match overall {
+                            Some(StorePackageUpdateState::Completed) => {
+                                if let Ok(mut st) = state_done.lock() {
+                                    st.stage = UpdateStage::Applying;
+                                    st.progress_pct = 100;
+                                    st.status_text = "Installing Microsoft Store update...".to_string();
+                                }
+                                phase_done.store(STORE_PHASE_PREPARE_AND_DEPLOY, Ordering::Release);
+                            }
+                            _ if can_silent => {
+                                // Silent download unavailable/paused (e.g. metered network or Store consent needed) —
+                                // automatically fall back once to interactive UI-thread Store download prompt.
+                                if let Ok(mut st) = state_done.lock() {
+                                    st.stage = UpdateStage::Downloading;
+                                    st.status_text = "Requesting Microsoft Store download...".to_string();
+                                }
+                                phase_done.store(STORE_PHASE_DOWNLOAD_INTERACTIVE, Ordering::Release);
+                            }
+                            Some(StorePackageUpdateState::Canceled) => {
+                                if let Ok(mut st) = state_done.lock() {
+                                    st.stage = UpdateStage::Available;
+                                    st.progress_pct = 0;
+                                    st.status_text = "Store update canceled".to_string();
+                                }
+                            }
+                            Some(StorePackageUpdateState::ErrorLowBattery) => {
+                                if let Ok(mut st) = state_done.lock() {
+                                    st.stage = UpdateStage::Error;
+                                    st.status_text = "Low battery — plug in to update".to_string();
+                                }
+                            }
+                            Some(StorePackageUpdateState::ErrorWiFiRecommended)
+                            | Some(StorePackageUpdateState::ErrorWiFiRequired) => {
+                                if let Ok(mut st) = state_done.lock() {
+                                    st.stage = UpdateStage::StoreFallback;
+                                    st.status_text =
+                                        "Wi-Fi required — open Microsoft Store to resume".to_string();
+                                }
+                            }
+                            _ => {
+                                if let Ok(mut st) = state_done.lock() {
+                                    st.stage = UpdateStage::StoreFallback;
+                                    st.status_text =
+                                        "Store paused — open Microsoft Store to resume".to_string();
+                                }
+                            }
                         }
-                        phase_done.store(STORE_PHASE_PREPARE_AND_DEPLOY, Ordering::Release);
-                    }
-                    _ if can_silent => {
-                        // Silent download unavailable/paused (e.g. metered network or Store consent needed) —
-                        // automatically fall back once to interactive UI-thread Store download prompt.
-                        if let Ok(mut st) = state_done.lock() {
-                            st.stage = UpdateStage::Downloading;
-                            st.status_text = "Requesting Microsoft Store download...".to_string();
-                        }
-                        phase_done.store(STORE_PHASE_DOWNLOAD_INTERACTIVE, Ordering::Release);
-                    }
-                    Some(StorePackageUpdateState::Canceled) => {
-                        if let Ok(mut st) = state_done.lock() {
-                            st.stage = UpdateStage::Available;
-                            st.progress_pct = 0;
-                            st.status_text = "Store update canceled".to_string();
-                        }
-                    }
-                    Some(StorePackageUpdateState::ErrorLowBattery) => {
-                        if let Ok(mut st) = state_done.lock() {
-                            st.stage = UpdateStage::Error;
-                            st.status_text = "Low battery — plug in to update".to_string();
-                        }
-                    }
-                    Some(StorePackageUpdateState::ErrorWiFiRecommended)
-                    | Some(StorePackageUpdateState::ErrorWiFiRequired) => {
-                        if let Ok(mut st) = state_done.lock() {
-                            st.stage = UpdateStage::StoreFallback;
-                            st.status_text =
-                                "Wi-Fi required — open Microsoft Store to resume".to_string();
-                        }
-                    }
-                    _ => {
-                        if let Ok(mut st) = state_done.lock() {
-                            st.stage = UpdateStage::StoreFallback;
-                            st.status_text =
-                                "Store paused — open Microsoft Store to resume".to_string();
-                        }
-                    }
-                }
-                Self::post_notify(notify_hwnd, notify_msg);
-                Ok(())
+                        Self::post_notify(notify_hwnd, notify_msg);
+                        Ok(())
+                    },
+                )
             });
             op.SetCompleted(&done_handler)?;
             Ok(can_silent)
@@ -1659,6 +1852,7 @@ impl UpdateManager {
 
     /// **Must be called on the Win32 STA UI thread** AFTER `AutumnWatchdog.exe` has cleanly exited
     /// and `RegisterApplicationRestart("--settings")` has been registered.
+    #[cfg(feature = "store-plus")]
     pub fn run_store_deploy_on_ui_thread(&self, fallback_hwnd: HWND) {
         let updates = self
             .store_pending_updates
@@ -1701,19 +1895,25 @@ impl UpdateManager {
                 StorePackageUpdateResult,
                 StorePackageUpdateStatus,
             >::new(move |_op, status_ref| {
-                if let Some(s) = status_ref.as_ref() {
-                    let pct = store_update_progress_pct(
-                        s.TotalDownloadProgress,
-                        s.PackageDownloadProgress,
-                    );
-                    if let Ok(mut st) = state_prog.lock() {
-                        st.stage = UpdateStage::Applying;
-                        st.progress_pct = pct.max(st.progress_pct);
-                        st.status_text = "Installing update — restarting shortly...".to_string();
-                    }
-                    Self::post_notify(notify_hwnd, notify_msg);
-                }
-                Ok(())
+                crate::diagnostics::guard_ffi(
+                    "updater::deploy_progress",
+                    || Ok(()),
+                    || {
+                        if let Some(s) = status_ref.as_ref() {
+                            let pct = store_update_progress_pct(
+                                s.TotalDownloadProgress,
+                                s.PackageDownloadProgress,
+                            );
+                            if let Ok(mut st) = state_prog.lock() {
+                                st.stage = UpdateStage::Applying;
+                                st.progress_pct = pct.max(st.progress_pct);
+                                st.status_text = "Installing update — restarting shortly...".to_string();
+                            }
+                            Self::post_notify(notify_hwnd, notify_msg);
+                        }
+                        Ok(())
+                    },
+                )
             });
             let _ = op.SetProgress(&prog_handler);
 
@@ -1724,59 +1924,65 @@ impl UpdateManager {
                 StorePackageUpdateResult,
                 StorePackageUpdateStatus,
             >::new(move |op_ref, async_status| {
-                let overall = if async_status == AsyncStatus::Completed {
-                    op_ref
-                        .as_ref()
-                        .and_then(|o| o.GetResults().ok())
-                        .and_then(|r| r.OverallState().ok())
-                } else {
-                    None
-                };
-                match overall {
-                    Some(StorePackageUpdateState::Completed) => {
-                        if let Ok(mut st) = state_done.lock() {
-                            st.stage = UpdateStage::UpToDate;
-                            st.available_version = None;
-                            st.progress_pct = 100;
-                            st.status_text = "Store update installed — restarting...".to_string();
+                crate::diagnostics::guard_ffi(
+                    "updater::deploy_completed",
+                    || Ok(()),
+                    || {
+                        let overall = if async_status == AsyncStatus::Completed {
+                            op_ref
+                                .as_ref()
+                                .and_then(|o| o.GetResults().ok())
+                                .and_then(|r| r.OverallState().ok())
+                        } else {
+                            None
+                        };
+                        match overall {
+                            Some(StorePackageUpdateState::Completed) => {
+                                if let Ok(mut st) = state_done.lock() {
+                                    st.stage = UpdateStage::UpToDate;
+                                    st.available_version = None;
+                                    st.progress_pct = 100;
+                                    st.status_text = "Store update installed — restarting...".to_string();
+                                }
+                                quit_done.store(true, Ordering::Release);
+                            }
+                            Some(StorePackageUpdateState::Canceled) => {
+                                if let Ok(mut st) = state_done.lock() {
+                                    st.stage = UpdateStage::Available;
+                                    st.progress_pct = 0;
+                                    st.status_text = "Store update canceled".to_string();
+                                }
+                                phase_done.store(STORE_PHASE_REARM_WATCHDOG, Ordering::Release);
+                            }
+                            Some(StorePackageUpdateState::ErrorLowBattery) => {
+                                if let Ok(mut st) = state_done.lock() {
+                                    st.stage = UpdateStage::Error;
+                                    st.status_text = "Low battery — plug in to update".to_string();
+                                }
+                                phase_done.store(STORE_PHASE_REARM_WATCHDOG, Ordering::Release);
+                            }
+                            Some(StorePackageUpdateState::ErrorWiFiRecommended)
+                            | Some(StorePackageUpdateState::ErrorWiFiRequired) => {
+                                if let Ok(mut st) = state_done.lock() {
+                                    st.stage = UpdateStage::StoreFallback;
+                                    st.status_text =
+                                        "Wi-Fi required — open Microsoft Store to finish".to_string();
+                                }
+                                phase_done.store(STORE_PHASE_REARM_WATCHDOG, Ordering::Release);
+                            }
+                            _ => {
+                                if let Ok(mut st) = state_done.lock() {
+                                    st.stage = UpdateStage::StoreFallback;
+                                    st.status_text =
+                                        "Open Microsoft Store to finish install".to_string();
+                                }
+                                phase_done.store(STORE_PHASE_REARM_WATCHDOG, Ordering::Release);
+                            }
                         }
-                        quit_done.store(true, Ordering::Release);
-                    }
-                    Some(StorePackageUpdateState::Canceled) => {
-                        if let Ok(mut st) = state_done.lock() {
-                            st.stage = UpdateStage::Available;
-                            st.progress_pct = 0;
-                            st.status_text = "Store update canceled".to_string();
-                        }
-                        phase_done.store(STORE_PHASE_REARM_WATCHDOG, Ordering::Release);
-                    }
-                    Some(StorePackageUpdateState::ErrorLowBattery) => {
-                        if let Ok(mut st) = state_done.lock() {
-                            st.stage = UpdateStage::Error;
-                            st.status_text = "Low battery — plug in to update".to_string();
-                        }
-                        phase_done.store(STORE_PHASE_REARM_WATCHDOG, Ordering::Release);
-                    }
-                    Some(StorePackageUpdateState::ErrorWiFiRecommended)
-                    | Some(StorePackageUpdateState::ErrorWiFiRequired) => {
-                        if let Ok(mut st) = state_done.lock() {
-                            st.stage = UpdateStage::StoreFallback;
-                            st.status_text =
-                                "Wi-Fi required — open Microsoft Store to finish".to_string();
-                        }
-                        phase_done.store(STORE_PHASE_REARM_WATCHDOG, Ordering::Release);
-                    }
-                    _ => {
-                        if let Ok(mut st) = state_done.lock() {
-                            st.stage = UpdateStage::StoreFallback;
-                            st.status_text =
-                                "Open Microsoft Store to finish install".to_string();
-                        }
-                        phase_done.store(STORE_PHASE_REARM_WATCHDOG, Ordering::Release);
-                    }
-                }
-                Self::post_notify(notify_hwnd, notify_msg);
-                Ok(())
+                        Self::post_notify(notify_hwnd, notify_msg);
+                        Ok(())
+                    },
+                )
             });
             op.SetCompleted(&done_handler)?;
             Ok(())
@@ -1792,6 +1998,12 @@ impl UpdateManager {
             Self::post_notify(notify_hwnd, notify_msg);
         }
     }
+
+    #[cfg(not(feature = "store-plus"))]
+    pub fn run_store_download_on_ui_thread(&self, _fallback_hwnd: HWND, _force_interactive: bool) {}
+
+    #[cfg(not(feature = "store-plus"))]
+    pub fn run_store_deploy_on_ui_thread(&self, _fallback_hwnd: HWND) {}
 
     fn start_setup_exe_install(&self, snap: UpdateSnapshot) {
         let Some(url) = snap.download_url.clone() else {
@@ -2219,6 +2431,8 @@ mod tests {
         assert!(!is_newer_version("2.2.1", &m.version));
         assert!(!is_newer_version("2.2.2", &m.version));
         assert!(!is_newer_version("2.2.3", &m.version));
+        assert!(!is_newer_version("2.2.4", &m.version));
+        assert!(!is_newer_version("2.2.5", &m.version));
 
         // Store MUST NEVER resolve any GitHub asset
         assert!(resolve_channel_asset(UpdateChannel::Store, &m).is_none());

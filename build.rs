@@ -14,6 +14,9 @@ fn emit_bin_res(bin: &str, res: &str) {
 }
 
 fn main() {
+    // Reserve 8 MB main-thread stack (virtual reserve only; commits 4 KB pages on demand)
+    // so deep Win32/Direct2D/Settings Studio call chains never hit STATUS_STACK_OVERFLOW (0xc00000fd).
+    println!("cargo:rustc-link-arg-bin=AutumnDeck=/STACK:8388608");
     emit_bin_res("AutumnDeck", "assets/AutumnDeck.res");
     emit_bin_res("AutumnWatchdog", "assets/AutumnWatchdog.res");
 }

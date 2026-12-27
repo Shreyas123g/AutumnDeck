@@ -29,3 +29,6 @@ Data/
 github recovery code/
 scratch/
 generate_screenshots.py
+assets/notch_plus/
+listingData-*.csv
+cloudflare-ratings-worker/

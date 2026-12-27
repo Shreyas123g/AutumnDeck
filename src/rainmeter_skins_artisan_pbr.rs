@@ -113,13 +113,17 @@ thread_local! {
 pub fn evict_rt(rt: &ID2D1RenderTarget) {
     let rt_ptr = rt.as_raw() as usize;
     ARTISAN_PBR_CACHE.with(|c| {
-        c.borrow_mut().entries.retain(|k, _| k.rt_ptr != rt_ptr);
+        if let Ok(mut cache) = c.try_borrow_mut() {
+            cache.entries.retain(|k, _| k.rt_ptr != rt_ptr);
+        }
     });
 }
 
 pub fn evict_all() {
     ARTISAN_PBR_CACHE.with(|c| {
-        c.borrow_mut().entries.clear();
+        if let Ok(mut cache) = c.try_borrow_mut() {
+            cache.entries.clear();
+        }
     });
 }
 
@@ -921,7 +925,7 @@ unsafe fn get_or_bake(
         accent_rgb,
         kind,
     };
-    if let Some(bmp) = ARTISAN_PBR_CACHE.with(|c| c.borrow_mut().get(key)) {
+    if let Some(bmp) = ARTISAN_PBR_CACHE.with(|c| c.try_borrow_mut().ok().and_then(|mut m| m.get(key))) {
         return Some(bmp);
     }
     let (w, h, pixels) = match kind {
@@ -948,7 +952,11 @@ unsafe fn get_or_bake(
         }
     };
     let bmp = upload_bgra_bitmap(rt, w, h, &pixels)?;
-    ARTISAN_PBR_CACHE.with(|c| c.borrow_mut().insert(key, bmp.clone()));
+    ARTISAN_PBR_CACHE.with(|c| {
+        if let Ok(mut m) = c.try_borrow_mut() {
+            m.insert(key, bmp.clone());
+        }
+    });
     Some(bmp)
 }
 
@@ -1304,6 +1312,197 @@ mod tests {
                 bmp.extend_from_slice(&combined[y * row_stride..(y + 1) * row_stride]);
             }
             let _ = std::fs::write(format!("{}\\11_tourbillon_motion.bmp", dir), bmp);
+        }
+    }
+
+    #[test]
+    fn tourbillon_day_night_subdial_rotates_24h_smoothly() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        use windows::core::Interface;
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Direct2D::Common::{
+            D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+        };
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+            D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
+            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        };
+        use super::super::artisan::{draw_tourbillon_day_night_subdial, tourbillon_day_night_angles};
+
+        // Verify 24h orbital math:
+        // 06:00 -> Sun at 9-o'clock left (cos=-1, sin=0)
+        let (f6, a6) = tourbillon_day_night_angles(6, 0, 0);
+        assert!((f6 - 0.25).abs() < 1e-4);
+        assert!((a6.cos() - (-1.0)).abs() < 1e-4 && a6.sin().abs() < 1e-4);
+        // 12:00 -> Sun at 12-o'clock zenith (cos=0, sin=-1)
+        let (f12, a12) = tourbillon_day_night_angles(12, 0, 0);
+        assert!((f12 - 0.50).abs() < 1e-4);
+        assert!(a12.cos().abs() < 1e-4 && (a12.sin() - (-1.0)).abs() < 1e-4);
+        // 18:00 -> Sun at 3-o'clock right (cos=+1, sin=0)
+        let (f18, a18) = tourbillon_day_night_angles(18, 0, 0);
+        assert!((f18 - 0.75).abs() < 1e-4);
+        assert!((a18.cos() - 1.0).abs() < 1e-4 && a18.sin().abs() < 1e-4);
+        // 00:00 -> Sun at 6-o'clock nadir (cos=0, sin=+1) so Moon sits at 12-o'clock zenith (-PI/2)
+        let (f0, a0) = tourbillon_day_night_angles(0, 0, 0);
+        assert!(f0.abs() < 1e-4);
+        assert!(a0.cos().abs() < 1e-4 && (a0.sin() - 1.0).abs() < 1e-4);
+        assert!(((a0 + PI).sin() - (-FRAC_PI_2.sin())).abs() < 1e-4);
+
+        // Render 4 times of day (06:00 Dawn, 12:00 Noon, 18:00 Sunset, 22:00 Night)
+        let fw = 220i32;
+        let fh = 220i32;
+        let render_subdial = |hour: u32, min: u32| -> Vec<u8> {
+            unsafe {
+                let d2d: ID2D1Factory =
+                    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap();
+                let hdc = CreateCompatibleDC(None);
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: fw,
+                        biHeight: -fh,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+                let hbmp =
+                    CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+                let old = SelectObject(hdc, hbmp.into());
+                let props = D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    ..Default::default()
+                };
+                let dc_rt = d2d.CreateDCRenderTarget(&props).unwrap();
+                let rc = RECT { left: 0, top: 0, right: fw, bottom: fh };
+                dc_rt.BindDC(hdc, &rc).unwrap();
+                let rt: ID2D1RenderTarget = dc_rt.cast().unwrap();
+                rt.BeginDraw();
+                rt.Clear(Some(&D2D1_COLOR_F { r: 0.05, g: 0.06, b: 0.09, a: 1.0 }));
+                let (df, _) = tourbillon_day_night_angles(hour, min, 0);
+                draw_tourbillon_day_night_subdial(
+                    &rt,
+                    fw as f32 * 0.5,
+                    fh as f32 * 0.5,
+                    76.0,
+                    2.05,
+                    0xD4A359,
+                    1.0,
+                    df,
+                    None,
+                );
+                let _ = rt.EndDraw(None, None);
+                let px = std::slice::from_raw_parts(bits as *const u8, (fw * fh * 4) as usize)
+                    .to_vec();
+                SelectObject(hdc, old);
+                let _ = DeleteObject(hbmp.into());
+                let _ = DeleteDC(hdc);
+                px
+            }
+        };
+
+        let midnight = render_subdial(0, 0);
+        let dawn = render_subdial(6, 0);
+        let morning = render_subdial(9, 30);
+        let noon = render_subdial(12, 0);
+        let sunset = render_subdial(18, 0);
+        let night_2247 = render_subdial(22, 47);
+
+        // Noon top half must be dramatically brighter/bluer than Night top half
+        let avg_top_luma = |buf: &[u8]| -> f32 {
+            let mut sum = 0.0f64;
+            let mut cnt = 0usize;
+            for y in 42..98usize {
+                for x in 72..148usize {
+                    let off = (y * (fw as usize) + x) * 4;
+                    sum += 0.114 * buf[off] as f64
+                        + 0.587 * buf[off + 1] as f64
+                        + 0.299 * buf[off + 2] as f64;
+                    cnt += 1;
+                }
+            }
+            (sum / cnt.max(1) as f64) as f32
+        };
+        let noon_luma = avg_top_luma(&noon);
+        let night_luma = avg_top_luma(&night_2247);
+        assert!(
+            noon_luma > night_luma + 45.0,
+            "Noon top sky ({:.1}) must be visibly brighter than 22:47 Night top sky ({:.1})",
+            noon_luma,
+            night_luma
+        );
+
+        // Regression test for Screenshot 1 (22:47): right upper quadrant above horizon must have ZERO bright daytime sky blue!
+        let mut bright_day_blue_at_night = 0usize;
+        for y in 42..114usize {
+            for x in 110..176usize {
+                let dx = x as f32 - 110.0;
+                let dy = y as f32 - 110.0;
+                if dx * dx + dy * dy <= 68.0 * 68.0 {
+                    let off = (y * (fw as usize) + x) * 4;
+                    let (b, g, r) = (night_2247[off], night_2247[off + 1], night_2247[off + 2]);
+                    // Bright cyan/azure daytime sky has high G (> 130) & high B (> 165) while R < G
+                    if b > 165 && g > 130 && r < g {
+                        bright_day_blue_at_night += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            bright_day_blue_at_night, 0,
+            "At 22:47 night, lower-right sky must NEVER leak daytime azure blue above the horizon bridge (leaked {} px)",
+            bright_day_blue_at_night
+        );
+
+        if let Ok(dir) = std::env::var("AUTUMN_VERIFY_4K_DIR") {
+            let panels = [&midnight, &dawn, &morning, &noon, &sunset, &night_2247];
+            let cw = (fw * panels.len() as i32) as u32;
+            let ch = fh as u32;
+            let row_stride = (cw * 4) as usize;
+            let panel_stride = (fw * 4) as usize;
+            let mut combined = vec![0u8; row_stride * (ch as usize)];
+            for (idx, panel) in panels.iter().enumerate() {
+                for y in 0..fh as usize {
+                    let dst = y * row_stride + idx * panel_stride;
+                    let src = y * panel_stride;
+                    combined[dst..dst + panel_stride]
+                        .copy_from_slice(&panel[src..src + panel_stride]);
+                }
+            }
+            let img_size = combined.len() as u32;
+            let file_size = 54 + img_size;
+            let mut bmp = Vec::with_capacity(file_size as usize);
+            bmp.extend_from_slice(b"BM");
+            bmp.extend_from_slice(&file_size.to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&54u32.to_le_bytes());
+            bmp.extend_from_slice(&40u32.to_le_bytes());
+            bmp.extend_from_slice(&cw.to_le_bytes());
+            bmp.extend_from_slice(&ch.to_le_bytes());
+            bmp.extend_from_slice(&1u16.to_le_bytes());
+            bmp.extend_from_slice(&32u16.to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&img_size.to_le_bytes());
+            bmp.extend_from_slice(&2835i32.to_le_bytes());
+            bmp.extend_from_slice(&2835i32.to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            for y in (0..ch as usize).rev() {
+                bmp.extend_from_slice(&combined[y * row_stride..(y + 1) * row_stride]);
+            }
+            let _ = std::fs::write(format!("{}\\12_tourbillon_day_night_6x.bmp", dir), bmp);
         }
     }
 }

@@ -66,7 +66,7 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, EnumChildWindows, FindWindowExW, FindWindowW, GetCursorPos,
-    GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
+    GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsWindow,
     IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW, SendMessageTimeoutW,
     SetWindowPos, ShowWindow, UpdateLayeredWindow, GWL_EXSTYLE, GW_HWNDNEXT, GW_HWNDPREV,
     HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED,
@@ -765,6 +765,16 @@ pub struct TaskbarRipple {
     pub max_age: f32,
     pub strength: f32,
     pub active: bool,
+}
+
+/// Allocates a boxed fixed-size array of default `VizSnapshot` values directly on the heap
+/// without staging `[VizSnapshot; N]` (up to ~314 KB) on the thread stack.
+#[inline(never)]
+pub fn alloc_viz_box<const N: usize>() -> Box<[VizSnapshot; N]> {
+    let boxed_slice: Box<[VizSnapshot]> = vec![VizSnapshot::default(); N].into_boxed_slice();
+    boxed_slice
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("vec len matches const generic N"))
 }
 
 #[derive(Clone, Copy)]
@@ -1844,6 +1854,39 @@ const WM_APP_TAP_APPLY: u32 = 0x0400 + 77;
 const WM_APP_TAP_DETACH: u32 = 0x0400 + 78;
 #[allow(dead_code)]
 const WM_APP_TAP_STATS: u32 = 0x0400 + 81;
+const WM_APP_TAP_OVERFLOW_APPLY: u32 = 0x0400 + 82;
+const WM_APP_TAP_OVERFLOW_STATS: u32 = 0x0400 + 83;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OverflowTapStats {
+    pub roots: u8,
+    pub styled: u8,
+    pub active: bool,
+}
+
+#[inline]
+pub(crate) fn unpack_overflow_tap_stats(raw: usize) -> OverflowTapStats {
+    let v = raw as u32;
+    OverflowTapStats {
+        roots: (v & 0xFF) as u8,
+        styled: ((v >> 16) & 0xFF) as u8,
+        active: (v & 0x8000_0000) != 0,
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OverflowTapSharedConfig {
+    version: u32,
+    active: u32,
+    mode: u32,
+    bg_argb: u32,
+    border_argb: u32,
+    corner_rad: u32,
+    stats_pid: u32,
+    stats_seq: u32,
+    stats_packed: u32,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TapStats {
@@ -1877,6 +1920,10 @@ pub(crate) fn tap_stats_confirm_transparent(stats: &[TapStats], full_scan_done: 
 
 const CLSID_AUTUMN_XAML_TAP: GUID = GUID::from_u128(0x9b4b6b71_3f5d_4b48_9b72_5c8312a0f004);
 
+/// Process-wide guard serializing `InitializeXamlDiagnosticsEx` across BOTH Taskbar TAP and
+/// Overflow TAP so two background threads NEVER probe Explorer's XAML threads concurrently.
+static GLOBAL_TAP_CONNECTING: AtomicBool = AtomicBool::new(false);
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct TapSharedConfig {
@@ -1884,6 +1931,10 @@ struct TapSharedConfig {
     active: u32,
     tint_argb: u32,
     border_argb: u32,
+    stats_pid: u32,
+    stats_seq: u32,
+    slot_tid: [u32; 4],
+    slot_stats: [u32; 4],
 }
 
 #[repr(C)]
@@ -1946,29 +1997,48 @@ impl Drop for ComMtaGuard {
     }
 }
 
-/// Explorer XAML TAP DLL injection (`InitializeXamlDiagnosticsEx`) is disabled permanently:
-/// injecting into `explorer.exe` caused Explorer AppHang freezes and shell crashes on Windows 11.
-/// Taskbar Styler uses its own click-through D2D layered overlay above the taskbar instead.
+/// Explorer XAML TAP v7 (`AutumnXamlTap.dll`) hides Windows 11's native taskbar background
+/// rectangles (`BackgroundFill`, `BackgroundStroke`, `ScreenEdgeStroke`) using early-exit,
+/// paced off-thread probing and non-blocking async messaging so Explorer XAML never hangs.
 pub const ENABLE_EXPLORER_TAP_INJECTION: bool = true;
 
-#[allow(dead_code)]
 pub(crate) fn any_tid_matches(tray_tids: &[u32], tap_tids: &[u32]) -> bool {
     tray_tids.iter().any(|t| *t != 0 && tap_tids.contains(t))
 }
 
-#[allow(dead_code)]
+/// Returns true only when EVERY taskbar window's thread-ID group (root `Shell_TrayWnd` /
+/// `Shell_SecondaryTrayWnd` + its child `DesktopWindowContentBridge` / `CoreWindow` threads)
+/// has at least one attached `AutumnTapMsgWndV9` on a matching XAML thread.
+/// Prevents Win11 24H2/26H2 shadow `DesktopWindowXamlSource` threads (e.g. a 1x1 hidden
+/// `CoreWindow` at `VisualDiagConnection1` that reports `has_repeater=true, hidden=0`) from
+/// short-circuiting the scan before reaching the real visible `Shell_TrayWnd` XAML thread.
+pub(crate) fn tray_tid_groups_satisfied(tray_tid_groups: &[Vec<u32>], tap_tids: &[u32]) -> bool {
+    if tray_tid_groups.is_empty() {
+        return !tap_tids.is_empty();
+    }
+    tray_tid_groups
+        .iter()
+        .all(|tids| tids.is_empty() || any_tid_matches(tids, tap_tids))
+}
+
 fn collect_tray_thread_ids(tray_hwnd: HWND) -> Vec<u32> {
     let mut tids = Vec::new();
     if tray_hwnd.0.is_null() {
         return tids;
     }
     unsafe extern "system" fn enum_child_tid(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let out = &mut *(lparam.0 as *mut Vec<u32>);
-        let tid = GetWindowThreadProcessId(hwnd, None);
-        if tid != 0 && !out.contains(&tid) {
-            out.push(tid);
-        }
-        BOOL(1)
+        crate::diagnostics::guard_ffi(
+            "taskbar_styler::enum_child_tid",
+            || BOOL(1),
+            || {
+                let out = &mut *(lparam.0 as *mut Vec<u32>);
+                let tid = GetWindowThreadProcessId(hwnd, None);
+                if tid != 0 && !out.contains(&tid) {
+                    out.push(tid);
+                }
+                BOOL(1)
+            },
+        )
     }
     unsafe {
         let root_tid = GetWindowThreadProcessId(tray_hwnd, None);
@@ -2050,10 +2120,14 @@ impl TapBridge {
                 view = MapViewOfFile(h_map, FILE_MAP_ALL_ACCESS, 0, 0, size_of::<TapSharedConfig>());
                 if !view.Value.is_null() {
                     *(view.Value as *mut TapSharedConfig) = TapSharedConfig {
-                        version: 1,
+                        version: 9,
                         active: 0,
                         tint_argb: 0x00000000,
                         border_argb: 0,
+                        stats_pid: 0,
+                        stats_seq: 0,
+                        slot_tid: [0; 4],
+                        slot_stats: [0; 4],
                     };
                 }
             }
@@ -2100,14 +2174,94 @@ impl TapBridge {
     fn write_cfg(&self, active: bool, tint_argb: u32, include_secondary: bool) {
         if !self.view.Value.is_null() {
             unsafe {
-                *(self.view.Value as *mut TapSharedConfig) = TapSharedConfig {
-                    version: 7,
-                    active: if active { 1 } else { 0 },
-                    tint_argb,
-                    border_argb: if include_secondary { 1 } else { 0 },
-                };
+                // Mutate ONLY the 4 config header fields so Explorer's live atomic stats slots
+                // (`stats_pid`, `stats_seq`, `slot_tid`, `slot_stats`) are never clobbered.
+                let dst = self.view.Value as *mut TapSharedConfig;
+                std::ptr::write_volatile(&mut (*dst).version, 9);
+                std::ptr::write_volatile(&mut (*dst).active, if active { 1 } else { 0 });
+                std::ptr::write_volatile(&mut (*dst).tint_argb, tint_argb);
+                std::ptr::write_volatile(
+                    &mut (*dst).border_argb,
+                    if include_secondary { 1 } else { 0 },
+                );
             }
         }
+    }
+
+    fn read_shm_stats(&self, exp_pid: u32) -> Option<Vec<TapStats>> {
+        if self.view.Value.is_null() || exp_pid == 0 {
+            return None;
+        }
+        unsafe {
+            let src = self.view.Value as *const TapSharedConfig;
+            let pid = std::ptr::read_volatile(&(*src).stats_pid);
+            let seq = std::ptr::read_volatile(&(*src).stats_seq);
+            if pid != exp_pid || seq == 0 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(4);
+            for i in 0..4 {
+                let tid = std::ptr::read_volatile(&(*src).slot_tid[i]);
+                let raw = std::ptr::read_volatile(&(*src).slot_stats[i]);
+                if tid != 0 || raw != 0 {
+                    out.push(unpack_tap_stats(raw as usize));
+                }
+            }
+            if out.is_empty() { None } else { Some(out) }
+        }
+    }
+
+    fn read_shm_tid_stats_for_pid(exp_pid: u32) -> Option<Vec<(u32, TapStats)>> {
+        if exp_pid == 0 {
+            return None;
+        }
+        unsafe {
+            let Ok(h_map) = OpenFileMappingW(
+                windows::Win32::System::Memory::FILE_MAP_READ.0,
+                false,
+                w!("Local\\AutumnTaskbarTapCfg"),
+            ) else {
+                return None;
+            };
+            if h_map.0.is_null() {
+                return None;
+            }
+            let view = MapViewOfFile(
+                h_map,
+                windows::Win32::System::Memory::FILE_MAP_READ,
+                0,
+                0,
+                size_of::<TapSharedConfig>(),
+            );
+            let mut res = None;
+            if !view.Value.is_null() {
+                let src = view.Value as *const TapSharedConfig;
+                let pid = std::ptr::read_volatile(&(*src).stats_pid);
+                let seq = std::ptr::read_volatile(&(*src).stats_seq);
+                if pid == exp_pid && seq != 0 {
+                    let mut out = Vec::with_capacity(4);
+                    for i in 0..4 {
+                        let tid = std::ptr::read_volatile(&(*src).slot_tid[i]);
+                        let raw = std::ptr::read_volatile(&(*src).slot_stats[i]);
+                        if tid != 0 || raw != 0 {
+                            out.push((tid, unpack_tap_stats(raw as usize)));
+                        }
+                    }
+                    if !out.is_empty() {
+                        res = Some(out);
+                    }
+                }
+                let _ = UnmapViewOfFile(view);
+            }
+            let _ = CloseHandle(h_map);
+            res
+        }
+    }
+
+    #[allow(dead_code)]
+    fn read_shm_stats_for_pid(exp_pid: u32) -> Option<Vec<TapStats>> {
+        Self::read_shm_tid_stats_for_pid(exp_pid)
+            .map(|v| v.into_iter().map(|(_, st)| st).collect())
     }
 
     fn find_all_msg_wnds_by_class(exp_pid: u32, cls: PCWSTR) -> Vec<HWND> {
@@ -2139,12 +2293,14 @@ impl TapBridge {
     }
 
     fn find_all_existing_msg_wnds(exp_pid: u32) -> Vec<HWND> {
-        Self::find_all_msg_wnds_by_class(exp_pid, w!("AutumnTapMsgWndV7"))
+        Self::find_all_msg_wnds_by_class(exp_pid, w!("AutumnTapMsgWndV9"))
     }
 
     fn find_legacy_msg_wnds(exp_pid: u32) -> Vec<HWND> {
         let mut out = Vec::new();
         for cls in [
+            w!("AutumnTapMsgWndV8"),
+            w!("AutumnTapMsgWndV7"),
             w!("AutumnTapMsgWndV6"),
             w!("AutumnTapMsgWndV5"),
             w!("AutumnTapMsgWndV4"),
@@ -2167,24 +2323,13 @@ impl TapBridge {
         self.detached_pids.push(exp_pid);
         unsafe {
             for wnd in Self::find_legacy_msg_wnds(exp_pid) {
-                let mut res = 0usize;
-                let ok = SendMessageTimeoutW(
-                    wnd,
-                    WM_APP_TAP_DETACH,
-                    WPARAM(0),
-                    LPARAM(0),
-                    SMTO_ABORTIFHUNG,
-                    150,
-                    Some(&mut res),
-                );
-                if ok.0 == 0 || res == 2 {
-                    self.needs_explorer_restart = true;
+                if !wnd.0.is_null() && IsWindow(Some(wnd)).as_bool() {
+                    let _ = PostMessageW(Some(wnd), WM_APP_TAP_DETACH, WPARAM(0), LPARAM(0));
                 }
             }
         }
     }
 
-    #[allow(dead_code)]
     fn msg_wnd_tids(&self) -> Vec<u32> {
         let mut tids = Vec::with_capacity(self.msg_wnds.len());
         unsafe {
@@ -2205,7 +2350,7 @@ impl TapBridge {
             return None;
         }
         unsafe {
-            if !IsWindow(Some(wnd)).as_bool() {
+            if !IsWindow(Some(wnd)).as_bool() || IsHungAppWindow(wnd).as_bool() {
                 return None;
             }
             let mut res = 0usize;
@@ -2215,7 +2360,7 @@ impl TapBridge {
                 WPARAM(0),
                 LPARAM(0),
                 SMTO_ABORTIFHUNG,
-                60,
+                40,
                 Some(&mut res),
             );
             if ok.0 != 0 {
@@ -2239,6 +2384,10 @@ impl TapBridge {
     }
 
     fn refresh_tap_stats(&mut self) {
+        if self.connecting.load(Ordering::Acquire) || GLOBAL_TAP_CONNECTING.load(Ordering::Acquire) {
+            // Never synchronously message Explorer's XAML thread while a TAP probe is in flight.
+            return;
+        }
         if self.msg_wnds.is_empty() {
             self.verified_tap_ok = false;
             self.verified_hidden_total = 0;
@@ -2246,6 +2395,28 @@ impl TapBridge {
                 d.last_wnd_count = 0;
                 d.last_hidden_count = 0;
             }
+            return;
+        }
+        // Primary path (v9): read live atomic stats straight out of shared memory in 0ns
+        // with ZERO cross-process SendMessage calls to Explorer's XAML thread!
+        let full_scan_done = self.last_explorer_pid != 0
+            && self.full_scan_done_pid.load(Ordering::Acquire) == self.last_explorer_pid;
+        if let Some(shm_stats) = self.read_shm_stats(self.last_explorer_pid) {
+            if tap_stats_confirm_transparent(&shm_stats, full_scan_done) {
+                self.update_verified_stats(&shm_stats);
+                return;
+            }
+            // If SHM has not confirmed transparency yet (e.g., shadow XAML threads occupied
+            // earlier SHM slots or a newly attached real Shell_TrayWnd slot hasn't overwritten
+            // SHM), also query live cached atomic stats from each AutumnTapMsgWndV9 (instant,
+            // lock-free in v9) so a real hidden>0 window is never masked by a shadow thread.
+            let mut merged = shm_stats;
+            for &wnd in &self.msg_wnds {
+                if let Some(st) = Self::query_wnd_stats(wnd) {
+                    merged.push(st);
+                }
+            }
+            self.update_verified_stats(&merged);
             return;
         }
         let mut stats = Vec::with_capacity(self.msg_wnds.len());
@@ -2348,21 +2519,35 @@ impl TapBridge {
         }
 
         let desired_wnds = valid_trays.len().max(1);
+        let tray_tid_groups: Vec<Vec<u32>> = valid_trays
+            .iter()
+            .map(|&tw| collect_tray_thread_ids(tw))
+            .collect();
+        let tap_tids = self.msg_wnd_tids();
+        let all_trays_matched = tray_tid_groups_satisfied(&tray_tid_groups, &tap_tids);
         let full_scan_done = self.full_scan_done_pid.load(Ordering::Acquire) == exp_pid;
         // Always complete at least one full scan of all VisualDiagConnection slots per Explorer PID
-        // because Win11 24H2/26H2 often hosts a shadow/empty TaskbarFrame at a lower connection
-        // index than the real visible Shell_TrayWnd TaskbarFrame.
-        let needs_scan = !full_scan_done || self.msg_wnds.len() < desired_wnds;
+        // AND ensure every real visible Shell_TrayWnd / Shell_SecondaryTrayWnd XAML thread has a
+        // matching AutumnTapMsgWndV9 (Win11 24H2/26H2 often places a hidden 1x1 shadow CoreWindow
+        // with a read-only TaskbarFrameRepeater on VisualDiagConnection1 before the real taskbar
+        // thread on VisualDiagConnection2+).
+        let needs_scan =
+            !full_scan_done || self.msg_wnds.len() < desired_wnds || !all_trays_matched;
         if !needs_scan {
             return self.tap_ok;
         }
 
-        if self.connecting.load(Ordering::Acquire) || self.connect_tries >= 6 {
+        if self.connecting.load(Ordering::Acquire)
+            || GLOBAL_TAP_CONNECTING.load(Ordering::Acquire)
+            || self.connect_tries >= 4
+            || unsafe { IsHungAppWindow(valid_trays[0]).as_bool() }
+        {
             return self.tap_ok;
         }
+        let backoff_ms = 1500u64.saturating_mul(1u64 << self.connect_tries.min(3));
         if self
             .last_connect_try
-            .map(|t| t.elapsed() < Duration::from_millis(1200))
+            .map(|t| t.elapsed() < Duration::from_millis(backoff_ms))
             .unwrap_or(false)
         {
             return self.tap_ok;
@@ -2401,6 +2586,9 @@ impl TapBridge {
             return self.tap_ok;
         };
 
+        if GLOBAL_TAP_CONNECTING.swap(true, Ordering::AcqRel) {
+            return self.tap_ok;
+        }
         self.connect_tries += 1;
         self.last_connect_try = Some(Instant::now());
         self.connecting.store(true, Ordering::Release);
@@ -2412,6 +2600,14 @@ impl TapBridge {
         let notify_msg = self.notify_tap_msg;
 
         std::thread::spawn(move || {
+            struct GlobalConnectReset(Arc<AtomicBool>);
+            impl Drop for GlobalConnectReset {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                    GLOBAL_TAP_CONNECTING.store(false, Ordering::Release);
+                }
+            }
+            let _reset = GlobalConnectReset(Arc::clone(&connecting_flag));
             let _com = ComMtaGuard::new();
             let candidates = build_tap_injection_candidates(&sibling_dll);
             let mut connected = false;
@@ -2436,6 +2632,7 @@ impl TapBridge {
                         exp_pid,
                         &dll_w,
                         desired_wnds,
+                        &tray_tid_groups,
                         &slots_arc,
                     );
                     final_stage = stage_mode;
@@ -2473,7 +2670,7 @@ impl TapBridge {
             crate::diagnostics::record_event(
                 "TAP",
                 &format!(
-                    "v7_connect ok={} full_scan={} wnds={} pid={} stage={} hr={:?}",
+                    "v9_connect ok={} full_scan={} wnds={} pid={} stage={} hr={:?}",
                     connected,
                     completed_full_scan,
                     live_wnds,
@@ -2482,7 +2679,7 @@ impl TapBridge {
                     final_hr.map(|h| format!("0x{:08x}", h.0 as u32))
                 ),
             );
-            connecting_flag.store(false, Ordering::Release);
+            drop(_reset);
             if (connected || completed_full_scan) && notify_hwnd_raw != 0 && notify_msg != 0 {
                 unsafe {
                     let _ = PostMessageW(
@@ -2508,34 +2705,31 @@ impl TapBridge {
         self.write_cfg(active, 0x00000000, include_secondary);
         if active {
             if self.ensure_connected_for(trays) {
+                if self.connecting.load(Ordering::Acquire)
+                    || GLOBAL_TAP_CONNECTING.load(Ordering::Acquire)
+                {
+                    // Background probe is still running `InitializeXamlDiagnosticsEx`; avoid
+                    // messaging Explorer's XAML thread until `notify_tap_msg` arrives.
+                    return;
+                }
                 let sec_lp = LPARAM(if include_secondary { 1 } else { 0 });
                 if force
                     || self.last_active != Some(true)
                     || self.msg_wnds.len() != prev_cnt
                     || !self.verified_tap_ok
                 {
-                    let mut stats = Vec::with_capacity(self.msg_wnds.len());
+                    // Always dispatch WM_APP_TAP_APPLY asynchronously via PostMessageW so
+                    // AutumnDeck's UI thread NEVER blocks cross-process on Explorer's XAML
+                    // UI thread (prevents APPLICATION_HANG_XPROC in Advising::RunOnUIThread).
                     unsafe {
                         for &wnd in &self.msg_wnds {
                             if !wnd.0.is_null() && IsWindow(Some(wnd)).as_bool() {
-                                let mut res = 0usize;
-                                let ok = SendMessageTimeoutW(
-                                    wnd,
-                                    WM_APP_TAP_APPLY,
-                                    WPARAM(1),
-                                    sec_lp,
-                                    SMTO_ABORTIFHUNG,
-                                    120,
-                                    Some(&mut res),
-                                );
-                                if ok.0 != 0 {
-                                    stats.push(unpack_tap_stats(res));
-                                }
+                                let _ = PostMessageW(Some(wnd), WM_APP_TAP_APPLY, WPARAM(1), sec_lp);
                             }
                         }
                     }
                     self.last_active = Some(true);
-                    self.update_verified_stats(&stats);
+                    self.refresh_tap_stats();
                 }
             } else {
                 self.verified_tap_ok = false;
@@ -2588,16 +2782,8 @@ impl TapBridge {
         unsafe {
             for wnd in targets {
                 if !wnd.0.is_null() && IsWindow(Some(wnd)).as_bool() {
-                    let mut res = 0usize;
-                    let _ = SendMessageTimeoutW(
-                        wnd,
-                        WM_APP_TAP_DETACH,
-                        WPARAM(0),
-                        LPARAM(0),
-                        SMTO_ABORTIFHUNG,
-                        80,
-                        Some(&mut res),
-                    );
+                    // Non-blocking async detach prevents cross-process UI stalls on close / End Task.
+                    let _ = PostMessageW(Some(wnd), WM_APP_TAP_DETACH, WPARAM(0), LPARAM(0));
                 }
             }
         }
@@ -3373,7 +3559,10 @@ impl TaskbarStyler {
             return;
         }
         unsafe {
-            if tray_hw.0.is_null() || !IsWindowVisible(tray_hw).as_bool() {
+            if tray_hw.0.is_null()
+                || !IsWindowVisible(tray_hw).as_bool()
+                || IsHungAppWindow(tray_hw).as_bool()
+            {
                 return;
             }
             if SendMessageTimeoutW(
@@ -3382,7 +3571,7 @@ impl TaskbarStyler {
                 WPARAM(0),
                 LPARAM(0),
                 SMTO_ABORTIFHUNG,
-                80,
+                40,
                 None,
             )
             .0 == 0
@@ -3505,6 +3694,7 @@ impl TaskbarStyler {
     }
 
     pub fn cleanup(&mut self) {
+        restore_native_overflow_tap_default();
         self.restore_default();
         self.primary.destroy();
         for mut sec in self.secondaries.drain(..) {
@@ -3576,14 +3766,29 @@ impl TaskbarStyler {
         unsafe {
             if let Ok(h_map) = OpenFileMappingW(FILE_MAP_WRITE.0, false, w!("Local\\AutumnTaskbarTapCfg")) {
                 if !h_map.0.is_null() {
-                    let view = MapViewOfFile(h_map, FILE_MAP_WRITE, 0, 0, size_of::<TapSharedConfig>());
+                    let view = MapViewOfFile(h_map, FILE_MAP_WRITE, 0, 0, 16);
                     if !view.Value.is_null() {
-                        *(view.Value as *mut TapSharedConfig) = TapSharedConfig {
-                            version: 1,
-                            active: 0,
-                            tint_argb: 0,
-                            border_argb: 0,
-                        };
+                        let dst = view.Value as *mut u32;
+                        std::ptr::write_volatile(dst.add(0), 9);
+                        std::ptr::write_volatile(dst.add(1), 0);
+                        std::ptr::write_volatile(dst.add(2), 0);
+                        std::ptr::write_volatile(dst.add(3), 0);
+                        let _ = UnmapViewOfFile(view);
+                    }
+                    let _ = CloseHandle(h_map);
+                }
+            }
+            if let Ok(h_map) = OpenFileMappingW(FILE_MAP_WRITE.0, false, w!("Local\\AutumnOverflowTapCfg")) {
+                if !h_map.0.is_null() {
+                    let view = MapViewOfFile(h_map, FILE_MAP_WRITE, 0, 0, 24);
+                    if !view.Value.is_null() {
+                        let dst = view.Value as *mut u32;
+                        std::ptr::write_volatile(dst.add(0), 2);
+                        std::ptr::write_volatile(dst.add(1), 0);
+                        std::ptr::write_volatile(dst.add(2), 1);
+                        std::ptr::write_volatile(dst.add(3), 0);
+                        std::ptr::write_volatile(dst.add(4), 0);
+                        std::ptr::write_volatile(dst.add(5), 0);
                         let _ = UnmapViewOfFile(view);
                     }
                     let _ = CloseHandle(h_map);
@@ -3615,6 +3820,11 @@ impl TaskbarStyler {
                         }
                     }
                     for msg_wnd in all_msg_wnds {
+                        if IsHungAppWindow(msg_wnd).as_bool() {
+                            let _ = PostMessageW(Some(msg_wnd), WM_APP_TAP_DETACH, WPARAM(0), LPARAM(0));
+                            need_explorer = true;
+                            continue;
+                        }
                         let mut res = 0usize;
                         let ok = SendMessageTimeoutW(
                             msg_wnd,
@@ -3622,10 +3832,11 @@ impl TaskbarStyler {
                             WPARAM(0),
                             LPARAM(0),
                             SMTO_ABORTIFHUNG,
-                            200,
+                            120,
                             Some(&mut res),
                         );
                         if ok.0 == 0 || res == 2 {
+                            let _ = PostMessageW(Some(msg_wnd), WM_APP_TAP_DETACH, WPARAM(0), LPARAM(0));
                             need_explorer = true;
                         }
                     }
@@ -3636,12 +3847,39 @@ impl TaskbarStyler {
         need_explorer
     }
 
-    /// Restarts the Explorer shell process owning `Shell_TrayWnd` so any legacy in-memory
-    /// `AutumnXamlTap.old.dll` is unloaded and Windows recreates its native XAML taskbar fill.
+    /// Pure guard deciding whether `explorer.exe` genuinely must be restarted after restore.
+    /// Never kills File Explorer windows when the native taskbar is already visible, uncloaked,
+    /// and cleanly detached from TAP!
+    #[inline]
+    pub(crate) fn should_restart_explorer_after_restore(
+        surface_needs_restart: bool,
+        main_exists: bool,
+        main_visible: bool,
+        main_cloaked: bool,
+    ) -> bool {
+        surface_needs_restart || (main_exists && (!main_visible || main_cloaked))
+    }
+
+    /// Restarts the Explorer shell process owning `Shell_TrayWnd` ONLY when non-destructive
+    /// restore still left the native taskbar hidden/cloaked or a stale locked `.old.dll` /
+    /// failed TAP detach genuinely requires a shell reload (preserving open File Explorer windows).
     pub fn restart_shell_explorer_for_restore() {
         use std::os::windows::process::CommandExt;
-        let _ = Self::emergency_restore_taskbar_surface();
+        let surface_needs = Self::emergency_restore_taskbar_surface();
         crate::taskbar_hide::TaskbarHider::emergency_restore_windows_taskbar();
+        let main_exists = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
+            .map(|h| !h.0.is_null())
+            .unwrap_or(false);
+        let main_visible = crate::taskbar_hide::TaskbarHider::is_main_taskbar_visible();
+        let main_cloaked = crate::taskbar_hide::TaskbarHider::is_main_taskbar_cloaked();
+        if !Self::should_restart_explorer_after_restore(
+            surface_needs,
+            main_exists,
+            main_visible,
+            main_cloaked,
+        ) {
+            return;
+        }
         let mut exp_pid = 0u32;
         unsafe {
             if let Ok(main_hw) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
@@ -7316,7 +7554,8 @@ pub fn evict_all() {
 unsafe fn get_or_create_styler_layer(rt: &ID2D1RenderTarget) -> Option<ID2D1Layer> {
     let key = rt.as_raw() as usize;
     let found = STYLER_CLIP_CACHE.with(|c| {
-        c.borrow()
+        c.try_borrow()
+            .ok()?
             .layers
             .iter()
             .find(|(k, _)| *k == key)
@@ -7327,11 +7566,12 @@ unsafe fn get_or_create_styler_layer(rt: &ID2D1RenderTarget) -> Option<ID2D1Laye
     }
     let layer = rt.CreateLayer(None).ok()?;
     STYLER_CLIP_CACHE.with(|c| {
-        let mut cache = c.borrow_mut();
-        if cache.layers.len() >= 8 {
-            cache.layers.remove(0);
+        if let Ok(mut cache) = c.try_borrow_mut() {
+            if cache.layers.len() >= 8 {
+                cache.layers.remove(0);
+            }
+            cache.layers.push((key, layer.clone()));
         }
-        cache.layers.push((key, layer.clone()));
     });
     Some(layer)
 }
@@ -7350,7 +7590,8 @@ unsafe fn get_or_create_styler_rr_geo(
         q(rr.radiusX),
     );
     let found = STYLER_CLIP_CACHE.with(|c| {
-        c.borrow()
+        c.try_borrow()
+            .ok()?
             .geos
             .iter()
             .find(|(k, _)| *k == gkey)
@@ -7361,11 +7602,12 @@ unsafe fn get_or_create_styler_rr_geo(
     }
     let geo: ID2D1Geometry = factory.CreateRoundedRectangleGeometry(rr).ok()?.into();
     STYLER_CLIP_CACHE.with(|c| {
-        let mut cache = c.borrow_mut();
-        if cache.geos.len() >= 64 {
-            cache.geos.remove(0);
+        if let Ok(mut cache) = c.try_borrow_mut() {
+            if cache.geos.len() >= 64 {
+                cache.geos.remove(0);
+            }
+            cache.geos.push((gkey, geo.clone()));
         }
-        cache.geos.push((gkey, geo.clone()));
     });
     Some(geo)
 }
@@ -9449,26 +9691,29 @@ pub unsafe fn draw_taskbar_preview_card_with_viz(
     }
 
     rt.PushAxisAlignedClip(&bg_rr.rect, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    // Decorative sunset / orb clouds behind taskbar so glass passthrough shows clearly
-    if let Ok(sun) = rt.CreateSolidColorBrush(&pal.accent_col(0.30), None) {
-        rt.FillEllipse(
-            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-                point: Vector2 { X: (x + w * 0.55) * u, Y: (y + h * 0.58) * u },
-                radiusX: 52.0 * u,
-                radiusY: 32.0 * u,
-            },
-            &sun,
-        );
-    }
-    if let Ok(hill) = rt.CreateSolidColorBrush(&pal.deep_col(0.26), None) {
-        rt.FillEllipse(
-            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-                point: Vector2 { X: (x + w * 0.22) * u, Y: (y + h * 0.76) * u },
-                radiusX: 66.0 * u,
-                radiusY: 26.0 * u,
-            },
-            &hill,
-        );
+    // Dedicated Apple Tahoe / Sequoia / VisionOS scenic backdrop renders inside `draw_dock_preview_card`
+    if !theme.is_mac_glass() {
+        // Decorative sunset / orb clouds behind taskbar so glass passthrough shows clearly
+        if let Ok(sun) = rt.CreateSolidColorBrush(&pal.accent_col(0.30), None) {
+            rt.FillEllipse(
+                &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                    point: Vector2 { X: (x + w * 0.55) * u, Y: (y + h * 0.58) * u },
+                    radiusX: 52.0 * u,
+                    radiusY: 32.0 * u,
+                },
+                &sun,
+            );
+        }
+        if let Ok(hill) = rt.CreateSolidColorBrush(&pal.deep_col(0.26), None) {
+            rt.FillEllipse(
+                &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                    point: Vector2 { X: (x + w * 0.22) * u, Y: (y + h * 0.76) * u },
+                    radiusX: 66.0 * u,
+                    radiusY: 26.0 * u,
+                },
+                &hill,
+            );
+        }
     }
 
     if theme.uses_virtual_dock() || (theme == cfg.tb_theme && cfg.mac_dock_enabled) {
@@ -10203,6 +10448,7 @@ fn try_init_xaml_diagnostics(
     exp_pid: u32,
     dll_w: &[u16],
     desired_wnds: usize,
+    tray_tid_groups: &[Vec<u32>],
     attached_slots: &Arc<Mutex<Vec<(usize, u32, isize)>>>,
 ) -> (bool, Option<HRESULT>, bool) {
     let mut best_hr: Option<HRESULT> = None;
@@ -10222,14 +10468,63 @@ fn try_init_xaml_diagnostics(
         .unwrap_or_default();
 
     let passes: &[(PCWSTR, u32)] = &[
-        (w!("Windows.UI.Xaml.dll"), 16),
-        (w!("Microsoft.UI.Xaml.dll"), 12),
-        (PCWSTR::null(), 8),
+        (w!("Windows.UI.Xaml.dll"), 8),
+        (w!("Microsoft.UI.Xaml.dll"), 6),
+        (PCWSTR::null(), 3),
     ];
+    let has_complete_target = |wnds: &[HWND]| -> bool {
+        if wnds.len() < target_cnt {
+            return false;
+        }
+        let wnd_tids: Vec<(HWND, u32)> = wnds
+            .iter()
+            .filter_map(|&w| {
+                if w.0.is_null() || unsafe { !IsWindow(Some(w)).as_bool() } {
+                    return None;
+                }
+                let tid = unsafe { GetWindowThreadProcessId(w, None) };
+                Some((w, tid))
+            })
+            .collect();
+        let tap_tids: Vec<u32> = wnd_tids.iter().map(|&(_, tid)| tid).collect();
+        // On Win11 24H2/26H2, VisualDiagConnection1 is frequently a hidden 1x1 shadow CoreWindow
+        // thread whose TaskbarFrameRepeater cannot mutate the visible Shell_TrayWnd (hidden=0).
+        // Never early-exit until every visible taskbar's real XAML thread ID is attached!
+        if !tray_tid_groups.is_empty() && !tray_tid_groups_satisfied(tray_tid_groups, &tap_tids) {
+            return false;
+        }
+        let matches_requested_tray = |tid: u32| -> bool {
+            if tray_tid_groups.is_empty() {
+                return true;
+            }
+            tray_tid_groups
+                .iter()
+                .any(|g| !g.is_empty() && g.contains(&tid))
+        };
+        if let Some(shm_tid_stats) = TapBridge::read_shm_tid_stats_for_pid(exp_pid) {
+            if shm_tid_stats
+                .iter()
+                .any(|&(tid, st)| matches_requested_tray(tid) && st.has_repeater)
+            {
+                return true;
+            }
+        }
+        wnd_tids
+            .iter()
+            .filter(|&&(_, tid)| matches_requested_tray(tid))
+            .filter_map(|&(w, _)| TapBridge::query_wnd_stats(w))
+            .any(|s| s.has_repeater)
+    };
+    if has_complete_target(&known_wnds) {
+        return (true, Some(HRESULT(0)), true);
+    }
     for (pass_idx, &(xaml_mod_name, max_idx)) in passes.iter().enumerate() {
-        // Scan ALL VisualDiagConnection slots in this XAML module pass without early-exiting on
-        // the first TaskbarFrame: Win11 24H2/26H2 often hosts a shadow/empty TaskbarFrame at a
-        // lower connection index than the live Shell_TrayWnd TaskbarFrame.
+        // Avoid bombarding Microsoft.UI.Xaml / null connections when Windows.UI.Xaml already
+        // discovered a taskbar window and only secondary/fallback slots remain.
+        if pass_idx == 2 && !known_wnds.is_empty() {
+            break;
+        }
+        let mut consecutive_misses = 0u32;
         for idx in 1..=max_idx {
             if already_done.contains(&(pass_idx, idx)) {
                 continue;
@@ -10246,9 +10541,10 @@ fn try_init_xaml_diagnostics(
                 )
             };
             if hr.is_ok() {
+                consecutive_misses = 0;
                 best_hr = Some(hr);
-                // v7 creates AutumnTapMsgWndV7 strictly inside SetSite only when
-                // Taskbar.TaskbarFrame exists on that XAML dispatcher thread.
+                // v9 creates AutumnTapMsgWndV9 strictly inside SetSite only when
+                // Taskbar.TaskbarFrame or OverflowRootGrid exists on that XAML dispatcher thread.
                 for wait_i in 0..3 {
                     let cur_wnds = TapBridge::find_all_existing_msg_wnds(exp_pid);
                     let mut saw_new_wnd = false;
@@ -10265,31 +10561,382 @@ fn try_init_xaml_diagnostics(
                         break;
                     }
                     if wait_i == 0 {
-                        std::thread::sleep(Duration::from_millis(5));
+                        std::thread::sleep(Duration::from_millis(6));
                     } else {
-                        std::thread::sleep(Duration::from_millis(9));
+                        std::thread::sleep(Duration::from_millis(12));
                     }
                 }
-            } else if best_hr.map(is_generic_diag_miss).unwrap_or(true)
-                || !is_generic_diag_miss(hr)
-            {
-                best_hr = Some(hr);
+                // Early exit the instant all taskbar hosts with a live TaskbarFrameRepeater are
+                // attached — never bombard unrelated Explorer XAML threads (Start/Search/File tabs).
+                if has_complete_target(&known_wnds) {
+                    return (true, best_hr, true);
+                }
+            } else {
+                if is_generic_diag_miss(hr) {
+                    consecutive_misses = consecutive_misses.saturating_add(1);
+                } else {
+                    consecutive_misses = 0;
+                }
+                if best_hr.map(is_generic_diag_miss).unwrap_or(true) || !is_generic_diag_miss(hr) {
+                    best_hr = Some(hr);
+                }
+                if idx >= 3 && consecutive_misses >= 3 {
+                    break;
+                }
             }
+            // Pace probes slightly so Explorer's XAML UI thread never stalls back-to-back.
+            std::thread::sleep(Duration::from_millis(16));
         }
-        // Once a full pass over Windows.UI.Xaml.dll (or Microsoft.UI.Xaml.dll) found at least
-        // `target_cnt` windows AND at least one live TaskbarFrameRepeater host, skip fallback passes.
-        if known_wnds.len() >= target_cnt {
-            let has_live_repeater = known_wnds
-                .iter()
-                .filter_map(|&w| TapBridge::query_wnd_stats(w))
-                .any(|s| s.has_repeater);
-            if has_live_repeater {
-                return (true, best_hr, true);
-            }
+        if has_complete_target(&known_wnds) {
+            return (true, best_hr, true);
         }
     }
     let gained_wnd = known_wnds.len() > initial_cnt;
     ((gained_wnd || !known_wnds.is_empty()), best_hr, true)
+}
+
+struct OverflowTapShm {
+    _h_map: isize,
+    view: isize,
+}
+
+static OVERFLOW_TAP_SHM: std::sync::OnceLock<Mutex<OverflowTapShm>> = std::sync::OnceLock::new();
+static OVERFLOW_TAP_CONNECTING: AtomicBool = AtomicBool::new(false);
+static OVERFLOW_TAP_LAST_TRY_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn find_tap_dll_sibling_path() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("AutumnXamlTap.dll")))
+        .filter(|p| p.exists())
+        .or_else(|| {
+            #[cfg(debug_assertions)]
+            {
+                return std::env::current_exe()
+                    .ok()
+                    .and_then(|p| {
+                        p.parent()
+                            .and_then(|d| d.parent())
+                            .and_then(|d| d.parent())
+                            .map(|root| root.join("AutumnXamlTap.dll"))
+                    })
+                    .filter(|p| p.exists());
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                None
+            }
+        })
+}
+
+fn write_overflow_tap_shared_cfg(cfg: OverflowTapSharedConfig) {
+    let lock = OVERFLOW_TAP_SHM.get_or_init(|| {
+        let mut h_map_raw = 0isize;
+        let mut view_raw = 0isize;
+        unsafe {
+            let mut sa = SECURITY_ATTRIBUTES::default();
+            let mut sd = SECURITY_DESCRIPTOR::default();
+            let mut sa_ptr: Option<*const SECURITY_ATTRIBUTES> = None;
+            if InitializeSecurityDescriptor(
+                PSECURITY_DESCRIPTOR(&mut sd as *mut _ as *mut _),
+                1,
+            )
+            .is_ok()
+                && SetSecurityDescriptorDacl(
+                    PSECURITY_DESCRIPTOR(&mut sd as *mut _ as *mut _),
+                    true,
+                    None,
+                    false,
+                )
+                .is_ok()
+            {
+                sa.nLength = size_of::<SECURITY_ATTRIBUTES>() as u32;
+                sa.lpSecurityDescriptor = &mut sd as *mut _ as *mut _;
+                sa.bInheritHandle = false.into();
+                sa_ptr = Some(&sa);
+            }
+            if let Ok(h) = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                sa_ptr,
+                PAGE_READWRITE,
+                0,
+                size_of::<OverflowTapSharedConfig>() as u32,
+                w!("Local\\AutumnOverflowTapCfg"),
+            ) {
+                let v = MapViewOfFile(
+                    h,
+                    FILE_MAP_ALL_ACCESS,
+                    0,
+                    0,
+                    size_of::<OverflowTapSharedConfig>(),
+                );
+                h_map_raw = h.0 as isize;
+                view_raw = v.Value as isize;
+            }
+        }
+        Mutex::new(OverflowTapShm {
+            _h_map: h_map_raw,
+            view: view_raw,
+        })
+    });
+    if let Ok(guard) = lock.lock() {
+        if guard.view != 0 {
+            unsafe {
+                // Update ONLY the 6 config header fields so Explorer's atomic stats fields stay intact.
+                let dst = guard.view as *mut OverflowTapSharedConfig;
+                std::ptr::write_volatile(&mut (*dst).version, cfg.version);
+                std::ptr::write_volatile(&mut (*dst).active, cfg.active);
+                std::ptr::write_volatile(&mut (*dst).mode, cfg.mode);
+                std::ptr::write_volatile(&mut (*dst).bg_argb, cfg.bg_argb);
+                std::ptr::write_volatile(&mut (*dst).border_argb, cfg.border_argb);
+                std::ptr::write_volatile(&mut (*dst).corner_rad, cfg.corner_rad);
+            }
+        }
+    }
+}
+
+fn read_overflow_tap_shm_stats(exp_pid: u32) -> Option<OverflowTapStats> {
+    if exp_pid == 0 {
+        return None;
+    }
+    if let Some(lock) = OVERFLOW_TAP_SHM.get() {
+        if let Ok(guard) = lock.lock() {
+            if guard.view != 0 {
+                unsafe {
+                    let src = guard.view as *const OverflowTapSharedConfig;
+                    let pid = std::ptr::read_volatile(&(*src).stats_pid);
+                    let seq = std::ptr::read_volatile(&(*src).stats_seq);
+                    if pid == exp_pid && seq != 0 {
+                        let raw = std::ptr::read_volatile(&(*src).stats_packed);
+                        return Some(unpack_overflow_tap_stats(raw as usize));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn ensure_overflow_tap_connected_async(exp_pid: u32, apply_after: bool) {
+    if !ENABLE_EXPLORER_TAP_INJECTION || exp_pid == 0 {
+        return;
+    }
+    let mut tray_tid_groups: Vec<Vec<u32>> = Vec::new();
+    unsafe {
+        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+            if !tray.0.is_null() {
+                let tids = collect_tray_thread_ids(tray);
+                if !tids.is_empty() {
+                    tray_tid_groups.push(tids);
+                }
+            }
+        }
+    }
+    let existing = TapBridge::find_all_existing_msg_wnds(exp_pid);
+    if !existing.is_empty() {
+        let existing_tids: Vec<u32> = existing
+            .iter()
+            .map(|&w| unsafe { GetWindowThreadProcessId(w, None) })
+            .collect();
+        if tray_tid_groups_satisfied(&tray_tid_groups, &existing_tids) {
+            return;
+        }
+    }
+    let now_ms = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    let prev_ms = OVERFLOW_TAP_LAST_TRY_MS.load(Ordering::Acquire);
+    if prev_ms != 0 && now_ms.saturating_sub(prev_ms) < 2500 {
+        return;
+    }
+    if GLOBAL_TAP_CONNECTING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if OVERFLOW_TAP_CONNECTING.swap(true, Ordering::AcqRel) {
+        GLOBAL_TAP_CONNECTING.store(false, Ordering::Release);
+        return;
+    }
+    OVERFLOW_TAP_LAST_TRY_MS.store(now_ms, Ordering::Release);
+    let Some(sibling_dll) = find_tap_dll_sibling_path() else {
+        OVERFLOW_TAP_CONNECTING.store(false, Ordering::Release);
+        GLOBAL_TAP_CONNECTING.store(false, Ordering::Release);
+        return;
+    };
+    std::thread::spawn(move || {
+        struct ResetFlag;
+        impl Drop for ResetFlag {
+            fn drop(&mut self) {
+                OVERFLOW_TAP_CONNECTING.store(false, Ordering::Release);
+                GLOBAL_TAP_CONNECTING.store(false, Ordering::Release);
+            }
+        }
+        let _reset = ResetFlag;
+        let _com = ComMtaGuard::new();
+        // Cleanly detach any pre-existing legacy v8/v7/v6 TAP windows without restarting Explorer.
+        unsafe {
+            for lw in TapBridge::find_legacy_msg_wnds(exp_pid) {
+                if !lw.0.is_null() && IsWindow(Some(lw)).as_bool() {
+                    let _ = PostMessageW(Some(lw), WM_APP_TAP_DETACH, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        let init_fn: Option<InitializeXamlDiagnosticsExFn> = unsafe {
+            LoadLibraryW(w!("Windows.UI.Xaml.dll"))
+                .ok()
+                .and_then(|hmod| GetProcAddress(hmod, s!("InitializeXamlDiagnosticsEx")))
+                .map(|addr| std::mem::transmute::<_, InitializeXamlDiagnosticsExFn>(addr))
+        };
+        if let Some(init) = init_fn {
+            let slots = Arc::new(Mutex::new(Vec::new()));
+            for (_mode, path, _acl) in build_tap_injection_candidates(&sibling_dll) {
+                let dll_w = to_wide(&path.to_string_lossy());
+                let (ok, _hr, _full) = try_init_xaml_diagnostics(
+                    init,
+                    exp_pid,
+                    &dll_w,
+                    1,
+                    &tray_tid_groups,
+                    &slots,
+                );
+                if ok {
+                    break;
+                }
+            }
+        }
+        if apply_after {
+            unsafe {
+                for wnd in TapBridge::find_all_existing_msg_wnds(exp_pid) {
+                    if !wnd.0.is_null() && IsWindow(Some(wnd)).as_bool() {
+                        let _ = PostMessageW(
+                            Some(wnd),
+                            WM_APP_TAP_OVERFLOW_APPLY,
+                            WPARAM(1),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Silently pre-warms `AutumnXamlTap.dll` v9 on Explorer's XAML thread in the background
+/// (with Taskbar Styler `active=0`) so clicking `^` on the Dock opens native Show Hidden Icons
+/// in full AutumnDeck Glass style on the very first click with 0ms injection lag.
+pub(crate) fn prewarm_overflow_tap_async() {
+    if !ENABLE_EXPLORER_TAP_INJECTION {
+        return;
+    }
+    let mut exp_pid = 0u32;
+    unsafe {
+        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+            if !tray.0.is_null() && !IsHungAppWindow(tray).as_bool() {
+                GetWindowThreadProcessId(tray, Some(&mut exp_pid));
+            }
+        }
+    }
+    if exp_pid != 0 {
+        ensure_overflow_tap_connected_async(exp_pid, false);
+    }
+}
+
+/// Queries live `OverflowTapStats` from shared memory (lock-free, zero cross-process SendMessage!).
+pub(crate) fn query_native_overflow_tap_stats(exp_pid: u32) -> OverflowTapStats {
+    if exp_pid == 0 {
+        return OverflowTapStats::default();
+    }
+    if let Some(st) = read_overflow_tap_shm_stats(exp_pid) {
+        return st;
+    }
+    let mut agg = OverflowTapStats::default();
+    unsafe {
+        for wnd in TapBridge::find_all_existing_msg_wnds(exp_pid) {
+            if !wnd.0.is_null() && IsWindow(Some(wnd)).as_bool() && !IsHungAppWindow(wnd).as_bool() {
+                let mut res = 0usize;
+                let ok = SendMessageTimeoutW(
+                    wnd,
+                    WM_APP_TAP_OVERFLOW_STATS,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    30,
+                    Some(&mut res),
+                );
+                if ok.0 != 0 {
+                    let st = unpack_overflow_tap_stats(res);
+                    agg.roots = agg.roots.saturating_add(st.roots);
+                    agg.styled = agg.styled.saturating_add(st.styled);
+                    agg.active |= st.active;
+                }
+            }
+        }
+    }
+    agg
+}
+
+/// Applies or restores `AutumnXamlTap.dll` v9 styling on Windows' native Show Hidden Icons
+/// (`TopLevelWindowForOverflowXamlIsland` / `OverflowRootGrid`). Always dispatches asynchronously
+/// via `PostMessageW` so AutumnDeck's UI thread never stalls on Explorer's XAML thread.
+pub(crate) fn sync_native_overflow_tap_style(
+    ov_hwnd: HWND,
+    active: bool,
+    transparent_for_backdrop: bool,
+    bg_argb: u32,
+    border_argb: u32,
+    corner_rad_dips: u32,
+) -> OverflowTapStats {
+    let cfg = OverflowTapSharedConfig {
+        version: 2,
+        active: if active { 1 } else { 0 },
+        mode: if transparent_for_backdrop { 1 } else { 2 },
+        bg_argb,
+        border_argb,
+        corner_rad: corner_rad_dips.min(24),
+        stats_pid: 0,
+        stats_seq: 0,
+        stats_packed: 0,
+    };
+    write_overflow_tap_shared_cfg(cfg);
+
+    let mut exp_pid = 0u32;
+    unsafe {
+        if !ov_hwnd.0.is_null() {
+            GetWindowThreadProcessId(ov_hwnd, Some(&mut exp_pid));
+        }
+        if exp_pid == 0 {
+            if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+                if !tray.0.is_null() {
+                    GetWindowThreadProcessId(tray, Some(&mut exp_pid));
+                }
+            }
+        }
+    }
+    if exp_pid == 0 {
+        return OverflowTapStats::default();
+    }
+
+    let wnds = TapBridge::find_all_existing_msg_wnds(exp_pid);
+    if wnds.is_empty() {
+        if active {
+            ensure_overflow_tap_connected_async(exp_pid, true);
+        }
+        return OverflowTapStats::default();
+    }
+
+    let wp = WPARAM(if active { 1 } else { 0 });
+    unsafe {
+        for wnd in wnds {
+            if !wnd.0.is_null() && IsWindow(Some(wnd)).as_bool() {
+                let _ = PostMessageW(Some(wnd), WM_APP_TAP_OVERFLOW_APPLY, wp, LPARAM(0));
+            }
+        }
+    }
+    query_native_overflow_tap_stats(exp_pid)
+}
+
+/// Restores Windows' default Show Hidden Icons (`OverflowRootGrid`) brush & corner radius via
+/// `ClearProperty` without requiring an Explorer restart.
+pub(crate) fn restore_native_overflow_tap_default() {
+    let _ = sync_native_overflow_tap_style(HWND::default(), false, true, 0, 0, 0);
 }
 
 /// Read & Execute (`RX`) access on `path`.
@@ -10944,5 +11591,71 @@ mod tests {
         };
         assert!(!tap_stats_confirm_transparent(&[future_os], false));
         assert!(tap_stats_confirm_transparent(&[future_os], true));
+    }
+
+    #[test]
+    fn tap_v8_overflow_stats_and_restore_no_false_explorer_kill() {
+        // Matches AutumnXamlTap.cpp::PackOverflowStats bit layout:
+        // bit 31: active | bits 16..23: styled | bits 0..7: roots
+        let raw_active: usize = (1usize << 31) | (2 << 16) | 1;
+        let st = unpack_overflow_tap_stats(raw_active);
+        assert_eq!(
+            st,
+            OverflowTapStats {
+                roots: 1,
+                styled: 2,
+                active: true,
+            }
+        );
+        let st_off = unpack_overflow_tap_stats(1usize);
+        assert_eq!(
+            st_off,
+            OverflowTapStats {
+                roots: 1,
+                styled: 0,
+                active: false,
+            }
+        );
+
+        // Restore & Exit MUST NEVER restart explorer.exe (closing open File Explorer windows)
+        // when the native taskbar is already visible, uncloaked, and surface restore succeeded!
+        assert!(!TaskbarStyler::should_restart_explorer_after_restore(false, true, true, false));
+        assert!(!TaskbarStyler::should_restart_explorer_after_restore(false, false, false, false));
+        // Only restart explorer.exe when genuinely stuck hidden/cloaked or surface restore failed
+        assert!(TaskbarStyler::should_restart_explorer_after_restore(true, true, true, false));
+        assert!(TaskbarStyler::should_restart_explorer_after_restore(false, true, false, false));
+        assert!(TaskbarStyler::should_restart_explorer_after_restore(false, true, true, true));
+    }
+
+    #[test]
+    fn tap_v9_shared_memory_abi_matches_cpp_layout() {
+        // Must match tap/AutumnXamlTap.cpp v9 struct sizes byte-for-byte so lock-free stats
+        // publication works with zero cross-process SendMessageTimeoutW calls.
+        assert_eq!(std::mem::size_of::<TapSharedConfig>(), 56);
+        assert_eq!(std::mem::size_of::<OverflowTapSharedConfig>(), 36);
+        assert_eq!(std::mem::offset_of!(TapSharedConfig, stats_pid), 16);
+        assert_eq!(std::mem::offset_of!(TapSharedConfig, stats_seq), 20);
+        assert_eq!(std::mem::offset_of!(TapSharedConfig, slot_tid), 24);
+        assert_eq!(std::mem::offset_of!(TapSharedConfig, slot_stats), 40);
+        assert_eq!(std::mem::offset_of!(OverflowTapSharedConfig, stats_pid), 24);
+        assert_eq!(std::mem::offset_of!(OverflowTapSharedConfig, stats_seq), 28);
+        assert_eq!(std::mem::offset_of!(OverflowTapSharedConfig, stats_packed), 32);
+    }
+
+    #[test]
+    fn tap_v9_rejects_shadow_corewindow_tid_and_requires_real_tray_tid() {
+        // Reproduces Win11 24H2 Build 26100 where VisualDiagConnection1 attaches to a hidden 1x1
+        // shadow CoreWindow (tid=16708) while the real visible Shell_TrayWnd lives on tid=22200.
+        let primary_tray = vec![vec![22200u32]];
+        assert!(!tray_tid_groups_satisfied(&primary_tray, &[]));
+        assert!(!tray_tid_groups_satisfied(&primary_tray, &[16708]));
+        assert!(!tray_tid_groups_satisfied(&primary_tray, &[16708, 9180]));
+        assert!(tray_tid_groups_satisfied(&primary_tray, &[16708, 22200]));
+        assert!(tray_tid_groups_satisfied(&primary_tray, &[22200]));
+
+        // Multi-monitor: BOTH primary (tid=22200) and secondary (tid=31004) trays must match.
+        let dual_trays = vec![vec![22200u32], vec![31004u32]];
+        assert!(!tray_tid_groups_satisfied(&dual_trays, &[22200]));
+        assert!(tray_tid_groups_satisfied(&dual_trays, &[16708, 22200, 31004]));
     }
 }

@@ -7,13 +7,35 @@
 </p>
 
 <p align="center">
-  <strong>Spatial Photo 3D Live Wallpapers, Native Windows 11 Taskbar Styler, Interactive PBR Docks, Multi-Monitor Studio &amp; Modular Desktop Widgets</strong><br/>
-  Turn any 4K photo into a 3D depth wallpaper with a behind-subject clock, customize your taskbar/dock &amp; widgets, and run it all natively in <strong>Rust + Win32 + Direct2D + Direct3D 11</strong> — zero Electron/Chromium bloat.
+  <strong>Dynamic Notch, Spotlight Search, Spatial Photo 3D Live Wallpapers, Native Windows 11 Taskbar Styler, Interactive PBR Docks, Community Skins &amp; Wallpapers, and Modular Desktop Widgets</strong><br/>
+  Turn Windows 11/10 into a cohesive desktop studio with a native Dynamic Notch, instant Spotlight Search (<code>Alt + Space</code>), 3D depth wallpapers with behind-subject clocks, Liquid Glass docks, and 19 modular widgets — built natively in <strong>Rust + Win32 + Direct2D + Direct3D 11</strong> with zero Electron/Chromium bloat.
 </p>
 
 <p align="center">
   <img src="assets/screenshots/showcase-liquid-glass-dock.jpg" alt="AutumnDeck OS26 Liquid Glass Dock and Floating Search on Windows 11" width="100%" />
 </p>
+
+---
+
+## Dynamic Notch &amp; Spotlight Search (New in v2.2.9)
+
+<p align="center">
+  <img src="assets/screenshots/themes-dynamic-notch-free.png" alt="All 8 Free Dynamic Notch Themes in AutumnDeck" width="100%" /><br/>
+  <sub><b>All 8 Free Dynamic Notch Themes</b> — Obsidian Studio, Liquid Glass, Dot Matrix, Horology Titanium, Chrono LCD, Kinetic Aurora, Chroma Liquid Metal &amp; Sakura Rose Frost across Flush Notch &amp; Dynamic Island shapes</sub>
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/showcase-notch-tools.png" alt="Dynamic Notch Shelf, Snippets, File Converter, Controls and Studio Tools" width="100%" /><br/>
+      <sub><b>Drop Shelf, File Converter &amp; Studio Tools</b> — OCR shelf search, Quick Snippets, offline single &amp; batch converter, Mic Mute, Bluetooth battery, Screen/Voice Recorder, Edge Light &amp; Privacy Cloak</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/showcase-spotlight-search.png" alt="AutumnDeck Spotlight Search across 6 Auto-Matching Glass Themes" width="100%" /><br/>
+      <sub><b>Spotlight Search (<code>Alt + Space</code>)</b> — 6 glass themes auto-matching your taskbar/dock, live image previews, Recent Launches, open window switcher, math/unit/color calc &amp; full Windows app/file search</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -44,13 +66,13 @@
 
 ---
 
-## Theme Previews (102 Taskbar & Dock Themes)
+## Theme Previews (102 Taskbar &amp; Dock Themes)
 
 Browse and filter all **102 themes** across **10 folders** instantly in-app using the built-in **Live Theme Search** bar in Taskbar Studio, Desktop Widgets, and Suite Gallery.
 
 <p align="center">
-  <img src="assets/screenshots/themes-liquid-glass-docks.png" alt="AutumnDeck Liquid Glass Docks — 6 New Refractive Glass Themes" width="100%" /><br/>
-  <sub><b>Liquid Glass Docks (6 New Themes)</b> — Liquid Lens Clear, Liquid Obsidian Dark, Frosted Glass Light/Dark, Adaptive Liquid Tint &amp; Spatial Optical Glass</sub>
+  <img src="assets/screenshots/themes-liquid-glass-docks.png" alt="AutumnDeck Liquid Glass Docks — 6 Refractive Glass Themes" width="100%" /><br/>
+  <sub><b>Liquid Glass Docks (6 Themes)</b> — Liquid Lens Clear, Liquid Obsidian Dark, Frosted Glass Light/Dark, Adaptive Liquid Tint &amp; Spatial Optical Glass</sub>
 </p>
 
 <p align="center">
@@ -92,43 +114,59 @@ Search across all **19 Desktop Widgets** and filter every widget's **Clock (40)*
 ---
 
 ## Features
+
+- **Dynamic Notch (All 8 Free Themes &amp; 3 Shapes):**
+  - **8 Crafted Free Themes:** *Obsidian Studio*, *Liquid Glass*, *Dot Matrix*, *Horology Titanium*, *Chrono LCD*, *Kinetic Aurora*, *Chroma Liquid Metal*, and *Sakura Rose Frost* — across **Dynamic Island**, **Flush Notch**, and **Merged Top Bar** modes.
+  - **Live Media, Synced Lyrics &amp; Alerts:** Album art tinting, waveform visualizer, volume mixer, optional synced lyrics (`lrclib.net`), Calendar/Weather/System Vitals, and opt-in **AI Coding Agent Hooks** (`127.0.0.1:47831`).
+  - **Built-In Utility Suite:** **Live Camera &amp; Mic Privacy Dots** (including Windows 11 26H2 WASAPI capture detection), **Global Mic Mute**, **Bluetooth battery levels**, **Always-On-Top Pin**, **Voice Memo (`.wav`) &amp; Screen Recorder (`.mp4`)** with quick dismiss/return, **Drop Shelf with Image OCR search**, **Quick Snippets**, **Screen QR Scanner**, **Phone Wi-Fi Drop / Remote**, **Color Picker**, **Edge Light**, **Teleprompter**, and **Privacy Cloak**.
+  - **Expanded Offline File Converter:** Single and batch local conversion for images (ICO, WebP, Base64, BMP, TIFF, GIF, EXIF strip), PDF merges, ZIP archives, and optional FFmpeg media conversions.
+- **Spotlight Search (`Alt + Space`):**
+  - **Auto-Match Glass Themes:** Six frosted/clear/dark/light/tint/glass themes that dynamically follow your taskbar or dock style in real time.
+  - **Unified Instant Search:** Installed Windows apps (including Store/UWP &amp; Start Menu), open window switcher, local files/folders with **live image previews**, **Recent Launches**, inline calculator, unit converter, HEX/RGB color swatch preview, and AutumnDeck Studio shortcuts.
+- **Online Community Wallpapers &amp; Custom Skins:**
+  - Browse, filter, preview, rate, and download community-made **Custom Widget Skins** and **Static / Live `.mp4` Wallpapers** right inside AutumnDeck Studio.
+  - **In-App Submissions (GitHub Pull Request Flow):** Sign in once via GitHub Device Flow (token encrypted locally with Windows DPAPI, no `client_secret` stored) to submit original **Skins** or **Wallpapers** directly from the app.
 - **Spatial Photo 3D (Turn Any Photo Into a Living 3D Wallpaper):**
-  - **Instant Offline 3D Depth:** Pick any 4K photo and AutumnDeck automatically separates foreground and background locally — no internet, cloud uploads, or extra downloads required.
-  - **Behind-Subject 3D Clock & Sculpted Date:** Place a crisp clock and toggleable date tucked naturally behind mountains, skylines, people, or anime characters.
-  - **Smart Auto-Match & 1-Click Remix:** Automatically picks a matching clock layout, font, and custom **Liquid Clock Art** palette sampled straight from your photo; hit **Remix** anytime for fresh looks tailored to that photo.
-  - **Cinematic Photo Transitions (Free):** Smooth GPU transitions including **Subject Sketch**, **Katana Slice**, **Prism Shatter**, **Auto (Smart)**, and more — with a **▶** live preview button right in the Effects tab.
-- **41+ Interactive Live Worlds, Video Loops & Ambient Soundscapes:**
-  - Explore built-in interactive 3D worlds — including **Observable Universe 3D**, **Quantum Periodic Lab**, **Aurora Cliffside Beacon**, and **40+ anime, cozy, nature & physics scenes** — or play `.mp4`/`.mkv`/`.webm` video loops with **Performance Mode (`Smooth` / `Balanced` / `Eco`)** and **10 built-in Ambient Soundscapes** (plus custom MP3/WAV/M4A/FLAC audio looping with auto-mute when music/media plays).
-- **Free Direct Multi-Monitor Studio (Dock, Wallpaper & Widgets):**
-  - **Visual Monitor Picker:** See all connected monitors inside AutumnDeck and click any screen to customize it directly.
-  - **Sync All or Per-Monitor Control:** Toggle **Sync All** to update every display together, or switch it off to customize your **Dock, Wallpaper, Themes, and Desktop Widgets** independently per display — with **Mirror (0 extra GPU)**, **Independent Display 2**, **Ultrawide Span**, and optional pause for covered widgets.
-- **Window Minimize & Restore Animations:**
-  - Smooth GPU **Genie**, **Paper Fold**, **Vortex**, **CRT Snap**, **Scale**, and **Fade** effects when minimizing or restoring apps from the dock or native window titlebar — customizable speed, intensity, and toggleable per action with zero XAML tap required.
-- **Native Windows 11 Taskbar Styler & Master On/Off Switch:**
-  - Blur, Acrylic, Clear, Split Pill, Unified Pill, and **Autumn Crystal** via lightweight XAML TAP composition, with an in-app **HSV Color Picker**, automatic Light/Dark tray contrast protection, and a **1-click Taskbar / Dock On-Off switch** in the header and tray to instantly restore your standard Windows taskbar without losing your theme.
-- **Interactive & PBR Realistic Docks:** **102 curated themes** across **10 folders** (including the new **Liquid Glass Docks** — *Liquid Lens Clear*, *Liquid Obsidian Dark*, *Frosted Glass Light/Dark*, *Adaptive Liquid Tint*, and *Spatial Optical Glass*, plus **Artisan Collector** and **20 Clean & Minimal** themes), **Live Theme Search**, Paired Top Menu Bar (off by default when picking a dock, toggleable anytime) with built-in interactive **Quick Settings, Wi-Fi, Bluetooth, Mobile Hotspot, Volume & Calendar Popovers**, **24–96 px Dock Icon Scaling**, custom per-item dock icons (`Right-Click → Change Icon...`), Frame Padding / Icon Spacing / Edge Offset sliders, **32 pinned apps**, locale-independent **Show Hidden Icons (`^`)**, optional **Admin Mode** for elevated apps like Task Manager (standalone builds), and 12 baked PBR surface materials.
-- **Modular Desktop Widgets, Custom Skins & Pen & Canvas 2.0:**
-  - **Live Widget & Theme Search** across all 19 Desktop Widgets, **38 Custom Frameless Skins** (with **11 1-click Skin Packs**), and every widget's Clock (40), Music (39), and Extended (35) theme galleries
-  - Clock & Script Date, Tourbillon Skeleton & Kyoto Calligraphy Clocks
-  - Dynamic Island Capsule Music Player, 12AX7 Vacuum Tube Hi-Fi & Vinyl Decks with Live Visualizer
-  - Celestial Sun-Dial Weather Dashboard (7-day Open-Meteo + auto IP geolocation)
-  - Telemetry Ring-Pill Vitals, Sapphire Complication Rings & Mission Telemetry HUD
-  - Control Center, Notes & To-Do, Pomodoro, Quick Apps & Extended Utility Suite (19 widgets total)
-  - **10 Photorealistic Haute Horlogerie Themes** across all 19 widgets with distinct physical silhouettes, machined bezels, dial textures, and per-part material overrides
-  - Full per-element Move, Scale, Rotate, Font Picker, **in-Studio Color Picker**, **Reset Style vs Discard**, and Live Chameleon wallpaper color matching
-- **78 Curated Suites & True Portable Mode:** **9 curated Suite Gallery folders** (including **Artisan Collector** and **18 Photorealistic Horology** flagship setups) with live Suite Search, 1-click switching, **Export / Import Setup (`.autumn`)**, and **True Portable Mode** (`portable.txt` / `--portable` storing everything inside `.\Data\`) under App Settings (`⚙`).
+  - Instant offline 3D depth separation with behind-subject clock &amp; date, Smart Auto-Match &amp; 1-Click Remix, and smooth GPU transitions (*Subject Sketch*, *Katana Slice*, *Prism Shatter*, and more).
+- **41+ Interactive Live Worlds, Video Loops &amp; Ambient Soundscapes:**
+  - Built-in interactive 3D worlds (*Observable Universe 3D*, *Quantum Periodic Lab*, *Aurora Cliffside Beacon*, and 40+ anime, cozy, nature &amp; physics scenes), `.mp4`/`.mkv`/`.webm` video loops, and 10 built-in Ambient Soundscapes with improved Auto-Mute that ignores loopback capture tools like **FxSound** and **HasteClip** (plus a user-editable ignore list &amp; `0x80040154` SMTC retry — fixes [#30](https://github.com/Shreyas123g/AutumnDeck/issues/30)).
+- **Free Direct Multi-Monitor Studio, Window Minimize FX, Native Taskbar Styler &amp; 102 Dock Themes:**
+  - Per-monitor Dock/Wallpaper/Widget customization (Sync All or Independent), GPU **Genie / Paper Fold / Vortex / CRT Snap / Scale / Fade** minimize &amp; restore animations, native Windows 11 XAML taskbar styling, **102 Dock &amp; Taskbar themes**, **32 pinned apps**, locale-independent **Show Hidden Icons (`^`)**, **19 modular widgets**, **38 custom skins**, **78 suites**, and **True Portable Mode** (`portable.txt`).
+
+---
+
+## Community Submission Rules (Skins &amp; Wallpapers)
+
+Both **Online Skins** and **Online Wallpapers** support community submissions directly inside AutumnDeck Studio (or via GitHub Pull Requests). To keep the catalog safe, legal, and high quality, every submission must follow these rules:
+
+1. **Original, Licensed, or Public Domain Only:** You must own the work or hold an explicit redistributable license (**CC0** / **CC-BY** with full creator credit &amp; source link).
+2. **No Stock-Site or Paid Re-Uploads:** Do **not** upload images/videos ripped from **Pixabay**, **Pexels**, **Wallpaper Engine**, paid Patreon packs, or copyrighted artwork without permission.
+3. **SFW &amp; Clean Content:** Safe-for-work only — no NSFW, hate, gore, harassment, spam, watermarks, or deceptive branding.
+4. **No Scripts or Executables:** Skins must be declarative `.ini` layouts with static assets only; wallpapers must be clean static images or looping video files — never scripts, DLLs, or executables.
+5. **Maintainer Review &amp; Attribution:** Every submission opens a public Pull Request for review before appearing in the catalog; approved items credit the submitter's GitHub handle (and source attribution when applicable). Anyone can report an entry via **GitHub Issues**.
+
+---
+
+## What's New in v2.2.9
+
+- **Dynamic Notch Complete Suite:** Added all 8 Free themes across 3 shapes, live Camera &amp; Mic privacy dots (including Windows 11 26H2 WASAPI mic capture detection), `← Back` dismiss controls on saved Screen/Voice Recorder cards, global Mic Mute (`eConsole` + `eCommunications`), Snips tab polish, `Pin Top` external fallback, expanded single/batch File Converter, Drop Shelf OCR search, Quick Snippets, Phone QR Drop/Remote, and Studio tools.
+- **Spotlight Search (`Alt + Space`):** Added 6 glass themes with live Auto-Match taskbar sync, Recent Launches, live image previews, expanded Windows app/file discovery, and zero-lag boot/open responsiveness.
+- **Online Community Wallpapers &amp; Skin Submissions:** Added Online Wallpapers tab alongside Online Skins with GitHub Device Flow PR submission and enforced community rules.
+- **Issue #30 Fixed:** Resolved the Ambient Soundscape pause/resume loop with audio loopback tools (**FxSound**, **HasteClip**), added SMTC `0x80040154` retry handling, and added a user-editable Auto-Mute ignore list.
+- **Stability &amp; Performance:** Audited memory, handles, GDI/USER objects, and corner/border rendering across Notch and Spotlight.
 
 ---
 
 ## Requirements
+
 - **Windows 11 64-bit** (22H2 / 23H2 / 24H2 / 26H2) recommended for native XAML taskbar styling
-- **Windows 10 64-bit** (2004+) supported for Virtual Docks, Desktop Widgets, and Live Wallpapers
+- **Windows 10 64-bit** (2004+) supported for Virtual Docks, Dynamic Notch, Spotlight Search, Desktop Widgets, and Live Wallpapers
 
 ---
 
-## Download & Installation
+## Download &amp; Installation
 
-### Option 1: Microsoft Store (Recommended — Free, Digitally Signed & Auto-Updating)
+### Option 1: Microsoft Store (Recommended — Free, Digitally Signed &amp; Auto-Updating)
 [![Download from Microsoft Store](https://get.microsoft.com/images/en-us%20dark.svg)](https://apps.microsoft.com/detail/9P6NTH74WSMD)
 
 - **Free Signed Base App:** Same full desktop suite as the GitHub edition, digitally signed by Microsoft (zero Windows SmartScreen or Smart App Control warnings) with automatic updates.
@@ -136,43 +174,48 @@ Search across all **19 Desktop Widgets** and filter every widget's **Clock (40)*
 
 ### Free Edition vs. Optional AutumnDeck Plus (Microsoft Store Add-On)
 
-Every core customization feature—all **102 taskbar/dock themes**, **19 desktop widgets**, **38 custom skins**, **78 suites**, **full multi-monitor controls**, **window minimize animations**, **41 live worlds**, and **Spatial Photo 3D** with transitions—is **100% free** on both GitHub and Microsoft Store.
+Every core customization feature—all **102 taskbar/dock themes**, **8 Dynamic Notch themes &amp; all Notch tools**, **Spotlight Search (6 themes)**, **Online Community Skins &amp; Wallpapers**, **19 desktop widgets**, **38 custom skins**, **78 suites**, **full multi-monitor controls**, **window minimize animations**, **41 live worlds**, and **Spatial Photo 3D** with transitions—is **100% free** on both GitHub and Microsoft Store.
 
-Inside the Microsoft Store edition, you can optionally purchase **AutumnDeck Plus** (a one-time add-on with 20-second live in-app previews) to support ongoing development and unlock extra visual/audio content:
+Inside the Microsoft Store edition, you can optionally purchase **AutumnDeck Plus** (a one-time add-on with 20-second live in-app previews) to support ongoing development and unlock extra visual/audio content (proprietary Plus shaders and paid assets are kept out of the public Free repository):
 
-| Feature | Free Edition (GitHub & Store) | AutumnDeck Plus (Optional Store Add-On) |
+| Feature | Free Edition (GitHub &amp; Store) | AutumnDeck Plus (Optional Store Add-On) |
 | :--- | :---: | :---: |
-| **102 Taskbar & Dock Themes (incl. Liquid Glass Docks)** | Included | Included |
-| **19 Modular Widgets, 38 Custom Skins & 78 Suites** | Included | Included |
-| **Full Per-Monitor Studio & Window Minimize Effects** | Included | Included |
+| **102 Taskbar &amp; Dock Themes (incl. Liquid Glass Docks)** | Included | Included |
+| **Dynamic Notch (8 Free Themes, 3 Shapes &amp; Full Tool Suite)** | Included | Included |
+| **Spotlight Search (`Alt + Space`, 6 Auto-Match Themes)** | Included | Included |
+| **Online Community Skins, Wallpapers &amp; In-App Submissions** | Included | Included |
+| **19 Modular Widgets, 38 Custom Skins &amp; 78 Suites** | Included | Included |
+| **Full Per-Monitor Studio &amp; Window Minimize Effects** | Included | Included |
 | **Spatial Photo 3D (Single 4K Photo + All Transitions)** | Included | Included |
-| **41 Built-in Live Worlds, Video Loops & 10 Soundscapes** | Included | Included |
-| **22 Exclusive Living Art & 3D Worlds** *(Mars Explorer 3D, Neon Penthouse 3D, Coral Reef 3D, Chrono Astrolabe, Anime & Nature 2.5D)* | — | Included |
-| **8 Signature Living World Makeover Packs** *(Lo-Fi Tokyo Study, Cloud Castle Garden, Crimson Moon Ronin, Golden Hour Classroom, Midnight Tokyo Rain, Northern Lights Fjord, Enchanted Starlight & Seaside Windmill)* | — | Included |
-| **Spatial 3D Living Playlist** *(Auto-cycle 4K photo folders from 5s to 1h or on unlock, with shuffle & transitions)* | — | Included |
-| **19 Original Studio Soundtracks** *(Seamless lo-fi, piano, koto, flute & ambient loops paired to Plus worlds)* | — | Included |
+| **41 Built-in Live Worlds, Video Loops &amp; 10 Soundscapes** | Included | Included |
+| **7 Animated Dynamic Notch Flagship Skins** *(Solaris Tourbillon, Aether Liquid Prism, Cybernetic OLED Flux, Celestial Biolume, Molten Gold Kintsugi, Glacier Cryo Crystal &amp; Sakura Koi Pond)* | — | Included |
+| **22 Exclusive Living Art &amp; 3D Worlds** *(Mars Explorer 3D, Neon Penthouse 3D, Coral Reef 3D, Chrono Astrolabe, Anime &amp; Nature 2.5D)* | — | Included |
+| **8 Signature Living World Makeover Packs** *(Lo-Fi Tokyo Study, Cloud Castle Garden, Crimson Moon Ronin, Golden Hour Classroom, Midnight Tokyo Rain, Northern Lights Fjord, Enchanted Starlight &amp; Seaside Windmill)* | — | Included |
+| **Spatial 3D Living Playlist** *(Auto-cycle 4K photo folders from 5s to 1h or on unlock, with shuffle &amp; transitions)* | — | Included |
+| **19 Original Studio Soundtracks** *(Seamless lo-fi, piano, koto, flute &amp; ambient loops paired to Plus worlds)* | — | Included |
 
 > [!NOTE]
 > **Standalone GitHub builds** also include **True Portable Mode** (`portable.txt`) and optional **Admin Mode** for elevated apps like Task Manager (Microsoft Store sandbox policy does not allow self-elevation).
 
 ---
 
-### Option 2: Standalone Releases (Unsigned — Portable ZIP & Setup Installer)
+### Option 2: Standalone Releases (Unsigned — Portable ZIP &amp; Setup Installer)
 > [!NOTE]
 > Standalone GitHub builds are **unsigned**, so Windows SmartScreen may show an *"Unknown publisher"* prompt on first run (click **More info → Run anyway**). If you prefer an officially signed build with zero SmartScreen warnings, use **[Option 1: Microsoft Store](https://apps.microsoft.com/detail/9P6NTH74WSMD)**.
 
 1. Download from **[GitHub Releases](https://github.com/Shreyas123g/AutumnDeck/releases)**:
-   - **Installer (Recommended Standalone):** `AutumnDeck-Setup-2.2.5.exe` (updates Setup `.exe` → Setup `.exe` in-app).
-   - **Portable Edition:** `AutumnDeck-Portable-2.2.5.zip` (extract anywhere and run `AutumnDeck.exe` — includes `portable.txt` to store settings inside `.\Data\`, and updates Portable → Portable in-app).
+   - **Installer (Recommended Standalone):** `AutumnDeck-Setup-2.2.9.exe` (updates Setup `.exe` → Setup `.exe` in-app).
+   - **Portable Edition:** `AutumnDeck-2.2.9-Portable.zip` (extract anywhere and run `AutumnDeck.exe` — includes `portable.txt` to store settings inside `.\Data\`, and updates Portable → Portable in-app).
 2. Right-click the **AutumnDeck** tray icon (or press `Ctrl + Alt + T`) to open **AutumnDeck Studio**.
-3. Open **`⚙` App Settings** in the top-right header to toggle **Start with Windows**, configure **Auto-Updates**, or **Export / Import Setup**.
+3. Press **`Alt + Space`** anytime for **Spotlight Search**, or hover the top edge for **Dynamic Notch**.
+4. Open **`⚙` App Settings** in the top-right header to toggle **Start with Windows**, configure **Auto-Updates**, or **Export / Import Setup**.
 
-#### Security & Transparency
-Standalone GitHub releases are **unsigned**; the Microsoft Store edition is digitally signed by Microsoft. All binaries are compiled transparently from open-source Rust code with zero telemetry and zero third-party bundled software. Full privacy details: [PRIVACY.md](PRIVACY.md).
+#### Security &amp; Transparency
+Standalone GitHub releases are **unsigned**; the Microsoft Store edition is digitally signed by Microsoft. This public `main` branch contains **Free-only** open-source Rust code — zero telemetry, zero third-party bundled software, and zero AutumnDeck Plus paid shaders, assets, or `Windows.Services.Store` purchase code. Full privacy details: [PRIVACY.md](PRIVACY.md).
 
 ---
 
-## Community & Sponsorship
+## Community &amp; Sponsorship
 If you love AutumnDeck and want to support ongoing development, new presets, and features:
 
 <p align="center">
@@ -189,18 +232,23 @@ If you love AutumnDeck and want to support ongoing development, new presets, and
 
 ---
 
-## Permissions & Privacy Disclosure
+## Permissions &amp; Privacy Disclosure
 
-AutumnDeck runs **offline with zero telemetry** and never scans personal folders (`Downloads`, `Videos`, `Pictures`, `OneDrive`). Optional features remain **Off (opt-in)** until you enable them:
+AutumnDeck runs with **zero telemetry** and keeps all personal data on your PC. Network connections occur only for the optional features you use or leave enabled:
 
 | Category | Capability | Default | Details |
 | :--- | :--- | :--- | :--- |
-| **Core** | Taskbar & Window Hooks (Win32 / UIA) | Active | Reads window icons/titles & dock pins locally in memory to render your dock/taskbar. |
-| **Core** | Local Config & Portable Shortcuts | Active | Stores settings in `%APPDATA%\AutumnDeck\config.ini` (or `.\Data\config.ini` + `.\Data\Shortcuts\` in Portable Mode). |
-| **Opt-In** | Spatial Photo 3D & Live Wallpapers | **Off** | 41 built-in offline DX11 Live Worlds + bundled offline Depth Anything V2 Small (Apache 2.0) model for Spatial Photo 3D; personal photos/videos load only when you pick them. |
+| **Core** | Taskbar &amp; Window Hooks (Win32 / UIA) | Active | Reads window icons/titles &amp; dock pins locally in memory to render your dock/taskbar. |
+| **Core** | Local Config &amp; Portable Shortcuts | Active | Stores settings in `%APPDATA%\AutumnDeck\config.ini` (or `.\Data\config.ini` + `.\Data\Shortcuts\` in Portable Mode). |
+| **Opt-In** | Spotlight Local File Search | When Opened | Searches Start Menu apps and your local user folders (`Desktop`, `Documents`, `Downloads`, `Pictures`, `Videos`, `Music`) purely on-device for instant results &amp; previews; never uploaded. |
+| **Opt-In** | Dynamic Notch Tools (Mic / Cam / OCR / Rec) | **Off / On Action** | Reads local mic/camera active status for privacy dots; OCR, Drop Shelf, Converter, and Screen/Voice Recorder process files strictly locally when you trigger them. |
+| **Opt-In** | Phone Wi-Fi Drop / Remote &amp; AI Agent Hook | **Off / On Action** | Starts a temporary LAN HTTP server only when you open **Phone QR / Remote**, and listens on loopback `127.0.0.1:47831` only for optional local AI coding agent hooks. |
+| **Opt-In** | Community Skins, Wallpapers &amp; Ratings | **On Browse / Submit** | Fetches public catalogs from GitHub (`Shreyas123g/AutumnDeck` &amp; `Shreyas123g/AutumnDeck-Wallpapers`); optional star ratings use a lightweight anonymous endpoint. |
+| **Opt-In** | GitHub Device Flow Sign-In (Submissions) | **Off / On Submit** | Requests `public_repo` scope only if you click **Submit**; stores the OAuth token encrypted locally with Windows DPAPI (never shared with the developer). |
+| **Opt-In** | Synced Lyrics (`lrclib.net`) | **Off / On Toggle** | Queries song title/artist over HTTPS only when you turn on **Lyrics** inside the Dynamic Notch. |
+| **Opt-In** | Spatial Photo 3D &amp; Live Wallpapers | **Off** | 41 built-in offline DX11 Live Worlds + bundled offline Depth Anything V2 Small (Apache 2.0) model; personal photos/videos load only when picked. |
 | **Opt-In** | Audio Visualizer / Audio React | **Off** | Local WASAPI loopback FFT levels in RAM only; zero recording or disk writes. |
-| **Optional** | Auto-Check Updates | **On** (toggleable) | Checks GitHub `latest.json` (or Microsoft Store API on Store builds) for new versions; can be turned **Off** anytime in `⚙` App Settings. |
-| **Opt-In** | Weather Widget | **Off** | HTTPS lookup (`ipwho.is` + `open-meteo.com`) runs only if you enable the Weather widget. |
+| **Optional** | Auto-Check Updates | **On** (toggleable) | Checks GitHub `latest.json` (or Microsoft Store API on Store builds); turn **Off** anytime in `⚙` App Settings. |
+| **Opt-In** | Weather Widget / Notch Weather | **Off** | HTTPS lookup (`ipwho.is` + `open-meteo.com`, fallback `wttr.in`) runs only if Weather is enabled. |
 
 Full privacy details: [PRIVACY.md](PRIVACY.md).
-

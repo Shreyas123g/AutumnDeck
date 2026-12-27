@@ -1,7 +1,10 @@
 use std::collections::VecDeque;
 use std::fs;
+use std::io::Write;
 use std::mem::size_of;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use windows::core::{w, BOOL, PCWSTR};
@@ -27,7 +30,116 @@ use crate::taskbar_styler::{
 };
 
 const MAX_EVENT_LOG_ENTRIES: usize = 80;
+const MAX_CRASH_LOG_BYTES: u64 = 64 * 1024;
 static EVENT_LOG: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+thread_local! {
+    static FFI_GUARD_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+static CAUGHT_FFI_PANICS: AtomicU32 = AtomicU32::new(0);
+
+/// Returns `true` when the current thread is executing inside an FFI `guard_ffi` boundary
+/// so the global panic hook logs the fault without tearing down the user's taskbar.
+pub fn is_inside_ffi_panic_guard() -> bool {
+    FFI_GUARD_DEPTH.with(|d| d.get() > 0)
+}
+
+/// Number of Win32 FFI panics safely intercepted since launch (exposed for diagnostics & tests).
+pub fn caught_ffi_panic_count() -> u32 {
+    CAUGHT_FFI_PANICS.load(Ordering::Acquire)
+}
+
+/// Executes a Win32 `extern "system"` callback body inside `catch_unwind` so a Rust panic can
+/// NEVER unwind across an `extern "system"` boundary and trigger Windows `0xC0000409` fast-fail.
+/// `fallback` is evaluated lazily ONLY if `f` panics.
+#[inline]
+pub fn guard_ffi<T, F: FnOnce() -> T, G: FnOnce() -> T>(site: &str, fallback: G, f: F) -> T {
+    struct DepthReset;
+    impl Drop for DepthReset {
+        fn drop(&mut self) {
+            FFI_GUARD_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    FFI_GUARD_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+    let _reset = DepthReset;
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(val) => val,
+        Err(payload) => {
+            CAUGHT_FFI_PANICS.fetch_add(1, Ordering::AcqRel);
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "non-string panic payload".to_string()
+            };
+            record_event("PANIC_GUARD", &format!("caught in {}: {}", site, msg));
+            append_crash_log_line(&format!(
+                "[{} {}] CAUGHT_FFI_PANIC site={} msg={}",
+                format_local_filename_stamp(),
+                env!("CARGO_PKG_VERSION"),
+                site,
+                sanitize_user_paths(&msg),
+            ));
+            fallback()
+        }
+    }
+}
+
+/// Path to the bounded local crash log written when any panic occurs.
+pub fn crash_log_path() -> PathBuf {
+    app_data_dir().join("crash.log")
+}
+
+/// Appends a single sanitized line to `%APPDATA%\AutumnDeck\crash.log`, rotating if > 64 KB.
+pub fn append_crash_log_line(line: &str) {
+    let path = crash_log_path();
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(meta) = fs::metadata(&path) {
+            if meta.len() >= MAX_CRASH_LOG_BYTES {
+                let backup = path.with_extension("log.prev");
+                let _ = fs::remove_file(&backup);
+                let _ = fs::rename(&path, &backup);
+            }
+        }
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "{}", line);
+        }
+    }));
+}
+
+/// Formats and persists a panic hook record to `%APPDATA%\AutumnDeck\crash.log`.
+pub fn log_panic_report(info: &std::panic::PanicHookInfo<'_>) {
+    let loc = info
+        .location()
+        .map(|l| format!("{}:{}:{}", sanitize_user_paths(l.file()), l.line(), l.column()))
+        .unwrap_or_else(|| "unknown:0:0".to_string());
+    let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    };
+    let thread_name = std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .to_string();
+    let guarded = is_inside_ffi_panic_guard();
+    let line = format!(
+        "[{} v{}] PANIC guarded={} thread={} at {} :: {}",
+        format_local_filename_stamp(),
+        env!("CARGO_PKG_VERSION"),
+        guarded,
+        thread_name,
+        loc,
+        sanitize_user_paths(&payload),
+    );
+    record_event("PANIC", &format!("{} ({})", loc, payload));
+    append_crash_log_line(&line);
+}
 
 /// Appends a lightweight timestamped lifecycle entry to the in-memory diagnostic ring buffer.
 pub fn record_event(tag: &str, detail: &str) {
@@ -258,36 +370,42 @@ fn collect_monitor_lines() -> Vec<String> {
         _rc: *mut RECT,
         lparam: LPARAM,
     ) -> BOOL {
-        let out = &mut *(lparam.0 as *mut Vec<String>);
-        let mut mi = MONITORINFOEXW::default();
-        mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-        if GetMonitorInfoW(hmon, &mut mi.monitorInfo).as_bool() {
-            let r = mi.monitorInfo.rcMonitor;
-            let w = mi.monitorInfo.rcWork;
-            let primary = (mi.monitorInfo.dwFlags & 1) != 0;
-            let mut dpi_x = 96u32;
-            let mut dpi_y = 96u32;
-            let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
-            let scale_pct = ((dpi_x as f32 / 96.0) * 100.0).round() as u32;
-            out.push(format!(
-                "monitor_{}=primary:{} size:{}x{} rect:({},{},{},{}) work:({},{},{},{}) dpi:{} ({}%)",
-                out.len(),
-                primary,
-                r.right - r.left,
-                r.bottom - r.top,
-                r.left,
-                r.top,
-                r.right,
-                r.bottom,
-                w.left,
-                w.top,
-                w.right,
-                w.bottom,
-                dpi_x,
-                scale_pct
-            ));
-        }
-        BOOL(1)
+        guard_ffi(
+            "diagnostics::enum_mon",
+            || BOOL(1),
+            || {
+                let out = &mut *(lparam.0 as *mut Vec<String>);
+                let mut mi = MONITORINFOEXW::default();
+                mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+                if GetMonitorInfoW(hmon, &mut mi.monitorInfo).as_bool() {
+                    let r = mi.monitorInfo.rcMonitor;
+                    let w = mi.monitorInfo.rcWork;
+                    let primary = (mi.monitorInfo.dwFlags & 1) != 0;
+                    let mut dpi_x = 96u32;
+                    let mut dpi_y = 96u32;
+                    let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+                    let scale_pct = ((dpi_x as f32 / 96.0) * 100.0).round() as u32;
+                    out.push(format!(
+                        "monitor_{}=primary:{} size:{}x{} rect:({},{},{},{}) work:({},{},{},{}) dpi:{} ({}%)",
+                        out.len(),
+                        primary,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        r.left,
+                        r.top,
+                        r.right,
+                        r.bottom,
+                        w.left,
+                        w.top,
+                        w.right,
+                        w.bottom,
+                        dpi_x,
+                        scale_pct
+                    ));
+                }
+                BOOL(1)
+            },
+        )
     }
 
     let mut lines = Vec::new();
@@ -542,5 +660,30 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn ffi_panic_guard_intercepts_panic_and_never_aborts() {
+        let before = caught_ffi_panic_count();
+        let val = guard_ffi("unit_test_wnd_proc", || 777i32, || -> i32 {
+            assert!(is_inside_ffi_panic_guard());
+            panic!("synthetic wnd_proc panic");
+        });
+        assert_eq!(val, 777);
+        assert!(!is_inside_ffi_panic_guard());
+        assert!(caught_ffi_panic_count() > before);
+
+        let ok_val = guard_ffi("unit_test_ok", || 0i32, || 42i32);
+        assert_eq!(ok_val, 42);
+        assert!(!is_inside_ffi_panic_guard());
+
+        // Thread-local isolation: guarding on this thread must NOT report another thread as guarded.
+        let other_guarded = guard_ffi("unit_test_tls_isolation", || true, || {
+            assert!(is_inside_ffi_panic_guard());
+            std::thread::spawn(is_inside_ffi_panic_guard)
+                .join()
+                .unwrap_or(true)
+        });
+        assert!(!other_guarded);
     }
 }

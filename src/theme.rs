@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use windows::core::{w, Interface, PCWSTR};
-use windows::Win32::Foundation::SIZE;
+use windows::Win32::Foundation::{RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteFontCollection, IDWriteFontFamily, IDWriteLocalizedStrings,
@@ -19,10 +19,16 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapInterpolationModeFant, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_BINARY,
+    REG_DWORD, REG_SZ,
 };
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_THUMBNAILONLY,
+    DesktopWallpaper, IDesktopWallpaper, IShellItemImageFactory, SHCreateItemFromParsingName,
+    SIIGBF_BIGGERSIZEOK, SIIGBF_THUMBNAILONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
@@ -861,9 +867,148 @@ impl ThemePalette {
         }
     }
 
+    /// Curated industrial palette for Dot Matrix finishes (Matte Obsidian, Matte Chalk, Frosted Glass).
+    pub fn for_dot_matrix(finish: crate::dot_matrix_widgets::DotMatrixFinish) -> Self {
+        use crate::dot_matrix_widgets::DotMatrixFinish as F;
+        match finish {
+            F::Obsidian => Self {
+                accent: (215, 25, 33),
+                accent_light: (244, 244, 240),
+                accent_deep: (132, 16, 22),
+                rim: (215, 25, 33),
+                text_primary: (244, 244, 240),
+                text_muted: (152, 154, 160),
+                glass_top: (21, 22, 24),
+                glass_bot: (16, 17, 19),
+                preview_a: (24, 30, 40),
+                preview_b: (36, 44, 58),
+                preview_c: (18, 22, 30),
+                swatches: [0xD71921, 0xF4F4F0, 0x151618, 0x2B2E36, 0x8E929B],
+            },
+            F::Chalk => Self {
+                accent: (215, 25, 33),
+                accent_light: (242, 241, 236),
+                accent_deep: (146, 18, 24),
+                rim: (20, 20, 22),
+                text_primary: (20, 20, 22),
+                text_muted: (98, 98, 104),
+                glass_top: (242, 241, 236),
+                glass_bot: (232, 230, 224),
+                preview_a: (28, 34, 44),
+                preview_b: (42, 50, 64),
+                preview_c: (20, 24, 32),
+                swatches: [0xD71921, 0x141416, 0xF2F1EC, 0xDCDAD2, 0x6A6B72],
+            },
+            F::FrostedGlass => Self {
+                accent: (215, 25, 33),
+                accent_light: (255, 255, 255),
+                accent_deep: (138, 18, 24),
+                rim: (224, 232, 244),
+                text_primary: (255, 255, 255),
+                text_muted: (184, 194, 208),
+                glass_top: (32, 38, 48),
+                glass_bot: (22, 27, 36),
+                preview_a: (30, 40, 56),
+                preview_b: (52, 66, 88),
+                preview_c: (22, 28, 38),
+                swatches: [0xD71921, 0xFFFFFF, 0x242C38, 0x4A607C, 0xB8C2D0],
+            },
+        }
+    }
+
+    /// Curated studio palettes for the 6 Flagship Bespoke Widget Families (18 finishes).
+    pub fn for_flagship(theme: crate::flagship_widgets::FlagshipTheme) -> Self {
+        use crate::flagship_widgets::FlagshipTheme as T;
+        let (acc_rgb, fg_rgb, bg_rgb) = theme.default_colors();
+        let (ar, ag, ab) = u32_to_rgb(acc_rgb);
+        let (fr, fg, fb) = u32_to_rgb(fg_rgb);
+        let (br, bg, bb) = u32_to_rgb(bg_rgb);
+        let (pa, pb, pc) = match theme {
+            T::ExpressiveWallpaper => ((114, 134, 118), (154, 168, 148), (82, 98, 86)),
+            T::ExpressiveSageClay => ((124, 142, 126), (176, 162, 144), (92, 108, 94)),
+            T::ExpressiveDeepDark => ((24, 34, 30), (42, 56, 48), (16, 22, 19)),
+            T::GlassClearFrosted => ((28, 56, 78), (188, 126, 74), (16, 32, 48)),
+            T::GlassSmokedObsidian => ((22, 38, 58), (118, 92, 124), (14, 22, 34)),
+            T::GlassWallpaperTint => ((32, 62, 82), (212, 152, 88), (18, 34, 48)),
+            T::OverdropBorderless => ((22, 26, 34), (44, 52, 66), (12, 14, 18)),
+            T::OverdropAmoled => ((18, 20, 26), (34, 38, 48), (10, 11, 14)),
+            T::OverdropPaperWhite => ((34, 38, 44), (56, 62, 70), (22, 24, 28)),
+            T::BentoMatteDark => ((46, 56, 72), (76, 92, 112), (28, 34, 46)),
+            T::BentoCeramicLight => ((178, 190, 204), (210, 218, 228), (146, 160, 178)),
+            T::BentoAdaptiveSlate => ((26, 44, 72), (54, 82, 118), (16, 28, 46)),
+            T::ConsoleAluminum => ((48, 50, 56), (76, 78, 86), (32, 34, 38)),
+            T::ConsoleGraphite => ((28, 30, 34), (54, 56, 64), (18, 20, 24)),
+            T::ConsoleOlive => ((28, 38, 32), (52, 66, 56), (18, 24, 20)),
+            T::LcdOliveReflective => ((34, 38, 34), (56, 64, 54), (22, 24, 22)),
+            T::LcdIceBacklight => ((14, 30, 44), (26, 58, 76), (8, 18, 28)),
+            T::LcdStealthAmber => ((24, 20, 16), (48, 38, 26), (14, 12, 10)),
+        };
+        Self {
+            accent: (ar, ag, ab),
+            accent_light: (fr, fg, fb),
+            accent_deep: (
+                ((ar as u16 * 65) / 100) as u8,
+                ((ag as u16 * 65) / 100) as u8,
+                ((ab as u16 * 65) / 100) as u8,
+            ),
+            rim: (ar, ag, ab),
+            text_primary: (fr, fg, fb),
+            text_muted: (
+                ((fr as u16 + br as u16) / 2) as u8,
+                ((fg as u16 + bg as u16) / 2) as u8,
+                ((fb as u16 + bb as u16) / 2) as u8,
+            ),
+            glass_top: (br, bg, bb),
+            glass_bot: (
+                br.saturating_sub(8),
+                bg.saturating_sub(8),
+                bb.saturating_sub(8),
+            ),
+            preview_a: pa,
+            preview_b: pb,
+            preview_c: pc,
+            swatches: [acc_rgb, fg_rgb, bg_rgb, 0x2B3442, 0x8E98A8],
+        }
+    }
+
+    pub fn for_kinetic_accent(accent_rgb: u32) -> Self {
+        let (r, g, b) = u32_to_rgb(accent_rgb);
+        Self {
+            accent: (r, g, b),
+            accent_light: (
+                ((r as u16 + 48).min(255)) as u8,
+                ((g as u16 + 48).min(255)) as u8,
+                ((b as u16 + 48).min(255)) as u8,
+            ),
+            accent_deep: ((r / 2), (g / 2), (b / 2)),
+            rim: (r, g, b),
+            text_primary: (248, 250, 252),
+            text_muted: (166, 178, 198),
+            glass_top: (22, 26, 38),
+            glass_bot: (11, 14, 22),
+            preview_a: (11, 16, 30),
+            preview_b: ((r / 4).max(16), (g / 4).max(20), (b / 4).max(34)),
+            preview_c: ((r / 3).max(22), (g / 3).max(26), (b / 3).max(46)),
+            swatches: [accent_rgb, 0x38BDF8, 0xF59E0B, 0x10B981, 0xA855F7],
+        }
+    }
+
     /// Curated artistic native palette for each Date & Time widget style (replacing flat monochrome amber).
     pub fn for_clock_style(style: crate::config::ClockStyle) -> Self {
         use crate::config::ClockStyle;
+        if let Some(kv) = style.kinetic_variant() {
+            return match kv {
+                crate::kinetic_widgets::KineticClockVariant::SplitFlap => Self::for_kinetic_accent(0xF59E0B),
+                crate::kinetic_widgets::KineticClockVariant::LiquidOrb => Self::for_kinetic_accent(0x38BDF8),
+                crate::kinetic_widgets::KineticClockVariant::NixieGlow => Self::for_kinetic_accent(0xFF7B1C),
+            };
+        }
+        if let Some((_, ft)) = style.flagship_spec() {
+            return Self::for_flagship(ft);
+        }
+        if let Some((_, fin)) = style.dot_matrix_spec() {
+            return Self::for_dot_matrix(fin);
+        }
         if let Some(ht) = style.horology_theme() {
             return Self::for_horology(ht);
         }
@@ -1013,6 +1158,24 @@ impl ThemePalette {
                 preview_c: (6, 18, 22),
                 swatches: [0x48E4C6, 0xB0FCEC, 0x189488, 0x0A1A1C, 0xF2FFFC],
             },
+            ClockStyle::MostBasic
+            | ClockStyle::BasicCompact
+            | ClockStyle::BasicBold
+            | ClockStyle::BasicMono
+            | ClockStyle::BasicCard => Self {
+                accent: (245, 247, 250),
+                accent_light: (255, 255, 255),
+                accent_deep: (168, 176, 190),
+                rim: (212, 218, 228),
+                text_primary: (255, 255, 255),
+                text_muted: (224, 228, 236),
+                glass_top: (18, 20, 24),
+                glass_bot: (12, 14, 18),
+                preview_a: (18, 21, 27),
+                preview_b: (34, 39, 48),
+                preview_c: (12, 14, 18),
+                swatches: [0xFFFFFF, 0xE0E4EC, 0xA8B0BE, 0x121418, 0xF5F7FA],
+            },
             ClockStyle::Minimal => Self {
                 accent: (198, 216, 236),
                 accent_light: (240, 246, 252),
@@ -1132,6 +1295,19 @@ impl ThemePalette {
     /// Curated artistic native palette for each Music Bar widget style (including PBR material alignment).
     pub fn for_music_style(style: crate::config::MusicStyle) -> Self {
         use crate::config::MusicStyle;
+        if let Some(kv) = style.kinetic_variant() {
+            return match kv {
+                crate::kinetic_widgets::KineticMusicVariant::VinylTurntable => Self::for_kinetic_accent(0xF59E0B),
+                crate::kinetic_widgets::KineticMusicVariant::CassetteDeck => Self::for_kinetic_accent(0xFB923C),
+                crate::kinetic_widgets::KineticMusicVariant::AuroraWave => Self::for_kinetic_accent(0x38BDF8),
+            };
+        }
+        if let Some(ft) = style.flagship_theme() {
+            return Self::for_flagship(ft);
+        }
+        if let Some(fin) = style.dot_matrix_finish() {
+            return Self::for_dot_matrix(fin);
+        }
         if let Some(ht) = style.horology_theme() {
             return Self::for_horology(ht);
         }
@@ -1414,6 +1590,19 @@ impl ThemePalette {
     /// Artistic preview backdrop palette for an Extended Widget theme.
     pub fn for_ext_widget_theme(theme: crate::widgets_extra::ExtWidgetTheme) -> Self {
         use crate::widgets_extra::ExtWidgetTheme;
+        if let Some(kv) = theme.kinetic_variant() {
+            return match kv {
+                crate::kinetic_widgets::KineticExtVariant::LivingWorld => Self::for_kinetic_accent(0x38BDF8),
+                crate::kinetic_widgets::KineticExtVariant::LiquidTank => Self::for_kinetic_accent(0x2DD4BF),
+                crate::kinetic_widgets::KineticExtVariant::Oscilloscope => Self::for_kinetic_accent(0x10B981),
+            };
+        }
+        if let Some(ft) = theme.flagship_theme() {
+            return Self::for_flagship(ft);
+        }
+        if let Some(fin) = theme.dot_matrix_finish() {
+            return Self::for_dot_matrix(fin);
+        }
         if let Some(ht) = theme.horology_theme() {
             return Self::for_horology(ht);
         }
@@ -1429,6 +1618,7 @@ impl ThemePalette {
             ExtWidgetTheme::SakuraWind => Self::from_accent_rgb(0xFF8AB4),
             ExtWidgetTheme::CosmicLens => Self::from_accent_rgb(0x987EFF),
             ExtWidgetTheme::TeslaPlasma => Self::from_accent_rgb(0x40F0FF),
+            ExtWidgetTheme::MostBasic => Self::for_clock_style(crate::config::ClockStyle::MostBasic),
             ExtWidgetTheme::AutumnCrystal => Self::for_clock_style(crate::config::ClockStyle::Signature),
             ExtWidgetTheme::NordicMinimal => Self::for_clock_style(crate::config::ClockStyle::Minimal),
             ExtWidgetTheme::FloatingIsland => Self::for_clock_style(crate::config::ClockStyle::Island),
@@ -2227,7 +2417,211 @@ pub fn resolve_wallpaper_profile(cfg: &AppConfig) -> WallpaperColorProfile {
     extracted_wallpaper_profile().unwrap_or_default()
 }
 
+pub(crate) fn format_windows_guid_braced_upper(bytes: &[u8]) -> Option<String> {
+    if bytes.len() != 16 {
+        return None;
+    }
+    let d1 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let d2 = u16::from_le_bytes([bytes[4], bytes[5]]);
+    let d3 = u16::from_le_bytes([bytes[6], bytes[7]]);
+    Some(format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        d1,
+        d2,
+        d3,
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    ))
+}
+
+/// Reads the active Windows 11 Virtual Desktop's per-desktop wallpaper path from
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops`.
+/// On Windows 11 systems with per-desktop wallpapers, `SPI_GETDESKWALLPAPER` stays stuck on
+/// Desktop 1 while `CurrentVirtualDesktop` -> `Desktops\{GUID}\Wallpaper` always reflects
+/// the currently visible Virtual Desktop immediately on switch.
+fn current_virtual_desktop_wallpaper_path() -> Option<String> {
+    unsafe {
+        let mut hk_vd = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops"),
+            None,
+            KEY_READ,
+            &mut hk_vd,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut typ = REG_BINARY;
+        let mut guid_buf = [0u8; 32];
+        let mut guid_len = guid_buf.len() as u32;
+        let ok_guid = RegQueryValueExW(
+            hk_vd,
+            w!("CurrentVirtualDesktop"),
+            None,
+            Some(&mut typ),
+            Some(guid_buf.as_mut_ptr()),
+            Some(&mut guid_len),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hk_vd);
+        if !ok_guid || guid_len != 16 {
+            return None;
+        }
+        let guid_str = format_windows_guid_braced_upper(&guid_buf[..16])?;
+        let subkey_str = format!(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops\\Desktops\\{}",
+            guid_str
+        );
+        let mut subkey_w: Vec<u16> = subkey_str.encode_utf16().collect();
+        subkey_w.push(0);
+        let mut hk_d = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            None,
+            KEY_READ,
+            &mut hk_d,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut w_typ = REG_SZ;
+        let mut wp_buf = [0u8; 2048];
+        let mut wp_len = wp_buf.len() as u32;
+        let ok_wp = RegQueryValueExW(
+            hk_d,
+            w!("Wallpaper"),
+            None,
+            Some(&mut w_typ),
+            Some(wp_buf.as_mut_ptr()),
+            Some(&mut wp_len),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hk_d);
+        if !ok_wp || wp_len < 4 {
+            return None;
+        }
+        let u16_cnt = (wp_len as usize) / 2;
+        let words: Vec<u16> = wp_buf[..u16_cnt * 2]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&ch| ch != 0)
+            .collect();
+        let path = String::from_utf16_lossy(&words).trim().to_string();
+        if !path.is_empty() && Path::new(&path).is_file() {
+            Some(path)
+        } else {
+            None
+        }
+    }
+}
+
+/// Queries per-monitor wallpaper paths via `IDesktopWallpaper` when multiple displays are connected.
+/// Returns `Some(path)` only when at least 2 monitors report distinct valid wallpaper files and
+/// one of them matches `mon_rect`, so single-monitor or uniform setups incur zero divergence from
+/// Windows 11 per-Virtual-Desktop wallpapers.
+fn distinct_monitor_wallpaper_via_com(mon_rect: RECT) -> Option<String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dw: IDesktopWallpaper =
+            CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).ok()?;
+        let cnt = dw.GetMonitorDevicePathCount().ok()?;
+        if cnt < 2 {
+            return None;
+        }
+        let mut entries: Vec<(RECT, String)> = Vec::with_capacity(cnt as usize);
+        for i in 0..cnt {
+            let Ok(id_pw) = dw.GetMonitorDevicePathAt(i) else {
+                continue;
+            };
+            if id_pw.is_null() {
+                continue;
+            }
+            let rc_res = dw.GetMonitorRECT(PCWSTR(id_pw.0));
+            let wp_res = dw.GetWallpaper(PCWSTR(id_pw.0));
+            CoTaskMemFree(Some(id_pw.0 as *const c_void));
+            if let (Ok(rc), Ok(wp_pw)) = (rc_res, wp_res) {
+                if !wp_pw.is_null() {
+                    let s = wp_pw.to_string().unwrap_or_default().trim().to_string();
+                    CoTaskMemFree(Some(wp_pw.0 as *const c_void));
+                    if !s.is_empty() && Path::new(&s).is_file() {
+                        entries.push((rc, s));
+                    }
+                }
+            }
+        }
+        if entries.len() < 2 {
+            return None;
+        }
+        let first_low = entries[0].1.to_ascii_lowercase();
+        let any_diff = entries
+            .iter()
+            .skip(1)
+            .any(|(_, p)| p.to_ascii_lowercase() != first_low);
+        if !any_diff {
+            return None;
+        }
+        // Pick the monitor with the largest overlap area with `mon_rect`
+        let mut best: Option<(i64, String)> = None;
+        for (rc, p) in entries {
+            let ow = (rc.right.min(mon_rect.right) - rc.left.max(mon_rect.left)).max(0) as i64;
+            let oh = (rc.bottom.min(mon_rect.bottom) - rc.top.max(mon_rect.top)).max(0) as i64;
+            let area = ow * oh;
+            if area > 0 && best.as_ref().map(|(ba, _)| area > *ba).unwrap_or(true) {
+                best = Some((area, p));
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+}
+
+fn is_windows_wallpaper_slideshow_active() -> bool {
+    unsafe {
+        let mut hk = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Wallpapers"),
+            None,
+            KEY_READ,
+            &mut hk,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut typ = REG_DWORD;
+        let mut val = 0u32;
+        let mut len = size_of::<u32>() as u32;
+        let ok = RegQueryValueExW(
+            hk,
+            w!("BackgroundType"),
+            None,
+            Some(&mut typ),
+            Some((&mut val as *mut u32) as *mut u8),
+            Some(&mut len),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hk);
+        // 0 = Picture, 1 = Solid Color, 2 = Slideshow, 3 = Windows Spotlight
+        ok && val == 2
+    }
+}
+
 fn current_windows_desktop_wallpaper_path() -> Option<String> {
+    if !is_windows_wallpaper_slideshow_active() {
+        if let Some(vd_wp) = current_virtual_desktop_wallpaper_path() {
+            return Some(vd_wp);
+        }
+    }
     unsafe {
         let mut buf = [0u16; 520];
         if SystemParametersInfoW(
@@ -2357,6 +2751,14 @@ pub fn is_live_animated_wallpaper_active(cfg: &AppConfig) -> bool {
         return false;
     }
     if cfg.wallpaper_theme.is_shader() {
+        // Spatial Photo 3D / Living Photo FX display the user's real photo (`cfg.wallpaper_path`)
+        // behind the dock, so allow screen-aligned frosted wallpaper glass when a photo is loaded!
+        if cfg.wallpaper_theme.uses_custom_photo_backdrop()
+            && !cfg.wallpaper_path.is_empty()
+            && std::path::Path::new(&cfg.wallpaper_path).is_file()
+        {
+            return false;
+        }
         return true;
     }
     if !cfg.wallpaper_path.is_empty() {
@@ -2368,17 +2770,30 @@ pub fn is_live_animated_wallpaper_active(cfg: &AppConfig) -> bool {
     false
 }
 
-/// Resolves the active desktop wallpaper file path (AutumnDeck custom wallpaper, Windows desktop
-/// wallpaper, or `TranscodedWallpaper` fallback) along with its modification timestamp token.
-pub fn active_wallpaper_image_key_and_mtime(cfg: &AppConfig) -> Option<(String, u64)> {
+/// Resolves the active desktop wallpaper file path (AutumnDeck custom wallpaper, per-monitor
+/// `IDesktopWallpaper` when displays use different images, active Windows 11 Virtual Desktop
+/// wallpaper, `SPI_GETDESKWALLPAPER`, or `TranscodedWallpaper` fallback) along with its
+/// modification timestamp token.
+pub fn active_wallpaper_image_key_and_mtime_for_monitor(
+    cfg: &AppConfig,
+    mon_rect: Option<RECT>,
+    multi_monitor: bool,
+) -> Option<(String, u64)> {
     // When a live D3D11 shader, Living Art scene, or video wallpaper is active, never fall
     // back to a stale saved static image path or Windows `TranscodedWallpaper`.
     if is_live_animated_wallpaper_active(cfg) {
         return None;
     }
-    let mut candidates: Vec<String> = Vec::with_capacity(3);
+    let mut candidates: Vec<String> = Vec::with_capacity(4);
     if cfg.wallpaper_enabled && !cfg.wallpaper_path.is_empty() {
         candidates.push(cfg.wallpaper_path.clone());
+    }
+    if multi_monitor {
+        if let Some(rc) = mon_rect {
+            if let Some(mon_wp) = distinct_monitor_wallpaper_via_com(rc) {
+                candidates.push(mon_wp);
+            }
+        }
     }
     if let Some(wp) = current_windows_desktop_wallpaper_path() {
         candidates.push(wp);
@@ -2403,6 +2818,13 @@ pub fn active_wallpaper_image_key_and_mtime(cfg: &AppConfig) -> Option<(String, 
         }
     }
     None
+}
+
+/// Resolves the active desktop wallpaper file path (AutumnDeck custom wallpaper, Windows desktop
+/// wallpaper, or `TranscodedWallpaper` fallback) along with its modification timestamp token.
+#[allow(dead_code)]
+pub fn active_wallpaper_image_key_and_mtime(cfg: &AppConfig) -> Option<(String, u64)> {
+    active_wallpaper_image_key_and_mtime_for_monitor(cfg, None, false)
 }
 
 /// Fast 3-pass separable box blur (Gaussian approximation) + macOS NSVisualEffectView vibrancy
@@ -2478,14 +2900,14 @@ pub fn apply_macos_frosted_blur_bgra(buf: &mut [u8], w: usize, h: usize, radius:
         }
     }
 
-    // macOS NSVisualEffectView optical vibrancy (+40% chroma saturation lift + crystal highlight lift)
+    // Authentic macOS Sequoia/Tahoe NSVisualEffectView vibrancy (+68% chroma lift + crystal gain)
     for px in buf.chunks_exact_mut(4) {
         let b = px[0] as f32;
         let g = px[1] as f32;
         let r_c = px[2] as f32;
         let lum = 0.114 * b + 0.587 * g + 0.299 * r_c;
-        let sat = 1.40f32;
-        let gain = 1.04f32;
+        let sat = 1.68f32;
+        let gain = 1.05f32;
         px[0] = ((lum + (b - lum) * sat) * gain).clamp(0.0, 255.0) as u8;
         px[1] = ((lum + (g - lum) * sat) * gain).clamp(0.0, 255.0) as u8;
         px[2] = ((lum + (r_c - lum) * sat) * gain).clamp(0.0, 255.0) as u8;
@@ -3441,5 +3863,20 @@ mod tests {
         cfg.wallpaper_enabled = false;
         cfg.wallpaper_theme = crate::config::LiveWallpaperTheme::AutumnShrinePond;
         assert!(!is_live_animated_wallpaper_active(&cfg));
+    }
+
+    #[test]
+    fn virtual_desktop_guid_bytes_format_matches_windows_registry() {
+        // Little-endian Windows GUID bytes for {DD28C361-43B4-46BD-8010-27497E2ABF17}
+        let bytes: [u8; 16] = [
+            0x61, 0xC3, 0x28, 0xDD, 0xB4, 0x43, 0xBD, 0x46, 0x80, 0x10, 0x27, 0x49, 0x7E, 0x2A,
+            0xBF, 0x17,
+        ];
+        assert_eq!(
+            format_windows_guid_braced_upper(&bytes).as_deref(),
+            Some("{DD28C361-43B4-46BD-8010-27497E2ABF17}")
+        );
+        assert!(format_windows_guid_braced_upper(&bytes[..15]).is_none());
+        assert!(format_windows_guid_braced_upper(&[]).is_none());
     }
 }

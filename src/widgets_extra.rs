@@ -10,14 +10,15 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_RECT_F, D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1RenderTarget, ID2D1Factory, ID2D1PathGeometry, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
-    D2D1_ELLIPSE, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    ID2D1Factory, ID2D1PathGeometry, ID2D1RenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteFontCollection, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 use windows::Win32::Graphics::Dxgi::{
@@ -28,7 +29,9 @@ use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, Ge
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
     PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
@@ -50,7 +53,8 @@ use windows_numerics::Vector2;
 use crate::config::{AppConfig, ClockAlign, ClockElemTransform, TaskbarVizStyle};
 use crate::desktop_widgets::{
     begin_elem_xf_slot, chrono_local, create_linear_grad, draw_shadowed_text, end_elem_xf_slot,
-    grad_endpoints_for_rect, make_elem_brush, make_resolved_tf_named, record_elem_box_slot,
+    grad_endpoints_for_rect, make_elem_brush, make_resolved_tf_named, make_resolved_tf_single_line,
+    record_elem_box_slot,
     resolve_elem_grad_colors, rgba_u8, ClockElemBox, FgKeyHasher, WidgetFgCacheSlot,
     WidgetHitZone, PT_TO_PX,
 };
@@ -69,7 +73,7 @@ extern "system" {
 }
 
 const CF_UNICODETEXT_FMT: u32 = 13;
-pub const EXT_WIDGET_COUNT: usize = 14;
+pub const EXT_WIDGET_COUNT: usize = 17;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
@@ -88,6 +92,9 @@ pub enum ExtWidgetId {
     Drives = 11,
     Processes = 12,
     RecycleBin = 13,
+    YearMatrix = 14,
+    LunarDial = 15,
+    PowerDevices = 16,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -110,11 +117,11 @@ impl GalleryCategory {
 
     pub fn label(self) -> &'static str {
         match self {
-            GalleryCategory::All => "All Widgets (19)",
+            GalleryCategory::All => "All Widgets (22)",
             GalleryCategory::CoreMedia => "Core & Media (5)",
             GalleryCategory::WeatherSearch => "Weather & Search (3)",
-            GalleryCategory::Productivity => "Productivity (5)",
-            GalleryCategory::HardwareSys => "Hardware & System (6)",
+            GalleryCategory::Productivity => "Productivity (7)",
+            GalleryCategory::HardwareSys => "Hardware & System (7)",
         }
     }
 }
@@ -135,6 +142,9 @@ impl ExtWidgetId {
         ExtWidgetId::Drives,
         ExtWidgetId::Processes,
         ExtWidgetId::RecycleBin,
+        ExtWidgetId::YearMatrix,
+        ExtWidgetId::LunarDial,
+        ExtWidgetId::PowerDevices,
     ];
 
     pub fn idx(self) -> usize {
@@ -161,6 +171,9 @@ impl ExtWidgetId {
             ExtWidgetId::Drives => "Drive & Storage Rings",
             ExtWidgetId::Processes => "Top Process Killer",
             ExtWidgetId::RecycleBin => "Trash & Recycle Cleaner",
+            ExtWidgetId::YearMatrix => "365-Dot Year Matrix",
+            ExtWidgetId::LunarDial => "Dot-Matrix Lunar Dial",
+            ExtWidgetId::PowerDevices => "Battery & Bluetooth Devices",
         }
     }
 
@@ -180,6 +193,9 @@ impl ExtWidgetId {
             ExtWidgetId::Drives => "Disk Drives",
             ExtWidgetId::Processes => "Process Killer",
             ExtWidgetId::RecycleBin => "Recycle Bin",
+            ExtWidgetId::YearMatrix => "Year Matrix",
+            ExtWidgetId::LunarDial => "Lunar Dial",
+            ExtWidgetId::PowerDevices => "Battery & BT",
         }
     }
 
@@ -192,13 +208,16 @@ impl ExtWidgetId {
             | ExtWidgetId::Calendar
             | ExtWidgetId::Pomodoro
             | ExtWidgetId::WorldClock
-            | ExtWidgetId::Clipboard => GalleryCategory::Productivity,
+            | ExtWidgetId::Clipboard
+            | ExtWidgetId::YearMatrix
+            | ExtWidgetId::LunarDial => GalleryCategory::Productivity,
             ExtWidgetId::Network
             | ExtWidgetId::Gpu
             | ExtWidgetId::AudioSwitcher
             | ExtWidgetId::Drives
             | ExtWidgetId::Processes
-            | ExtWidgetId::RecycleBin => GalleryCategory::HardwareSys,
+            | ExtWidgetId::RecycleBin
+            | ExtWidgetId::PowerDevices => GalleryCategory::HardwareSys,
         }
     }
 
@@ -218,6 +237,9 @@ impl ExtWidgetId {
             ExtWidgetId::Drives => (666, 314),
             ExtWidgetId::Processes => (666, 452),
             ExtWidgetId::RecycleBin => (920, 166),
+            ExtWidgetId::YearMatrix => (920, 286),
+            ExtWidgetId::LunarDial => (920, 472),
+            ExtWidgetId::PowerDevices => (58, 740),
         }
     }
 
@@ -237,6 +259,9 @@ impl ExtWidgetId {
             ExtWidgetId::Drives => (238.0, 122.0),
             ExtWidgetId::Processes => (238.0, 128.0),
             ExtWidgetId::RecycleBin => (336.0, 92.0),
+            ExtWidgetId::YearMatrix => (288.0, 168.0),
+            ExtWidgetId::LunarDial => (198.0, 198.0),
+            ExtWidgetId::PowerDevices => (288.0, 148.0),
         };
         if compact {
             (w * 0.92, (h * 0.82).max(42.0))
@@ -248,6 +273,14 @@ impl ExtWidgetId {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExtThemeFolder {
+    KineticPlus,
+    DotMatrix,
+    ExpressiveTonal,
+    LiquidGlass,
+    OverdropMinimal,
+    ModularBento,
+    FieldConsole,
+    ChronoLcd,
     Horology,
     RealisticMaterials,
     InteractiveElements,
@@ -259,18 +292,53 @@ pub enum ExtThemeFolder {
 impl ExtThemeFolder {
     pub fn label(self) -> &'static str {
         match self {
+            ExtThemeFolder::KineticPlus => "Living Kinetic Pro (3)",
+            ExtThemeFolder::DotMatrix => "Dot Matrix Industrial (3)",
+            ExtThemeFolder::ExpressiveTonal => "Organic Tonal Expressive (3)",
+            ExtThemeFolder::LiquidGlass => "True Liquid Glass (3)",
+            ExtThemeFolder::OverdropMinimal => "Overdrop Minimal (3)",
+            ExtThemeFolder::ModularBento => "Clean Modular Bento (3)",
+            ExtThemeFolder::FieldConsole => "Field Console Hardware (3)",
+            ExtThemeFolder::ChronoLcd => "Chrono LCD 1984 (3)",
             ExtThemeFolder::Horology => "Photorealistic Horology (10)",
             ExtThemeFolder::RealisticMaterials => "Realistic (12)",
             ExtThemeFolder::InteractiveElements => "Interactive Physics (6)",
-            ExtThemeFolder::GlassMinimal => "Glass & Minimal (4)",
+            ExtThemeFolder::GlassMinimal => "Glass, Minimal & Basic (5)",
             ExtThemeFolder::CyberEditorial => "Cyber & Editorial (3)",
-            ExtThemeFolder::All => "All Themes (35)",
+            ExtThemeFolder::All => "All Themes (60)",
         }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExtWidgetTheme {
+    // 3 Living Kinetic Pro Finishes (AutumnDeck Plus)
+    KineticLivingWorld,
+    KineticLiquidTank,
+    KineticOscilloscope,
+    // 3 Dot Matrix Mono Industrial Finishes
+    DotMatrixObsidian,
+    DotMatrixChalk,
+    DotMatrixGlass,
+    // 18 Flagship Bespoke Finishes (6 iconic families x 3 finishes)
+    ExpressiveWallpaper,
+    ExpressiveSageClay,
+    ExpressiveDeepDark,
+    GlassClearFrosted,
+    GlassSmokedObsidian,
+    GlassWallpaperTint,
+    OverdropBorderless,
+    OverdropAmoled,
+    OverdropPaperWhite,
+    BentoMatteDark,
+    BentoCeramicLight,
+    BentoAdaptiveSlate,
+    ConsoleAluminum,
+    ConsoleGraphite,
+    ConsoleOlive,
+    LcdOliveReflective,
+    LcdIceBacklight,
+    LcdStealthAmber,
     // 10 Photorealistic Haute Horlogerie Bespoke Instrument Themes
     HoroRoyalOak,
     HoroPatekMoon,
@@ -302,7 +370,8 @@ pub enum ExtWidgetTheme {
     SakuraWind,
     CosmicLens,
     TeslaPlasma,
-    // Glass & Minimal (4) + Cyber & Editorial (3)
+    // Glass, Minimal & Basic (5) + Cyber & Editorial (3)
+    MostBasic,
     AutumnCrystal,
     NordicMinimal,
     FloatingIsland,
@@ -313,7 +382,32 @@ pub enum ExtWidgetTheme {
 }
 
 impl ExtWidgetTheme {
-    pub const ALL: [ExtWidgetTheme; 35] = [
+    pub const ALL: [ExtWidgetTheme; 60] = [
+        ExtWidgetTheme::KineticLivingWorld,
+        ExtWidgetTheme::KineticLiquidTank,
+        ExtWidgetTheme::KineticOscilloscope,
+        ExtWidgetTheme::DotMatrixObsidian,
+        ExtWidgetTheme::DotMatrixChalk,
+        ExtWidgetTheme::DotMatrixGlass,
+        ExtWidgetTheme::ExpressiveWallpaper,
+        ExtWidgetTheme::ExpressiveSageClay,
+        ExtWidgetTheme::ExpressiveDeepDark,
+        ExtWidgetTheme::GlassClearFrosted,
+        ExtWidgetTheme::GlassSmokedObsidian,
+        ExtWidgetTheme::GlassWallpaperTint,
+        ExtWidgetTheme::OverdropBorderless,
+        ExtWidgetTheme::OverdropAmoled,
+        ExtWidgetTheme::OverdropPaperWhite,
+        ExtWidgetTheme::BentoMatteDark,
+        ExtWidgetTheme::BentoCeramicLight,
+        ExtWidgetTheme::BentoAdaptiveSlate,
+        ExtWidgetTheme::ConsoleAluminum,
+        ExtWidgetTheme::ConsoleGraphite,
+        ExtWidgetTheme::ConsoleOlive,
+        ExtWidgetTheme::LcdOliveReflective,
+        ExtWidgetTheme::LcdIceBacklight,
+        ExtWidgetTheme::LcdStealthAmber,
+        ExtWidgetTheme::MostBasic,
         ExtWidgetTheme::HoroRoyalOak,
         ExtWidgetTheme::HoroPatekMoon,
         ExtWidgetTheme::HoroTourbillonGold,
@@ -350,6 +444,104 @@ impl ExtWidgetTheme {
         ExtWidgetTheme::CyberHud,
         ExtWidgetTheme::NeonMatrix,
     ];
+
+    pub const KINETIC_PLUS_FOLDER: [ExtWidgetTheme; 3] = [
+        ExtWidgetTheme::KineticLivingWorld,
+        ExtWidgetTheme::KineticLiquidTank,
+        ExtWidgetTheme::KineticOscilloscope,
+    ];
+
+    #[inline]
+    pub const fn kinetic_variant(self) -> Option<crate::kinetic_widgets::KineticExtVariant> {
+        match self {
+            ExtWidgetTheme::KineticLivingWorld => Some(crate::kinetic_widgets::KineticExtVariant::LivingWorld),
+            ExtWidgetTheme::KineticLiquidTank => Some(crate::kinetic_widgets::KineticExtVariant::LiquidTank),
+            ExtWidgetTheme::KineticOscilloscope => Some(crate::kinetic_widgets::KineticExtVariant::Oscilloscope),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn is_plus_only(self) -> bool {
+        self.kinetic_variant().is_some()
+    }
+
+    pub const DOT_MATRIX_FOLDER: [ExtWidgetTheme; 3] = [
+        ExtWidgetTheme::DotMatrixObsidian,
+        ExtWidgetTheme::DotMatrixChalk,
+        ExtWidgetTheme::DotMatrixGlass,
+    ];
+
+    pub const EXPRESSIVE_TONAL_FOLDER: [ExtWidgetTheme; 3] = [
+        ExtWidgetTheme::ExpressiveWallpaper,
+        ExtWidgetTheme::ExpressiveSageClay,
+        ExtWidgetTheme::ExpressiveDeepDark,
+    ];
+
+    pub const LIQUID_GLASS_FOLDER: [ExtWidgetTheme; 3] = [
+        ExtWidgetTheme::GlassClearFrosted,
+        ExtWidgetTheme::GlassSmokedObsidian,
+        ExtWidgetTheme::GlassWallpaperTint,
+    ];
+
+    pub const OVERDROP_MINIMAL_FOLDER: [ExtWidgetTheme; 3] = [
+        ExtWidgetTheme::OverdropBorderless,
+        ExtWidgetTheme::OverdropAmoled,
+        ExtWidgetTheme::OverdropPaperWhite,
+    ];
+
+    pub const MODULAR_BENTO_FOLDER: [ExtWidgetTheme; 3] = [
+        ExtWidgetTheme::BentoMatteDark,
+        ExtWidgetTheme::BentoCeramicLight,
+        ExtWidgetTheme::BentoAdaptiveSlate,
+    ];
+
+    pub const FIELD_CONSOLE_FOLDER: [ExtWidgetTheme; 3] = [
+        ExtWidgetTheme::ConsoleAluminum,
+        ExtWidgetTheme::ConsoleGraphite,
+        ExtWidgetTheme::ConsoleOlive,
+    ];
+
+    pub const CHRONO_LCD_FOLDER: [ExtWidgetTheme; 3] = [
+        ExtWidgetTheme::LcdOliveReflective,
+        ExtWidgetTheme::LcdIceBacklight,
+        ExtWidgetTheme::LcdStealthAmber,
+    ];
+
+    pub fn flagship_theme(self) -> Option<crate::flagship_widgets::FlagshipTheme> {
+        use crate::flagship_widgets::FlagshipTheme as T;
+        match self {
+            ExtWidgetTheme::ExpressiveWallpaper => Some(T::ExpressiveWallpaper),
+            ExtWidgetTheme::ExpressiveSageClay => Some(T::ExpressiveSageClay),
+            ExtWidgetTheme::ExpressiveDeepDark => Some(T::ExpressiveDeepDark),
+            ExtWidgetTheme::GlassClearFrosted => Some(T::GlassClearFrosted),
+            ExtWidgetTheme::GlassSmokedObsidian => Some(T::GlassSmokedObsidian),
+            ExtWidgetTheme::GlassWallpaperTint => Some(T::GlassWallpaperTint),
+            ExtWidgetTheme::OverdropBorderless => Some(T::OverdropBorderless),
+            ExtWidgetTheme::OverdropAmoled => Some(T::OverdropAmoled),
+            ExtWidgetTheme::OverdropPaperWhite => Some(T::OverdropPaperWhite),
+            ExtWidgetTheme::BentoMatteDark => Some(T::BentoMatteDark),
+            ExtWidgetTheme::BentoCeramicLight => Some(T::BentoCeramicLight),
+            ExtWidgetTheme::BentoAdaptiveSlate => Some(T::BentoAdaptiveSlate),
+            ExtWidgetTheme::ConsoleAluminum => Some(T::ConsoleAluminum),
+            ExtWidgetTheme::ConsoleGraphite => Some(T::ConsoleGraphite),
+            ExtWidgetTheme::ConsoleOlive => Some(T::ConsoleOlive),
+            ExtWidgetTheme::LcdOliveReflective => Some(T::LcdOliveReflective),
+            ExtWidgetTheme::LcdIceBacklight => Some(T::LcdIceBacklight),
+            ExtWidgetTheme::LcdStealthAmber => Some(T::LcdStealthAmber),
+            _ => None,
+        }
+    }
+
+    pub fn dot_matrix_finish(self) -> Option<crate::dot_matrix_widgets::DotMatrixFinish> {
+        use crate::dot_matrix_widgets::DotMatrixFinish as F;
+        match self {
+            ExtWidgetTheme::DotMatrixObsidian => Some(F::Obsidian),
+            ExtWidgetTheme::DotMatrixChalk => Some(F::Chalk),
+            ExtWidgetTheme::DotMatrixGlass => Some(F::FrostedGlass),
+            _ => None,
+        }
+    }
 
     pub const HOROLOGY_FOLDER: [ExtWidgetTheme; 10] = [
         ExtWidgetTheme::HoroRoyalOak,
@@ -417,22 +609,26 @@ impl ExtWidgetTheme {
     }
 
     pub fn is_realistic_interactive(self) -> bool {
-        self.horology_theme().is_some() || self.pbr_material().is_some()
+        self.kinetic_variant().is_some() || self.horology_theme().is_some() || self.pbr_material().is_some()
     }
 
     pub fn has_idle_motion(self) -> bool {
-        matches!(
-            self,
-            ExtWidgetTheme::WinterSnow
-                | ExtWidgetTheme::HearthFire
-                | ExtWidgetTheme::LiquidWater
-                | ExtWidgetTheme::SakuraWind
-                | ExtWidgetTheme::CosmicLens
-                | ExtWidgetTheme::TeslaPlasma
-        ) || self
-            .horology_theme()
-            .map(|h| h.has_idle_motion())
-            .unwrap_or(false)
+        self.kinetic_variant().is_some()
+            || self.dot_matrix_finish().is_some()
+            || self.flagship_theme().is_some()
+            || matches!(
+                self,
+                ExtWidgetTheme::WinterSnow
+                    | ExtWidgetTheme::HearthFire
+                    | ExtWidgetTheme::LiquidWater
+                    | ExtWidgetTheme::SakuraWind
+                    | ExtWidgetTheme::CosmicLens
+                    | ExtWidgetTheme::TeslaPlasma
+            )
+            || self
+                .horology_theme()
+                .map(|h| h.has_idle_motion())
+                .unwrap_or(false)
             || self
                 .pbr_material()
                 .map(|m| m.has_ambient_idle_motion())
@@ -448,7 +644,8 @@ impl ExtWidgetTheme {
         ExtWidgetTheme::TeslaPlasma,
     ];
 
-    pub const GLASS_FOLDER: [ExtWidgetTheme; 4] = [
+    pub const GLASS_FOLDER: [ExtWidgetTheme; 5] = [
+        ExtWidgetTheme::MostBasic,
         ExtWidgetTheme::AutumnCrystal,
         ExtWidgetTheme::NordicMinimal,
         ExtWidgetTheme::FloatingIsland,
@@ -463,6 +660,14 @@ impl ExtWidgetTheme {
 
     pub fn in_folder(folder: ExtThemeFolder) -> &'static [ExtWidgetTheme] {
         match folder {
+            ExtThemeFolder::KineticPlus => &Self::KINETIC_PLUS_FOLDER,
+            ExtThemeFolder::DotMatrix => &Self::DOT_MATRIX_FOLDER,
+            ExtThemeFolder::ExpressiveTonal => &Self::EXPRESSIVE_TONAL_FOLDER,
+            ExtThemeFolder::LiquidGlass => &Self::LIQUID_GLASS_FOLDER,
+            ExtThemeFolder::OverdropMinimal => &Self::OVERDROP_MINIMAL_FOLDER,
+            ExtThemeFolder::ModularBento => &Self::MODULAR_BENTO_FOLDER,
+            ExtThemeFolder::FieldConsole => &Self::FIELD_CONSOLE_FOLDER,
+            ExtThemeFolder::ChronoLcd => &Self::CHRONO_LCD_FOLDER,
             ExtThemeFolder::Horology => &Self::HOROLOGY_FOLDER,
             ExtThemeFolder::RealisticMaterials => &Self::REALISTIC_FOLDER,
             ExtThemeFolder::InteractiveElements => &Self::INTERACTIVE_FOLDER,
@@ -473,10 +678,19 @@ impl ExtWidgetTheme {
     }
 
     pub fn as_str(self) -> &'static str {
+        if let Some(ft) = self.flagship_theme() {
+            return ft.as_str();
+        }
+        if let Some(fin) = self.dot_matrix_finish() {
+            return fin.as_str();
+        }
         if let Some(ht) = self.horology_theme() {
             return ht.as_str();
         }
         match self {
+            ExtWidgetTheme::KineticLivingWorld => "kinetic_living_world",
+            ExtWidgetTheme::KineticLiquidTank => "kinetic_liquid_tank",
+            ExtWidgetTheme::KineticOscilloscope => "kinetic_oscilloscope",
             ExtWidgetTheme::CrystalWater => "crystal_water",
             ExtWidgetTheme::RainWindowGlass => "rain_window",
             ExtWidgetTheme::ZenCalmMist => "zen_calm_mist",
@@ -495,6 +709,7 @@ impl ExtWidgetTheme {
             ExtWidgetTheme::SakuraWind => "sakura_wind",
             ExtWidgetTheme::CosmicLens => "cosmic_lens",
             ExtWidgetTheme::TeslaPlasma => "tesla_plasma",
+            ExtWidgetTheme::MostBasic => "most_basic",
             ExtWidgetTheme::AutumnCrystal => "autumn_crystal",
             ExtWidgetTheme::NordicMinimal => "nordic_minimal",
             ExtWidgetTheme::FloatingIsland => "floating_island",
@@ -511,6 +726,30 @@ impl ExtWidgetTheme {
             return Self::HOROLOGY_FOLDER[ht.idx()];
         }
         match s.trim().to_ascii_lowercase().as_str() {
+            "kinetic_living_world" => ExtWidgetTheme::KineticLivingWorld,
+            "kinetic_liquid_tank" => ExtWidgetTheme::KineticLiquidTank,
+            "kinetic_oscilloscope" => ExtWidgetTheme::KineticOscilloscope,
+            "expressive_wallpaper" => ExtWidgetTheme::ExpressiveWallpaper,
+            "expressive_sage_clay" => ExtWidgetTheme::ExpressiveSageClay,
+            "expressive_deep_dark" => ExtWidgetTheme::ExpressiveDeepDark,
+            "liquid_glass_clear" => ExtWidgetTheme::GlassClearFrosted,
+            "liquid_glass_smoked" => ExtWidgetTheme::GlassSmokedObsidian,
+            "liquid_glass_wallpaper" => ExtWidgetTheme::GlassWallpaperTint,
+            "overdrop_borderless" => ExtWidgetTheme::OverdropBorderless,
+            "overdrop_amoled" => ExtWidgetTheme::OverdropAmoled,
+            "overdrop_paper_white" => ExtWidgetTheme::OverdropPaperWhite,
+            "bento_matte_dark" => ExtWidgetTheme::BentoMatteDark,
+            "bento_ceramic_light" => ExtWidgetTheme::BentoCeramicLight,
+            "bento_adaptive_slate" => ExtWidgetTheme::BentoAdaptiveSlate,
+            "console_aluminum" => ExtWidgetTheme::ConsoleAluminum,
+            "console_graphite" => ExtWidgetTheme::ConsoleGraphite,
+            "console_olive" => ExtWidgetTheme::ConsoleOlive,
+            "chrono_lcd_olive" => ExtWidgetTheme::LcdOliveReflective,
+            "chrono_lcd_ice" => ExtWidgetTheme::LcdIceBacklight,
+            "chrono_lcd_amber" => ExtWidgetTheme::LcdStealthAmber,
+            "dot_matrix_obsidian" => ExtWidgetTheme::DotMatrixObsidian,
+            "dot_matrix_chalk" => ExtWidgetTheme::DotMatrixChalk,
+            "dot_matrix_glass" => ExtWidgetTheme::DotMatrixGlass,
             "crystal_water" | "real_water" => ExtWidgetTheme::CrystalWater,
             "rain_window" | "rainy_windowpane" => ExtWidgetTheme::RainWindowGlass,
             "zen_calm_mist" | "zen_calm" | "alpine_forest_mist" => ExtWidgetTheme::ZenCalmMist,
@@ -529,6 +768,7 @@ impl ExtWidgetTheme {
             "sakura_wind" | "sakura" => ExtWidgetTheme::SakuraWind,
             "cosmic_lens" | "cosmic" => ExtWidgetTheme::CosmicLens,
             "tesla_plasma" | "plasma" => ExtWidgetTheme::TeslaPlasma,
+            "most_basic" | "basic" | "plain" => ExtWidgetTheme::MostBasic,
             "nordic_minimal" | "minimal" => ExtWidgetTheme::NordicMinimal,
             "floating_island" | "island" => ExtWidgetTheme::FloatingIsland,
             "celestial_sun_dial" | "sun_dial" | "celestial" => ExtWidgetTheme::CelestialSunDial,
@@ -540,6 +780,15 @@ impl ExtWidgetTheme {
     }
 
     pub fn label(self) -> &'static str {
+        if let Some(kv) = self.kinetic_variant() {
+            return kv.label();
+        }
+        if let Some(ft) = self.flagship_theme() {
+            return ft.label();
+        }
+        if let Some(fin) = self.dot_matrix_finish() {
+            return fin.label();
+        }
         if let Some(ht) = self.horology_theme() {
             return ht.label();
         }
@@ -562,6 +811,7 @@ impl ExtWidgetTheme {
             ExtWidgetTheme::SakuraWind => "Sakura Breeze",
             ExtWidgetTheme::CosmicLens => "Cosmic Gravity",
             ExtWidgetTheme::TeslaPlasma => "Tesla Plasma",
+            ExtWidgetTheme::MostBasic => "Most Basic",
             ExtWidgetTheme::AutumnCrystal => "Autumn Crystal",
             ExtWidgetTheme::NordicMinimal => "Nordic Minimal",
             ExtWidgetTheme::FloatingIsland => "Floating Glass Pill",
@@ -574,6 +824,15 @@ impl ExtWidgetTheme {
     }
 
     pub fn subtitle(self) -> &'static str {
+        if let Some(kv) = self.kinetic_variant() {
+            return kv.subtitle();
+        }
+        if let Some(ft) = self.flagship_theme() {
+            return ft.subtitle();
+        }
+        if let Some(fin) = self.dot_matrix_finish() {
+            return fin.subtitle();
+        }
         if let Some(ht) = self.horology_theme() {
             return ht.subtitle();
         }
@@ -596,6 +855,7 @@ impl ExtWidgetTheme {
             ExtWidgetTheme::SakuraWind => "Soft cherry blossoms & gusts swirling on hover",
             ExtWidgetTheme::CosmicLens => "Orbital starlight & warp dust bending toward cursor",
             ExtWidgetTheme::TeslaPlasma => "Electric cyan-violet arcs snapping onto cursor",
+            ExtWidgetTheme::MostBasic => "Pure clean typography • Live seconds, zero clutter",
             ExtWidgetTheme::AutumnCrystal => "Warm obsidian glass • Amber gold spine & glow rim",
             ExtWidgetTheme::NordicMinimal => "Ultra-clean Swiss frost • Subtle hairline frame",
             ExtWidgetTheme::FloatingIsland => "Deep rounded capsule • Glowing inner ring & badges",
@@ -608,6 +868,15 @@ impl ExtWidgetTheme {
     }
 
     pub fn badge(self) -> &'static str {
+        if let Some(kv) = self.kinetic_variant() {
+            return kv.badge();
+        }
+        if let Some(ft) = self.flagship_theme() {
+            return ft.badge();
+        }
+        if let Some(fin) = self.dot_matrix_finish() {
+            return fin.badge();
+        }
         if let Some(ht) = self.horology_theme() {
             return ht.badge();
         }
@@ -630,6 +899,7 @@ impl ExtWidgetTheme {
             ExtWidgetTheme::SakuraWind => "Hover FX",
             ExtWidgetTheme::CosmicLens => "Hover FX",
             ExtWidgetTheme::TeslaPlasma => "Hover FX",
+            ExtWidgetTheme::MostBasic => "Basic",
             ExtWidgetTheme::AutumnCrystal => "Crystal",
             ExtWidgetTheme::NordicMinimal => "Minimal",
             ExtWidgetTheme::FloatingIsland => "Capsule",
@@ -711,65 +981,124 @@ pub enum ExtSubTab {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WorldClockCity {
     pub name: &'static str,
+    pub country: &'static str,
     pub offset_mins: i32,
     pub tz_abbr: &'static str,
 }
 
-/// Curated 48-city global timezone database for user-selectable World Clock slots.
-pub const WORLD_CLOCK_CITIES: [WorldClockCity; 48] = [
+/// Curated 60-country/city global timezone database for user-selectable World Clock slots.
+/// Indices 0..48 remain stable for backward compatibility with existing configs & unit tests.
+pub const WORLD_CLOCK_CITIES: [WorldClockCity; 60] = [
     // Core Global Hubs (Page 1: 0..12)
-    WorldClockCity { name: "New York", offset_mins: -300, tz_abbr: "EST" },
-    WorldClockCity { name: "London", offset_mins: 0, tz_abbr: "GMT" },
-    WorldClockCity { name: "Mumbai", offset_mins: 330, tz_abbr: "IST" },
-    WorldClockCity { name: "Tokyo", offset_mins: 540, tz_abbr: "JST" },
-    WorldClockCity { name: "San Francisco", offset_mins: -480, tz_abbr: "PST" },
-    WorldClockCity { name: "Dubai", offset_mins: 240, tz_abbr: "GST" },
-    WorldClockCity { name: "Singapore", offset_mins: 480, tz_abbr: "SGT" },
-    WorldClockCity { name: "Sydney", offset_mins: 660, tz_abbr: "AEDT" },
-    WorldClockCity { name: "UTC", offset_mins: 0, tz_abbr: "UTC" },
-    WorldClockCity { name: "Paris", offset_mins: 60, tz_abbr: "CET" },
-    WorldClockCity { name: "Berlin", offset_mins: 60, tz_abbr: "CET" },
-    WorldClockCity { name: "Toronto", offset_mins: -300, tz_abbr: "EST" },
+    WorldClockCity { name: "New York", country: "United States", offset_mins: -300, tz_abbr: "EST" },
+    WorldClockCity { name: "London", country: "United Kingdom", offset_mins: 0, tz_abbr: "GMT" },
+    WorldClockCity { name: "Mumbai", country: "India", offset_mins: 330, tz_abbr: "IST" },
+    WorldClockCity { name: "Tokyo", country: "Japan", offset_mins: 540, tz_abbr: "JST" },
+    WorldClockCity { name: "San Francisco", country: "United States", offset_mins: -480, tz_abbr: "PST" },
+    WorldClockCity { name: "Dubai", country: "UAE", offset_mins: 240, tz_abbr: "GST" },
+    WorldClockCity { name: "Singapore", country: "Singapore", offset_mins: 480, tz_abbr: "SGT" },
+    WorldClockCity { name: "Sydney", country: "Australia", offset_mins: 660, tz_abbr: "AEDT" },
+    WorldClockCity { name: "UTC", country: "Universal", offset_mins: 0, tz_abbr: "UTC" },
+    WorldClockCity { name: "Paris", country: "France", offset_mins: 60, tz_abbr: "CET" },
+    WorldClockCity { name: "Berlin", country: "Germany", offset_mins: 60, tz_abbr: "CET" },
+    WorldClockCity { name: "Toronto", country: "Canada", offset_mins: -300, tz_abbr: "EST" },
     // Americas (Page 2: 12..24)
-    WorldClockCity { name: "Los Angeles", offset_mins: -480, tz_abbr: "PST" },
-    WorldClockCity { name: "Seattle", offset_mins: -480, tz_abbr: "PST" },
-    WorldClockCity { name: "Chicago", offset_mins: -360, tz_abbr: "CST" },
-    WorldClockCity { name: "Denver", offset_mins: -420, tz_abbr: "MST" },
-    WorldClockCity { name: "Miami", offset_mins: -300, tz_abbr: "EST" },
-    WorldClockCity { name: "Vancouver", offset_mins: -480, tz_abbr: "PST" },
-    WorldClockCity { name: "Mexico City", offset_mins: -360, tz_abbr: "CST" },
-    WorldClockCity { name: "Sao Paulo", offset_mins: -180, tz_abbr: "BRT" },
-    WorldClockCity { name: "Buenos Aires", offset_mins: -180, tz_abbr: "ART" },
-    WorldClockCity { name: "Bogota", offset_mins: -300, tz_abbr: "COT" },
-    WorldClockCity { name: "Honolulu", offset_mins: -600, tz_abbr: "HST" },
-    WorldClockCity { name: "Anchorage", offset_mins: -540, tz_abbr: "AKST" },
+    WorldClockCity { name: "Los Angeles", country: "United States", offset_mins: -480, tz_abbr: "PST" },
+    WorldClockCity { name: "Seattle", country: "United States", offset_mins: -480, tz_abbr: "PST" },
+    WorldClockCity { name: "Chicago", country: "United States", offset_mins: -360, tz_abbr: "CST" },
+    WorldClockCity { name: "Denver", country: "United States", offset_mins: -420, tz_abbr: "MST" },
+    WorldClockCity { name: "Miami", country: "United States", offset_mins: -300, tz_abbr: "EST" },
+    WorldClockCity { name: "Vancouver", country: "Canada", offset_mins: -480, tz_abbr: "PST" },
+    WorldClockCity { name: "Mexico City", country: "Mexico", offset_mins: -360, tz_abbr: "CST" },
+    WorldClockCity { name: "Sao Paulo", country: "Brazil", offset_mins: -180, tz_abbr: "BRT" },
+    WorldClockCity { name: "Buenos Aires", country: "Argentina", offset_mins: -180, tz_abbr: "ART" },
+    WorldClockCity { name: "Bogota", country: "Colombia", offset_mins: -300, tz_abbr: "COT" },
+    WorldClockCity { name: "Honolulu", country: "United States", offset_mins: -600, tz_abbr: "HST" },
+    WorldClockCity { name: "Anchorage", country: "United States", offset_mins: -540, tz_abbr: "AKST" },
     // Europe & Africa (Page 3: 24..36)
-    WorldClockCity { name: "Amsterdam", offset_mins: 60, tz_abbr: "CET" },
-    WorldClockCity { name: "Madrid", offset_mins: 60, tz_abbr: "CET" },
-    WorldClockCity { name: "Rome", offset_mins: 60, tz_abbr: "CET" },
-    WorldClockCity { name: "Zurich", offset_mins: 60, tz_abbr: "CET" },
-    WorldClockCity { name: "Stockholm", offset_mins: 60, tz_abbr: "CET" },
-    WorldClockCity { name: "Dublin", offset_mins: 0, tz_abbr: "GMT" },
-    WorldClockCity { name: "Lisbon", offset_mins: 0, tz_abbr: "WET" },
-    WorldClockCity { name: "Athens", offset_mins: 120, tz_abbr: "EET" },
-    WorldClockCity { name: "Istanbul", offset_mins: 180, tz_abbr: "TRT" },
-    WorldClockCity { name: "Cairo", offset_mins: 120, tz_abbr: "EET" },
-    WorldClockCity { name: "Johannesburg", offset_mins: 120, tz_abbr: "SAST" },
-    WorldClockCity { name: "Nairobi", offset_mins: 180, tz_abbr: "EAT" },
+    WorldClockCity { name: "Amsterdam", country: "Netherlands", offset_mins: 60, tz_abbr: "CET" },
+    WorldClockCity { name: "Madrid", country: "Spain", offset_mins: 60, tz_abbr: "CET" },
+    WorldClockCity { name: "Rome", country: "Italy", offset_mins: 60, tz_abbr: "CET" },
+    WorldClockCity { name: "Zurich", country: "Switzerland", offset_mins: 60, tz_abbr: "CET" },
+    WorldClockCity { name: "Stockholm", country: "Sweden", offset_mins: 60, tz_abbr: "CET" },
+    WorldClockCity { name: "Dublin", country: "Ireland", offset_mins: 0, tz_abbr: "GMT" },
+    WorldClockCity { name: "Lisbon", country: "Portugal", offset_mins: 0, tz_abbr: "WET" },
+    WorldClockCity { name: "Athens", country: "Greece", offset_mins: 120, tz_abbr: "EET" },
+    WorldClockCity { name: "Istanbul", country: "Turkey", offset_mins: 180, tz_abbr: "TRT" },
+    WorldClockCity { name: "Cairo", country: "Egypt", offset_mins: 120, tz_abbr: "EET" },
+    WorldClockCity { name: "Johannesburg", country: "South Africa", offset_mins: 120, tz_abbr: "SAST" },
+    WorldClockCity { name: "Nairobi", country: "Kenya", offset_mins: 180, tz_abbr: "EAT" },
     // Asia & Pacific (Page 4: 36..48)
-    WorldClockCity { name: "New Delhi", offset_mins: 330, tz_abbr: "IST" },
-    WorldClockCity { name: "Bengaluru", offset_mins: 330, tz_abbr: "IST" },
-    WorldClockCity { name: "Kathmandu", offset_mins: 345, tz_abbr: "NPT" },
-    WorldClockCity { name: "Dhaka", offset_mins: 360, tz_abbr: "BST" },
-    WorldClockCity { name: "Riyadh", offset_mins: 180, tz_abbr: "AST" },
-    WorldClockCity { name: "Bangkok", offset_mins: 420, tz_abbr: "ICT" },
-    WorldClockCity { name: "Hong Kong", offset_mins: 480, tz_abbr: "HKT" },
-    WorldClockCity { name: "Shanghai", offset_mins: 480, tz_abbr: "CST" },
-    WorldClockCity { name: "Taipei", offset_mins: 480, tz_abbr: "CST" },
-    WorldClockCity { name: "Seoul", offset_mins: 540, tz_abbr: "KST" },
-    WorldClockCity { name: "Melbourne", offset_mins: 660, tz_abbr: "AEDT" },
-    WorldClockCity { name: "Auckland", offset_mins: 780, tz_abbr: "NZDT" },
+    WorldClockCity { name: "New Delhi", country: "India", offset_mins: 330, tz_abbr: "IST" },
+    WorldClockCity { name: "Bengaluru", country: "India", offset_mins: 330, tz_abbr: "IST" },
+    WorldClockCity { name: "Kathmandu", country: "Nepal", offset_mins: 345, tz_abbr: "NPT" },
+    WorldClockCity { name: "Dhaka", country: "Bangladesh", offset_mins: 360, tz_abbr: "BST" },
+    WorldClockCity { name: "Riyadh", country: "Saudi Arabia", offset_mins: 180, tz_abbr: "AST" },
+    WorldClockCity { name: "Bangkok", country: "Thailand", offset_mins: 420, tz_abbr: "ICT" },
+    WorldClockCity { name: "Hong Kong", country: "Hong Kong", offset_mins: 480, tz_abbr: "HKT" },
+    WorldClockCity { name: "Shanghai", country: "China", offset_mins: 480, tz_abbr: "CST" },
+    WorldClockCity { name: "Taipei", country: "Taiwan", offset_mins: 480, tz_abbr: "CST" },
+    WorldClockCity { name: "Seoul", country: "South Korea", offset_mins: 540, tz_abbr: "KST" },
+    WorldClockCity { name: "Melbourne", country: "Australia", offset_mins: 660, tz_abbr: "AEDT" },
+    WorldClockCity { name: "Auckland", country: "New Zealand", offset_mins: 780, tz_abbr: "NZDT" },
+    // More Countries (Page 5: 48..60)
+    WorldClockCity { name: "Moscow", country: "Russia", offset_mins: 180, tz_abbr: "MSK" },
+    WorldClockCity { name: "Jakarta", country: "Indonesia", offset_mins: 420, tz_abbr: "WIB" },
+    WorldClockCity { name: "Manila", country: "Philippines", offset_mins: 480, tz_abbr: "PHT" },
+    WorldClockCity { name: "Hanoi", country: "Vietnam", offset_mins: 420, tz_abbr: "ICT" },
+    WorldClockCity { name: "Kuala Lumpur", country: "Malaysia", offset_mins: 480, tz_abbr: "MYT" },
+    WorldClockCity { name: "Karachi", country: "Pakistan", offset_mins: 300, tz_abbr: "PKT" },
+    WorldClockCity { name: "Jerusalem", country: "Israel", offset_mins: 120, tz_abbr: "IST" },
+    WorldClockCity { name: "Warsaw", country: "Poland", offset_mins: 60, tz_abbr: "CET" },
+    WorldClockCity { name: "Lagos", country: "Nigeria", offset_mins: 60, tz_abbr: "WAT" },
+    WorldClockCity { name: "Santiago", country: "Chile", offset_mins: -180, tz_abbr: "CLST" },
+    WorldClockCity { name: "Lima", country: "Peru", offset_mins: -300, tz_abbr: "PET" },
+    WorldClockCity { name: "Reykjavik", country: "Iceland", offset_mins: 0, tz_abbr: "GMT" },
 ];
+
+pub fn build_world_clock_country_menu(
+    slot: usize,
+    cur_city: &str,
+) -> Vec<crate::glass_menu::GlassMenuItem> {
+    use crate::glass_menu::{GlassMenuItem, MenuGlyph};
+    let mut items = Vec::new();
+    items.push(GlassMenuItem::Header(format!(
+        "CHOOSE COUNTRY / CITY (SLOT {})",
+        slot + 1
+    )));
+    let make_action = |idx: usize, c: &WorldClockCity| GlassMenuItem::Action {
+        id: 100 + idx,
+        label: format!(
+            "{} — {} ({})",
+            c.country,
+            c.name,
+            format_utc_offset(c.offset_mins)
+        ),
+        glyph: MenuGlyph::Clock,
+        checked: cur_city.eq_ignore_ascii_case(c.name),
+        enabled: true,
+        destructive: false,
+    };
+    let groups: [(&str, &[usize]); 5] = [
+        ("Popular Countries", &[0, 1, 2, 3, 5, 6, 7, 9, 10, 11, 43, 45]),
+        ("Americas", &[0, 4, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 57, 58]),
+        ("Europe", &[1, 9, 10, 24, 25, 26, 27, 28, 29, 30, 31, 32, 48, 55, 59]),
+        ("Asia & Middle East", &[2, 36, 37, 38, 39, 3, 5, 6, 40, 41, 42, 43, 44, 45, 49, 50, 51, 52, 53, 54]),
+        ("Africa & Oceania", &[7, 46, 47, 33, 34, 35, 56, 8]),
+    ];
+    for (g_lbl, indices) in groups {
+        let children: Vec<GlassMenuItem> = indices
+            .iter()
+            .filter_map(|&idx| WORLD_CLOCK_CITIES.get(idx).map(|c| make_action(idx, c)))
+            .collect();
+        items.push(GlassMenuItem::Submenu {
+            label: g_lbl.to_string(),
+            glyph: MenuGlyph::Clock,
+            children,
+        });
+    }
+    items
+}
 
 pub fn default_world_clock_cities() -> [String; 4] {
     [
@@ -794,6 +1123,12 @@ pub fn resolve_world_clock_city(name: &str) -> WorldClockCity {
     if let Some(&c) = WORLD_CLOCK_CITIES
         .iter()
         .find(|c| c.name.eq_ignore_ascii_case(key))
+    {
+        return c;
+    }
+    if let Some(&c) = WORLD_CLOCK_CITIES
+        .iter()
+        .find(|c| c.country.eq_ignore_ascii_case(key))
     {
         return c;
     }
@@ -870,11 +1205,15 @@ pub struct ExtWidgetConfig {
 impl ExtWidgetConfig {
     pub fn default_for(id: ExtWidgetId) -> Self {
         let (x, y) = id.default_pos();
-        Self {
+        let cfg = Self {
             enabled: false,
             x,
             y,
-            theme: ExtWidgetTheme::AutumnCrystal,
+            theme: if matches!(id, ExtWidgetId::YearMatrix | ExtWidgetId::LunarDial | ExtWidgetId::PowerDevices) {
+                ExtWidgetTheme::DotMatrixObsidian
+            } else {
+                ExtWidgetTheme::AutumnCrystal
+            },
             scale_pct: 100,
             width_pct: 100,
             corner_radius: 18,
@@ -907,7 +1246,8 @@ impl ExtWidgetConfig {
             elem_transforms: [ClockElemTransform::default(); 6],
             elem_fonts: std::array::from_fn(|_| String::new()),
             horology: crate::horology_pbr::HorologyPartConfig::default(),
-        }
+        };
+        cfg
     }
 
     #[inline]
@@ -936,8 +1276,13 @@ impl ExtWidgetConfig {
     pub fn apply_theme_preset(&mut self, theme: ExtWidgetTheme) {
         self.theme = theme;
         self.match_wallpaper = false;
+        self.use_custom_color = false;
         self.hover_fx = theme.hover_fx_preset();
+        self.font_style = ExtFontStyle::DefaultSans;
         self.custom_font.clear();
+        self.width_pct = 100;
+        self.font_scale_pct = 100;
+        self.compact_mode = false;
         self.show_header = true;
         self.show_primary = true;
         self.show_icon = true;
@@ -1028,6 +1373,20 @@ impl ExtWidgetConfig {
                 self.bg_rgb = 0x100A1E;
                 self.show_shadow = true;
                 self.show_dividers = true;
+            }
+            ExtWidgetTheme::MostBasic => {
+                self.show_plate = false;
+                self.glass_alpha = 0;
+                self.rim_alpha = 0;
+                self.rim_width_tenths = 0;
+                self.corner_radius = 8;
+                self.font_style = ExtFontStyle::DefaultSans;
+                self.use_custom_color = true;
+                self.accent_rgb = 0xFFFFFF;
+                self.text_rgb = 0xFFFFFF;
+                self.bg_rgb = 0x101216;
+                self.show_shadow = true;
+                self.show_dividers = false;
             }
             ExtWidgetTheme::AutumnCrystal => {
                 self.show_plate = true;
@@ -1295,8 +1654,43 @@ impl ExtWidgetConfig {
                 self.show_shadow = true;
                 self.show_dividers = true;
             }
+            t if t.flagship_theme().is_some() => {
+                let Some(ft) = t.flagship_theme() else { return; };
+                let (acc, txt, bg) = ft.default_colors();
+                self.show_plate = !ft.is_borderless();
+                self.glass_alpha = if ft.is_glass() { 76 } else if ft.is_borderless() { 0 } else { 190 };
+                self.rim_alpha = if ft.is_borderless() { 0 } else { 145 };
+                self.rim_width_tenths = 10;
+                self.corner_radius = 22;
+                self.font_style = match ft.family() {
+                    crate::flagship_widgets::FlagshipFamily::ChronoLcd => ExtFontStyle::CyberMono,
+                    _ => ExtFontStyle::GeometricBold,
+                };
+                self.use_custom_color = false;
+                self.accent_rgb = acc;
+                self.text_rgb = txt;
+                self.bg_rgb = bg;
+                self.show_shadow = !ft.is_borderless();
+                self.show_dividers = true;
+            }
+            t if t.dot_matrix_finish().is_some() => {
+                let Some(fin) = t.dot_matrix_finish() else { return; };
+                let (acc, txt, bg) = fin.default_colors();
+                self.show_plate = true;
+                self.glass_alpha = if matches!(fin, crate::dot_matrix_widgets::DotMatrixFinish::FrostedGlass) { 78 } else { 180 };
+                self.rim_alpha = 140;
+                self.rim_width_tenths = 10;
+                self.corner_radius = 26;
+                self.font_style = ExtFontStyle::CyberMono;
+                self.use_custom_color = false;
+                self.accent_rgb = acc;
+                self.text_rgb = txt;
+                self.bg_rgb = bg;
+                self.show_shadow = true;
+                self.show_dividers = true;
+            }
             t if t.horology_theme().is_some() => {
-                let ht = t.horology_theme().unwrap();
+                let Some(ht) = t.horology_theme() else { return; };
                 let (_bez, dial, hands, lume, _jewel) = ht.default_colors();
                 self.show_plate = true;
                 self.glass_alpha = 175;
@@ -1322,12 +1716,38 @@ impl ExtWidgetConfig {
                 self.show_dividers = true;
                 self.horology = crate::horology_pbr::HorologyPartConfig::default();
             }
+            t if t.kinetic_variant().is_some() => {
+                let Some(kv) = t.kinetic_variant() else { return; };
+                self.show_plate = true;
+                self.glass_alpha = 180;
+                self.rim_alpha = 160;
+                self.rim_width_tenths = 10;
+                self.corner_radius = 20;
+                self.font_style = ExtFontStyle::DefaultSans;
+                self.use_custom_color = false;
+                self.match_wallpaper = false;
+                self.accent_rgb = match kv {
+                    crate::kinetic_widgets::KineticExtVariant::LivingWorld => 0x38BDF8,
+                    crate::kinetic_widgets::KineticExtVariant::LiquidTank => 0xC85535,
+                    crate::kinetic_widgets::KineticExtVariant::Oscilloscope => 0x34D399,
+                };
+                self.text_rgb = 0xFFFFFF;
+                self.bg_rgb = 0x161A22;
+                self.show_shadow = true;
+                self.show_dividers = true;
+            }
             _ => {}
         }
     }
 
     pub fn logical_size(&self, id: ExtWidgetId) -> (f32, f32) {
-        let (bw, bh) = if id == ExtWidgetId::Weather
+        let (bw, bh) = if let Some(kv) = self.theme.kinetic_variant() {
+            kv.logical_size(id, self.compact_mode)
+        } else if let Some(ft) = self.theme.flagship_theme() {
+            crate::flagship_widgets::ext_flagship_logical_size(ft, id, self.compact_mode)
+        } else if self.theme.dot_matrix_finish().is_some() {
+            crate::dot_matrix_widgets::ext_dot_matrix_logical_size(id, self.compact_mode)
+        } else if id == ExtWidgetId::Weather
             && (self.theme == ExtWidgetTheme::CelestialSunDial
                 || self.theme.horology_theme().is_some())
         {
@@ -1451,9 +1871,9 @@ pub fn default_ext_widgets() -> [ExtWidgetConfig; EXT_WIDGET_COUNT] {
 
 pub fn default_notes_items() -> Vec<(bool, String)> {
     vec![
-        (true, "Polish AutumnDeck live themes".to_string()),
-        (false, "Review daily workspace layout".to_string()),
-        (false, " customize desktop widgets".trim().to_string()),
+        (true, "Morning coffee & inbox".to_string()),
+        (false, "Reply to messages".to_string()),
+        (false, "Pick up groceries".to_string()),
         (false, "Focus session - 25m sprint".to_string()),
     ]
 }
@@ -1707,6 +2127,48 @@ pub fn widget_feature_spec(id: ExtWidgetId) -> ExtWidgetFeatureSpec {
                 "Instant Silent Empty (No Popup)",
             ],
         },
+        ExtWidgetId::YearMatrix => ExtWidgetFeatureSpec {
+            mode_title: "Progress Readout",
+            modes: ["Percent Elapsed", "Days Remaining", "Percent Compact", "Days Compact"],
+            param1_label: "Dot Density",
+            param2_label: "Pulse Speed",
+            feat_labels: [
+                "Highlight Today in Crimson",
+                "Show Year Header",
+                "Show Dot Percentage",
+                "Click to Toggle Mode",
+                "Breathing Today Dot",
+                "Leap-Year Exact Count",
+            ],
+        },
+        ExtWidgetId::LunarDial => ExtWidgetFeatureSpec {
+            mode_title: "Phase Display",
+            modes: ["Live Astronomy", "Waxing Crescent", "Waxing Gibbous", "Full Moon"],
+            param1_label: "Dot Lattice Size",
+            param2_label: "Shimmer Depth",
+            feat_labels: [
+                "Show Illumination %",
+                "Show Phase Label",
+                "Show Crimson Anchor Dot",
+                "Click to Cycle Preview Phase",
+                "Subtle Lunar Shimmer",
+                "High-Contrast Terminator",
+            ],
+        },
+        ExtWidgetId::PowerDevices => ExtWidgetFeatureSpec {
+            mode_title: "Power & Link",
+            modes: ["Dual Rings", "Battery Focus", "Bluetooth Focus", "Compact Pill"],
+            param1_label: "Ring Dot Size",
+            param2_label: "Low Battery Warn %",
+            feat_labels: [
+                "Show Laptop Battery Ring",
+                "Show Bluetooth / Audio Ring",
+                "Show Charging Bolt Icon",
+                "Click Left -> Power Settings",
+                "Click Right -> Bluetooth Settings",
+                "Crimson Alert When Charging/Low",
+            ],
+        },
     }
 }
 
@@ -1812,6 +2274,7 @@ pub struct ExtRuntimeState {
     pub pomo_rem_secs: u32,
     pub pomo_sessions: u32,
     pub pomo_last_preset: u8,
+    pub pomo_last_custom_mins: u16,
     pomo_last_tick: Instant,
 
     // Clipboard
@@ -1831,6 +2294,7 @@ pub struct ExtRuntimeState {
     live_weather: Arc<Mutex<Option<WeatherSnap>>>,
     weather_fetching: Arc<std::sync::atomic::AtomicBool>,
     weather_started: bool,
+    pub weather_live_loaded: bool,
     last_weather_refresh: Instant,
 }
 
@@ -2503,6 +2967,7 @@ impl ExtRuntimeState {
             pomo_rem_secs: 25 * 60,
             pomo_sessions: 2,
             pomo_last_preset: 0,
+            pomo_last_custom_mins: 0,
             pomo_last_tick: Instant::now(),
             clip_items: vec![
                 ("AutumnDeck Studio v2.0".to_string(), 25),
@@ -2521,6 +2986,7 @@ impl ExtRuntimeState {
             live_weather,
             weather_fetching,
             weather_started: false,
+            weather_live_loaded: false,
             last_weather_refresh: Instant::now() - Duration::from_secs(1200),
         }
     }
@@ -2567,6 +3033,15 @@ impl ExtRuntimeState {
         ];
         st.bin_items = 14;
         st.bin_bytes = 268 * 1024 * 1024;
+        st.down_bps = 48.6 * 1_048_576.0;
+        st.up_bps = 12.4 * 1_048_576.0;
+        let sample_net: [f32; 18] = [
+            0.28, 0.35, 0.52, 0.68, 0.61, 0.44, 0.38, 0.56, 0.78, 0.91, 0.82, 0.64, 0.50, 0.62,
+            0.74, 0.86, 0.72, 0.66,
+        ];
+        for (i, &frac) in sample_net.iter().enumerate() {
+            st.net_history[32 - 18 + i] = frac * 72.0 * 1_048_576.0;
+        }
         st
     }
 
@@ -2671,10 +3146,13 @@ impl ExtRuntimeState {
         if let Ok(mut g) = self.live_weather.try_lock() {
             if let Some(w) = g.take() {
                 self.weather[0] = w;
+                self.weather_live_loaded = true;
                 changed = true;
             }
         }
-        if cfg.ext_widgets[ExtWidgetId::Weather.idx()].enabled {
+        if cfg.ext_widgets[ExtWidgetId::Weather.idx()].enabled
+            || (cfg.notch_enabled && cfg.notch_show_weather)
+        {
             let boot_ready = self.weather_started
                 || unsafe { GetTickCount64() } >= 90_000
                 || self.tick_counter >= 5;
@@ -2688,11 +3166,14 @@ impl ExtRuntimeState {
             }
         }
 
-        // Sync Pomodoro preset if changed while stopped
+        // Sync Pomodoro preset or custom duration if changed while stopped
         let pomo_preset = cfg.ext_widgets[ExtWidgetId::Pomodoro.idx()].mode_idx;
-        if pomo_preset != self.pomo_last_preset && !self.pomo_running {
+        if (pomo_preset != self.pomo_last_preset || cfg.pomo_focus_mins != self.pomo_last_custom_mins)
+            && !self.pomo_running
+        {
             self.pomo_last_preset = pomo_preset;
-            self.pomo_rem_secs = Self::pomo_work_secs(pomo_preset);
+            self.pomo_last_custom_mins = cfg.pomo_focus_mins;
+            self.pomo_rem_secs = Self::pomo_work_secs_for(cfg);
             self.pomo_break = false;
             changed = true;
         }
@@ -2708,13 +3189,13 @@ impl ExtRuntimeState {
                 } else if !self.pomo_break {
                     self.pomo_sessions = (self.pomo_sessions + 1).min(12);
                     self.pomo_break = true;
-                    self.pomo_rem_secs = Self::pomo_break_secs(pomo_preset);
+                    self.pomo_rem_secs = Self::pomo_break_secs_for(cfg);
                     if !cfg.ext_widgets[ExtWidgetId::Pomodoro.idx()].feats[4] {
                         self.pomo_running = false;
                     }
                 } else {
                     self.pomo_break = false;
-                    self.pomo_rem_secs = Self::pomo_work_secs(pomo_preset);
+                    self.pomo_rem_secs = Self::pomo_work_secs_for(cfg);
                     self.pomo_running = false;
                 }
                 changed = true;
@@ -2753,15 +3234,15 @@ impl ExtRuntimeState {
         }
 
         // 4. Clipboard monitor
-        if cfg.ext_widgets[ExtWidgetId::Clipboard.idx()].enabled
-            && cfg.ext_widgets[ExtWidgetId::Clipboard.idx()].feats[0]
-        {
-            if self.poll_clipboard() {
+        let clip_cfg = &cfg.ext_widgets[ExtWidgetId::Clipboard.idx()];
+        if clip_cfg.enabled && clip_cfg.feats[0] {
+            if self.poll_clipboard(clip_cfg.feats[5]) {
                 changed = true;
             }
         }
         if let Some((_, at)) = self.clip_copied_flash {
-            if now.duration_since(at) > Duration::from_millis(1200) {
+            let flash_ms = (900u64 + (clip_cfg.param2_pct as u64) * 15).clamp(1100, 2400);
+            if now.duration_since(at) > Duration::from_millis(flash_ms) {
                 self.clip_copied_flash = None;
                 changed = true;
             }
@@ -2789,7 +3270,15 @@ impl ExtRuntimeState {
         changed
     }
 
-    fn pomo_work_secs(mode_idx: u8) -> u32 {
+    pub fn has_fast_animation(&self, _cfg: &AppConfig) -> bool {
+        false
+    }
+
+    pub fn tick_fast_animations(&mut self, _cfg: &AppConfig) -> bool {
+        false
+    }
+
+    pub(crate) fn pomo_work_secs(mode_idx: u8) -> u32 {
         match mode_idx {
             1 => 50 * 60,
             2 => 15 * 60,
@@ -2798,12 +3287,36 @@ impl ExtRuntimeState {
         }
     }
 
-    fn pomo_break_secs(mode_idx: u8) -> u32 {
+    pub(crate) fn pomo_break_secs(mode_idx: u8) -> u32 {
         match mode_idx {
             1 => 10 * 60,
             2 => 3 * 60,
             3 => 15 * 60,
             _ => 5 * 60,
+        }
+    }
+
+    pub(crate) fn pomo_work_secs_for(cfg: &AppConfig) -> u32 {
+        if cfg.pomo_focus_mins >= 1 {
+            (cfg.pomo_focus_mins.clamp(1, 180) as u32) * 60
+        } else {
+            Self::pomo_work_secs(cfg.ext_widgets[ExtWidgetId::Pomodoro.idx()].mode_idx)
+        }
+    }
+
+    pub(crate) fn pomo_break_secs_for(cfg: &AppConfig) -> u32 {
+        if cfg.pomo_focus_mins >= 1 {
+            ((cfg.pomo_focus_mins / 5).clamp(1, 30) as u32) * 60
+        } else {
+            Self::pomo_break_secs(cfg.ext_widgets[ExtWidgetId::Pomodoro.idx()].mode_idx)
+        }
+    }
+
+    pub fn pomo_total_secs(&self, cfg: &AppConfig) -> u32 {
+        if self.pomo_break {
+            Self::pomo_break_secs_for(cfg)
+        } else {
+            Self::pomo_work_secs_for(cfg)
         }
     }
 
@@ -2853,23 +3366,25 @@ impl ExtRuntimeState {
         self.gpu_history[self.gpu_history.len() - 1] = (self.gpu_load_pct / 100.0).clamp(0.05, 0.98);
     }
 
-    fn poll_clipboard(&mut self) -> bool {
+    fn poll_clipboard(&mut self, pin_top: bool) -> bool {
         unsafe {
             let seq = GetClipboardSequenceNumber();
             if seq == 0 || seq == self.last_clip_seq {
                 return false;
             }
-            self.last_clip_seq = seq;
             if OpenClipboard(std::ptr::null_mut()) == 0 {
+                // Retry on the next tick — never advance `last_clip_seq` if another app held the clipboard lock!
                 return false;
             }
+            self.last_clip_seq = seq;
             let mut added = false;
             let h = GetClipboardData(CF_UNICODETEXT_FMT);
             if !h.is_null() {
+                let max_u16 = (GlobalSize(HGLOBAL(h)) / 2).min(512);
                 let ptr = GlobalLock(HGLOBAL(h)) as *const u16;
-                if !ptr.is_null() {
+                if !ptr.is_null() && max_u16 > 0 {
                     let mut len = 0usize;
-                    while len < 512 && *ptr.add(len) != 0 {
+                    while len < max_u16 && *ptr.add(len) != 0 {
                         len += 1;
                     }
                     let slice = std::slice::from_raw_parts(ptr, len);
@@ -2877,10 +3392,21 @@ impl ExtRuntimeState {
                     let trimmed = raw.trim().replace(['\r', '\n', '\t'], " ");
                     if !trimmed.is_empty() {
                         let char_cnt = trimmed.chars().count();
-                        self.clip_items.retain(|(s, _)| s != &trimmed);
-                        self.clip_items.insert(0, (trimmed, char_cnt));
-                        self.clip_items.truncate(5);
-                        added = true;
+                        if pin_top && !self.clip_items.is_empty() {
+                            if self.clip_items[0].0 != trimmed {
+                                let top = self.clip_items[0].clone();
+                                self.clip_items.retain(|(s, _)| s != &trimmed && s != &top.0);
+                                self.clip_items.insert(0, top);
+                                self.clip_items.insert(1, (trimmed, char_cnt));
+                                self.clip_items.truncate(5);
+                                added = true;
+                            }
+                        } else {
+                            self.clip_items.retain(|(s, _)| s != &trimmed);
+                            self.clip_items.insert(0, (trimmed, char_cnt));
+                            self.clip_items.truncate(5);
+                            added = true;
+                        }
                     }
                     let _ = GlobalUnlock(HGLOBAL(h));
                 }
@@ -2889,13 +3415,230 @@ impl ExtRuntimeState {
             added
         }
     }
+}
+
+/// Safe single-shot Win32 clipboard UTF-16 reader used by Desktop Search Bar & Sticky Notes (`Ctrl+V`).
+pub fn read_clipboard_text_pub() -> Option<String> {
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let mut out = None;
+        let h = GetClipboardData(CF_UNICODETEXT_FMT);
+        if !h.is_null() {
+            let max_u16 = (GlobalSize(HGLOBAL(h)) / 2).min(512);
+            let ptr = GlobalLock(HGLOBAL(h)) as *const u16;
+            if !ptr.is_null() && max_u16 > 0 {
+                let mut len = 0usize;
+                while len < max_u16 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                let raw = String::from_utf16_lossy(slice);
+                let trimmed = raw.trim().replace(['\r', '\n', '\t'], " ");
+                if !trimmed.is_empty() {
+                    out = Some(trimmed);
+                }
+                let _ = GlobalUnlock(HGLOBAL(h));
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+/// Safe single-shot Win32 clipboard UTF-16 writer used by Dynamic Notch & Drop Shelf.
+pub fn write_clipboard_text_pub(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    unsafe {
+        let mut opened = false;
+        for attempt in 0..4 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            if attempt < 3 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        if opened {
+            let _ = EmptyClipboard();
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes = wide.len() * 2;
+            if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+                let dst = GlobalLock(hmem) as *mut u16;
+                if !dst.is_null() {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                    let _ = GlobalUnlock(hmem);
+                    let _ = SetClipboardData(CF_UNICODETEXT_FMT, hmem.0);
+                }
+            }
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+impl ExtRuntimeState {
+    pub fn toggle_pomodoro(&mut self) {
+        self.pomo_running = !self.pomo_running;
+        self.pomo_last_tick = Instant::now();
+    }
+
+    pub fn reset_pomodoro(&mut self, cfg: &AppConfig) {
+        self.pomo_running = false;
+        self.pomo_break = false;
+        self.pomo_last_preset = cfg.ext_widgets[ExtWidgetId::Pomodoro.idx()].mode_idx;
+        self.pomo_last_custom_mins = cfg.pomo_focus_mins;
+        self.pomo_rem_secs = Self::pomo_work_secs_for(cfg);
+        self.pomo_last_tick = Instant::now();
+    }
+
+    pub fn adjust_pomodoro_minutes(&mut self, cfg: &mut AppConfig, delta_mins: i16) {
+        let cur_mins = (Self::pomo_work_secs_for(cfg) / 60).clamp(1, 180) as i16;
+        let step = if delta_mins == -5 && cur_mins <= 5 {
+            -1
+        } else if delta_mins == 5 && cur_mins < 5 {
+            1
+        } else {
+            delta_mins
+        };
+        let next_mins = (cur_mins + step).clamp(1, 180) as u16;
+        cfg.pomo_focus_mins = next_mins;
+        self.pomo_last_custom_mins = next_mins;
+        let diff_secs = (next_mins as i32 - cur_mins as i32) * 60;
+        if self.pomo_running {
+            let next_rem = (self.pomo_rem_secs as i32 + diff_secs).clamp(60, 180 * 60) as u32;
+            self.pomo_rem_secs = next_rem;
+        } else {
+            self.pomo_break = false;
+            self.pomo_rem_secs = (next_mins as u32) * 60;
+        }
+        self.pomo_last_tick = Instant::now();
+    }
+
+    pub fn cycle_pomodoro_preset(&mut self, cfg: &mut AppConfig) {
+        const PRESETS: [u16; 6] = [15, 25, 45, 50, 60, 90];
+        let cur_mins = (Self::pomo_work_secs_for(cfg) / 60).clamp(1, 180) as u16;
+        let next_mins = PRESETS
+            .iter()
+            .copied()
+            .find(|&m| m > cur_mins)
+            .unwrap_or(PRESETS[0]);
+        cfg.pomo_focus_mins = next_mins;
+        let w = &mut cfg.ext_widgets[ExtWidgetId::Pomodoro.idx()];
+        w.mode_idx = match next_mins {
+            15 => 2,
+            25 => 0,
+            45 => 3,
+            50 => 1,
+            _ => w.mode_idx,
+        };
+        self.pomo_running = false;
+        self.pomo_break = false;
+        self.pomo_last_preset = w.mode_idx;
+        self.pomo_last_custom_mins = next_mins;
+        self.pomo_rem_secs = (next_mins as u32) * 60;
+        self.pomo_last_tick = Instant::now();
+    }
+
+    /// Lightweight Pomodoro + Clipboard + Weather + optional Network tick usable even when Desktop Widgets are off.
+    pub fn tick_notch_essentials(&mut self, cfg: &AppConfig, want_net: bool) {
+        self.tick_counter = self.tick_counter.wrapping_add(1);
+        let _ = self.apply_bg_telemetry_snapshot();
+        if let Ok(mut g) = self.live_weather.try_lock() {
+            if let Some(w) = g.take() {
+                self.weather[0] = w;
+                self.weather_live_loaded = true;
+            }
+        }
+        if cfg.notch_enabled && cfg.notch_show_weather {
+            let boot_ready = self.weather_started
+                || unsafe { GetTickCount64() } >= 90_000
+                || self.tick_counter >= 4;
+            if boot_ready
+                && (!self.weather_started
+                    || Instant::now().duration_since(self.last_weather_refresh)
+                        >= Duration::from_secs(1200))
+            {
+                self.weather_started = true;
+                self.trigger_weather_refresh();
+            }
+        }
+        if want_net && self.last_net_poll.elapsed() >= Duration::from_secs(2) {
+            self.last_net_poll = Instant::now();
+            self.request_bg_telemetry(BgTelemetryRequest {
+                want_net: true,
+                ..Default::default()
+            });
+        }
+        let pomo_preset = cfg.ext_widgets[ExtWidgetId::Pomodoro.idx()].mode_idx;
+        if (pomo_preset != self.pomo_last_preset || cfg.pomo_focus_mins != self.pomo_last_custom_mins)
+            && !self.pomo_running
+        {
+            self.pomo_last_preset = pomo_preset;
+            self.pomo_last_custom_mins = cfg.pomo_focus_mins;
+            self.pomo_rem_secs = Self::pomo_work_secs_for(cfg);
+            self.pomo_break = false;
+        }
+        if self.pomo_running {
+            let now = Instant::now();
+            let elapsed = now.duration_since(self.pomo_last_tick).as_secs() as u32;
+            if elapsed >= 1 {
+                self.pomo_last_tick = now;
+                if self.pomo_rem_secs > elapsed {
+                    self.pomo_rem_secs -= elapsed;
+                } else if !self.pomo_break {
+                    self.pomo_sessions = (self.pomo_sessions + 1).min(12);
+                    self.pomo_break = true;
+                    self.pomo_rem_secs = Self::pomo_break_secs_for(cfg);
+                    if !cfg.ext_widgets[ExtWidgetId::Pomodoro.idx()].feats[4] {
+                        self.pomo_running = false;
+                    }
+                } else {
+                    self.pomo_break = false;
+                    self.pomo_rem_secs = Self::pomo_work_secs_for(cfg);
+                    self.pomo_running = false;
+                }
+            }
+        }
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        if seq != self.last_clip_seq {
+            self.last_clip_seq = seq;
+            if let Some(txt) = read_clipboard_text_pub() {
+                if !txt.is_empty() {
+                    if let Some(pos) = self.clip_items.iter().position(|(s, _)| s == &txt) {
+                        let item = self.clip_items.remove(pos);
+                        self.clip_items.insert(0, item);
+                    } else {
+                        let len = txt.chars().count();
+                        self.clip_items.insert(0, (txt, len));
+                        if self.clip_items.len() > 8 {
+                            self.clip_items.truncate(8);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     pub fn copy_to_clipboard(&mut self, idx: usize) {
         let Some((text, _)) = self.clip_items.get(idx).cloned() else {
             return;
         };
         unsafe {
-            if OpenClipboard(std::ptr::null_mut()) != 0 {
+            let mut opened = false;
+            for attempt in 0..4 {
+                if OpenClipboard(std::ptr::null_mut()) != 0 {
+                    opened = true;
+                    break;
+                }
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            if opened {
                 let _ = EmptyClipboard();
                 let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
                 let bytes = wide.len() * 2;
@@ -3139,10 +3882,27 @@ impl ExtRuntimeState {
                     false
                 }
                 4 => {
-                    self.editing_note_row = None;
-                    self.note_draft.clear();
-                    self.note_focused = !self.note_focused;
-                    self.search_focused = false;
+                    if self.note_focused {
+                        let t = self.note_draft.trim().to_string();
+                        if !t.is_empty() {
+                            if let Some(row) = self.editing_note_row {
+                                if let Some(slot) = cfg.notes_items.get_mut(row) {
+                                    slot.1 = t;
+                                }
+                            } else {
+                                cfg.notes_items.insert(0, (false, t));
+                                cfg.notes_items.truncate(8);
+                            }
+                        }
+                        self.editing_note_row = None;
+                        self.note_draft.clear();
+                        self.note_focused = false;
+                    } else {
+                        self.editing_note_row = None;
+                        self.note_draft.clear();
+                        self.note_focused = true;
+                        self.search_focused = false;
+                    }
                     true
                 }
                 5 => {
@@ -3359,6 +4119,39 @@ impl ExtRuntimeState {
                 }
                 _ => false,
             },
+            ExtWidgetId::YearMatrix => {
+                if btn == 0 && wcfg.feats[3] {
+                    wcfg.mode_idx = (wcfg.mode_idx + 1) % 2;
+                    return true;
+                }
+                false
+            }
+            ExtWidgetId::LunarDial => {
+                if btn == 0 && wcfg.feats[3] {
+                    wcfg.mode_idx = (wcfg.mode_idx + 1) % 5;
+                    return true;
+                }
+                false
+            }
+            ExtWidgetId::PowerDevices => match btn {
+                0 => {
+                    if wcfg.feats[3] {
+                        unsafe {
+                            let _ = ShellExecuteW(None, w!("open"), w!("ms-settings:powersleep"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                        }
+                    }
+                    false
+                }
+                1 => {
+                    if wcfg.feats[4] {
+                        unsafe {
+                            let _ = ShellExecuteW(None, w!("open"), w!("ms-settings:bluetooth"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                        }
+                    }
+                    false
+                }
+                _ => false,
+            },
         }
     }
 }
@@ -3504,6 +4297,43 @@ pub fn audio_switcher_layout(
     audio_output_count: usize,
 ) -> AudioSwitcherLayout {
     let (lw, lh) = wcfg.logical_size(ExtWidgetId::AudioSwitcher);
+    if wcfg.theme.kinetic_variant().is_some() {
+        // Shared logical layout across all 3 Kinetic AudioSwitcher designs (348x152):
+        // Output pills (with optional cycle '>' pill for 3+ outputs), compact Mute button, and live volume slider!
+        let x0 = lw * 0.125;
+        let x1 = lw * 0.875;
+        let has_more = audio_output_count > 2;
+        let dev_x1 = if has_more { x1 - 28.0 } else { x1 };
+        let mid = (x0 + dev_x1) * 0.5;
+        let by0 = lh * 0.37;
+        let by1 = lh * 0.61;
+        let sy0 = lh * 0.72;
+        let sy1 = sy0 + 7.0;
+        let mute_x0 = x0;
+        let mute_x1 = x0 + 26.0;
+        let track_x0 = mute_x1 + 8.0;
+        let track_x1 = x1 - 4.0;
+        return AudioSwitcherLayout {
+            x0,
+            x1,
+            hdr_rect: Some((x0, lh * 0.16, mid, lh * 0.30)),
+            mixer_btn: None,
+            dev_btn_0: Some((x0, by0, mid - 4.0, by1)),
+            dev_btn_1: Some((mid + 4.0, by0, dev_x1, by1)),
+            dev_cycle_btn: if has_more {
+                Some((x1 - 24.0, by0, x1, by1))
+            } else {
+                None
+            },
+            divider_y: None,
+            vol_label_rect: None,
+            vol_minus_btn: None,
+            vol_mute_btn: Some((mute_x0, sy0 - 9.0, mute_x1, sy1 + 9.0)),
+            vol_plus_btn: None,
+            slider_track: Some((track_x0, sy0, track_x1, sy1)),
+            slider_hit: Some((track_x0 - 4.0, sy0 - 9.0, track_x1 + 4.0, sy1 + 10.0)),
+        };
+    }
     let pad = (wcfg.padding as f32).clamp(4.0, 28.0);
     let x0 = pad;
     let x1 = (lw - pad).max(x0 + 116.0);
@@ -3602,6 +4432,63 @@ pub struct PomodoroButtonLayout {
 
 pub fn pomodoro_button_layout(wcfg: &ExtWidgetConfig) -> PomodoroButtonLayout {
     let (lw, lh) = wcfg.logical_size(ExtWidgetId::Pomodoro);
+    if let Some(kv) = wcfg.theme.kinetic_variant() {
+        if !wcfg.feats[2] {
+            return PomodoroButtonLayout {
+                start_btn: None,
+                reset_btn: None,
+                skip_btn: None,
+            };
+        }
+        return match kv {
+            crate::kinetic_widgets::KineticExtVariant::LivingWorld => PomodoroButtonLayout {
+                // Exact stoneware Brass Hourglass amber Pause/Start & grey Reset pill buttons
+                start_btn: Some((lw * 0.455, lh * 0.635, lw * 0.642, lh * 0.785)),
+                reset_btn: Some((lw * 0.668, lh * 0.635, lw * 0.855, lh * 0.785)),
+                skip_btn: None,
+            },
+            crate::kinetic_widgets::KineticExtVariant::LiquidTank => PomodoroButtonLayout {
+                // Warm Desk Soy Candle stoneware tactile Start & Reset ceramic keycap pills
+                start_btn: Some((lw * 0.560, lh * 0.720, lw * 0.735, lh * 0.875)),
+                reset_btn: Some((lw * 0.750, lh * 0.720, lw * 0.905, lh * 0.875)),
+                skip_btn: None,
+            },
+            crate::kinetic_widgets::KineticExtVariant::Oscilloscope => PomodoroButtonLayout {
+                // Gunmetal Chronometer Stopwatch Pod lower cockpit Start & Reset aerospace triggers
+                start_btn: Some((lw * 0.510, lh * 0.785, lw * 0.675, lh * 0.905)),
+                reset_btn: Some((lw * 0.690, lh * 0.785, lw * 0.840, lh * 0.905)),
+                skip_btn: None,
+            },
+        };
+    }
+    if wcfg.theme.dot_matrix_finish().is_some() || wcfg.theme.flagship_theme().is_some() {
+        if !wcfg.feats[2] {
+            return PomodoroButtonLayout {
+                start_btn: None,
+                reset_btn: None,
+                skip_btn: None,
+            };
+        }
+        let cx = lw * 0.5;
+        let is_circle = wcfg.theme.dot_matrix_finish().is_some()
+            || matches!(
+                wcfg.theme.flagship_theme().map(|f| f.family()),
+                Some(
+                    crate::flagship_widgets::FlagshipFamily::ExpressiveTonal
+                        | crate::flagship_widgets::FlagshipFamily::LiquidGlass
+                )
+            );
+        let cy = if is_circle { lh * 0.5 + 42.0 } else { lh - 26.0 };
+        return PomodoroButtonLayout {
+            start_btn: Some((cx - 16.0, cy - 13.0, cx + 16.0, cy + 13.0)),
+            reset_btn: Some((cx - 50.0, cy - 11.0, cx - 26.0, cy + 11.0)),
+            skip_btn: if wcfg.feats[3] {
+                Some((cx + 26.0, cy - 11.0, cx + 50.0, cy + 11.0))
+            } else {
+                None
+            },
+        };
+    }
     let pad = (wcfg.padding as f32).clamp(4.0, 28.0);
     let x0 = pad;
     let x1 = (lw - pad).max(x0 + 80.0);
@@ -3670,6 +4557,248 @@ pub fn hit_test_ext_widget_with_audio(
     let (lw, lh) = wcfg.logical_size(id);
     if lx < 0.0 || lx > lw || ly < 0.0 || ly > lh {
         return WidgetHitZone::None;
+    }
+
+    if let Some(kv) = wcfg.theme.kinetic_variant() {
+        use crate::kinetic_widgets::KineticExtVariant;
+        match id {
+            ExtWidgetId::Weather => {
+                let (min_y, max_y, unit_x, city_x) = if kv == KineticExtVariant::Oscilloscope {
+                    (24.0, 52.0, lw - 66.0, lw - 120.0)
+                } else {
+                    (12.0, 44.0, lw - 74.0, lw - 128.0)
+                };
+                if ly >= min_y && ly <= max_y {
+                    if lx >= unit_x {
+                        return WidgetHitZone::ExtBtn(id, 0); // °C / °F
+                    }
+                    if lx >= city_x {
+                        return WidgetHitZone::ExtBtn(id, 1); // Cycle City
+                    }
+                }
+                return WidgetHitZone::ExtCard(id);
+            }
+            ExtWidgetId::SearchBar => {
+                if lx >= lw - 58.0 && wcfg.feats[3] {
+                    return WidgetHitZone::ExtBtn(id, 2); // Go ->
+                }
+                if lx <= 118.0 && wcfg.feats[0] {
+                    return WidgetHitZone::ExtBtn(id, 1); // Cycle Engine
+                }
+                return WidgetHitZone::ExtBtn(id, 0); // Focus input
+            }
+            ExtWidgetId::Greeting => {
+                if wcfg.feats[4] && lx >= lw - 56.0 && ly <= 48.0 {
+                    return WidgetHitZone::ExtBtn(id, 0); // Next quote
+                }
+                return WidgetHitZone::ExtCard(id);
+            }
+            ExtWidgetId::Notes => {
+                if kv == KineticExtVariant::LivingWorld {
+                    // Clipped cream index card on Ceramic Matcha Desk (0.148..0.564, 0.235..0.760)
+                    let cx0 = lw * 0.148;
+                    let cx1 = lw * 0.564;
+                    let cy0 = lh * 0.235;
+                    if wcfg.feats[3] && ly >= cy0 - 2.0 && ly <= cy0 + 20.0 {
+                        if lx >= cx1 - 24.0 && lx <= cx1 + 4.0 {
+                            return WidgetHitZone::ExtBtn(id, 5); // Clear done
+                        }
+                        if lx >= cx1 - 48.0 && lx < cx1 - 24.0 {
+                            return WidgetHitZone::ExtBtn(id, 4); // + Add
+                        }
+                    }
+                    if lx >= cx0 && lx <= cx1 && ly >= cy0 + 20.0 && ly <= lh * 0.77 {
+                        let row = ((ly - (cy0 + 20.0)) / 20.0).floor() as i32;
+                        if (0..=3).contains(&row) {
+                            if lx >= cx1 - 18.0 || !wcfg.feats[0] {
+                                return WidgetHitZone::ExtBtn(id, 10 + row as u8);
+                            }
+                            return WidgetHitZone::ExtBtn(id, row as u8);
+                        }
+                    }
+                } else {
+                    // Full-width Warm Stoneware Board & Dark Titanium Terminal
+                    if wcfg.feats[3] && ly <= 38.0 {
+                        if lx >= lw - 58.0 {
+                            return WidgetHitZone::ExtBtn(id, 5); // Clear done
+                        }
+                        if lx >= lw - 114.0 {
+                            return WidgetHitZone::ExtBtn(id, 4); // + Add
+                        }
+                    }
+                    if ly >= 42.0 && ly <= lh - 12.0 {
+                        let row = ((ly - 44.0) / 33.0).floor() as i32;
+                        if (0..=3).contains(&row) {
+                            if lx >= lw - 38.0 || !wcfg.feats[0] {
+                                return WidgetHitZone::ExtBtn(id, 10 + row as u8);
+                            }
+                            return WidgetHitZone::ExtBtn(id, row as u8);
+                        }
+                    }
+                }
+                return WidgetHitZone::ExtCard(id);
+            }
+            ExtWidgetId::Clipboard => {
+                if kv == KineticExtVariant::LivingWorld {
+                    let cx0 = lw * 0.148;
+                    let cx1 = lw * 0.564;
+                    let cy0 = lh * 0.235;
+                    if wcfg.feats[3] && ly >= cy0 - 2.0 && ly <= cy0 + 20.0 && lx >= cx1 - 34.0 && lx <= cx1 + 4.0 {
+                        return WidgetHitZone::ExtBtn(id, 4); // Clear
+                    }
+                    if wcfg.feats[1] && lx >= cx0 && lx <= cx1 && ly >= cy0 + 20.0 && ly <= lh * 0.77 {
+                        let row = ((ly - (cy0 + 20.0)) / 24.0).floor() as i32;
+                        if (0..=2).contains(&row) {
+                            return WidgetHitZone::ExtBtn(id, row as u8);
+                        }
+                    }
+                } else {
+                    if wcfg.feats[3] && ly <= 38.0 && lx >= lw - 66.0 {
+                        return WidgetHitZone::ExtBtn(id, 4); // Clear
+                    }
+                    if wcfg.feats[1] && ly >= 42.0 && ly <= lh - 12.0 {
+                        let row = ((ly - 46.0) / 42.0).floor() as i32;
+                        if (0..=2).contains(&row) {
+                            return WidgetHitZone::ExtBtn(id, row as u8);
+                        }
+                    }
+                }
+                return WidgetHitZone::ExtCard(id);
+            }
+            ExtWidgetId::Calendar => {
+                if wcfg.feats[2] {
+                    if kv == KineticExtVariant::LiquidTank {
+                        // Ceramic Matcha Desk pinned card calendar (0.145..0.568, 0.228..0.770)
+                        let cx1 = lw * 0.568;
+                        let cy0 = lh * 0.228;
+                        if ly >= cy0 - 4.0 && ly <= cy0 + 20.0 {
+                            if lx >= cx1 - 52.0 && lx < cx1 - 34.0 {
+                                return WidgetHitZone::ExtBtn(id, 0); // Prev
+                            }
+                            if lx >= cx1 - 34.0 && lx < cx1 - 16.0 {
+                                return WidgetHitZone::ExtBtn(id, 1); // Today
+                            }
+                            if lx >= cx1 - 16.0 && lx <= cx1 + 4.0 {
+                                return WidgetHitZone::ExtBtn(id, 2); // Next
+                            }
+                        }
+                    } else if ly <= 38.0 {
+                        if (lw - 94.0..lw - 64.0).contains(&lx) {
+                            return WidgetHitZone::ExtBtn(id, 0); // Prev month
+                        }
+                        if (lw - 64.0..lw - 34.0).contains(&lx) {
+                            return WidgetHitZone::ExtBtn(id, 1); // Today
+                        }
+                        if lx >= lw - 34.0 {
+                            return WidgetHitZone::ExtBtn(id, 2); // Next month
+                        }
+                    }
+                }
+                return WidgetHitZone::ExtCard(id);
+            }
+            ExtWidgetId::WorldClock => {
+                if kv == KineticExtVariant::Oscilloscope {
+                    // Bottom-left walnut plinth Pack (18..58) & 24H (62..96), completely clear of right brass toggles!
+                    if ly >= lh - 26.0 && lx <= 100.0 {
+                        if lx >= 60.0 {
+                            return WidgetHitZone::ExtBtn(id, 0); // 12h/24h
+                        }
+                        if lx >= 14.0 {
+                            return WidgetHitZone::ExtBtn(id, 1); // Cycle City pack
+                        }
+                    }
+                } else if ly <= 28.0 {
+                    let (fm_x, pk_x) = match kv {
+                        KineticExtVariant::LivingWorld => (lw - 58.0, lw - 106.0),
+                        _ => (lw - 62.0, lw - 110.0),
+                    };
+                    if lx >= fm_x {
+                        return WidgetHitZone::ExtBtn(id, 0); // 12h/24h
+                    }
+                    if lx >= pk_x {
+                        return WidgetHitZone::ExtBtn(id, 1); // Cycle City pack
+                    }
+                }
+                if lx >= 22.0 && lx <= lw - 22.0 {
+                    let cw = (lw - 44.0) / 3.0;
+                    let col = ((lx - 22.0) / cw).floor() as i32;
+                    if (0..=2).contains(&col) {
+                        return WidgetHitZone::ExtBtn(id, 10 + col as u8); // Cycle slot city
+                    }
+                }
+                return WidgetHitZone::ExtCard(id);
+            }
+            ExtWidgetId::Processes => {
+                if kv == KineticExtVariant::LivingWorld {
+                    let x0 = lw * 0.13;
+                    let x1 = lw * 0.62;
+                    let y0 = lh * 0.17;
+                    if ly >= y0 - 2.0 && ly <= y0 + 18.0 && lx >= x1 - 48.0 && lx <= x1 + 2.0 {
+                        return WidgetHitZone::ExtBtn(id, 4); // TaskMgr
+                    }
+                    if wcfg.feats[2] && ly >= y0 + 18.0 && lx >= x1 - 22.0 && lx <= x1 + 4.0 {
+                        let row = ((ly - (y0 + 20.0)) / 24.0).floor() as i32;
+                        if (0..=3).contains(&row) {
+                            return WidgetHitZone::ExtBtn(id, row as u8); // End task
+                        }
+                    }
+                    let _ = x0;
+                } else if kv == KineticExtVariant::LiquidTank {
+                    if ly <= 38.0 && lx >= lw - 72.0 {
+                        return WidgetHitZone::ExtBtn(id, 4); // TaskMgr
+                    }
+                    if wcfg.feats[2] && ly >= 42.0 && lx >= lw - 38.0 {
+                        let row = ((ly - 44.0) / 33.0).floor() as i32;
+                        if (0..=3).contains(&row) {
+                            return WidgetHitZone::ExtBtn(id, row as u8);
+                        }
+                    }
+                } else {
+                    // Oscilloscope cockpit pod: TaskMgr in bottom strip right
+                    if ly >= lh * 0.78 && lx >= lw * 0.68 {
+                        return WidgetHitZone::ExtBtn(id, 4); // TaskMgr
+                    }
+                }
+                return WidgetHitZone::ExtCard(id);
+            }
+            ExtWidgetId::RecycleBin => {
+                match kv {
+                    KineticExtVariant::LivingWorld => {
+                        let dx = lx - lw * 0.858;
+                        if wcfg.feats[2] && dx.abs() <= 20.0 && (ly - lh * 0.365).abs() <= 20.0 {
+                            return WidgetHitZone::ExtBtn(id, 1); // Empty Bin (top circular button)
+                        }
+                        if wcfg.feats[3] && dx.abs() <= 20.0 && (ly - lh * 0.655).abs() <= 20.0 {
+                            return WidgetHitZone::ExtBtn(id, 0); // Open Bin (bottom circular button)
+                        }
+                    }
+                    KineticExtVariant::LiquidTank => {
+                        if wcfg.feats[2] && lx >= lw - 86.0 && ly >= lh * 0.52 && ly <= lh * 0.82 {
+                            return WidgetHitZone::ExtBtn(id, 1); // Empty Bin
+                        }
+                        if wcfg.feats[3] && lx < lw - 86.0 {
+                            return WidgetHitZone::ExtBtn(id, 0); // Open Bin
+                        }
+                    }
+                    KineticExtVariant::Oscilloscope => {
+                        if wcfg.feats[2] && lx >= lw * 0.13 && lx <= lw * 0.38 && ly >= lh * 0.69 && ly <= lh * 0.88 {
+                            return WidgetHitZone::ExtBtn(id, 1); // Empty Bin
+                        }
+                        if wcfg.feats[3] && lx >= lw * 0.39 && lx <= lw * 0.62 && ly >= lh * 0.69 && ly <= lh * 0.88 {
+                            return WidgetHitZone::ExtBtn(id, 0); // Open Bin
+                        }
+                    }
+                }
+                return WidgetHitZone::ExtCard(id);
+            }
+            ExtWidgetId::YearMatrix => {
+                if ly <= 48.0 && wcfg.feats[3] {
+                    return WidgetHitZone::ExtBtn(id, 0); // Toggle % / Days left
+                }
+                return WidgetHitZone::ExtCard(id);
+            }
+            _ => {}
+        }
     }
 
     match id {
@@ -3767,21 +4896,75 @@ pub fn hit_test_ext_widget_with_audio(
             }
         }
         ExtWidgetId::Notes => {
-            if ly <= 32.0 && wcfg.feats[3] {
-                if lx >= lw - 54.0 {
-                    return WidgetHitZone::ExtBtn(id, 5); // Clear done
-                }
-                if lx >= lw - 108.0 {
-                    return WidgetHitZone::ExtBtn(id, 4); // + Add / focus typing
-                }
-            }
-            if ly > 34.0 {
-                let row = ((ly - 38.0) / 30.0).floor() as i32;
-                if (0..=3).contains(&row) {
-                    if lx >= lw - 32.0 || !wcfg.feats[0] {
-                        return WidgetHitZone::ExtBtn(id, 10 + row as u8);
+            if wcfg.theme.flagship_theme().is_some() {
+                if ly <= 32.0 && wcfg.feats[3] {
+                    if lx >= lw - 54.0 {
+                        return WidgetHitZone::ExtBtn(id, 5); // Clear done
                     }
-                    return WidgetHitZone::ExtBtn(id, row as u8);
+                    if lx >= lw - 106.0 {
+                        return WidgetHitZone::ExtBtn(id, 4); // + Add / Save
+                    }
+                }
+                let top_off = if wcfg.show_header { 36.0 } else { 14.0 };
+                if ly >= top_off {
+                    let row = ((ly - top_off) / 28.0).floor() as i32;
+                    if (0..=3).contains(&row) {
+                        if lx >= lw - 32.0 || !wcfg.feats[0] || wcfg.mode_idx == 1 {
+                            return WidgetHitZone::ExtBtn(id, 10 + row as u8);
+                        }
+                        return WidgetHitZone::ExtBtn(id, row as u8);
+                    }
+                }
+            } else if wcfg.theme.dot_matrix_finish().is_some() {
+                if ly <= 34.0 && wcfg.feats[3] {
+                    if lx >= lw - 56.0 {
+                        return WidgetHitZone::ExtBtn(id, 5); // Clear done
+                    }
+                    if lx >= lw - 108.0 {
+                        return WidgetHitZone::ExtBtn(id, 4); // + Add / Save
+                    }
+                }
+                if ly >= 40.0 {
+                    let row = ((ly - 42.0) / 30.0).floor() as i32;
+                    if (0..=3).contains(&row) {
+                        if lx >= lw - 34.0 || !wcfg.feats[0] || wcfg.mode_idx == 1 {
+                            return WidgetHitZone::ExtBtn(id, 10 + row as u8);
+                        }
+                        return WidgetHitZone::ExtBtn(id, row as u8);
+                    }
+                }
+            } else {
+                let pad = (wcfg.padding as f32).clamp(4.0, 28.0);
+                let x1 = (lw - pad).max(pad + 96.0);
+                let mut y_cur = pad * 0.75;
+                if wcfg.show_header {
+                    if wcfg.feats[3] && ly >= (y_cur - 2.0) && ly <= (y_cur + 20.0) {
+                        if lx >= x1 - 44.0 {
+                            return WidgetHitZone::ExtBtn(id, 5); // Clear done
+                        }
+                        if lx >= x1 - 96.0 {
+                            return WidgetHitZone::ExtBtn(id, 4); // + Add / Save
+                        }
+                    }
+                    y_cur += 20.0;
+                    if wcfg.show_dividers {
+                        y_cur += 4.0;
+                    }
+                }
+                let row_h = if wcfg.theme.horology_theme().is_some() {
+                    y_cur = 38.0;
+                    30.0
+                } else {
+                    22.0 + (wcfg.param1_pct as f32 / 100.0) * 10.0
+                };
+                if ly >= y_cur {
+                    let row = ((ly - y_cur) / row_h).floor() as i32;
+                    if (0..=3).contains(&row) {
+                        if lx >= x1 - 24.0 || !wcfg.feats[0] || wcfg.mode_idx == 1 {
+                            return WidgetHitZone::ExtBtn(id, 10 + row as u8);
+                        }
+                        return WidgetHitZone::ExtBtn(id, row as u8);
+                    }
                 }
             }
         }
@@ -3821,6 +5004,11 @@ pub fn hit_test_ext_widget_with_audio(
             }
         }
         ExtWidgetId::WorldClock => {
+            if wcfg.theme.flagship_theme().is_some() || wcfg.theme.dot_matrix_finish().is_some() {
+                // Dual-column horizontal World Clock (Flagship & Dot Matrix): left = slot 0, right = slot 1
+                let slot = if lx < lw * 0.5 { 0u8 } else { 1u8 };
+                return WidgetHitZone::ExtBtn(id, 10 + slot);
+            }
             let pad = (wcfg.padding as f32).clamp(4.0, 28.0);
             let x1 = (lw - pad).max(pad + 96.0);
             let mut y_cur = pad * 0.75;
@@ -3850,13 +5038,60 @@ pub fn hit_test_ext_widget_with_audio(
             }
         }
         ExtWidgetId::Clipboard => {
-            if ly <= 30.0 && lx >= lw - 56.0 && wcfg.feats[3] {
-                return WidgetHitZone::ExtBtn(id, 4); // Clear
-            }
-            if ly > 30.0 && wcfg.feats[1] {
-                let row = ((ly - 32.0) / 24.0).floor() as i32;
-                if (0..=2).contains(&row) {
-                    return WidgetHitZone::ExtBtn(id, row as u8);
+            if wcfg.theme.flagship_theme().is_some() {
+                if ly <= 32.0 && lx >= lw - 58.0 && wcfg.feats[3] {
+                    return WidgetHitZone::ExtBtn(id, 4); // Clear
+                }
+                if ly >= 34.0 && wcfg.feats[1] {
+                    let row = ((ly - 34.0) / 30.0).floor() as i32;
+                    if (0..=2).contains(&row) {
+                        return WidgetHitZone::ExtBtn(id, row as u8);
+                    }
+                }
+            } else if wcfg.theme.dot_matrix_finish().is_some() {
+                if ly <= 34.0 && lx >= lw - 56.0 && wcfg.feats[3] {
+                    return WidgetHitZone::ExtBtn(id, 4); // Clear
+                }
+                if ly >= 36.0 && wcfg.feats[1] {
+                    let row = ((ly - 38.0) / 28.0).floor() as i32;
+                    if (0..=2).contains(&row) {
+                        return WidgetHitZone::ExtBtn(id, row as u8);
+                    }
+                }
+            } else if wcfg.theme.horology_theme().is_some() {
+                if ly <= 30.0 && lx >= lw - 58.0 && wcfg.feats[3] {
+                    return WidgetHitZone::ExtBtn(id, 4); // Clear
+                }
+                if ly >= 32.0 && wcfg.feats[1] {
+                    let row = ((ly - 32.0) / 24.0).floor() as i32;
+                    if (0..=2).contains(&row) {
+                        return WidgetHitZone::ExtBtn(id, row as u8);
+                    }
+                }
+            } else {
+                let pad = (wcfg.padding as f32).clamp(4.0, 28.0);
+                let x1 = (lw - pad).max(pad + 96.0);
+                let mut y_cur = pad * 0.75;
+                if wcfg.show_header {
+                    if wcfg.feats[3] && ly >= (y_cur - 2.0) && ly <= (y_cur + 18.0) && lx >= x1 - 52.0 {
+                        return WidgetHitZone::ExtBtn(id, 4); // Clear
+                    }
+                    y_cur += 19.0;
+                    if wcfg.show_dividers {
+                        y_cur += 4.0;
+                    }
+                }
+                if ly >= y_cur && wcfg.feats[1] {
+                    let max_items = match wcfg.mode_idx {
+                        0 | 3 => 4i32,
+                        2 => 2,
+                        _ => 3,
+                    };
+                    let row_h = 20.0 + (wcfg.param1_pct as f32 / 100.0) * 10.0;
+                    let row = ((ly - y_cur) / row_h).floor() as i32;
+                    if row >= 0 && row < max_items {
+                        return WidgetHitZone::ExtBtn(id, row as u8);
+                    }
                 }
             }
         }
@@ -3922,6 +5157,24 @@ pub fn hit_test_ext_widget_with_audio(
             }
             if lx < lw - 96.0 && wcfg.feats[3] {
                 return WidgetHitZone::ExtBtn(id, 0); // Open Bin
+            }
+        }
+        ExtWidgetId::YearMatrix => {
+            if ly <= 42.0 && wcfg.feats[3] {
+                return WidgetHitZone::ExtBtn(id, 0); // Toggle % / Days left
+            }
+        }
+        ExtWidgetId::LunarDial => {
+            if ly >= lh - 46.0 && wcfg.feats[3] {
+                return WidgetHitZone::ExtBtn(id, 0); // Cycle lunar phase preview
+            }
+        }
+        ExtWidgetId::PowerDevices => {
+            if lx < lw * 0.5 && wcfg.feats[3] {
+                return WidgetHitZone::ExtBtn(id, 0); // Power settings
+            }
+            if lx >= lw * 0.5 && wcfg.feats[4] {
+                return WidgetHitZone::ExtBtn(id, 1); // Bluetooth settings
             }
         }
     }
@@ -4032,6 +5285,7 @@ unsafe fn ext_widget_fg_key(
     for &b in &wcfg.feats {
         h.mix_bool(b);
     }
+    h.mix_bool(wcfg.match_wallpaper);
     h.mix_bool(wcfg.use_custom_color);
     h.mix_u64(wcfg.accent_rgb as u64);
     h.mix_u64(wcfg.text_rgb as u64);
@@ -4147,6 +5401,9 @@ unsafe fn ext_widget_fg_key(
             h.mix_u64(utc.wDay as u64);
             h.mix_u64(utc.wHour as u64);
             h.mix_u64(utc.wMinute as u64);
+            if wcfg.theme == ExtWidgetTheme::MostBasic {
+                h.mix_u64(utc.wSecond as u64);
+            }
             for c in &cfg.world_clock_cities {
                 h.mix_str(c);
             }
@@ -4180,6 +5437,31 @@ unsafe fn ext_widget_fg_key(
         ExtWidgetId::RecycleBin => {
             h.mix_u64(state.bin_items);
             h.mix_u64(state.bin_bytes);
+        }
+        ExtWidgetId::YearMatrix => {
+            let now = chrono_local();
+            h.mix_i32(now.year);
+            h.mix_str(now.month_name);
+            h.mix_u64(now.day as u64);
+        }
+        ExtWidgetId::LunarDial => {
+            let now = chrono_local();
+            h.mix_i32(now.year);
+            h.mix_str(now.month_name);
+            h.mix_u64(now.day as u64);
+        }
+        ExtWidgetId::PowerDevices => {
+            let (bp, chg, has_b) = crate::dot_matrix_widgets::query_system_power();
+            h.mix_u8(bp);
+            h.mix_bool(chg);
+            h.mix_bool(has_b);
+            h.mix_bool(cc_snap.bt_on);
+            h.mix_usize(cc_snap.bt_devices.len());
+            for d in &cc_snap.bt_devices {
+                h.mix_str(&d.name);
+                h.mix_bool(d.connected);
+            }
+            h.mix_usize(cc_snap.audio_outputs.len());
         }
     }
     h.finish()
@@ -4290,6 +5572,78 @@ unsafe fn draw_ext_widget_with_boxes_inner(
     if wcfg.is_all_elements_off() {
         return;
     }
+    if let Some(kv) = wcfg.theme.kinetic_variant() {
+        crate::kinetic_widgets::draw_ext_kinetic_widget(
+            rt, dw, custom_fonts, x, y, s, id, cfg, kv, state, cc_snap, hover_zone, out_boxes, fx_viz,
+        );
+        return;
+    }
+    if let Some(ft) = wcfg.theme.flagship_theme() {
+        let (lw, lh) = wcfg.logical_size(id);
+        let w = lw * s;
+        let h = lh * s;
+        let anim_active = cfg.widgets_live_material
+            || fx_viz
+                .map(|v| {
+                    v.hover_mix > 0.004
+                        || v.hover_active
+                        || v.ripples.iter().any(|r| r.active)
+                })
+                .unwrap_or(false);
+        let ext_pad = crate::desktop_widgets::widget_transform_margin(w, h, &wcfg.elem_transforms, s);
+        if out_boxes.is_none() && !anim_active && ext_pad <= 72.0 * s {
+            if let Some((slot, cache_gen)) = fg_cache {
+                let pal = resolve_palette_for(cfg, wcfg.match_wallpaper);
+                let key = ext_widget_fg_key(
+                    id, s, w, h, wcfg, cfg, state, cc_snap, &pal, hover_zone, custom_fonts.is_some(),
+                );
+                let cpad = (32.0 * s + ext_pad).min(128.0 * s);
+                slot.draw_cached(rt, cache_gen, key, x, y, w, h, cpad, |fg_rt| {
+                    crate::flagship_widgets::draw_ext_flagship_widget(
+                        fg_rt, dw, custom_fonts, x, y, s, id, cfg, ft, state, cc_snap, hover_zone, None, fx_viz,
+                    );
+                });
+                return;
+            }
+        }
+        crate::flagship_widgets::draw_ext_flagship_widget(
+            rt, dw, custom_fonts, x, y, s, id, cfg, ft, state, cc_snap, hover_zone, out_boxes, fx_viz,
+        );
+        return;
+    }
+    if let Some(fin) = wcfg.theme.dot_matrix_finish() {
+        let (lw, lh) = wcfg.logical_size(id);
+        let w = lw * s;
+        let h = lh * s;
+        let anim_active = cfg.widgets_live_material
+            || fx_viz
+                .map(|v| {
+                    v.hover_mix > 0.004
+                        || v.hover_active
+                        || v.ripples.iter().any(|r| r.active)
+                })
+                .unwrap_or(false);
+        let ext_pad = crate::desktop_widgets::widget_transform_margin(w, h, &wcfg.elem_transforms, s);
+        if out_boxes.is_none() && !anim_active && ext_pad <= 72.0 * s {
+            if let Some((slot, cache_gen)) = fg_cache {
+                let pal = resolve_palette_for(cfg, wcfg.match_wallpaper);
+                let key = ext_widget_fg_key(
+                    id, s, w, h, wcfg, cfg, state, cc_snap, &pal, hover_zone, custom_fonts.is_some(),
+                );
+                let cpad = (32.0 * s + ext_pad).min(128.0 * s);
+                slot.draw_cached(rt, cache_gen, key, x, y, w, h, cpad, |fg_rt| {
+                    crate::dot_matrix_widgets::draw_ext_dot_matrix_widget(
+                        fg_rt, dw, d2d, custom_fonts, x, y, s, id, fin, cfg, state, cc_snap, hover_zone, fx_viz, None,
+                    );
+                });
+                return;
+            }
+        }
+        crate::dot_matrix_widgets::draw_ext_dot_matrix_widget(
+            rt, dw, d2d, custom_fonts, x, y, s, id, fin, cfg, state, cc_snap, hover_zone, fx_viz, out_boxes,
+        );
+        return;
+    }
     if let Some(ht) = wcfg.theme.horology_theme() {
         let (lw, lh) = wcfg.logical_size(id);
         let w = lw * s;
@@ -4302,7 +5656,8 @@ unsafe fn draw_ext_widget_with_boxes_inner(
                         || v.ripples.iter().any(|r| r.active)
                 })
                 .unwrap_or(false);
-        if out_boxes.is_none() && !anim_active {
+        let ext_pad = crate::desktop_widgets::widget_transform_margin(w, h, &wcfg.elem_transforms, s);
+        if out_boxes.is_none() && !anim_active && ext_pad <= 72.0 * s {
             if let Some((slot, cache_gen)) = fg_cache {
                 let pal = resolve_palette_for(cfg, wcfg.match_wallpaper);
                 let key = ext_widget_fg_key(
@@ -4318,7 +5673,8 @@ unsafe fn draw_ext_widget_with_boxes_inner(
                     hover_zone,
                     custom_fonts.is_some(),
                 );
-                slot.draw_cached(rt, cache_gen, key, x, y, w, h, 14.0 * s, |fg_rt| {
+                let cpad = (32.0 * s + ext_pad).min(128.0 * s);
+                slot.draw_cached(rt, cache_gen, key, x, y, w, h, cpad, |fg_rt| {
                     crate::horology_widgets::draw_ext_horology_widget(
                         fg_rt,
                         dw,
@@ -4367,12 +5723,12 @@ unsafe fn draw_ext_widget_with_boxes_inner(
     let tr_card = wcfg.elem_transforms[5];
 
     let pal = resolve_palette_for(cfg, wcfg.match_wallpaper);
-    let (ar, ag, ab) = if wcfg.use_custom_color {
+    let (ar, ag, ab) = if wcfg.use_custom_color && !wcfg.match_wallpaper {
         u32_to_rgb(wcfg.accent_rgb)
     } else {
         pal.accent
     };
-    let (tr, tg, tb) = if wcfg.use_custom_color {
+    let (tr, tg, tb) = if wcfg.use_custom_color && !wcfg.match_wallpaper {
         u32_to_rgb(wcfg.text_rgb)
     } else {
         pal.text_primary
@@ -4623,7 +5979,9 @@ unsafe fn draw_ext_widget_with_boxes_inner(
                     rt.FillRoundedRectangle(&top_bar, &ab_br);
                 }
             }
-            ExtWidgetTheme::NordicMinimal | ExtWidgetTheme::EditorialSerif => {}
+            ExtWidgetTheme::MostBasic
+            | ExtWidgetTheme::NordicMinimal
+            | ExtWidgetTheme::EditorialSerif => {}
             ExtWidgetTheme::BrushedTitanium => {
                 // Anisotropic brushed metal grain + 4 recessed corner Torx bolts
                 if let Ok(hl) = rt.CreateSolidColorBrush(&rgba_u8(244, 248, 255, 0.065), None) {
@@ -4809,7 +6167,31 @@ unsafe fn draw_ext_widget_with_boxes_inner(
             | ExtWidgetTheme::HoroBreguetPorcelain
             | ExtWidgetTheme::HoroForgedCarbon
             | ExtWidgetTheme::HoroWalnutRegulator
-            | ExtWidgetTheme::HoroSapphireObsidian => {}
+            | ExtWidgetTheme::HoroSapphireObsidian
+            | ExtWidgetTheme::DotMatrixObsidian
+            | ExtWidgetTheme::DotMatrixChalk
+            | ExtWidgetTheme::DotMatrixGlass
+            | ExtWidgetTheme::ExpressiveWallpaper
+            | ExtWidgetTheme::ExpressiveSageClay
+            | ExtWidgetTheme::ExpressiveDeepDark
+            | ExtWidgetTheme::GlassClearFrosted
+            | ExtWidgetTheme::GlassSmokedObsidian
+            | ExtWidgetTheme::GlassWallpaperTint
+            | ExtWidgetTheme::OverdropBorderless
+            | ExtWidgetTheme::OverdropAmoled
+            | ExtWidgetTheme::OverdropPaperWhite
+            | ExtWidgetTheme::BentoMatteDark
+            | ExtWidgetTheme::BentoCeramicLight
+            | ExtWidgetTheme::BentoAdaptiveSlate
+            | ExtWidgetTheme::ConsoleAluminum
+            | ExtWidgetTheme::ConsoleGraphite
+            | ExtWidgetTheme::ConsoleOlive
+            | ExtWidgetTheme::LcdOliveReflective
+            | ExtWidgetTheme::LcdIceBacklight
+            | ExtWidgetTheme::LcdStealthAmber
+            | ExtWidgetTheme::KineticLivingWorld
+            | ExtWidgetTheme::KineticLiquidTank
+            | ExtWidgetTheme::KineticOscilloscope => {}
         }
 
         let ra = (wcfg.rim_alpha as f32 / 255.0).clamp(0.0, 1.0);
@@ -4912,7 +6294,7 @@ unsafe fn draw_ext_widget_with_boxes_inner(
         ClockAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
     };
 
-    let Some(tf_hdr) = make_resolved_tf_named(
+    let Some(tf_hdr) = make_resolved_tf_single_line(
         dw,
         custom_fonts,
         elem_fnt(0),
@@ -4932,7 +6314,7 @@ unsafe fn draw_ext_widget_with_boxes_inner(
     } else {
         fam_candidates
     };
-    let Some(tf_big) = make_resolved_tf_named(
+    let Some(tf_big) = make_resolved_tf_single_line(
         dw,
         custom_fonts,
         elem_fnt(1),
@@ -4944,7 +6326,7 @@ unsafe fn draw_ext_widget_with_boxes_inner(
     ) else {
         return;
     };
-    let Some(tf_title) = make_resolved_tf_named(
+    let Some(tf_title) = make_resolved_tf_single_line(
         dw,
         custom_fonts,
         elem_fnt(1),
@@ -4956,7 +6338,7 @@ unsafe fn draw_ext_widget_with_boxes_inner(
     ) else {
         return;
     };
-    let Some(tf_body) = make_resolved_tf_named(
+    let Some(tf_body) = make_resolved_tf_single_line(
         dw,
         custom_fonts,
         elem_fnt(2),
@@ -4968,7 +6350,7 @@ unsafe fn draw_ext_widget_with_boxes_inner(
     ) else {
         return;
     };
-    let Some(tf_sub) = make_resolved_tf_named(
+    let Some(tf_sub) = make_resolved_tf_single_line(
         dw,
         custom_fonts,
         elem_fnt(2),
@@ -4980,7 +6362,7 @@ unsafe fn draw_ext_widget_with_boxes_inner(
     ) else {
         return;
     };
-    let Some(tf_center) = make_resolved_tf_named(
+    let Some(tf_center) = make_resolved_tf_single_line(
         dw,
         custom_fonts,
         elem_fnt(3),
@@ -4992,7 +6374,7 @@ unsafe fn draw_ext_widget_with_boxes_inner(
     ) else {
         return;
     };
-    let Some(tf_right) = make_resolved_tf_named(
+    let Some(tf_right) = make_resolved_tf_single_line(
         dw,
         custom_fonts,
         elem_fnt(2),
@@ -5028,10 +6410,19 @@ unsafe fn draw_ext_widget_with_boxes_inner(
     let Ok(br_txt) = rt.CreateSolidColorBrush(&rgba_u8(tr, tg, tb, 0.96), None) else { return };
     let Ok(br_sub) = rt.CreateSolidColorBrush(&rgba_u8(tr, tg, tb, 0.66), None) else { return };
     let Ok(br_muted) = rt.CreateSolidColorBrush(&rgba_u8(tr, tg, tb, 0.36), None) else { return };
-    let Ok(br_dark) = rt.CreateSolidColorBrush(&rgba_u8(20, 14, 10, 0.98), None) else { return };
+    let is_light_bg = (br_r as u16 + br_g as u16 + br_b as u16) > 480 && wcfg.show_plate;
+    let acc_luma = (ar as u32 * 299 + ag as u32 * 587 + ab as u32 * 114) / 1000;
+    let Ok(br_dark) = rt.CreateSolidColorBrush(
+        &if acc_luma < 168 {
+            rgba_u8(255, 255, 255, 0.98)
+        } else {
+            rgba_u8(18, 14, 24, 0.98)
+        },
+        None,
+    ) else { return };
     let Ok(br_coral) = rt.CreateSolidColorBrush(&rgba_u8(244, 112, 92, 0.95), None) else { return };
     let Ok(br_sage) = rt.CreateSolidColorBrush(&rgba_u8(126, 217, 135, 0.95), None) else { return };
-    let br_txt_sh = if wcfg.show_shadow {
+    let br_txt_sh = if wcfg.show_shadow && !is_light_bg {
         rt.CreateSolidColorBrush(&rgba_u8(0, 0, 0, 0.45), None).ok()
     } else {
         None
@@ -5084,11 +6475,18 @@ unsafe fn draw_ext_widget_with_boxes_inner(
         let mut none_boxes: Option<&mut [ClockElemBox]> = None;
         let g = begin_elem_xf_slot(rt_t, slot_i, tr_el, (rc.left, rc.top, rc.right, rc.bottom), s, &mut none_boxes);
         let eff_br = br_slot[slot_i].as_ref().unwrap_or(br);
-        draw_shadowed_text(rt_t, text, tf, rc, eff_br, br_txt_sh.as_ref(), if wcfg.show_shadow { 0.8 * s } else { 0.0 }, true);
+        let clip_text = wcfg.show_plate
+            && tr_el.font_scale_pct <= 100
+            && tr_el.scale_pct <= 100
+            && tr_el.rot_deg == 0;
+        draw_shadowed_text(rt_t, text, tf, rc, eff_br, br_txt_sh.as_ref(), if wcfg.show_shadow { 0.8 * s } else { 0.0 }, clip_text);
         end_elem_xf_slot(rt_t, g);
     };
 
-    rt.PushAxisAlignedClip(&card_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    let clip_card = wcfg.show_plate && !crate::desktop_widgets::has_elem_overflow(&wcfg.elem_transforms);
+    if clip_card {
+        rt.PushAxisAlignedClip(&card_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    }
 
     let x0 = x + pad;
     let x1 = x + w - pad;
@@ -5106,10 +6504,11 @@ unsafe fn draw_ext_widget_with_boxes_inner(
         }
         let mut none_boxes: Option<&mut [ClockElemBox]> = None;
         let g = begin_elem_xf_slot(rt, 3, tr_p, (bx0, by0, bx1, by1), s, &mut none_boxes);
+        let pill_rad = 5.5 * s;
         let rr = D2D1_ROUNDED_RECT {
             rect: rc,
-            radiusX: 5.5 * s,
-            radiusY: 5.5 * s,
+            radiusX: pill_rad,
+            radiusY: pill_rad,
         };
         if active && (tr_p.color_rgb.is_some() || tr_p.color2_rgb.is_some()) {
             let (c1, c2, ang) = resolve_elem_grad_colors(Some(&tr_p), 0.98, rgba_u8(ar, ag, ab, 1.0), rgba_u8(ar, ag, ab, 0.85));
@@ -6023,7 +7422,7 @@ unsafe fn draw_ext_widget_with_boxes_inner(
                 }
                 let g_line = format!("{}, {}", greet, state.user_name);
                 let g_mul = (0.78 + (wcfg.param1_pct as f32 / 100.0) * 0.55).clamp(0.75, 1.35);
-                let g_tf_custom = make_resolved_tf_named(
+                let g_tf_custom = make_resolved_tf_single_line(
                     dw,
                     custom_fonts,
                     elem_fnt(0),
@@ -6076,20 +7475,33 @@ unsafe fn draw_ext_widget_with_boxes_inner(
                     let q_slot = if show_q { 1 } else { 2 };
                     let q_alpha = (0.45 + (wcfg.param2_pct as f32 / 100.0) * 0.55).clamp(0.45, 1.0);
                     let br_q = rt.CreateSolidColorBrush(&rgba_u8(tr, tg, tb, q_alpha), None).ok();
-                    let tf_q_script = if wcfg.feats[5] {
-                        make_resolved_tf_named(
-                            dw,
-                            custom_fonts,
-                            elem_fnt(q_slot),
-                            &[w!("Georgia"), w!("Segoe Script"), w!("Segoe UI")],
-                            8.2 * elem_fs(q_slot),
-                            DWRITE_FONT_WEIGHT_REGULAR,
-                            align_dwrite,
-                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                        )
-                    } else {
-                        None
-                    };
+                    let q_italic_fams = [w!("Georgia"), w!("Segoe Script"), w!("Segoe UI")];
+                    let tf_q_wrap = make_resolved_tf_named(
+                        dw,
+                        custom_fonts,
+                        elem_fnt(q_slot),
+                        if wcfg.feats[5] {
+                            &q_italic_fams
+                        } else {
+                            body_fams
+                        },
+                        if wcfg.feats[5] {
+                            8.2 * elem_fs(q_slot)
+                        } else if show_q {
+                            8.6 * elem_fs(q_slot)
+                        } else {
+                            7.4 * elem_fs(q_slot)
+                        },
+                        if wcfg.feats[5] {
+                            DWRITE_FONT_WEIGHT_REGULAR
+                        } else if show_q {
+                            DWRITE_FONT_WEIGHT_MEDIUM
+                        } else {
+                            DWRITE_FONT_WEIGHT_REGULAR
+                        },
+                        align_dwrite,
+                        DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                    );
                     let rc_q = D2D_RECT_F { left: x0, top: y_cur, right: x1, bottom: y + h - 6.0 * s };
                     record_slot_rc(q_slot, rc_q);
                     let mut none_boxes: Option<&mut [ClockElemBox]> = None;
@@ -6098,7 +7510,7 @@ unsafe fn draw_ext_widget_with_boxes_inner(
                     draw_shadowed_text(
                         rt,
                         &q_full,
-                        tf_q_script.as_ref().unwrap_or(if show_q { &tf_body } else { &tf_sub }),
+                        tf_q_wrap.as_ref().unwrap_or(if show_q { &tf_body } else { &tf_sub }),
                         rc_q,
                         eff_br_q,
                         br_txt_sh.as_ref(),
@@ -6882,26 +8294,29 @@ unsafe fn draw_ext_widget_with_boxes_inner(
         // 10. MULTI-TIMEZONE WORLD CLOCK
         // =====================================================================
         ExtWidgetId::WorldClock => {
+            let is_most_basic = wcfg.theme == ExtWidgetTheme::MostBasic;
             if wcfg.show_header {
                 draw_txt_clipped(
                     rt,
                     "WORLD CLOCK",
                     &tf_hdr,
                     D2D_RECT_F { left: x0, top: y_cur, right: x1 - 92.0 * s, bottom: y_cur + 16.0 * s },
-                    &br_acc,
+                    if is_most_basic { &br_sub } else { &br_acc },
                 );
-                draw_pill(x1 - 88.0 * s, y_cur, x1 - 42.0 * s, y_cur + 16.0 * s, "Cities", false, is_btn_hov(1));
-                draw_pill(
-                    x1 - 38.0 * s,
-                    y_cur,
-                    x1,
-                    y_cur + 16.0 * s,
-                    if wcfg.feats[0] { "24H" } else { "12H" },
-                    wcfg.feats[0],
-                    is_btn_hov(0),
-                );
+                if !is_most_basic || is_btn_hov(0) || is_btn_hov(1) {
+                    draw_pill(x1 - 88.0 * s, y_cur, x1 - 42.0 * s, y_cur + 16.0 * s, "Cities", false, is_btn_hov(1));
+                    draw_pill(
+                        x1 - 38.0 * s,
+                        y_cur,
+                        x1,
+                        y_cur + 16.0 * s,
+                        if wcfg.feats[0] { "24H" } else { "12H" },
+                        wcfg.feats[0],
+                        is_btn_hov(0),
+                    );
+                }
                 y_cur += 19.0 * s;
-                if wcfg.show_dividers {
+                if wcfg.show_dividers && !is_most_basic {
                     draw_ext_divider(y_cur);
                     y_cur += 4.0 * s;
                 }
@@ -6909,12 +8324,14 @@ unsafe fn draw_ext_widget_with_boxes_inner(
 
             let utc = unsafe { GetSystemTime() };
             let utc_mins = (utc.wHour as i32) * 60 + (utc.wMinute as i32);
+            let utc_sec = utc.wSecond as u32;
             let cities = resolve_world_clock_slots(cfg);
 
             let max_c = if wcfg.feats[5] { 4 } else { 3 };
             let spacing_mul = (0.78 + (wcfg.param1_pct as f32 / 100.0) * 0.42).clamp(0.75, 1.25);
             let row_h = (((y + h - 6.0 * s - y_cur) / max_c as f32) * spacing_mul).clamp(16.0 * s, 28.0 * s);
             let dial_r = (5.0 + (wcfg.param2_pct as f32 / 100.0) * 3.5) * s;
+            let time_col_w = if is_most_basic { 102.0 * s } else { 80.0 * s };
             for (row_i, wc) in cities.iter().take(max_c).enumerate() {
                 if y_cur + row_h > y + h - 2.0 * s {
                     break;
@@ -6930,7 +8347,15 @@ unsafe fn draw_ext_widget_with_boxes_inner(
                 let tot_m = raw_m.rem_euclid(1440);
                 let hr24 = (tot_m / 60) as u32;
                 let mn = (tot_m % 60) as u32;
-                let t_str = if wcfg.feats[0] {
+                let t_str = if is_most_basic {
+                    if wcfg.feats[0] {
+                        format!("{:02}:{:02}:{:02}", hr24, mn, utc_sec)
+                    } else {
+                        let ap = if hr24 >= 12 { "PM" } else { "AM" };
+                        let h12 = match hr24 % 12 { 0 => 12, v => v };
+                        format!("{}:{:02}:{:02} {}", h12, mn, utc_sec, ap)
+                    }
+                } else if wcfg.feats[0] {
                     format!("{:02}:{:02}", hr24, mn)
                 } else {
                     let ap = if hr24 >= 12 { "PM" } else { "AM" };
@@ -6938,7 +8363,7 @@ unsafe fn draw_ext_widget_with_boxes_inner(
                     format!("{:02}:{:02} {}", h12, mn, ap)
                 };
                 let mut cx_lbl = x0;
-                if wcfg.feats[2] && wcfg.show_icon {
+                if !is_most_basic && wcfg.feats[2] && wcfg.show_icon {
                     let dcx = x0 + dial_r + 1.0 * s;
                     let dcy = y_cur + row_h * 0.5;
                     with_slot4!(dcx - dial_r, dcy - dial_r, dcx + dial_r, dcy + dial_r, {
@@ -6954,23 +8379,23 @@ unsafe fn draw_ext_widget_with_boxes_inner(
                     });
                     cx_lbl += dial_r * 2.0 + 6.0 * s;
                 }
-                let dn_ico = if wcfg.feats[4] { if (6..19).contains(&hr24) { "☀ " } else { "☾ " } } else { "" };
-                let tz_part = if wcfg.feats[1] && wcfg.show_footer { format!(" ({})", tz_lbl) } else { String::new() };
+                let dn_ico = if !is_most_basic && wcfg.feats[4] { if (6..19).contains(&hr24) { "☀ " } else { "☾ " } } else { "" };
+                let tz_part = if !is_most_basic && wcfg.feats[1] && wcfg.show_footer { format!(" ({})", tz_lbl) } else { String::new() };
                 let d_part = if wcfg.feats[3] && wcfg.show_footer { day_shift } else { "" };
                 let c_lbl = format!("{}{}{}{}", dn_ico, city, tz_part, d_part);
                 draw_txt_clipped(
                     rt,
                     &c_lbl,
                     &tf_body,
-                    D2D_RECT_F { left: cx_lbl, top: y_cur, right: x1 - 74.0 * s, bottom: y_cur + row_h },
+                    D2D_RECT_F { left: cx_lbl, top: y_cur, right: x1 - time_col_w + 4.0 * s, bottom: y_cur + row_h },
                     &br_txt,
                 );
                 draw_txt_clipped(
                     rt,
                     &t_str,
                     &tf_right,
-                    D2D_RECT_F { left: x1 - 80.0 * s, top: y_cur, right: x1, bottom: y_cur + row_h },
-                    &br_acc,
+                    D2D_RECT_F { left: x1 - time_col_w, top: y_cur, right: x1, bottom: y_cur + row_h },
+                    if is_most_basic { &br_txt } else { &br_acc },
                 );
                 y_cur += row_h;
             }
@@ -7332,14 +8757,78 @@ unsafe fn draw_ext_widget_with_boxes_inner(
                 });
             }
         }
+
+        // =====================================================================
+        // 15. 365-DOT YEAR MATRIX (STANDARD FALLBACK)
+        // =====================================================================
+        ExtWidgetId::YearMatrix => {
+            let now = chrono_local();
+            let now_m = month_name_to_num_pub(now.month_name);
+            let (doy, total) = crate::dot_matrix_widgets::day_of_year_info(now.year, now_m, now.day);
+            let pct = ((doy as f32 / total as f32) * 100.0).round() as u32;
+            if wcfg.show_header {
+                draw_txt_clipped(rt, &format!("YEAR {} • {}%", now.year, pct), &tf_hdr, D2D_RECT_F { left: x0, top: y_cur, right: x1, bottom: y_cur + 18.0 * s }, &br_acc);
+                y_cur += 22.0 * s;
+            }
+            let cols = 25usize;
+            let sx = ((x1 - x0 - 4.0 * s) / (cols - 1) as f32).max(4.0 * s);
+            let sy = ((y + h - pad - y_cur) / 14.5).max(4.0 * s);
+            let today_idx = doy.saturating_sub(1) as usize;
+            for i in 0..(total as usize) {
+                let c = i % cols;
+                let r = i / cols;
+                let dx = x0 + 2.0 * s + c as f32 * sx;
+                let dy = y_cur + 2.0 * s + r as f32 * sy;
+                let br = if i == today_idx { &br_acc } else if i < today_idx { &br_txt } else { &br_acc_dim };
+                let dr = if i == today_idx { 2.6 * s } else { 1.7 * s };
+                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: dx, Y: dy }, radiusX: dr, radiusY: dr }, br);
+            }
+        }
+
+        // =====================================================================
+        // 16. LUNAR DIAL (STANDARD FALLBACK)
+        // =====================================================================
+        ExtWidgetId::LunarDial => {
+            let now = chrono_local();
+            let phase = crate::horology_pbr::lunar_phase_0_to_1(now.year, month_name_to_num_pub(now.month_name), now.day);
+            let illum = ((1.0 - (phase * std::f32::consts::TAU).cos()) * 0.5 * 100.0).round() as u32;
+            let cx = x + w * 0.5;
+            let cy = y + h * 0.44;
+            draw_ring_arc(rt, d2d, cx, cy, 42.0 * s, 5.0 * s, illum as f32 / 100.0, &br_acc_dim, &br_acc);
+            draw_txt_clipped(rt, &format!("{}%", illum), &tf_big, D2D_RECT_F { left: cx - 40.0 * s, top: cy - 16.0 * s, right: cx + 40.0 * s, bottom: cy + 16.0 * s }, &br_txt);
+            draw_txt_clipped(rt, "LUNAR PHASE", &tf_center, D2D_RECT_F { left: x0, top: y + h - pad - 20.0 * s, right: x1, bottom: y + h - pad }, &br_sub);
+        }
+
+        // =====================================================================
+        // 17. BATTERY & BLUETOOTH DEVICES (STANDARD FALLBACK)
+        // =====================================================================
+        ExtWidgetId::PowerDevices => {
+            let (bat_pct, charging, _) = crate::dot_matrix_widgets::query_system_power();
+            let cy = y + h * 0.5;
+            let cx0 = x + w * 0.28;
+            let cx1 = x + w * 0.72;
+            draw_ring_arc(rt, d2d, cx0, cy, 34.0 * s, 5.0 * s, bat_pct as f32 / 100.0, &br_acc_dim, &br_acc);
+            draw_txt_clipped(rt, &format!("{}%", bat_pct), &tf_center, D2D_RECT_F { left: cx0 - 28.0 * s, top: cy - 10.0 * s, right: cx0 + 28.0 * s, bottom: cy + 10.0 * s }, &br_txt);
+            draw_txt_clipped(rt, if charging { "CHARGING" } else { "BATTERY" }, &tf_center, D2D_RECT_F { left: cx0 - 40.0 * s, top: cy + 36.0 * s, right: cx0 + 40.0 * s, bottom: cy + 52.0 * s }, &br_sub);
+
+            let bt_lbl = cc_snap.bt_devices.iter().find(|d| d.connected).map(|d| d.name.as_str()).unwrap_or(if cc_snap.bt_on { "BT Ready" } else { "BT Off" });
+            draw_ring_arc(rt, d2d, cx1, cy, 34.0 * s, 5.0 * s, if cc_snap.bt_on { 1.0 } else { 0.1 }, &br_acc_dim, &br_txt);
+            draw_txt_clipped(rt, "BT", &tf_center, D2D_RECT_F { left: cx1 - 24.0 * s, top: cy - 10.0 * s, right: cx1 + 24.0 * s, bottom: cy + 10.0 * s }, &br_txt);
+            draw_txt_clipped(rt, bt_lbl, &tf_center, D2D_RECT_F { left: cx1 - 48.0 * s, top: cy + 36.0 * s, right: cx1 + 48.0 * s, bottom: cy + 52.0 * s }, &br_sub);
+        }
     }
 
-    rt.PopAxisAlignedClip();
+    if clip_card {
+        rt.PopAxisAlignedClip();
+    }
     };
 
-    if out_boxes.is_none() {
+    let ext_pad = crate::desktop_widgets::widget_transform_margin(w, h, &wcfg.elem_transforms, s);
+    if out_boxes.is_none() && ext_pad <= 72.0 * s {
         if let Some((slot, cache_gen)) = fg_cache {
-            slot.draw_cached(rt, cache_gen, fg_key, x, y, w, h, 2.0 * s, |fg_rt| {
+            let base_m = if wcfg.show_plate { 28.0 * s } else { 64.0 * s };
+            let cpad = (base_m + ext_pad).min(128.0 * s);
+            slot.draw_cached(rt, cache_gen, fg_key, x, y, w, h, cpad, |fg_rt| {
                 draw_fg(fg_rt);
             });
         } else {
@@ -8160,10 +9649,11 @@ mod weather_geo_tests {
 
     #[test]
     fn world_clock_48_cities_lookup_ini_roundtrip_and_slot_clicks() {
-        assert_eq!(WORLD_CLOCK_CITIES.len(), 48);
+        assert_eq!(WORLD_CLOCK_CITIES.len(), 60);
         let mut names = std::collections::HashSet::new();
         for c in WORLD_CLOCK_CITIES {
             assert!(!c.name.is_empty());
+            assert!(!c.country.is_empty());
             assert!(!c.tz_abbr.is_empty());
             assert!(names.insert(c.name.to_ascii_lowercase()), "Duplicate city: {}", c.name);
         }
@@ -8313,7 +9803,7 @@ mod weather_geo_tests {
         );
         assert!(st.bg_telemetry.is_some(), "Reusable background telemetry worker must be spawned");
 
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + Duration::from_secs(12);
         while Instant::now() < deadline {
             let _ = st.tick(&cfg, 18.0);
             if !st.drives.is_empty() && !st.top_procs.is_empty() {

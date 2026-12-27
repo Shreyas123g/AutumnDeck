@@ -1,7 +1,12 @@
 [package]
 name = "autumn_deck"
-version = "2.2.3"
+version = "2.2.9"
 edition = "2021"
+
+[features]
+default = []
+# Public open-source Free edition — Microsoft Store Plus add-on code, shaders, and paid assets
+# are excluded from this repository.
 
 [[bin]]
 name = "AutumnDeck"
@@ -24,11 +29,17 @@ features = [
     "Devices_Radios",
     "Foundation",
     "Foundation_Collections",
+    "Graphics_Effects",
+    "Graphics_Imaging",
     "Media_Control",
+    "Media_Ocr",
     "Networking_Connectivity",
     "Networking_NetworkOperators",
-    "Services_Store",
     "Storage_Streams",
+    "UI_Composition",
+    "UI_Composition_Desktop",
+    "UI_Notifications",
+    "UI_Notifications_Management",
     "Win32_Devices_Bluetooth",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",
@@ -68,9 +79,12 @@ features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_System_WinRT",
+    "Win32_System_WinRT_Composition",
+    "Win32_System_WinRT_Graphics_Direct2D",
     "Win32_System_Wmi",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
@@ -87,4 +101,5 @@ features = [
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-strip = "symbols"
+debug = "line-tables-only"
+strip = "none"

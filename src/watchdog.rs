@@ -115,16 +115,20 @@ fn collect_taskbar_hwnds() -> Vec<HWND> {
             }
         }
         unsafe extern "system" fn enum_sec(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let vec = &mut *(lparam.0 as *mut Vec<HWND>);
-            let mut buf = [0u16; 128];
-            let len = GetClassNameW(hwnd, &mut buf);
-            if len > 0 {
-                let cls = String::from_utf16_lossy(&buf[..len as usize]);
-                if cls == "Shell_SecondaryTrayWnd" && !vec.contains(&hwnd) {
-                    vec.push(hwnd);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let vec = &mut *(lparam.0 as *mut Vec<HWND>);
+                let mut buf = [0u16; 128];
+                let len = GetClassNameW(hwnd, &mut buf);
+                if len > 0 {
+                    let safe_len = (len as usize).min(buf.len());
+                    let cls = String::from_utf16_lossy(&buf[..safe_len]);
+                    if cls == "Shell_SecondaryTrayWnd" && !vec.contains(&hwnd) {
+                        vec.push(hwnd);
+                    }
                 }
-            }
-            BOOL(1)
+                BOOL(1)
+            }))
+            .unwrap_or(BOOL(1))
         }
         let _ = EnumWindows(Some(enum_sec), LPARAM((&mut result as *mut Vec<HWND>) as isize));
     }
@@ -140,15 +144,18 @@ fn query_all_monitors() -> Vec<MONITORINFO> {
             _rc: *mut RECT,
             lp: LPARAM,
         ) -> BOOL {
-            let vec = &mut *(lp.0 as *mut Vec<MONITORINFO>);
-            let mut mi = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                vec.push(mi);
-            }
-            BOOL(1)
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let vec = &mut *(lp.0 as *mut Vec<MONITORINFO>);
+                let mut mi = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    vec.push(mi);
+                }
+                BOOL(1)
+            }))
+            .unwrap_or(BOOL(1))
         }
         let _ = EnumDisplayMonitors(
             None,
@@ -192,6 +199,7 @@ fn infer_work_from_bar(mon: RECT, bar: RECT) -> RECT {
 unsafe fn find_all_tap_msg_wnds(exp_pid: u32) -> Vec<HWND> {
     let mut out = Vec::new();
     for cls in [
+        w!("AutumnTapMsgWndV8"),
         w!("AutumnTapMsgWndV7"),
         w!("AutumnTapMsgWndV6"),
         w!("AutumnTapMsgWndV5"),
@@ -281,11 +289,21 @@ unsafe fn emergency_restore_surface() -> bool {
                 let prev = *(view.Value as *const TapSharedConfig);
                 was_tap_active = prev.active != 0;
                 *(view.Value as *mut TapSharedConfig) = TapSharedConfig {
-                    version: 1,
+                    version: 8,
                     active: 0,
                     tint_argb: 0,
                     border_argb: 0,
                 };
+                let _ = UnmapViewOfFile(view);
+            }
+            let _ = CloseHandle(h_map);
+        }
+    }
+    if let Ok(h_map) = OpenFileMappingW(FILE_MAP_WRITE.0, false, w!("Local\\AutumnOverflowTapCfg")) {
+        if !h_map.0.is_null() {
+            let view = MapViewOfFile(h_map, FILE_MAP_WRITE, 0, 0, 24);
+            if !view.Value.is_null() {
+                std::ptr::write_bytes(view.Value as *mut u8, 0, 24);
                 let _ = UnmapViewOfFile(view);
             }
             let _ = CloseHandle(h_map);
@@ -623,8 +641,17 @@ fn main() {
             let mut need_explorer = emergency_restore_surface();
             emergency_restore_taskbar_and_workarea();
             if let Ok(hw) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
-                if !hw.0.is_null() && !IsWindowVisible(hw).as_bool() {
-                    need_explorer = true;
+                if !hw.0.is_null() {
+                    let wait_start = std::time::Instant::now();
+                    while !IsWindowVisible(hw).as_bool()
+                        && wait_start.elapsed() < Duration::from_millis(240)
+                    {
+                        let _ = ShowWindow(hw, SW_SHOWNA);
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    if !IsWindowVisible(hw).as_bool() {
+                        need_explorer = true;
+                    }
                 }
             }
             let mut restarted = false;

@@ -1036,21 +1036,25 @@ thread_local! {
 pub fn evict_rt(rt: &ID2D1RenderTarget) {
     let key = rt.as_raw() as usize;
     RT_HORO_CACHE.with(|c| {
-        c.borrow_mut().entries.remove(&key);
+        if let Ok(mut store) = c.try_borrow_mut() {
+            store.entries.remove(&key);
+        }
     });
     crate::rainmeter_skins::evict_artisan_rt(rt);
 }
 
 pub fn evict_all() {
     RT_HORO_CACHE.with(|c| {
-        c.borrow_mut().entries.clear();
+        if let Ok(mut store) = c.try_borrow_mut() {
+            store.entries.clear();
+        }
     });
     crate::rainmeter_skins::evict_artisan_all();
 }
 
 #[cfg(test)]
 pub fn cache_len_for_tests() -> usize {
-    RT_HORO_CACHE.with(|c| c.borrow().entries.len())
+    RT_HORO_CACHE.with(|c| c.try_borrow().map(|s| s.entries.len()).unwrap_or(0))
 }
 
 unsafe fn get_or_create_dial_brush(
@@ -1060,7 +1064,7 @@ unsafe fn get_or_create_dial_brush(
     let key = rt.as_raw() as usize;
     let idx = finish as usize;
     let cached = RT_HORO_CACHE.with(|c| {
-        let mut store = c.borrow_mut();
+        let mut store = c.try_borrow_mut().ok()?;
         store.touch_get(key).and_then(|e| e.brushes[idx].clone())
     });
     if cached.is_some() {
@@ -1068,7 +1072,7 @@ unsafe fn get_or_create_dial_brush(
     }
     let bmp = {
         let cached_bmp = RT_HORO_CACHE.with(|c| {
-            let mut store = c.borrow_mut();
+            let mut store = c.try_borrow_mut().ok()?;
             store.touch_get(key).and_then(|e| e.bitmaps[idx].clone())
         });
         if let Some(b) = cached_bmp {
@@ -1095,8 +1099,9 @@ unsafe fn get_or_create_dial_brush(
                 )
                 .ok()?;
             RT_HORO_CACHE.with(|c| {
-                let mut store = c.borrow_mut();
-                store.touch_or_insert(key).bitmaps[idx] = Some(b.clone());
+                if let Ok(mut store) = c.try_borrow_mut() {
+                    store.touch_or_insert(key).bitmaps[idx] = Some(b.clone());
+                }
             });
             b
         }
@@ -1114,8 +1119,9 @@ unsafe fn get_or_create_dial_brush(
         .CreateBitmapBrush(&bmp, Some(&bprops), Some(&brush_props))
         .ok()?;
     RT_HORO_CACHE.with(|c| {
-        let mut store = c.borrow_mut();
-        store.touch_or_insert(key).brushes[idx] = Some(brush.clone());
+        if let Ok(mut store) = c.try_borrow_mut() {
+            store.touch_or_insert(key).brushes[idx] = Some(brush.clone());
+        }
     });
     Some(brush)
 }

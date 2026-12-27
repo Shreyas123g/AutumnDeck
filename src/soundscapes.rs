@@ -1,10 +1,14 @@
 //! Warm Studio Ambient & Musical Soundscape Engine for AutumnDeck (`v2.2.1`).
 //!
 //! Architecture:
-//! - **Built-In Organic Beds, Musical Library & Custom Local Music Player**
-//!   (*Soft Rain*, *Warm Hearth*, *Night Breeze*, *Ghibli Piano*, *Lo-Fi Rhodes*, *Sakura Koto*,
-//!   *Starlight Drift*, *Coastal Piano*, *Scene Sync*, and *Custom Music* supporting any
-//!   local `.mp3` / `.wav` / `.m4a` / `.flac` file via native Windows Media Foundation).
+//! - **Free Core Mixer + 3 Warm Organic Beds + Custom Local Music Player**
+//!   (*Soft Rain*, *Warm Hearth*, *Night Breeze*, *Scene Sync*, and *Custom Music* supporting any
+//!   local `.mp3` / `.wav` / `.m4a` / `.flac` file via native Windows Media Foundation): 100% free
+//!   across GitHub & Microsoft Store.
+//! - **AutumnDeck Plus Studio Music Library** (*Ghibli Piano*, *Lo-Fi Rhodes*, *Sakura Koto*,
+//!   *Starlight Drift*, *Coastal Piano*): unlocked via `AutumnDeck Plus` (`9P7BFXT1J093`),
+//!   playing studio-mastered seamless stereo loops from `<exe_dir>\Plus\Audio\<id>.wav` (with
+//!   automatic sample-rate resampling and smooth warm ambient fallback if absent).
 //! - **Resource & Game Safe:** Opens Windows `waveOut` lazily ONLY while playing; smoothly
 //!   fades out and releases the audio device immediately when muted, paused in Game Safe Mode,
 //!   or auto-muted while external music/video is playing.
@@ -13,7 +17,7 @@ use std::collections::VecDeque;
 use std::f32::consts::TAU;
 use std::fs;
 use std::mem::size_of;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -36,6 +40,8 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 use crate::config::LiveWallpaperTheme;
+#[cfg(feature = "store-plus")]
+use crate::store_addon::resolve_plus_pack_dir;
 
 const SAMPLE_RATE: u32 = 44_100;
 const CHANNELS: u16 = 2;
@@ -50,7 +56,7 @@ const MAX_CUSTOM_PCM_SAMPLES: usize = (SAMPLE_RATE as usize) * 2 * 240;
 pub enum SoundscapeTrack {
     Off = 0,
     AutoScene = 1,
-    // Organic Ambient Beds & Musical Library
+    // Free Core Organic Beds & Musical Library (100% free!)
     RainOnGlass = 2,
     CozyCampfire = 3,
     NightForestWind = 4,
@@ -59,8 +65,28 @@ pub enum SoundscapeTrack {
     SakuraKotoGarden = 7,
     StarlightDrift = 8,
     CoastalDuskPiano = 9,
-    // Custom Local Audio File (MP3/WAV/M4A/FLAC)
+    // Free Core Custom Local Audio File (MP3/WAV/M4A/FLAC)
     CustomFile = 10,
+    // AutumnDeck Plus — 19 Dedicated Soundtracks Paired 1-to-1 with Paid Live Wallpapers
+    ThemeCoastalWindmill = 11,
+    ThemeSkyGarden = 12,
+    ThemeSakuraClassroom = 13,
+    ThemeLofiStudy = 14,
+    ThemeStarlitRooftop = 15,
+    ThemeShrineLanterns = 16,
+    ThemeCrimsonRonin = 17,
+    ThemeAlpineSummit = 18,
+    ThemeShibuyaRain = 19,
+    ThemeEmeraldWaterfall = 20,
+    ThemeAuroraFjord = 21,
+    ThemeAutumnLake = 22,
+    ThemeStarlightLibrary = 23,
+    ThemePaperHarbor = 24,
+    ThemeMarsExplorer = 25,
+    ThemeLunarAtlas = 26,
+    ThemeGargantua = 27,
+    ThemeMilkyWay = 28,
+    ThemePhotoFx = 29,
 }
 
 impl Default for SoundscapeTrack {
@@ -70,7 +96,7 @@ impl Default for SoundscapeTrack {
 }
 
 impl SoundscapeTrack {
-    /// Grid tracks displayed in the 2x5 Soundscape & Music Mixer (`Off`, `Scene Sync` + 8 tracks).
+    /// Grid tracks displayed in the 2x5 Free Soundscape & Music Mixer (`Off`, `Scene Sync` + 8 Free tracks).
     pub const ALL: [SoundscapeTrack; 10] = [
         Self::Off,
         Self::AutoScene,
@@ -84,8 +110,31 @@ impl SoundscapeTrack {
         Self::CoastalDuskPiano,
     ];
 
+    /// 19 dedicated signature soundtracks for the paid Plus Live Wallpapers.
+    pub const PLUS_THEME_TRACKS: [SoundscapeTrack; 19] = [
+        Self::ThemeCoastalWindmill,
+        Self::ThemeSkyGarden,
+        Self::ThemeSakuraClassroom,
+        Self::ThemeLofiStudy,
+        Self::ThemeStarlitRooftop,
+        Self::ThemeShrineLanterns,
+        Self::ThemeCrimsonRonin,
+        Self::ThemeAlpineSummit,
+        Self::ThemeShibuyaRain,
+        Self::ThemeEmeraldWaterfall,
+        Self::ThemeAuroraFjord,
+        Self::ThemeAutumnLake,
+        Self::ThemeStarlightLibrary,
+        Self::ThemePaperHarbor,
+        Self::ThemeMarsExplorer,
+        Self::ThemeLunarAtlas,
+        Self::ThemeGargantua,
+        Self::ThemeMilkyWay,
+        Self::ThemePhotoFx,
+    ];
+
     #[allow(dead_code)]
-    pub const ALL_WITH_CUSTOM: [SoundscapeTrack; 11] = [
+    pub const FREE_TRACKS: [SoundscapeTrack; 11] = [
         Self::Off,
         Self::AutoScene,
         Self::RainOnGlass,
@@ -99,6 +148,10 @@ impl SoundscapeTrack {
         Self::CustomFile,
     ];
 
+    pub fn is_plus_only(self) -> bool {
+        (self as u8) >= 11
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
@@ -106,12 +159,31 @@ impl SoundscapeTrack {
             Self::RainOnGlass => "Soft Rain",
             Self::CozyCampfire => "Warm Hearth",
             Self::NightForestWind => "Night Breeze",
-            Self::GhibliFeltPiano => "Ghibli Piano",
+            Self::GhibliFeltPiano => "Felt Piano",
             Self::LofiRainRhodes => "Lo-Fi Rhodes",
             Self::SakuraKotoGarden => "Sakura Koto",
             Self::StarlightDrift => "Starlight Drift",
             Self::CoastalDuskPiano => "Coastal Piano",
             Self::CustomFile => "Custom Music",
+            Self::ThemeCoastalWindmill => "Harbor Waltz",
+            Self::ThemeSkyGarden => "Cloud Nocturne",
+            Self::ThemeSakuraClassroom => "Golden Keys",
+            Self::ThemeLofiStudy => "2AM Desk Beat",
+            Self::ThemeStarlitRooftop => "Skyline Synth",
+            Self::ThemeShrineLanterns => "Shrine Koto",
+            Self::ThemeCrimsonRonin => "Ronin Flute",
+            Self::ThemeAlpineSummit => "Cloud Summit",
+            Self::ThemeShibuyaRain => "Tokyo Chillhop",
+            Self::ThemeEmeraldWaterfall => "Lagoon Flute",
+            Self::ThemeAuroraFjord => "Aurora Cello",
+            Self::ThemeAutumnLake => "Autumn Guitar",
+            Self::ThemeStarlightLibrary => "Wizard Celesta",
+            Self::ThemePaperHarbor => "Beacon Accord",
+            Self::ThemeMarsExplorer => "Mars Telemetry",
+            Self::ThemeLunarAtlas => "Lunar Nocturne",
+            Self::ThemeGargantua => "Horizon Organ",
+            Self::ThemeMilkyWay => "Galactic Choir",
+            Self::ThemePhotoFx => "Studio Rhodes",
         }
     }
 
@@ -128,6 +200,25 @@ impl SoundscapeTrack {
             Self::StarlightDrift => "starlight_drift",
             Self::CoastalDuskPiano => "coastal_dusk_piano",
             Self::CustomFile => "custom_file",
+            Self::ThemeCoastalWindmill => "theme_coastal_windmill",
+            Self::ThemeSkyGarden => "theme_sky_garden",
+            Self::ThemeSakuraClassroom => "theme_sakura_classroom",
+            Self::ThemeLofiStudy => "theme_lofi_study",
+            Self::ThemeStarlitRooftop => "theme_starlit_rooftop",
+            Self::ThemeShrineLanterns => "theme_shrine_lanterns",
+            Self::ThemeCrimsonRonin => "theme_crimson_ronin",
+            Self::ThemeAlpineSummit => "theme_alpine_summit",
+            Self::ThemeShibuyaRain => "theme_shibuya_rain",
+            Self::ThemeEmeraldWaterfall => "theme_emerald_waterfall",
+            Self::ThemeAuroraFjord => "theme_aurora_fjord",
+            Self::ThemeAutumnLake => "theme_autumn_lake",
+            Self::ThemeStarlightLibrary => "theme_starlight_library",
+            Self::ThemePaperHarbor => "theme_paper_harbor",
+            Self::ThemeMarsExplorer => "theme_mars_explorer",
+            Self::ThemeLunarAtlas => "theme_lunar_atlas",
+            Self::ThemeGargantua => "theme_gargantua",
+            Self::ThemeMilkyWay => "theme_milky_way",
+            Self::ThemePhotoFx => "theme_photo_fx",
         }
     }
 
@@ -146,6 +237,25 @@ impl SoundscapeTrack {
                 Self::CoastalDuskPiano
             }
             "custom" | "custom_file" | "custom_music" => Self::CustomFile,
+            "theme_coastal_windmill" => Self::ThemeCoastalWindmill,
+            "theme_sky_garden" => Self::ThemeSkyGarden,
+            "theme_sakura_classroom" => Self::ThemeSakuraClassroom,
+            "theme_lofi_study" => Self::ThemeLofiStudy,
+            "theme_starlit_rooftop" => Self::ThemeStarlitRooftop,
+            "theme_shrine_lanterns" => Self::ThemeShrineLanterns,
+            "theme_crimson_ronin" => Self::ThemeCrimsonRonin,
+            "theme_alpine_summit" => Self::ThemeAlpineSummit,
+            "theme_shibuya_rain" => Self::ThemeShibuyaRain,
+            "theme_emerald_waterfall" => Self::ThemeEmeraldWaterfall,
+            "theme_aurora_fjord" => Self::ThemeAuroraFjord,
+            "theme_autumn_lake" => Self::ThemeAutumnLake,
+            "theme_starlight_library" => Self::ThemeStarlightLibrary,
+            "theme_paper_harbor" => Self::ThemePaperHarbor,
+            "theme_mars_explorer" => Self::ThemeMarsExplorer,
+            "theme_lunar_atlas" => Self::ThemeLunarAtlas,
+            "theme_gargantua" => Self::ThemeGargantua,
+            "theme_milky_way" => Self::ThemeMilkyWay,
+            "theme_photo_fx" => Self::ThemePhotoFx,
             _ => Self::Off,
         }
     }
@@ -162,54 +272,137 @@ impl SoundscapeTrack {
             8 => Self::StarlightDrift,
             9 => Self::CoastalDuskPiano,
             10 => Self::CustomFile,
+            11 => Self::ThemeCoastalWindmill,
+            12 => Self::ThemeSkyGarden,
+            13 => Self::ThemeSakuraClassroom,
+            14 => Self::ThemeLofiStudy,
+            15 => Self::ThemeStarlitRooftop,
+            16 => Self::ThemeShrineLanterns,
+            17 => Self::ThemeCrimsonRonin,
+            18 => Self::ThemeAlpineSummit,
+            19 => Self::ThemeShibuyaRain,
+            20 => Self::ThemeEmeraldWaterfall,
+            21 => Self::ThemeAuroraFjord,
+            22 => Self::ThemeAutumnLake,
+            23 => Self::ThemeStarlightLibrary,
+            24 => Self::ThemePaperHarbor,
+            25 => Self::ThemeMarsExplorer,
+            26 => Self::ThemeLunarAtlas,
+            27 => Self::ThemeGargantua,
+            28 => Self::ThemeMilkyWay,
+            29 => Self::ThemePhotoFx,
             _ => Self::Off,
         }
     }
 
     #[allow(dead_code)]
-    pub fn next_cycle(self) -> Self {
-        let idx = Self::ALL_WITH_CUSTOM.iter().position(|&t| t == self).unwrap_or(0);
-        Self::ALL_WITH_CUSTOM[(idx + 1) % Self::ALL_WITH_CUSTOM.len()]
+    pub fn next_cycle(self, plus_unlocked: bool) -> Self {
+        if plus_unlocked {
+            let mut full: Vec<SoundscapeTrack> = Self::ALL.to_vec();
+            full.extend_from_slice(&Self::PLUS_THEME_TRACKS);
+            let idx = full.iter().position(|&t| t == self).unwrap_or(0);
+            full[(idx + 1) % full.len()]
+        } else {
+            let idx = Self::FREE_TRACKS.iter().position(|&t| t == self).unwrap_or(0);
+            Self::FREE_TRACKS[(idx + 1) % Self::FREE_TRACKS.len()]
+        }
     }
 }
 
-/// Resolves which concrete ambient track should play given the user's selected setting
-/// and active live wallpaper theme.
+/// Resolves which concrete ambient track should play given the user's selected setting,
+/// active live wallpaper theme, and `AutumnDeck Plus` entitlement.
 pub fn resolve_effective_track(
     selected: SoundscapeTrack,
     active_theme: LiveWallpaperTheme,
+    plus_unlocked: bool,
 ) -> SoundscapeTrack {
     match selected {
         SoundscapeTrack::Off => SoundscapeTrack::Off,
         SoundscapeTrack::CustomFile => SoundscapeTrack::CustomFile,
-        SoundscapeTrack::AutoScene => match active_theme {
-            LiveWallpaperTheme::StorybookTreehouse | LiveWallpaperTheme::FloatingSkyIslands => {
-                SoundscapeTrack::GhibliFeltPiano
+        SoundscapeTrack::AutoScene => {
+            if plus_unlocked {
+                match active_theme {
+                    LiveWallpaperTheme::GhibliWindmillCoast => return SoundscapeTrack::ThemeCoastalWindmill,
+                    LiveWallpaperTheme::GhibliSkyCastleGarden => return SoundscapeTrack::ThemeSkyGarden,
+                    LiveWallpaperTheme::AnimeGirlSakuraWindow => return SoundscapeTrack::ThemeSakuraClassroom,
+                    LiveWallpaperTheme::AnimeGirlLofiRainRoom => return SoundscapeTrack::ThemeLofiStudy,
+                    LiveWallpaperTheme::AnimeGirlStarlitRooftop => return SoundscapeTrack::ThemeStarlitRooftop,
+                    LiveWallpaperTheme::AnimeGirlShrineLanterns => return SoundscapeTrack::ThemeShrineLanterns,
+                    LiveWallpaperTheme::AnimeBoyCrimsonRonin => return SoundscapeTrack::ThemeCrimsonRonin,
+                    LiveWallpaperTheme::AnimeBoyAlpineTraveler => return SoundscapeTrack::ThemeAlpineSummit,
+                    LiveWallpaperTheme::AnimeBoyShibuyaRain => return SoundscapeTrack::ThemeShibuyaRain,
+                    LiveWallpaperTheme::NatureEmeraldWaterfall => return SoundscapeTrack::ThemeEmeraldWaterfall,
+                    LiveWallpaperTheme::NatureAuroraFjord => return SoundscapeTrack::ThemeAuroraFjord,
+                    LiveWallpaperTheme::NatureAutumnAlpineLake => return SoundscapeTrack::ThemeAutumnLake,
+                    LiveWallpaperTheme::FantasyStarlightLibrary => return SoundscapeTrack::ThemeStarlightLibrary,
+                    LiveWallpaperTheme::CraftPaperHarbor => return SoundscapeTrack::ThemePaperHarbor,
+                    LiveWallpaperTheme::ObservableUniverse3D => return SoundscapeTrack::ThemeMilkyWay,
+                    LiveWallpaperTheme::MarsExplorer3D => return SoundscapeTrack::ThemeMarsExplorer,
+                    LiveWallpaperTheme::LunarAtlas3D => return SoundscapeTrack::ThemeLunarAtlas,
+                    LiveWallpaperTheme::GargantuaBlackHole3D => return SoundscapeTrack::ThemeGargantua,
+                    LiveWallpaperTheme::DeepSkyMilkyWay3D => return SoundscapeTrack::ThemeMilkyWay,
+                    LiveWallpaperTheme::LivingPhotoFxStudio => return SoundscapeTrack::ThemePhotoFx,
+                    LiveWallpaperTheme::CyberpunkRainPenthouse3D => return SoundscapeTrack::ThemeShibuyaRain,
+                    LiveWallpaperTheme::DeepOceanCoralReef3D => return SoundscapeTrack::ThemeAuroraFjord,
+                    LiveWallpaperTheme::ChronoAstrolabeVault3D => return SoundscapeTrack::ThemeStarlightLibrary,
+                    _ => {}
+                }
             }
-            LiveWallpaperTheme::MidnightKonbiniWindow
-            | LiveWallpaperTheme::MidnightRainyAlley
-            | LiveWallpaperTheme::PixelNeonAlley
-            | LiveWallpaperTheme::ObservatoryRainGlass => SoundscapeTrack::LofiRainRhodes,
-            LiveWallpaperTheme::AutumnShrinePond
-            | LiveWallpaperTheme::KyotoLanternShadowbox
-            | LiveWallpaperTheme::AnimeSakuraMoon => SoundscapeTrack::SakuraKotoGarden,
-            LiveWallpaperTheme::ObservableUniverse3D
-            | LiveWallpaperTheme::LiveNightEarthGlobe
-            | LiveWallpaperTheme::InteractiveSolarOrrery
-            | LiveWallpaperTheme::ConstellationStarAtlas
-            | LiveWallpaperTheme::CosmicNebulaStarfield => SoundscapeTrack::StarlightDrift,
-            LiveWallpaperTheme::PaperTheaterLighthouse
-            | LiveWallpaperTheme::SunsetSeaTrain
-            | LiveWallpaperTheme::MidnightOceanSwell
-            | LiveWallpaperTheme::EclipseQuietSea
-            | LiveWallpaperTheme::LivingTidepool
-            | LiveWallpaperTheme::SubmarinePortholeTrench => SoundscapeTrack::CoastalDuskPiano,
-            LiveWallpaperTheme::CampfireWoodsMist
-            | LiveWallpaperTheme::KintsugiSumi
-            | LiveWallpaperTheme::VelvetFluidInk => SoundscapeTrack::CozyCampfire,
-            _ => SoundscapeTrack::NightForestWind,
-        },
-        other => other,
+            // Free Scene Sync uses ALL our now-free musical tracks & atmospheric beds!
+            match active_theme {
+                LiveWallpaperTheme::GhibliSkyCastleGarden
+                | LiveWallpaperTheme::AnimeGirlSakuraWindow
+                | LiveWallpaperTheme::AnimeBoyAlpineTraveler
+                | LiveWallpaperTheme::StorybookTreehouse
+                | LiveWallpaperTheme::FloatingSkyIslands => SoundscapeTrack::GhibliFeltPiano,
+                LiveWallpaperTheme::AnimeGirlLofiRainRoom
+                | LiveWallpaperTheme::AnimeBoyShibuyaRain
+                | LiveWallpaperTheme::MidnightKonbiniWindow
+                | LiveWallpaperTheme::MidnightRainyAlley
+                | LiveWallpaperTheme::PixelNeonAlley
+                | LiveWallpaperTheme::ObservatoryRainGlass
+                | LiveWallpaperTheme::LivingPhotoFxStudio
+                | LiveWallpaperTheme::SpatialPhotoStudio => SoundscapeTrack::LofiRainRhodes,
+                LiveWallpaperTheme::AnimeBoyCrimsonRonin
+                | LiveWallpaperTheme::AnimeGirlShrineLanterns
+                | LiveWallpaperTheme::AutumnShrinePond
+                | LiveWallpaperTheme::KyotoLanternShadowbox
+                | LiveWallpaperTheme::AnimeSakuraMoon
+                | LiveWallpaperTheme::NatureEmeraldWaterfall
+                | LiveWallpaperTheme::NatureAutumnAlpineLake => SoundscapeTrack::SakuraKotoGarden,
+                LiveWallpaperTheme::AnimeGirlStarlitRooftop
+                | LiveWallpaperTheme::NatureAuroraFjord
+                | LiveWallpaperTheme::FantasyStarlightLibrary
+                | LiveWallpaperTheme::ObservableUniverse3D
+                | LiveWallpaperTheme::MarsExplorer3D
+                | LiveWallpaperTheme::LunarAtlas3D
+                | LiveWallpaperTheme::GargantuaBlackHole3D
+                | LiveWallpaperTheme::DeepSkyMilkyWay3D
+                | LiveWallpaperTheme::LiveNightEarthGlobe
+                | LiveWallpaperTheme::InteractiveSolarOrrery
+                | LiveWallpaperTheme::ConstellationStarAtlas
+                | LiveWallpaperTheme::CosmicNebulaStarfield => SoundscapeTrack::StarlightDrift,
+                LiveWallpaperTheme::GhibliWindmillCoast
+                | LiveWallpaperTheme::CraftPaperHarbor
+                | LiveWallpaperTheme::PaperTheaterLighthouse
+                | LiveWallpaperTheme::SunsetSeaTrain
+                | LiveWallpaperTheme::MidnightOceanSwell
+                | LiveWallpaperTheme::EclipseQuietSea
+                | LiveWallpaperTheme::LivingTidepool
+                | LiveWallpaperTheme::SubmarinePortholeTrench => SoundscapeTrack::CoastalDuskPiano,
+                LiveWallpaperTheme::CampfireWoodsMist
+                | LiveWallpaperTheme::KintsugiSumi
+                | LiveWallpaperTheme::VelvetFluidInk => SoundscapeTrack::CozyCampfire,
+                _ => SoundscapeTrack::NightForestWind,
+            }
+        }
+        other => {
+            if other.is_plus_only() && !plus_unlocked {
+                SoundscapeTrack::Off
+            } else {
+                other
+            }
+        }
     }
 }
 
@@ -721,6 +914,7 @@ impl Drop for CustomAudioStream {
 
 /// Decodes ANY local audio file supported by Windows Media Foundation (`.mp3`, `.m4a`, `.aac`,
 /// `.wav`, `.flac`, `.wma`) into 44.1 kHz stereo 16-bit PCM for seamless looping.
+#[cfg_attr(not(feature = "store-plus"), allow(dead_code))]
 pub fn decode_audio_file_pcm(path: &Path) -> Option<Vec<i16>> {
     if !path.is_file() {
         return None;
@@ -836,49 +1030,27 @@ pub fn decode_audio_file_pcm(path: &Path) -> Option<Vec<i16>> {
     }
 }
 
-/// Resolves the directory containing bundled free studio WAV tracks:
-/// 1. `<exe_dir>\Audio` (Setup `.exe` and Portable `.zip` installs)
-/// 2. `<exe_dir>\assets\audio` (running `AutumnDeck.exe` directly from repo root)
-/// 3. `<CARGO_MANIFEST_DIR>\assets\audio` (debug/test builds)
-pub fn resolve_bundled_audio_dir() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(base) = exe.parent() {
-            let bundled = base.join("Audio");
-            if bundled.is_dir() {
-                return Some(bundled);
-            }
-            let repo_assets = base.join("assets").join("audio");
-            if repo_assets.is_dir() {
-                return Some(repo_assets);
-            }
-        }
-    }
-    #[cfg(any(debug_assertions, test))]
-    {
-        let dev_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("assets")
-            .join("audio");
-        if dev_dir.is_dir() {
-            return Some(dev_dir);
-        }
-    }
-    None
-}
-
-fn try_load_bundled_audio_file(track: SoundscapeTrack) -> Option<Vec<i16>> {
+fn try_load_plus_audio_file(track: SoundscapeTrack) -> Option<Vec<i16>> {
     if (track as u8) < 5 || track == SoundscapeTrack::CustomFile {
         return None;
     }
-    let dir = resolve_bundled_audio_dir()?;
-    for ext in ["wav", "mp3", "m4a"] {
-        let path = dir.join(format!("{}.{}", track.as_str(), ext));
-        if path.is_file() {
-            if let Some(pcm) = decode_audio_file_pcm(&path) {
-                return Some(pcm);
+    #[cfg(not(feature = "store-plus"))]
+    {
+        None
+    }
+    #[cfg(feature = "store-plus")]
+    {
+        let dir = resolve_plus_pack_dir("Audio")?;
+        for ext in ["wav", "mp3", "m4a"] {
+            let path = dir.join(format!("{}.{}", track.as_str(), ext));
+            if path.is_file() {
+                if let Some(pcm) = decode_audio_file_pcm(&path) {
+                    return Some(pcm);
+                }
             }
         }
+        None
     }
-    None
 }
 
 /// Smooth, zero-harshness multi-pole stereo ambient DSP generator (with external WAV/MP3 streaming).
@@ -1039,7 +1211,6 @@ impl AmbientDsp {
         out * 0.11
     }
 
-    #[allow(dead_code)]
     pub fn render_block(&mut self, track: SoundscapeTrack, target_gain: f32, out: &mut [i16]) {
         self.render_block_with_custom(track, "", target_gain, out);
     }
@@ -1066,7 +1237,7 @@ impl AmbientDsp {
             } else {
                 self.custom_stream = None;
                 self.last_custom_retry = None;
-                self.wav_pcm = try_load_bundled_audio_file(track);
+                self.wav_pcm = try_load_plus_audio_file(track);
                 self.wav_cursor = 0;
             }
         } else if track == SoundscapeTrack::CustomFile
@@ -1177,9 +1348,11 @@ impl AmbientDsp {
                         (self.lp2_r - self.hp_r) * 0.92,
                     )
                 }
-                // Clean, noise-free musical synthesis fallback (used only if bundled Audio\ WAVs are absent)
-                SoundscapeTrack::GhibliFeltPiano => {
-                    // Tender Fmaj9 -> Cmaj9 -> Dm9 -> Bbmaj7 felt-piano arpeggio + smooth phase-safe bass
+                // Warm, distinct real-time musical synthesis for Free musical tracks & Plus fallback
+                SoundscapeTrack::GhibliFeltPiano
+                | SoundscapeTrack::ThemeSakuraClassroom
+                | SoundscapeTrack::ThemeAlpineSummit => {
+                    // Tender Fmaj9 -> Cmaj9 -> Dm9 -> Bbmaj7 felt-piano arpeggio + warm pad
                     const PROG: [[f32; 4]; 4] = [
                         [174.61, 220.00, 261.63, 329.63],
                         [130.81, 196.00, 246.94, 293.66],
@@ -1188,24 +1361,27 @@ impl AmbientDsp {
                     ];
                     let step = (t / 0.85) as usize;
                     let local_t = t % 0.85;
-                    let bar_t = t % 3.4;
                     let chord = &PROG[(step / 4) % 4];
                     let note_hz = chord[step % 4] * if (step % 8) >= 4 { 2.0 } else { 1.0 };
                     let atk = (local_t / 0.018).min(1.0);
-                    let rel = ((0.85 - local_t) / 0.06).clamp(0.0, 1.0);
-                    let env = atk * rel * (-local_t * 2.1).exp();
-                    let felt = ((local_t * note_hz * TAU).sin() * 0.76
-                        + (local_t * note_hz * 2.0 * TAU).sin() * 0.16 * (-local_t * 3.5).exp())
+                    let env = atk * (-local_t * 2.1).exp();
+                    let felt = ((t * note_hz * TAU).sin() * 0.72
+                        + (t * note_hz * 2.0 * TAU).sin() * 0.16 * (-local_t * 3.5).exp())
                         * env
-                        * 0.22;
-                    let bass_env =
-                        (bar_t / 0.12).min(1.0) * ((3.4 - bar_t) / 0.12).clamp(0.0, 1.0);
-                    let bass = (bar_t * chord[0] * 0.5 * TAU).sin() * bass_env * 0.11;
+                        * 0.19;
+                    let bass = (t * chord[0] * 0.5 * TAU).sin() * 0.11;
                     let pan = 0.35 + ((step % 4) as f32) * 0.10;
-                    (felt * (1.0 - pan * 0.4) + bass, felt * (0.6 + pan * 0.4) + bass)
+                    (felt * (1.0 - pan * 0.4) + bass + pl * 0.05, felt * (0.6 + pan * 0.4) + bass + pr * 0.05)
                 }
-                SoundscapeTrack::LofiRainRhodes => {
-                    // Warm Fender Rhodes ninth chords (zero harsh noise bed, smooth bar transitions)
+                SoundscapeTrack::LofiRainRhodes
+                | SoundscapeTrack::ThemeLofiStudy
+                | SoundscapeTrack::ThemeShibuyaRain
+                | SoundscapeTrack::ThemePhotoFx => {
+                    // Warm Fender Rhodes ninth chords + velvet soft window rain bed
+                    self.lp1_l += (pl - self.lp1_l) * 0.14;
+                    self.lp1_r += (pr - self.lp1_r) * 0.14;
+                    self.lp2_l += (self.lp1_l - self.lp2_l) * 0.20;
+                    self.lp2_r += (self.lp1_r - self.lp2_r) * 0.20;
                     const RHODES_PROG: [[f32; 3]; 4] = [
                         [220.00, 261.63, 329.63],
                         [196.00, 246.94, 293.66],
@@ -1214,59 +1390,74 @@ impl AmbientDsp {
                     ];
                     let bar = ((t / 3.2) as usize) % 4;
                     let bt = t % 3.2;
-                    let env = (bt / 0.03).min(1.0)
-                        * ((3.2 - bt) / 0.12).clamp(0.0, 1.0)
-                        * (-bt * 0.65).exp();
+                    let env = (bt / 0.025).min(1.0) * (-bt * 0.75).exp();
                     let ch = &RHODES_PROG[bar];
-                    let pan_lfo = 0.5 + 0.18 * (t * 2.1).sin();
-                    let tone = ((bt * ch[0] * TAU).sin()
-                        + (bt * ch[1] * TAU).sin() * 0.8
-                        + (bt * ch[2] * TAU).sin() * 0.65
-                        + (bt * ch[0] * 2.0 * TAU).sin() * 0.14 * (-bt * 2.4).exp())
+                    let pan_lfo = 0.5 + 0.18 * (t * 2.4).sin();
+                    let tone = ((t * ch[0] * TAU).sin()
+                        + (t * ch[1] * TAU).sin() * 0.8
+                        + (t * ch[2] * TAU).sin() * 0.65)
                         * env
-                        * 0.11;
-                    (tone * (1.0 - pan_lfo * 0.28), tone * (0.72 + pan_lfo * 0.28))
+                        * 0.068;
+                    (
+                        self.lp2_l * 0.32 + tone * (1.0 - pan_lfo * 0.3),
+                        self.lp2_r * 0.32 + tone * (0.7 + pan_lfo * 0.3),
+                    )
                 }
-                SoundscapeTrack::SakuraKotoGarden => {
-                    // Japanese pentatonic silk pluck (clean harmonics, zero static hiss)
+                SoundscapeTrack::SakuraKotoGarden
+                | SoundscapeTrack::ThemeShrineLanterns
+                | SoundscapeTrack::ThemeCrimsonRonin
+                | SoundscapeTrack::ThemeEmeraldWaterfall => {
+                    // Japanese pentatonic silk pluck + tranquil mountain brook
                     const KOTO: [f32; 6] = [293.66, 329.63, 392.00, 440.00, 587.33, 440.00];
+                    self.lp1_l += (pl - self.lp1_l) * 0.11;
+                    self.lp1_r += (pr - self.lp1_r) * 0.11;
                     let step = (t / 0.72) as usize;
                     let lt = t % 0.72;
                     let f = KOTO[(step * 5 + (step / 4)) % 6];
-                    let env = (lt / 0.008).min(1.0)
-                        * ((0.72 - lt) / 0.05).clamp(0.0, 1.0)
-                        * (-lt * 2.6).exp();
-                    let pluck = ((lt * f * TAU).sin()
-                        + 0.30 * (lt * f * 2.0 * TAU).sin() * (-lt * 5.0).exp())
+                    let env = (lt / 0.006).min(1.0) * (-lt * 2.8).exp();
+                    let pluck = ((t * f * TAU).sin()
+                        + 0.35 * (t * f * 2.0 * TAU).sin() * (-lt * 5.0).exp())
                         * env
-                        * 0.19;
-                    (pluck * 0.92, pluck * 1.08)
+                        * 0.15;
+                    (self.lp1_l * 0.24 + pluck * 0.92, self.lp1_r * 0.24 + pluck * 1.08)
                 }
-                SoundscapeTrack::CoastalDuskPiano => {
-                    // Reflective piano dyads with smooth fade-in/out (zero loud noise bed)
+                SoundscapeTrack::CoastalDuskPiano
+                | SoundscapeTrack::ThemeCoastalWindmill
+                | SoundscapeTrack::ThemeAutumnLake
+                | SoundscapeTrack::ThemePaperHarbor => {
+                    // Slow rolling harbor surf + sparse reflective piano dyads
+                    let wave = 0.42 + 0.58 * (0.5 + 0.5 * (t * 0.16).sin()).powi(2);
+                    self.lp1_l += (pl - self.lp1_l) * (0.028 + 0.09 * wave);
+                    self.lp1_r += (pr - self.lp1_r) * (0.028 + 0.09 * wave);
+                    self.lp2_l += (self.lp1_l - self.lp2_l) * 0.09;
+                    self.lp2_r += (self.lp1_r - self.lp2_r) * 0.09;
                     let lt = t % 3.5;
                     let bar = ((t / 3.5) as usize) % 4;
                     let freqs = [246.94f32, 220.00, 196.00, 293.66];
                     let f = freqs[bar];
-                    let env = (lt / 0.025).min(1.0)
-                        * ((3.5 - lt) / 0.14).clamp(0.0, 1.0)
-                        * (-lt * 0.75).exp();
-                    let piano = ((lt * f * TAU).sin()
-                        + 0.55 * (lt * f * 1.5 * TAU).sin()
-                        + 0.20 * (lt * f * 2.0 * TAU).sin() * (-lt * 2.2).exp())
-                        * env
-                        * 0.12;
-                    (piano * 0.96, piano * 1.04)
+                    let env = (lt / 0.02).min(1.0) * (-lt * 0.85).exp();
+                    let piano = ((t * f * TAU).sin() + 0.25 * (t * f * 2.0 * TAU).sin()) * env * 0.11;
+                    (self.lp2_l * 0.52 * wave + piano, self.lp2_r * 0.52 * wave + piano)
                 }
-                SoundscapeTrack::StarlightDrift => {
-                    // Pure lush harmonic celesta pad (zero static hiss)
-                    let breath = 0.62 + 0.38 * (t * 0.11).sin();
-                    let pad = ((t * 146.83 * TAU).sin() * 0.085
-                        + (t * 220.00 * TAU).sin() * 0.058
-                        + (t * 261.63 * TAU).sin() * 0.036
-                        + (t * 329.63 * TAU).sin() * 0.022)
+                SoundscapeTrack::StarlightDrift
+                | SoundscapeTrack::ThemeSkyGarden
+                | SoundscapeTrack::ThemeStarlitRooftop
+                | SoundscapeTrack::ThemeAuroraFjord
+                | SoundscapeTrack::ThemeStarlightLibrary
+                | SoundscapeTrack::ThemeMarsExplorer
+                | SoundscapeTrack::ThemeLunarAtlas
+                | SoundscapeTrack::ThemeGargantua
+                | SoundscapeTrack::ThemeMilkyWay => {
+                    // Warm lush orchestral/celesta shimmer pad for night & space scenes
+                    let breath = 0.60 + 0.40 * (t * 0.11).sin();
+                    self.lp1_l += (pl - self.lp1_l) * 0.03;
+                    self.lp1_r += (pr - self.lp1_r) * 0.03;
+                    let pad = ((t * 146.83 * TAU).sin() * 0.070
+                        + (t * 220.00 * TAU).sin() * 0.048
+                        + (t * 261.63 * TAU).sin() * 0.030
+                        + (t * 329.63 * TAU).sin() * 0.018)
                         * breath;
-                    (pad, pad * 0.96)
+                    (self.lp1_l * 0.18 + pad, self.lp1_r * 0.18 + pad * 0.96)
                 }
             };
 
@@ -1312,6 +1503,7 @@ impl SoundscapeEngine {
         active_theme: LiveWallpaperTheme,
         volume_pct: u8,
         suppressed_by_game_or_media: bool,
+        plus_unlocked: bool,
     ) {
         self.update_with_custom(
             selected,
@@ -1319,6 +1511,7 @@ impl SoundscapeEngine {
             "",
             volume_pct,
             suppressed_by_game_or_media,
+            plus_unlocked,
         );
     }
 
@@ -1329,8 +1522,9 @@ impl SoundscapeEngine {
         custom_path: &str,
         volume_pct: u8,
         suppressed_by_game_or_media: bool,
+        plus_unlocked: bool,
     ) {
-        let mut effective = resolve_effective_track(selected, active_theme);
+        let mut effective = resolve_effective_track(selected, active_theme, plus_unlocked);
         if effective == SoundscapeTrack::CustomFile && custom_path.trim().is_empty() {
             effective = SoundscapeTrack::Off;
         }
@@ -1368,7 +1562,14 @@ impl SoundscapeEngine {
     pub fn stop(&mut self) {
         self.signal_stop();
         if let Some(h) = self.worker.take() {
-            let _ = h.join();
+            // Bounded join so a wedged Bluetooth/USB waveOutClose driver never hangs exit.
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while !h.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
         }
     }
 }
@@ -1377,6 +1578,14 @@ impl Drop for SoundscapeEngine {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+static SOUNDSCAPE_AUDIBLE: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` while AutumnDeck's ambient soundscape / custom audio player is actively
+/// rendering audio to WASAPI (used by `system_media` to ignore loopback-capture self-echoes).
+pub fn is_soundscape_actively_playing() -> bool {
+    SOUNDSCAPE_AUDIBLE.load(Ordering::Acquire)
 }
 
 /// Decides whether `soundscape_worker_loop` should tear down and reopen `WAVE_MAPPER` after
@@ -1434,6 +1643,7 @@ fn soundscape_worker_loop(shared: Arc<SoundscapeShared>) {
         let active = track != SoundscapeTrack::Off && vol > 0 && !suppressed;
 
         if !active {
+            SOUNDSCAPE_AUDIBLE.store(false, Ordering::Release);
             stalled_ticks = 0;
             if let Some(dev) = hwo {
                 if idle_fade_ticks < 2 {
@@ -1516,8 +1726,10 @@ fn soundscape_worker_loop(shared: Arc<SoundscapeShared>) {
         }
 
         let Some(dev) = hwo else {
+            SOUNDSCAPE_AUDIBLE.store(false, Ordering::Release);
             continue;
         };
+        SOUNDSCAPE_AUDIBLE.store(true, Ordering::Release);
         let norm_v = (vol as f32) / 100.0;
         let target_gain = (norm_v * norm_v) * 0.72;
 
@@ -1606,7 +1818,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn track_roundtrip_and_scene_sync_resolution() {
+    fn track_roundtrip_and_entitlement_resolution() {
         for &t in &SoundscapeTrack::ALL {
             assert_eq!(SoundscapeTrack::from_str(t.as_str()), t);
             assert_eq!(SoundscapeTrack::from_u8(t as u8), t);
@@ -1617,26 +1829,63 @@ mod tests {
         assert_eq!(SoundscapeTrack::from_str("tourbillon_tick"), SoundscapeTrack::SakuraKotoGarden);
         assert_eq!(SoundscapeTrack::from_str("deep_space_drone"), SoundscapeTrack::StarlightDrift);
 
-        // Selected tracks play smoothly
+        assert!(!SoundscapeTrack::RainOnGlass.is_plus_only());
+        assert!(!SoundscapeTrack::CozyCampfire.is_plus_only());
+        assert!(!SoundscapeTrack::NightForestWind.is_plus_only());
+        assert!(!SoundscapeTrack::GhibliFeltPiano.is_plus_only());
+        assert!(!SoundscapeTrack::LofiRainRhodes.is_plus_only());
+        assert!(!SoundscapeTrack::SakuraKotoGarden.is_plus_only());
+        assert!(!SoundscapeTrack::StarlightDrift.is_plus_only());
+        assert!(!SoundscapeTrack::CoastalDuskPiano.is_plus_only());
+        assert!(!SoundscapeTrack::CustomFile.is_plus_only());
+
+        // Dedicated Plus wallpaper soundtracks require Plus entitlement
+        for &pt in &SoundscapeTrack::PLUS_THEME_TRACKS {
+            assert!(pt.is_plus_only());
+            assert_eq!(SoundscapeTrack::from_str(pt.as_str()), pt);
+            assert_eq!(SoundscapeTrack::from_u8(pt as u8), pt);
+        }
+
+        // Locked user cannot bypass Plus dedicated tracks directly
         assert_eq!(
-            resolve_effective_track(SoundscapeTrack::GhibliFeltPiano, LiveWallpaperTheme::None),
+            resolve_effective_track(SoundscapeTrack::ThemeGargantua, LiveWallpaperTheme::None, false),
+            SoundscapeTrack::Off
+        );
+        assert_eq!(
+            resolve_effective_track(SoundscapeTrack::ThemeGargantua, LiveWallpaperTheme::None, true),
+            SoundscapeTrack::ThemeGargantua
+        );
+
+        // Free tracks play smoothly even when Plus is locked
+        assert_eq!(
+            resolve_effective_track(SoundscapeTrack::GhibliFeltPiano, LiveWallpaperTheme::None, false),
             SoundscapeTrack::GhibliFeltPiano
         );
 
-        // AutoScene picks fitting ambient/musical beds for active scenes
+        // AutoScene plays free musical presets for free users and dedicated 1-to-1 Plus tracks when unlocked
         assert_eq!(
             resolve_effective_track(
                 SoundscapeTrack::AutoScene,
-                LiveWallpaperTheme::MidnightRainyAlley,
+                LiveWallpaperTheme::AnimeGirlLofiRainRoom,
+                false
             ),
             SoundscapeTrack::LofiRainRhodes
         );
         assert_eq!(
             resolve_effective_track(
                 SoundscapeTrack::AutoScene,
-                LiveWallpaperTheme::LiveNightEarthGlobe,
+                LiveWallpaperTheme::AnimeGirlLofiRainRoom,
+                true
             ),
-            SoundscapeTrack::StarlightDrift
+            SoundscapeTrack::ThemeLofiStudy
+        );
+        assert_eq!(
+            resolve_effective_track(
+                SoundscapeTrack::AutoScene,
+                LiveWallpaperTheme::GhibliSkyCastleGarden,
+                true
+            ),
+            SoundscapeTrack::ThemeSkyGarden
         );
     }
 
@@ -1644,7 +1893,9 @@ mod tests {
     fn ambient_dsp_renders_finite_bounded_stereo_audio_for_every_track() {
         let mut dsp = AmbientDsp::new();
         let mut buf = vec![0i16; 1024];
-        for &track in &SoundscapeTrack::ALL {
+        let mut all = SoundscapeTrack::ALL.to_vec();
+        all.extend_from_slice(&SoundscapeTrack::PLUS_THEME_TRACKS);
+        for track in all {
             dsp.render_block(track, 0.5, &mut buf);
             if track == SoundscapeTrack::Off {
                 assert!(buf.iter().all(|&s| s == 0));
@@ -1684,25 +1935,6 @@ mod tests {
     }
 
     #[test]
-    fn bundled_free_studio_music_tracks_decode_cleanly() {
-        let free_music = [
-            SoundscapeTrack::GhibliFeltPiano,
-            SoundscapeTrack::LofiRainRhodes,
-            SoundscapeTrack::SakuraKotoGarden,
-            SoundscapeTrack::StarlightDrift,
-            SoundscapeTrack::CoastalDuskPiano,
-        ];
-        for track in free_music {
-            let pcm = try_load_bundled_audio_file(track)
-                .unwrap_or_else(|| panic!("Missing bundled WAV for {:?}", track));
-            assert!(pcm.len() > SAMPLE_RATE as usize * 2, "{:?} WAV too short", track);
-            assert_eq!(pcm.len() % 2, 0);
-            let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-            assert!(peak > 500, "{:?} WAV appears silent", track);
-        }
-    }
-
-    #[test]
     fn high_stability_soundscape_device_recovery_wav_cap_and_dsp_stress() {
         // Audio device recovery trigger: write error or >= 60 stalled ticks (~1.5s)
         assert!(!should_reopen_wave_out(false, 0));
@@ -1732,7 +1964,8 @@ mod tests {
         // Rapid track-switching DSP stress test across all tracks (zero panics / bounded PCM)
         let mut dsp = AmbientDsp::new();
         let mut buf = vec![0i16; 512];
-        let all = SoundscapeTrack::ALL.to_vec();
+        let mut all = SoundscapeTrack::ALL.to_vec();
+        all.extend_from_slice(&SoundscapeTrack::PLUS_THEME_TRACKS);
         for round in 0..8 {
             for &track in &all {
                 let gain = if round % 2 == 0 { 0.65 } else { 0.15 };

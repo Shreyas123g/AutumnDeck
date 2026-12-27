@@ -30,7 +30,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -47,7 +47,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetForegroundWindow, GetMenuItemCount, GetMenuItemInfoW,
-    GetWindowThreadProcessId, LoadCursorW, MsgWaitForMultipleObjects, PeekMessageW,
+    GetWindowThreadProcessId, IsHungAppWindow, LoadCursorW, MsgWaitForMultipleObjects, PeekMessageW,
     RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowPos, TranslateMessage,
     UpdateLayeredWindow, HMENU, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MENUITEMINFOW, MFS_CHECKED,
     MFS_DISABLED, MFS_GRAYED, MFT_SEPARATOR, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING,
@@ -59,6 +59,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_numerics::Vector2;
 
 use crate::config::{to_wide, MacDockEdge};
+use crate::liquid_backdrop::{
+    pack_abgr, AcrylicPillRect, BackdropBlurStyle, LiquidBackdropContext, LiquidBackdropWindow,
+};
 
 const GLASS_MENU_CLASS: PCWSTR = w!("AutumnGlassMenuWnd");
 static REGISTER_CLASS_ONCE: Once = Once::new();
@@ -72,6 +75,7 @@ pub enum MenuGlyph {
     Restore,
     Minimize,
     Close,
+    EndTask,
     NewWindow,
     Shield,
     Folder,
@@ -100,6 +104,13 @@ pub enum MenuGlyph {
     Search,
     Desktop,
     Sync,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GlassMenuOutcome {
+    Selected(usize),
+    SwitchBarSlot(usize),
+    Cancelled,
 }
 
 #[derive(Clone, Debug)]
@@ -152,6 +163,9 @@ impl Default for GlassMenuTheme {
 /// Automatically infers a crisp vector glyph and destructive styling flag from an item label.
 pub fn infer_glyph_and_destructive(label: &str) -> (MenuGlyph, bool) {
     let low = label.trim().to_ascii_lowercase();
+    if low == "end task" || low.starts_with("end task ") {
+        return (MenuGlyph::EndTask, true);
+    }
     if low.starts_with("close ") || low == "close" || low == "exit" || low == "quit" {
         return (MenuGlyph::Close, true);
     }
@@ -390,29 +404,46 @@ fn measure_panel(items: &[GlassMenuItem], u: f32, font_size_px: f32) -> PanelLay
         12.5
     };
     let fscale = (fs / 12.5).clamp(0.84, 1.55);
+    let compact = items.len() > 20;
     let pad = (12.0 * u).round();
-    let pad_y = (7.0 * u).round();
-    let row_h = ((31.0 * fscale).clamp(27.0, 44.0) * u).round();
-    let hdr_h = ((25.0 * fscale).clamp(22.0, 36.0) * u).round();
-    let sep_h = (11.0 * u).round();
+    let pad_y = (if compact { 5.0 } else { 7.0 } * u).round();
+    let base_row = if compact { 25.5 } else { 31.0 };
+    let row_h = ((base_row * fscale).clamp(22.0, 44.0) * u).round();
+    let hdr_h = ((25.0 * fscale).clamp(21.0, 36.0) * u).round();
+    let sep_h = (if compact { 8.0 } else { 11.0 } * u).round();
 
     let mut max_chars = 16usize;
     let mut has_sub = false;
+    let mut has_shortcut = false;
     for it in items {
         match it {
-            GlassMenuItem::Header(t) => max_chars = max_chars.max(t.chars().count()),
-            GlassMenuItem::Action { label, .. } => max_chars = max_chars.max(label.chars().count()),
+            GlassMenuItem::Header(t) => {
+                let tr_t = crate::i18n::tr(t);
+                max_chars = max_chars.max(tr_t.chars().count());
+            }
+            GlassMenuItem::Action { label, .. } => {
+                if let Some((main, sc)) = label.split_once('\t') {
+                    has_shortcut = true;
+                    let tr_m = crate::i18n::tr(main);
+                    max_chars = max_chars.max(tr_m.chars().count() + sc.chars().count() + 4);
+                } else {
+                    let tr_l = crate::i18n::tr(label);
+                    max_chars = max_chars.max(tr_l.chars().count());
+                }
+            }
             GlassMenuItem::Submenu { label, .. } => {
-                max_chars = max_chars.max(label.chars().count() + 2);
+                let tr_l = crate::i18n::tr(label);
+                max_chars = max_chars.max(tr_l.chars().count() + 2);
                 has_sub = true;
             }
             GlassMenuItem::Separator => {}
         }
     }
     let est_text_w = (max_chars as f32) * (6.75 * fscale * u);
-    let extra_w = (68.0 + if has_sub { 18.0 } else { 0.0 }) * u;
+    let extra_w = (68.0 + if has_sub { 18.0 } else { 0.0 } + if has_shortcut { 12.0 } else { 0.0 }) * u;
+    let max_cap = if has_shortcut { 410.0 } else { 336.0 };
     let card_w = (est_text_w + extra_w)
-        .clamp(206.0 * u, (336.0 * fscale.max(1.0)).min(460.0) * u)
+        .clamp(206.0 * u, (max_cap * fscale.max(1.0)).min(520.0) * u)
         .round();
 
     let mut cur_y = pad + pad_y;
@@ -629,6 +660,33 @@ unsafe fn draw_glyph(
         }
         MenuGlyph::Close => {
             let d = r * 0.66;
+            rt.DrawLine(
+                Vector2 { X: cx - d, Y: cy - d },
+                Vector2 { X: cx + d, Y: cy + d },
+                br,
+                sw * 1.15,
+                None,
+            );
+            rt.DrawLine(
+                Vector2 { X: cx + d, Y: cy - d },
+                Vector2 { X: cx - d, Y: cy + d },
+                br,
+                sw * 1.15,
+                None,
+            );
+        }
+        MenuGlyph::EndTask => {
+            rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: cx, Y: cy },
+                    radiusX: r * 0.86,
+                    radiusY: r * 0.86,
+                },
+                br,
+                sw * 1.05,
+                None,
+            );
+            let d = r * 0.36;
             rt.DrawLine(
                 Vector2 { X: cx - d, Y: cy - d },
                 Vector2 { X: cx + d, Y: cy + d },
@@ -1226,8 +1284,53 @@ struct MenuPanel {
     items: Vec<GlassMenuItem>,
     layout: PanelLayout,
     dib: MenuDib,
+    backdrop: LiquidBackdropWindow,
+    live_blur: bool,
     hovered: Option<usize>,
     active_sub_row: Option<usize>,
+}
+
+fn glass_menu_backdrop_abgr(theme: GlassMenuTheme) -> u32 {
+    if let Some((r, g, b)) = theme.bg_rgb {
+        pack_abgr(r, g, b, if theme.is_light { 72 } else { 88 })
+    } else if theme.is_light {
+        pack_abgr(244, 248, 255, 68)
+    } else {
+        pack_abgr(20, 24, 34, 96)
+    }
+}
+
+fn sync_panel_live_blur(
+    panel: &mut MenuPanel,
+    hinst: HINSTANCE,
+    backdrop_ctx: &mut LiquidBackdropContext,
+    theme: GlassMenuTheme,
+    u: f32,
+) {
+    let pad_i = panel.layout.pad.round() as i32;
+    let card_screen = RECT {
+        left: panel.win_rect.left + pad_i + 1,
+        top: panel.win_rect.top + pad_i + 1,
+        right: (panel.win_rect.left + pad_i + panel.layout.card_w.round() as i32 - 1)
+            .max(panel.win_rect.left + pad_i + 8),
+        bottom: (panel.win_rect.top + pad_i + panel.layout.card_h.round() as i32 - 1)
+            .max(panel.win_rect.top + pad_i + 8),
+    };
+    let rad = (13.0 * u).round();
+    let abgr = glass_menu_backdrop_abgr(theme);
+    panel.live_blur = panel.backdrop.sync_pills_styled(
+        hinst,
+        backdrop_ctx,
+        panel.hwnd,
+        &[AcrylicPillRect::with_radius(card_screen, true, rad)],
+        abgr,
+        BackdropBlurStyle::FrostedAcrylic,
+        true,
+        false,
+    );
+    if panel.live_blur {
+        panel.backdrop.ensure_behind(panel.hwnd);
+    }
 }
 
 impl MenuPanel {
@@ -1254,6 +1357,7 @@ impl MenuPanel {
         rt: &ID2D1DCRenderTarget,
         tf_item: &IDWriteTextFormat,
         tf_hdr: &IDWriteTextFormat,
+        tf_shortcut: &IDWriteTextFormat,
         theme: GlassMenuTheme,
         u: f32,
     ) {
@@ -1330,10 +1434,15 @@ impl MenuPanel {
             } else {
                 ((26, 30, 40), (19, 22, 31), (15, 17, 25))
             };
+            let body_a = if self.live_blur {
+                if theme.is_light { 0.64 } else { 0.62 }
+            } else {
+                0.96
+            };
             let body_stops = [
-                D2D1_GRADIENT_STOP { position: 0.0, color: rgba(top_c.0, top_c.1, top_c.2, 0.96) },
-                D2D1_GRADIENT_STOP { position: 0.55, color: rgba(mid_c.0, mid_c.1, mid_c.2, 0.96) },
-                D2D1_GRADIENT_STOP { position: 1.0, color: rgba(bot_c.0, bot_c.1, bot_c.2, 0.97) },
+                D2D1_GRADIENT_STOP { position: 0.0, color: rgba(top_c.0, top_c.1, top_c.2, body_a) },
+                D2D1_GRADIENT_STOP { position: 0.55, color: rgba(mid_c.0, mid_c.1, mid_c.2, body_a) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: rgba(bot_c.0, bot_c.1, bot_c.2, (body_a + 0.04).min(0.97)) },
             ];
             if let Some(bg_grad) = create_linear_grad(
                 base_rt,
@@ -1343,7 +1452,7 @@ impl MenuPanel {
             ) {
                 base_rt.FillRoundedRectangle(&card_rr, &bg_grad);
             } else {
-                br.SetColor(&rgba(mid_c.0, mid_c.1, mid_c.2, 0.96));
+                br.SetColor(&rgba(mid_c.0, mid_c.1, mid_c.2, body_a));
                 base_rt.FillRoundedRectangle(&card_rr, &br);
             }
 
@@ -1459,7 +1568,8 @@ impl MenuPanel {
                         } else {
                             rgba(220, 228, 240, 0.82)
                         });
-                        let wtxt = to_wide(title);
+                        let tr_title = crate::i18n::tr(title);
+                        let wtxt = to_wide(&tr_title);
                         let tr = D2D_RECT_F {
                             left: card_r.left + (14.0 * u).round(),
                             top: rm.y_top,
@@ -1616,21 +1726,68 @@ impl MenuPanel {
                             rgba(236, 240, 248, 0.94)
                         };
                         br.SetColor(&text_col);
-                        let wtxt = to_wide(label);
-                        let tr = D2D_RECT_F {
-                            left: text_x,
-                            top: rm.y_top,
-                            right: card_r.right - (14.0 * u).round(),
-                            bottom: rm.y_bot,
-                        };
-                        base_rt.DrawText(
-                            &wtxt[..wtxt.len().saturating_sub(1)],
-                            tf_item,
-                            &tr,
-                            &br,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            DWRITE_MEASURING_MODE_NATURAL,
-                        );
+                        if let Some((main_lbl, shortcut_lbl)) = label.split_once('\t') {
+                            let sc_trim = shortcut_lbl.trim();
+                            let sc_w = ((sc_trim.chars().count() as f32) * 6.8 * u + 12.0 * u)
+                                .clamp(42.0 * u, (card_r.right - text_x) * 0.44);
+                            let main_tr = D2D_RECT_F {
+                                left: text_x,
+                                top: rm.y_top,
+                                right: (card_r.right - (14.0 * u).round() - sc_w).max(text_x + 40.0 * u),
+                                bottom: rm.y_bot,
+                            };
+                            let tr_main = crate::i18n::tr(main_lbl);
+                            let wmain = to_wide(&tr_main);
+                            base_rt.DrawText(
+                                &wmain[..wmain.len().saturating_sub(1)],
+                                tf_item,
+                                &main_tr,
+                                &br,
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                DWRITE_MEASURING_MODE_NATURAL,
+                            );
+                            if !sc_trim.is_empty() {
+                                let sc_col = D2D1_COLOR_F {
+                                    r: text_col.r,
+                                    g: text_col.g,
+                                    b: text_col.b,
+                                    a: (text_col.a * if is_hov { 0.78 } else { 0.56 }).clamp(0.25, 0.85),
+                                };
+                                br.SetColor(&sc_col);
+                                let sc_tr = D2D_RECT_F {
+                                    left: main_tr.right + 4.0 * u,
+                                    top: rm.y_top,
+                                    right: card_r.right - (14.0 * u).round(),
+                                    bottom: rm.y_bot,
+                                };
+                                let wsc = to_wide(sc_trim);
+                                base_rt.DrawText(
+                                    &wsc[..wsc.len().saturating_sub(1)],
+                                    tf_shortcut,
+                                    &sc_tr,
+                                    &br,
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                    DWRITE_MEASURING_MODE_NATURAL,
+                                );
+                            }
+                        } else {
+                            let tr_lbl = crate::i18n::tr(label);
+                            let wtxt = to_wide(&tr_lbl);
+                            let tr = D2D_RECT_F {
+                                left: text_x,
+                                top: rm.y_top,
+                                right: card_r.right - (14.0 * u).round(),
+                                bottom: rm.y_bot,
+                            };
+                            base_rt.DrawText(
+                                &wtxt[..wtxt.len().saturating_sub(1)],
+                                tf_item,
+                                &tr,
+                                &br,
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                DWRITE_MEASURING_MODE_NATURAL,
+                            );
+                        }
                     }
                     GlassMenuItem::Submenu { label, glyph, .. } => {
                         let is_hov = self.hovered == Some(idx) || self.active_sub_row == Some(idx);
@@ -1713,7 +1870,8 @@ impl MenuPanel {
                         } else {
                             rgba(236, 240, 248, 0.94)
                         });
-                        let wtxt = to_wide(label);
+                        let tr_sub = crate::i18n::tr(label);
+                        let wtxt = to_wide(&tr_sub);
                         let tr = D2D_RECT_F {
                             left: text_x,
                             top: rm.y_top,
@@ -1795,10 +1953,17 @@ struct ActiveGlassMenu {
     dc_rt: ID2D1DCRenderTarget,
     tf_item: IDWriteTextFormat,
     tf_hdr: IDWriteTextFormat,
+    tf_shortcut: IDWriteTextFormat,
+    backdrop_ctx: LiquidBackdropContext,
     /// Panel stack: `panels[0]` is the root menu; `panels[1..]` are nested submenus (arbitrary depth).
     panels: Vec<MenuPanel>,
     /// Deferred submenu open: `(parent_panel_depth, row_idx, hover_started_at)`.
     pending_sub: Option<(usize, usize, Instant)>,
+    /// Optional sibling Top Bar menu buttons `(slot_id, screen_rect)` for seamless hover/arrow switching.
+    bar_siblings: Vec<(usize, RECT)>,
+    active_bar_slot: Option<usize>,
+    open_cursor_pt: POINT,
+    switched_bar_slot: Option<usize>,
     done: bool,
     chosen_id: usize,
     opened_at: Instant,
@@ -1854,7 +2019,7 @@ impl ActiveGlassMenu {
         if hw.0.is_null() {
             return;
         }
-        let panel = MenuPanel {
+        let mut panel = MenuPanel {
             hwnd: hw,
             win_rect: RECT {
                 left: sx,
@@ -1865,10 +2030,13 @@ impl ActiveGlassMenu {
             items: sub_items,
             layout: sub_layout,
             dib: sub_dib,
+            backdrop: LiquidBackdropWindow::new(),
+            live_blur: false,
             hovered: None,
             active_sub_row: None,
         };
-        panel.paint(&self.dc_rt, &self.tf_item, &self.tf_hdr, self.theme, self.u);
+        sync_panel_live_blur(&mut panel, self.hinst, &mut self.backdrop_ctx, self.theme, self.u);
+        panel.paint(&self.dc_rt, &self.tf_item, &self.tf_hdr, &self.tf_shortcut, self.theme, self.u);
         unsafe {
             let _ = SetWindowPos(
                 hw,
@@ -1880,11 +2048,15 @@ impl ActiveGlassMenu {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
+        if panel.live_blur {
+            panel.backdrop.ensure_behind(hw);
+        }
         self.panels[parent_depth].active_sub_row = Some(row_idx);
         self.panels[parent_depth].paint(
             &self.dc_rt,
             &self.tf_item,
             &self.tf_hdr,
+            &self.tf_shortcut,
             self.theme,
             self.u,
         );
@@ -1893,7 +2065,8 @@ impl ActiveGlassMenu {
 
     fn close_submenus_after(&mut self, keep_depth: usize) {
         while self.panels.len() > keep_depth + 1 {
-            if let Some(sub) = self.panels.pop() {
+            if let Some(mut sub) = self.panels.pop() {
+                sub.backdrop.destroy();
                 unsafe {
                     let _ = DestroyWindow(sub.hwnd);
                 }
@@ -1906,7 +2079,7 @@ impl ActiveGlassMenu {
         }
         if let Some(p) = self.panels.get_mut(keep_depth) {
             if p.active_sub_row.take().is_some() {
-                p.paint(&self.dc_rt, &self.tf_item, &self.tf_hdr, self.theme, self.u);
+                p.paint(&self.dc_rt, &self.tf_item, &self.tf_hdr, &self.tf_shortcut, self.theme, self.u);
             }
         }
     }
@@ -1950,6 +2123,7 @@ impl ActiveGlassMenu {
                     &self.dc_rt,
                     &self.tf_item,
                     &self.tf_hdr,
+                    &self.tf_shortcut,
                     self.theme,
                     self.u,
                 );
@@ -1959,10 +2133,11 @@ impl ActiveGlassMenu {
             .and_then(|i| self.panels[depth].items.get(i))
             .is_some_and(|it| matches!(it, GlassMenuItem::Submenu { .. }));
         if hit_is_sub {
-            let row = hit.unwrap();
-            if self.panels[depth].active_sub_row != Some(row) {
-                if self.pending_sub.map(|(pd, r, _)| (pd, r)) != Some((depth, row)) {
-                    self.pending_sub = Some((depth, row, Instant::now()));
+            if let Some(row) = hit {
+                if self.panels[depth].active_sub_row != Some(row) {
+                    if self.pending_sub.map(|(pd, r, _)| (pd, r)) != Some((depth, row)) {
+                        self.pending_sub = Some((depth, row, Instant::now()));
+                    }
                 }
             }
         } else {
@@ -1979,6 +2154,7 @@ impl ActiveGlassMenu {
                 &self.dc_rt,
                 &self.tf_item,
                 &self.tf_hdr,
+                &self.tf_shortcut,
                 self.theme,
                 self.u,
             );
@@ -2027,9 +2203,30 @@ impl ActiveGlassMenu {
             let next = step(&top.items, top.hovered, delta);
             if next != top.hovered {
                 top.hovered = next;
-                top.paint(&self.dc_rt, &self.tf_item, &self.tf_hdr, self.theme, self.u);
+                top.paint(&self.dc_rt, &self.tf_item, &self.tf_hdr, &self.tf_shortcut, self.theme, self.u);
             }
         }
+    }
+
+    fn switch_bar_by_delta(&mut self, delta: isize) -> bool {
+        let Some(active) = self.active_bar_slot else {
+            return false;
+        };
+        if self.bar_siblings.len() <= 1 {
+            return false;
+        }
+        let Some(pos) = self.bar_siblings.iter().position(|(id, _)| *id == active) else {
+            return false;
+        };
+        let n = self.bar_siblings.len() as isize;
+        let next_pos = (pos as isize + delta).rem_euclid(n) as usize;
+        let next_id = self.bar_siblings[next_pos].0;
+        if next_id != active {
+            self.switched_bar_slot = Some(next_id);
+            self.done = true;
+            return true;
+        }
+        false
     }
 
     fn handle_key(&mut self, vk: u16) {
@@ -2046,6 +2243,7 @@ impl ActiveGlassMenu {
             self.move_selection(1);
         } else if vk == VK_RIGHT.0 {
             let top_depth = self.panels.len().saturating_sub(1);
+            let mut opened_sub = false;
             if let Some(row) = self.panels.get(top_depth).and_then(|p| p.hovered) {
                 if matches!(
                     self.panels[top_depth].items.get(row),
@@ -2055,14 +2253,20 @@ impl ActiveGlassMenu {
                     if self.panels.len() > top_depth + 1 {
                         let sub = &mut self.panels[top_depth + 1];
                         sub.hovered = sub.items.iter().position(is_selectable);
-                        sub.paint(&self.dc_rt, &self.tf_item, &self.tf_hdr, self.theme, self.u);
+                        sub.paint(&self.dc_rt, &self.tf_item, &self.tf_hdr, &self.tf_shortcut, self.theme, self.u);
                     }
+                    opened_sub = true;
                 }
+            }
+            if !opened_sub && self.panels.len() == 1 {
+                self.switch_bar_by_delta(1);
             }
         } else if vk == VK_LEFT.0 {
             if self.panels.len() > 1 {
                 let keep = self.panels.len() - 2;
                 self.close_submenus_after(keep);
+            } else {
+                self.switch_bar_by_delta(-1);
             }
         } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
             let top_depth = self.panels.len().saturating_sub(1);
@@ -2086,6 +2290,30 @@ impl ActiveGlassMenu {
             if since.elapsed() >= Duration::from_millis(95) {
                 self.pending_sub = None;
                 self.open_submenu_at(parent_depth, row);
+            }
+        }
+        // Seamless macOS-style hover switching across sibling Top Bar menus while dropdown is open.
+        if !self.bar_siblings.is_empty() && self.opened_at.elapsed() >= Duration::from_millis(70) {
+            unsafe {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() && !self.point_in_any_panel(pt) {
+                    let moved = (pt.x - self.open_cursor_pt.x).abs() >= 3
+                        || (pt.y - self.open_cursor_pt.y).abs() >= 3;
+                    if moved {
+                        for &(slot_id, rc) in &self.bar_siblings {
+                            if Some(slot_id) != self.active_bar_slot
+                                && pt.x >= rc.left
+                                && pt.x <= rc.right
+                                && pt.y >= rc.top
+                                && pt.y <= rc.bottom
+                            {
+                                self.switched_bar_slot = Some(slot_id);
+                                self.done = true;
+                                return;
+                            }
+                        }
+                    }
+                }
             }
         }
         // Dismiss immediately if user clicked outside our menu cards or another app took focus.
@@ -2112,7 +2340,8 @@ impl ActiveGlassMenu {
 
 impl Drop for ActiveGlassMenu {
     fn drop(&mut self) {
-        while let Some(panel) = self.panels.pop() {
+        while let Some(mut panel) = self.panels.pop() {
+            panel.backdrop.destroy();
             if !panel.hwnd.0.is_null() {
                 unsafe {
                     let _ = DestroyWindow(panel.hwnd);
@@ -2132,7 +2361,20 @@ unsafe extern "system" fn glass_menu_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = ACTIVE_MENU.with(|c| *c.borrow());
+    crate::diagnostics::guard_ffi(
+        "glass_menu_wnd_proc",
+        || DefWindowProcW(hwnd, msg, wparam, lparam),
+        || glass_menu_wnd_proc_inner(hwnd, msg, wparam, lparam),
+    )
+}
+
+unsafe fn glass_menu_wnd_proc_inner(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = ACTIVE_MENU.with(|c| c.try_borrow().map(|b| *b).unwrap_or(std::ptr::null_mut()));
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
@@ -2222,8 +2464,51 @@ pub unsafe fn track_glass_popup_menu(
     mon_rect: RECT,
     theme: GlassMenuTheme,
 ) -> usize {
+    match track_glass_popup_menu_inner(hinst, owner, items, pt, edge, mon_rect, theme, &[], None) {
+        GlassMenuOutcome::Selected(id) => id,
+        GlassMenuOutcome::SwitchBarSlot(_) | GlassMenuOutcome::Cancelled => 0,
+    }
+}
+
+/// Top Menu Bar dropdown variant with seamless hover & Left/Right arrow switching across sibling
+/// Top Bar menu slots.
+pub unsafe fn track_top_bar_glass_menu(
+    hinst: HINSTANCE,
+    owner: HWND,
+    items: Vec<GlassMenuItem>,
+    pt: POINT,
+    edge: MacDockEdge,
+    mon_rect: RECT,
+    theme: GlassMenuTheme,
+    bar_siblings: &[(usize, RECT)],
+    active_bar_slot: usize,
+) -> GlassMenuOutcome {
+    track_glass_popup_menu_inner(
+        hinst,
+        owner,
+        items,
+        pt,
+        edge,
+        mon_rect,
+        theme,
+        bar_siblings,
+        Some(active_bar_slot),
+    )
+}
+
+unsafe fn track_glass_popup_menu_inner(
+    hinst: HINSTANCE,
+    owner: HWND,
+    items: Vec<GlassMenuItem>,
+    pt: POINT,
+    edge: MacDockEdge,
+    mon_rect: RECT,
+    theme: GlassMenuTheme,
+    bar_siblings: &[(usize, RECT)],
+    active_bar_slot: Option<usize>,
+) -> GlassMenuOutcome {
     if items.is_empty() {
-        return 0;
+        return GlassMenuOutcome::Cancelled;
     }
     ensure_glass_menu_class(hinst);
 
@@ -2236,10 +2521,10 @@ pub unsafe fn track_glass_popup_menu(
     let u = (dpi / 96.0).clamp(1.0, 2.5);
 
     let Ok(d2d) = D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) else {
-        return 0;
+        return GlassMenuOutcome::Cancelled;
     };
     let Ok(dw) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) else {
-        return 0;
+        return GlassMenuOutcome::Cancelled;
     };
     let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
         r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -2253,7 +2538,7 @@ pub unsafe fn track_glass_popup_menu(
         ..Default::default()
     };
     let Ok(dc_rt) = d2d.CreateDCRenderTarget(&rt_props) else {
-        return 0;
+        return GlassMenuOutcome::Cancelled;
     };
     let item_fs = if theme.font_size_px.is_finite() && theme.font_size_px >= 9.0 {
         theme.font_size_px.clamp(10.0, 20.0)
@@ -2261,6 +2546,7 @@ pub unsafe fn track_glass_popup_menu(
         12.5
     };
     let hdr_fs = (item_fs - 2.0).clamp(9.0, 18.0);
+    let sc_fs = (item_fs - 1.3).clamp(9.0, 17.5);
     let Ok(tf_item) = dw.CreateTextFormat(
         w!("Segoe UI Variable Text"),
         None,
@@ -2270,7 +2556,7 @@ pub unsafe fn track_glass_popup_menu(
         item_fs * u,
         w!("en-US"),
     ) else {
-        return 0;
+        return GlassMenuOutcome::Cancelled;
     };
     let _ = tf_item.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
     let _ = tf_item.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -2285,15 +2571,30 @@ pub unsafe fn track_glass_popup_menu(
         hdr_fs * u,
         w!("en-US"),
     ) else {
-        return 0;
+        return GlassMenuOutcome::Cancelled;
     };
     let _ = tf_hdr.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
     let _ = tf_hdr.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     let _ = tf_hdr.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 
+    let Ok(tf_shortcut) = dw.CreateTextFormat(
+        w!("Segoe UI Variable Text"),
+        None,
+        DWRITE_FONT_WEIGHT_MEDIUM,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        sc_fs * u,
+        w!("en-US"),
+    ) else {
+        return GlassMenuOutcome::Cancelled;
+    };
+    let _ = tf_shortcut.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+    let _ = tf_shortcut.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    let _ = tf_shortcut.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
     let layout = measure_panel(&items, u, item_fs);
     let Some(dib) = MenuDib::create(layout.win_w, layout.win_h) else {
-        return 0;
+        return GlassMenuOutcome::Cancelled;
     };
     let (wx, wy) = compute_glass_menu_origin(
         pt,
@@ -2317,13 +2618,17 @@ pub unsafe fn track_glass_popup_menu(
         Some(hinst),
         None,
     ) else {
-        return 0;
+        return GlassMenuOutcome::Cancelled;
     };
     if hwnd.0.is_null() {
-        return 0;
+        return GlassMenuOutcome::Cancelled;
     }
 
-    let root = MenuPanel {
+    let mut open_cursor_pt = POINT::default();
+    let _ = GetCursorPos(&mut open_cursor_pt);
+
+    let mut backdrop_ctx = LiquidBackdropContext::new();
+    let mut root = MenuPanel {
         hwnd,
         win_rect: RECT {
             left: wx,
@@ -2334,9 +2639,12 @@ pub unsafe fn track_glass_popup_menu(
         items,
         layout,
         dib,
+        backdrop: LiquidBackdropWindow::new(),
+        live_blur: false,
         hovered: None,
         active_sub_row: None,
     };
+    sync_panel_live_blur(&mut root, hinst, &mut backdrop_ctx, theme, u);
 
     let mut state = Box::new(ActiveGlassMenu {
         hinst,
@@ -2346,22 +2654,36 @@ pub unsafe fn track_glass_popup_menu(
         dc_rt,
         tf_item,
         tf_hdr,
+        tf_shortcut,
+        backdrop_ctx,
         panels: vec![root],
         pending_sub: None,
+        bar_siblings: bar_siblings.to_vec(),
+        active_bar_slot,
+        open_cursor_pt,
+        switched_bar_slot: None,
         done: false,
         chosen_id: 0,
         opened_at: Instant::now(),
     });
 
-    state.panels[0]
-        .paint(&state.dc_rt, &state.tf_item, &state.tf_hdr, state.theme, state.u);
+    state.panels[0].paint(
+        &state.dc_rt,
+        &state.tf_item,
+        &state.tf_hdr,
+        &state.tf_shortcut,
+        state.theme,
+        state.u,
+    );
 
     let prev_ptr = ACTIVE_MENU.with(|c| c.replace(&mut *state as *mut ActiveGlassMenu));
     struct ActiveGuard(*mut ActiveGlassMenu);
     impl Drop for ActiveGuard {
         fn drop(&mut self) {
             ACTIVE_MENU.with(|c| {
-                *c.borrow_mut() = self.0;
+                if let Ok(mut slot) = c.try_borrow_mut() {
+                    *slot = self.0;
+                }
             });
         }
     }
@@ -2376,16 +2698,22 @@ pub unsafe fn track_glass_popup_menu(
         state.panels[0].layout.win_h,
         SWP_SHOWWINDOW,
     );
+    if state.panels[0].live_blur {
+        let root_hw = state.panels[0].hwnd;
+        state.panels[0].backdrop.ensure_behind(root_hw);
+    }
     // Reliably promote the glass popup to foreground even when invoked from a WS_EX_NOACTIVATE
     // dock/tray window (prevents poll_tick from dismissing the popup on non-focused clicks).
     let prev_fg = GetForegroundWindow();
-    let fg_tid = if !prev_fg.0.is_null() {
+    let fg_hung = !prev_fg.0.is_null() && IsHungAppWindow(prev_fg).as_bool();
+    let fg_tid = if !prev_fg.0.is_null() && !fg_hung {
         GetWindowThreadProcessId(prev_fg, None)
     } else {
         0
     };
     let cur_tid = GetCurrentThreadId();
-    let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+    let attached =
+        fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
     let _ = BringWindowToTop(state.panels[0].hwnd);
     let _ = SetForegroundWindow(state.panels[0].hwnd);
     if attached {
@@ -2416,7 +2744,13 @@ pub unsafe fn track_glass_popup_menu(
         let _ = MsgWaitForMultipleObjects(None, false, 20, QS_ALLINPUT);
     }
 
-    state.chosen_id
+    if let Some(slot_id) = state.switched_bar_slot {
+        GlassMenuOutcome::SwitchBarSlot(slot_id)
+    } else if state.chosen_id != 0 {
+        GlassMenuOutcome::Selected(state.chosen_id)
+    } else {
+        GlassMenuOutcome::Cancelled
+    }
 }
 
 /// Convenience bridge: renders any constructed Win32 `HMENU` using the modern frosted glass
@@ -2445,6 +2779,7 @@ mod tests {
     fn glass_menu_glyph_and_destructive_inference() {
         assert_eq!(infer_glyph_and_destructive("Close Window"), (MenuGlyph::Close, true));
         assert_eq!(infer_glyph_and_destructive("Close all 3 windows"), (MenuGlyph::Close, true));
+        assert_eq!(infer_glyph_and_destructive("End Task"), (MenuGlyph::EndTask, true));
         assert_eq!(infer_glyph_and_destructive("Empty Recycle Bin"), (MenuGlyph::Trash, true));
         assert_eq!(infer_glyph_and_destructive("Focus Gemini"), (MenuGlyph::Focus, false));
         assert_eq!(infer_glyph_and_destructive("Run as administrator"), (MenuGlyph::Shield, false));

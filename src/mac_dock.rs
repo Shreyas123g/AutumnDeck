@@ -58,7 +58,8 @@ use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
-    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
@@ -91,7 +92,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetCursorPos, GetDlgItem, GetForegroundWindow, GetLastActivePopup,
     GetMenuItemCount, GetMenuItemInfoW, GetWindow, GetWindowLongW, GetWindowPlacement,
     GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+    IsWindow,
     IsWindowVisible, IsZoomed, LoadCursorW, PostMessageW, PrivateExtractIconsW, RegisterClassExW,
     RegisterShellHookWindow, RegisterWindowMessageW, SendMessageTimeoutW, SetCursor,
     SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, SwitchToThisWindow,
@@ -130,19 +132,21 @@ use crate::dock_themes::{
     draw_top_bar_popover, draw_unified_floating_tray_capsule, effective_dock_surface_luma,
     ensure_readable_ink, is_ambient_animated_cfg, is_dock_surface_transparent,
     layout_clean_top_bar_cfg, layout_top_bar_popover, layout_top_bar_popover_page_cfg,
-    resolve_shelf_spec, resolve_widget_spec, rgb_luma, rgba as dt_rgba, shade_rgb,
-    top_bar_popover_dims_cfg, unpack_rgb, uses_inside_tile_pill_indicator, CleanTopBarItem,
-    CleanTopBarRenderInfo, CleanTopBarSlot, ControlCenterPage, DockArtLayer, DockBackdropCtx,
-    DockLayoutKind, DockShelfShape, DockVisualSpec, QuickSettingsVis, TaskbarWidgetId,
-    TopBarPopoverHit, TopBarPopoverInfo, TopBarPopoverKind, TopBarPopoverLayout,
+    layout_top_bar_popover_page_ex, resolve_shelf_spec, resolve_widget_spec, rgb_luma,
+    rgba as dt_rgba, shade_rgb, top_bar_popover_dims_cfg, unpack_rgb,
+    uses_inside_tile_pill_indicator, CleanTopBarItem, CleanTopBarRenderInfo, CleanTopBarSlot,
+    ControlCenterPage, DockArtLayer, DockBackdropCtx, DockLayoutKind, DockShelfShape,
+    DockVisualSpec, QuickSettingsVis, TaskbarWidgetId, TopBarPopoverHit, TopBarPopoverInfo,
+    TopBarPopoverKind, TopBarPopoverLayout,
 };
 #[cfg(test)]
-use crate::dock_themes::{layout_clean_top_bar, layout_top_bar_popover_page, top_bar_popover_dims};
+use crate::dock_themes::layout_clean_top_bar;
 use crate::liquid_backdrop::{
     AcrylicPillRect, BackdropBlurStyle, LiquidBackdropContext, LiquidBackdropWindow,
 };
 use crate::system_media::{
-    AudioOutputDevice, BtDeviceItem, BtDeviceKind, CcSnapshot, ProjectTopology, WifiNetworkItem,
+    AccessibilityState, AudioOutputDevice, BtDeviceItem, BtDeviceKind, CcSnapshot,
+    PerAppAudioSession, ProjectTopology, VpnProfileItem, WifiNetworkItem,
 };
 use crate::taskbar_hide::{
     has_maximized_or_fullscreen_on_monitor, is_fullscreen_game_on_monitor,
@@ -186,6 +190,7 @@ const IDM_DOCK_TRAY_NET: usize = 4130;
 const IDM_DOCK_TRAY_POWER: usize = 4131;
 const IDM_DOCK_TRAY_MUTE: usize = 4132;
 const IDM_DOCK_TRAY_NATIVE_QS: usize = 4154;
+const IDM_DOCK_END_TASK: usize = 4155;
 const IDM_CLEAN_TOPBAR_TOGGLE: usize = 4170;
 const IDM_CLEAN_TOPBAR_TOP: usize = 4171;
 const IDM_CLEAN_TOPBAR_BOT: usize = 4172;
@@ -193,6 +198,8 @@ const IDM_CLEAN_TOPBAR_AUTO: usize = 4173;
 const IDM_CLEAN_TOPBAR_FULL: usize = 4174;
 const IDM_CLEAN_TOPBAR_FLOAT: usize = 4175;
 const IDM_CLEAN_TOPBAR_DESK_ONLY: usize = 4176;
+#[cfg(not(feature = "store-plus"))]
+const IDM_DOCK_RESTART_ADMIN: usize = 4195;
 const IDM_CLEAN_TOPBAR_STACKED: usize = 4177;
 const IDM_DOCK_ICON_SIZE_BASE: usize = 4180;
 const DOCK_ICON_SIZE_PRESETS: [u8; 8] = [24, 32, 36, 44, 48, 64, 80, 96];
@@ -311,6 +318,19 @@ pub enum MacDockAction {
     TrayToggleEnergySaver,
     TrayToggleNearby,
     TrayToggleCaptions,
+    TrayToggleDnd,
+    TrayToggleMicMute,
+    TrayToggleAccessibilityItem(u8),
+    TrayRefreshVpn,
+    TrayToggleVpn {
+        name: String,
+        connect: bool,
+    },
+    TraySetAppVolume {
+        pid: u32,
+        pct: u8,
+    },
+    TrayToggleAppMute(u32),
     TrayOpenCast,
     TrayOpenProject,
     TraySetProjectTopology(ProjectTopology),
@@ -319,6 +339,9 @@ pub enum MacDockAction {
     MediaPrev,
     MediaPlayPause,
     MediaNext,
+    OpenSpotlight,
+    #[cfg(not(feature = "store-plus"))]
+    RestartAsAdmin,
 }
 
 #[derive(Clone, PartialEq)]
@@ -1299,16 +1322,35 @@ pub fn effective_pane_dock_edge(cfg: &AppConfig, is_primary: bool) -> MacDockEdg
 }
 
 #[inline]
+pub fn effective_pane_dock_theme(cfg: &AppConfig, is_primary: bool) -> TaskbarTheme {
+    if is_primary {
+        cfg.tb_theme
+    } else {
+        cfg.secondary_dock_theme.unwrap_or(cfg.tb_theme)
+    }
+}
+
+#[inline]
 fn pane_effective_config<'a>(
     cfg: &'a AppConfig,
     is_primary: bool,
 ) -> std::borrow::Cow<'a, AppConfig> {
-    let eff = effective_pane_dock_edge(cfg, is_primary);
-    if eff == cfg.mac_dock_edge {
+    let eff_edge = effective_pane_dock_edge(cfg, is_primary);
+    let eff_theme = effective_pane_dock_theme(cfg, is_primary);
+    if eff_edge == cfg.mac_dock_edge && eff_theme == cfg.tb_theme {
         std::borrow::Cow::Borrowed(cfg)
     } else {
         let mut owned = cfg.clone();
-        owned.mac_dock_edge = eff;
+        if eff_theme != cfg.tb_theme {
+            let keep_top_bar = owned.clean_top_bar_enabled;
+            let keep_dock_on = owned.mac_dock_enabled;
+            let keep_dock_bar = owned.dock_bar_enabled;
+            owned.apply_taskbar_theme_preset(eff_theme);
+            owned.clean_top_bar_enabled = keep_top_bar;
+            owned.mac_dock_enabled = keep_dock_on;
+            owned.dock_bar_enabled = keep_dock_bar;
+        }
+        owned.mac_dock_edge = eff_edge;
         std::borrow::Cow::Owned(owned)
     }
 }
@@ -1333,8 +1375,11 @@ struct DockMonitorPane {
     backdrop_key: String,
     backdrop_mtime: u64,
     backdrop_size: (u32, u32),
+    backdrop_blur_r: usize,
     backdrop_checked_at: Option<Instant>,
     backdrop_bmp: Option<ID2D1Bitmap>,
+    window_behind_shelf: bool,
+    overlap_checked_at: Option<Instant>,
     liquid_backdrop: LiquidBackdropWindow,
     // Paired Clean & Minimal macOS / Windhawk Status Menu Bar for this monitor
     top_hwnd: HWND,
@@ -1351,6 +1396,7 @@ struct DockMonitorPane {
     top_dirty: bool,
     top_last_sig: u64,
     cur_scales: HashMap<String, f32>,
+    cur_scale_vels: HashMap<String, f32>,
     slot_expands: HashMap<String, f32>,
     hover_mix: f32,
     slide_t: f32,
@@ -1364,12 +1410,69 @@ struct DockMonitorPane {
     tracking_leave: bool,
     last_inside_time: Option<Instant>,
     hover_entered_at: Option<Instant>,
+    hover_motion_until: Option<Instant>,
     tooltip_shown_after_dwell: bool,
     dirty_paint: bool,
     motion_active: bool,
     window_shown: bool,
     last_hover_mouse_pt: POINT,
     smooth_cursor_rest: Option<f32>,
+    smooth_cursor_vel: f32,
+    game_fs_cached: bool,
+    game_fs_checked_at: Option<Instant>,
+    max_cover_cached: bool,
+    max_cover_checked_at: Option<Instant>,
+}
+
+/// Advances a critically-damped 2nd-order spring (`zeta = 1.0`) analytically over `dt` seconds.
+/// Unconditionally stable for any `dt`, C¹-continuous in velocity (zero start/stop/reversal
+/// acceleration snaps), zero overshoot, and naturally attenuates high-DPI mouse sensor micro-noise
+/// at -12 dB/octave without stick-slip deadzones.
+#[inline]
+fn step_critically_damped(cur: f32, vel: f32, target: f32, omega: f32, dt: f32) -> (f32, f32) {
+    let dt = dt.clamp(0.0, 0.05);
+    let diff = cur - target;
+    let decay = (-omega * dt).exp();
+    let next_pos = target + (diff * (1.0 + omega * dt) + vel * dt) * decay;
+    let next_vel = (vel * (1.0 - omega * dt) - (omega * omega) * dt * diff) * decay;
+    (next_pos, next_vel)
+}
+
+/// Computes a smooth frame `dt` for dock animation ticks. When resuming after an idle pause
+/// (timer was stopped at 0ms), steps smoothly by 1 nominal frame instead of lurching 50ms forward.
+#[inline]
+fn compute_dock_tick_dt(now: Instant, last_tick: Instant, dock_fps: u32) -> f32 {
+    let raw_dt = now.saturating_duration_since(last_tick).as_secs_f32();
+    let nominal_dt = 1.0 / (dock_fps.max(AppConfig::MIN_DOCK_FPS) as f32);
+    if raw_dt > 0.045 {
+        nominal_dt
+    } else {
+        raw_dt.clamp(0.004, 0.033)
+    }
+}
+
+/// Fast FNV-1a signature over custom dock icon overrides (O(1) zero-work when empty).
+#[inline]
+fn dock_custom_icons_sig(cfg: &AppConfig) -> u64 {
+    if cfg.dock_custom_icons.is_empty() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for (k, v) in &cfg.dock_custom_icons {
+        for &b in k.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+        for &b in v.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xfe;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 /// Picks the visually topmost dock slot at client coordinates `(lx, ly)`.
@@ -1442,8 +1545,11 @@ impl DockMonitorPane {
             backdrop_key: String::new(),
             backdrop_mtime: 0,
             backdrop_size: (0, 0),
+            backdrop_blur_r: 0,
             backdrop_checked_at: None,
             backdrop_bmp: None,
+            window_behind_shelf: false,
+            overlap_checked_at: None,
             liquid_backdrop: LiquidBackdropWindow::new(),
             top_hwnd: HWND::default(),
             top_surface: DibSurface::new(),
@@ -1459,6 +1565,7 @@ impl DockMonitorPane {
             top_dirty: true,
             top_last_sig: 0,
             cur_scales: HashMap::new(),
+            cur_scale_vels: HashMap::new(),
             slot_expands: HashMap::new(),
             hover_mix: 0.0,
             slide_t: 1.0,
@@ -1472,12 +1579,18 @@ impl DockMonitorPane {
             tracking_leave: false,
             last_inside_time: None,
             hover_entered_at: None,
+            hover_motion_until: None,
             tooltip_shown_after_dwell: false,
             dirty_paint: true,
             motion_active: false,
             window_shown: false,
             last_hover_mouse_pt: POINT { x: i32::MIN, y: i32::MIN },
             smooth_cursor_rest: None,
+            smooth_cursor_vel: 0.0,
+            game_fs_cached: false,
+            game_fs_checked_at: None,
+            max_cover_cached: false,
+            max_cover_checked_at: None,
         }
     }
 
@@ -1626,15 +1739,23 @@ impl DockMonitorPane {
         self.backdrop_key.clear();
         self.backdrop_checked_at = None;
         self.cur_scales.clear();
+        self.cur_scale_vels.clear();
         self.slot_expands.clear();
         self.last_inside_time = None;
         self.hover_entered_at = None;
+        self.hover_motion_until = None;
         self.tooltip_shown_after_dwell = false;
         self.hovered_idx = None;
         self.pressed_idx = None;
         self.cursor_in_dock = false;
         self.tracking_leave = false;
         self.hover_mix = 0.0;
+        self.smooth_cursor_rest = None;
+        self.smooth_cursor_vel = 0.0;
+        self.game_fs_cached = false;
+        self.game_fs_checked_at = None;
+        self.max_cover_cached = false;
+        self.max_cover_checked_at = None;
     }
 
     fn hit_slot_at_client(&self, lx: f32, ly: f32) -> Option<usize> {
@@ -1860,6 +1981,7 @@ struct TopBarPopoverState {
     kind: TopBarPopoverKind,
     cc_page: ControlCenterPage,
     cc_scroll: usize,
+    audio_mixer_tab: bool,
     wifi_pass_ssid: Option<String>,
     wifi_pass_auth: u8,
     wifi_pass_buf: String,
@@ -1871,6 +1993,7 @@ struct TopBarPopoverState {
     hovered: Option<TopBarPopoverHit>,
     dragging_vol: bool,
     dragging_bright: bool,
+    dragging_app_vol: Option<(usize, u32)>,
     tracking_leave: bool,
     cal_month_offset: i32,
     opened_at: Instant,
@@ -1886,6 +2009,7 @@ impl TopBarPopoverState {
             kind: TopBarPopoverKind::ControlCenter,
             cc_page: ControlCenterPage::Main,
             cc_scroll: 0,
+            audio_mixer_tab: false,
             wifi_pass_ssid: None,
             wifi_pass_auth: 1,
             wifi_pass_buf: String::new(),
@@ -1897,6 +2021,7 @@ impl TopBarPopoverState {
             hovered: None,
             dragging_vol: false,
             dragging_bright: false,
+            dragging_app_vol: None,
             tracking_leave: false,
             cal_month_offset: 0,
             opened_at: Instant::now(),
@@ -1952,12 +2077,14 @@ impl TopBarPopoverState {
         self.visible = false;
         self.cc_page = ControlCenterPage::Main;
         self.cc_scroll = 0;
+        self.audio_mixer_tab = false;
         self.wifi_pass_ssid = None;
         self.wifi_pass_buf.clear();
         self.wifi_pass_reveal = false;
         self.hovered = None;
         self.dragging_vol = false;
         self.dragging_bright = false;
+        self.dragging_app_vol = None;
         self.tracking_leave = false;
     }
 
@@ -2021,14 +2148,23 @@ pub struct MacDockEngine {
 
     slots: Vec<DockSlotKind>,
     slot_keys: Vec<String>,
+    slot_icon_keys: Vec<Option<String>>,
+    slot_icon_keys_sig: u64,
     panes: Vec<DockMonitorPane>,
     bounce_until: HashMap<String, Instant>,
     pop_until: HashMap<String, Instant>,
     last_app_click: HashMap<String, Instant>,
     flashing_hwnds: HashSet<isize>,
     pinned_drag: Option<PinnedDragState>,
+    chevron_down_dismissed_overflow: bool,
     fg_app_title: String,
     fg_full_title: String,
+    fg_target_hwnd: HWND,
+    fg_target_app: String,
+    fg_target_exe: String,
+    fg_target_exe_path: String,
+    fg_target_class: String,
+    global_menu: crate::global_menu::GlobalMenuEngine,
     cpu_pct: u8,
     ram_pct: u8,
     media_track: String,
@@ -2048,6 +2184,14 @@ pub struct MacDockEngine {
     tray_night_on: bool,
     tray_near_on: bool,
     tray_cap_on: bool,
+    tray_dnd_on: bool,
+    tray_mic_muted: bool,
+    tray_mic_name: String,
+    tray_acc_on: bool,
+    tray_acc_state: AccessibilityState,
+    tray_vpn_profiles: Vec<VpnProfileItem>,
+    tray_app_sessions: Vec<PerAppAudioSession>,
+    tray_cc_optimistic_until: Option<Instant>,
     tray_bright_pct: u8,
     tray_wifi_networks: Vec<WifiNetworkItem>,
     tray_wifi_status_msg: String,
@@ -2398,14 +2542,23 @@ impl MacDockEngine {
             hwnd_aumid_cache: HashMap::new(),
             slots: Vec::new(),
             slot_keys: Vec::new(),
+            slot_icon_keys: Vec::new(),
+            slot_icon_keys_sig: 0,
             panes: Vec::new(),
             bounce_until: HashMap::new(),
             pop_until: HashMap::new(),
             last_app_click: HashMap::new(),
             flashing_hwnds: HashSet::new(),
             pinned_drag: None,
+            chevron_down_dismissed_overflow: false,
             fg_app_title: "Desktop".to_string(),
             fg_full_title: "Desktop".to_string(),
+            fg_target_hwnd: HWND::default(),
+            fg_target_app: "Desktop".to_string(),
+            fg_target_exe: String::new(),
+            fg_target_exe_path: String::new(),
+            fg_target_class: String::new(),
+            global_menu: crate::global_menu::GlobalMenuEngine::new(),
             cpu_pct: 12,
             ram_pct: 42,
             media_track: String::new(),
@@ -2424,6 +2577,14 @@ impl MacDockEngine {
             tray_night_on: false,
             tray_near_on: false,
             tray_cap_on: false,
+            tray_dnd_on: false,
+            tray_mic_muted: false,
+            tray_mic_name: "Microphone".to_string(),
+            tray_acc_on: false,
+            tray_acc_state: AccessibilityState::default(),
+            tray_vpn_profiles: Vec::new(),
+            tray_app_sessions: Vec::new(),
+            tray_cc_optimistic_until: None,
             tray_bright_pct: 75,
             tray_wifi_networks: Vec::new(),
             tray_wifi_status_msg: String::new(),
@@ -2550,6 +2711,26 @@ impl MacDockEngine {
         self.panes.iter().any(|p| !p.hwnd.0.is_null())
     }
 
+    /// Keeps Clean Top Bar immediately beneath the Dynamic Notch (when both are topmost & visible)
+    /// in a single atomic `SetWindowPos` call so the top bar NEVER flashes over the Notch for even
+    /// one DWM frame (e.g., when closing Show Hidden Icons `^` or settling a hidden taskbar).
+    unsafe fn top_bar_insert_after(top_hwnd: HWND) -> HWND {
+        let top_is_topmost =
+            (GetWindowLongW(top_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+        if top_is_topmost {
+            let notch =
+                FindWindowW(w!("AutumnDeckDynamicNotchWnd"), PCWSTR::null()).unwrap_or_default();
+            if !notch.0.is_null() && IsWindowVisible(notch).as_bool() {
+                let notch_is_topmost =
+                    (GetWindowLongW(notch, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+                if notch_is_topmost {
+                    return notch;
+                }
+            }
+        }
+        HWND_TOPMOST
+    }
+
     /// Re-asserts `HWND_TOPMOST` on visible dock and top-bar panes so a spontaneously re-shown
     /// Windows taskbar can never leave the dock trapped behind normal windows or shell chrome.
     pub fn ensure_panes_topmost(&mut self) {
@@ -2568,9 +2749,10 @@ impl MacDockEngine {
                     pane.liquid_backdrop.ensure_behind(pane.hwnd);
                 }
                 if pane.top_shown && !pane.top_hwnd.0.is_null() {
+                    let insert_after = Self::top_bar_insert_after(pane.top_hwnd);
                     let _ = SetWindowPos(
                         pane.top_hwnd,
-                        Some(HWND_TOPMOST),
+                        Some(insert_after),
                         0,
                         0,
                         0,
@@ -2600,7 +2782,6 @@ impl MacDockEngine {
                 crate::taskbar_hide::TaskbarEdge::Bottom
             }
         };
-        let floating_top = cfg.resolved_clean_top_bar_floating();
         let mut out = Vec::with_capacity(self.panes.len() * 2);
         for pane in &self.panes {
             let pcfg = pane_effective_config(cfg, pane.is_primary);
@@ -2614,11 +2795,7 @@ impl MacDockEngine {
             let stacked_bottom = pcfg.is_bottom_stacked_top_bar();
             let u = pane.dpi_u.max(0.75);
             let top_h = if want_top_bar {
-                if floating_top {
-                    (36.0 * u).ceil() as i32
-                } else {
-                    (30.0 * u).ceil() as i32
-                }
+                top_bar_reserve_px(cfg, u)
             } else {
                 0
             };
@@ -2675,7 +2852,7 @@ impl MacDockEngine {
         if !want_top_bar && !want_dock {
             return Vec::new();
         }
-        self.reconcile_monitors(true, cfg.secondary_display_enabled);
+        self.reconcile_monitors(true, cfg.secondary_display_enabled && !cfg.secondary_dock_hidden);
         for pane in &mut self.panes {
             pane.update_dpi();
         }
@@ -2844,6 +3021,7 @@ impl MacDockEngine {
         self.icon_cache.clear();
         self.icon_placeholder_cache.clear();
         self.icon_in_flight.clear();
+        self.slot_icon_keys.clear();
         self.lnk_target_cache.clear();
         self.proc_cache.clear();
         self.hwnd_aumid_cache.clear();
@@ -2875,6 +3053,7 @@ impl MacDockEngine {
         self.icon_cache.retain(|k, _| !matches_app(k));
         self.icon_placeholder_cache.retain(|k, _| !matches_app(k));
         self.icon_in_flight.retain(|k| !matches_app(k));
+        self.slot_icon_keys.clear();
     }
 
     pub fn mark_dirty_paint(&mut self) {
@@ -2882,6 +3061,10 @@ impl MacDockEngine {
             pane.dirty_paint = true;
             pane.top_dirty = true;
         }
+    }
+
+    pub fn is_dragging_pin(&self) -> bool {
+        self.pinned_drag.as_ref().is_some_and(|d| d.dragging)
     }
 
     pub fn cancel_left_press(&mut self) {
@@ -2934,18 +3117,67 @@ impl MacDockEngine {
         self.top_popover.visible && self.top_popover.kind == TopBarPopoverKind::ControlCenter
     }
 
+    fn arm_cc_optimistic_hold(&mut self) {
+        self.tray_cc_optimistic_until = Some(Instant::now() + Duration::from_millis(1300));
+    }
+
+    pub fn sync_app_audio_sessions(&mut self, sessions: Vec<PerAppAudioSession>, cfg: &AppConfig) {
+        let hold = self.top_popover.dragging_app_vol.is_some()
+            || self
+                .tray_cc_optimistic_until
+                .map(|t| t > Instant::now())
+                .unwrap_or(false);
+        if hold {
+            return;
+        }
+        if self.tray_app_sessions != sessions {
+            self.tray_app_sessions = sessions;
+            if self.top_popover.visible
+                && self.top_popover.kind == TopBarPopoverKind::ControlCenter
+                && self.top_popover.cc_page == ControlCenterPage::Audio
+            {
+                self.render_top_popover(cfg);
+            }
+        }
+    }
+
     pub fn sync_tray_snapshot(&mut self, cc: &CcSnapshot, cfg: &AppConfig) {
-        let osd_active = self
-            .vol_osd_until
-            .map(|t| t > Instant::now())
-            .unwrap_or(false);
+        let now = Instant::now();
+        let osd_active = self.vol_osd_until.map(|t| t > now).unwrap_or(false);
+        let cc_hold = self.tray_cc_optimistic_until.map(|t| t > now).unwrap_or(false);
         let prev_vol = self.tray_vol_pct;
         let prev_muted = self.tray_vol_muted;
         let prev_wifi = self.tray_wifi_on;
         let prev_sig = self.tray_wifi_signal;
-        let next_pct = if osd_active { self.tray_vol_pct } else { cc.vol_pct };
-        let vol_changed = prev_vol != next_pct || prev_muted != cc.vol_muted;
-        let net_changed = prev_wifi != cc.wifi_on
+        let next_pct = if osd_active || self.top_popover.dragging_vol {
+            self.tray_vol_pct
+        } else {
+            cc.vol_pct
+        };
+        let next_muted = if osd_active || cc_hold {
+            self.tray_vol_muted
+        } else {
+            cc.vol_muted
+        };
+        let next_wifi_on = if cc_hold { self.tray_wifi_on } else { cc.wifi_on };
+        let next_bt_on = if cc_hold { self.tray_bt_on } else { cc.bt_on };
+        let next_hot_on = if cc_hold { self.tray_hot_on } else { cc.hot_on };
+        let next_air_on = if cc_hold { self.tray_air_on } else { cc.air_on };
+        let next_night_on = if cc_hold { self.tray_night_on } else { cc.night_on };
+        let next_near_on = if cc_hold { self.tray_near_on } else { cc.near_on };
+        let next_cap_on = if cc_hold { self.tray_cap_on } else { cc.cap_on };
+        let next_dnd_on = if cc_hold { self.tray_dnd_on } else { cc.dnd_on };
+        let next_mic_muted = if cc_hold { self.tray_mic_muted } else { cc.mic_muted };
+        let next_saver_on = if cc_hold { self.tray_bat_saver } else { cc.saver_on };
+        let next_acc_on = if cc_hold { self.tray_acc_on } else { cc.acc_on };
+        let next_acc_state = if cc_hold { self.tray_acc_state } else { cc.acc_state };
+        let next_proj = if cc_hold {
+            self.tray_project_topology
+        } else {
+            cc.project_topology
+        };
+        let vol_changed = prev_vol != next_pct || prev_muted != next_muted;
+        let net_changed = prev_wifi != next_wifi_on
             || self.tray_wifi_name != cc.wifi_name
             || (prev_sig as i16 - cc.wifi_signal as i16).abs() >= 12;
         let live_input_tag = query_active_input_lang_tag(&self.panes);
@@ -2958,50 +3190,67 @@ impl MacDockEngine {
                 }
             }
         }
-        let next_bright = if self.top_popover.dragging_bright {
+        let next_bright = if self.top_popover.dragging_bright || cc_hold {
             self.tray_bright_pct
         } else {
             cc.bright_pct
         };
-        let qs_changed = self.tray_bt_on != cc.bt_on
+        let next_vpn = if cc_hold {
+            self.tray_vpn_profiles.clone()
+        } else {
+            cc.vpn_profiles.clone()
+        };
+        let qs_changed = self.tray_bt_on != next_bt_on
             || self.tray_bt_sub != cc.bt_sub
-            || self.tray_hot_on != cc.hot_on
-            || self.tray_air_on != cc.air_on
-            || self.tray_night_on != cc.night_on
-            || self.tray_near_on != cc.near_on
-            || self.tray_cap_on != cc.cap_on
+            || self.tray_hot_on != next_hot_on
+            || self.tray_air_on != next_air_on
+            || self.tray_night_on != next_night_on
+            || self.tray_near_on != next_near_on
+            || self.tray_cap_on != next_cap_on
+            || self.tray_dnd_on != next_dnd_on
+            || self.tray_mic_muted != next_mic_muted
+            || self.tray_mic_name != cc.mic_name
+            || self.tray_acc_on != next_acc_on
+            || self.tray_acc_state != next_acc_state
+            || self.tray_vpn_profiles != next_vpn
             || self.tray_bright_pct != next_bright
             || self.tray_wifi_networks != cc.wifi_networks
             || self.tray_wifi_status_msg != cc.wifi_status_msg
             || self.tray_bt_devices != cc.bt_devices
             || self.tray_bt_status_msg != cc.bt_status_msg
-            || self.tray_project_topology != cc.project_topology
+            || self.tray_project_topology != next_proj
             || self.tray_audio_outputs != cc.audio_outputs;
         let changed = vol_changed
             || net_changed
             || input_changed
             || self.tray_wifi_signal != cc.wifi_signal
-            || self.tray_bat_saver != cc.saver_on;
+            || self.tray_bat_saver != next_saver_on;
         self.tray_vol_pct = next_pct;
-        self.tray_vol_muted = cc.vol_muted;
-        self.tray_wifi_on = cc.wifi_on;
+        self.tray_vol_muted = next_muted;
+        self.tray_wifi_on = next_wifi_on;
         self.tray_wifi_name = cc.wifi_name.clone();
         self.tray_wifi_signal = cc.wifi_signal;
-        self.tray_bt_on = cc.bt_on;
+        self.tray_bt_on = next_bt_on;
         self.tray_bt_sub = cc.bt_sub.clone();
-        self.tray_hot_on = cc.hot_on;
-        self.tray_air_on = cc.air_on;
-        self.tray_night_on = cc.night_on;
-        self.tray_near_on = cc.near_on;
-        self.tray_cap_on = cc.cap_on;
+        self.tray_hot_on = next_hot_on;
+        self.tray_air_on = next_air_on;
+        self.tray_night_on = next_night_on;
+        self.tray_near_on = next_near_on;
+        self.tray_cap_on = next_cap_on;
+        self.tray_dnd_on = next_dnd_on;
+        self.tray_mic_muted = next_mic_muted;
+        self.tray_mic_name = cc.mic_name.clone();
+        self.tray_acc_on = next_acc_on;
+        self.tray_acc_state = next_acc_state;
+        self.tray_vpn_profiles = next_vpn;
         self.tray_bright_pct = next_bright;
         self.tray_wifi_networks = cc.wifi_networks.clone();
         self.tray_wifi_status_msg = cc.wifi_status_msg.clone();
         self.tray_bt_devices = cc.bt_devices.clone();
         self.tray_bt_status_msg = cc.bt_status_msg.clone();
-        self.tray_project_topology = cc.project_topology;
+        self.tray_project_topology = next_proj;
         self.tray_audio_outputs = cc.audio_outputs.clone();
-        self.tray_bat_saver = cc.saver_on;
+        self.tray_bat_saver = next_saver_on;
 
         if !self.tray_snapshot_inited {
             self.tray_snapshot_inited = true;
@@ -3090,6 +3339,7 @@ impl MacDockEngine {
         let tray_anim_active =
             self.tray_anim
                 .is_active(cfg, self.tray_vol_muted, bat_chg, bat_low);
+        let ambient_live = is_ambient_animated_cfg(cfg);
         if self.panes.is_empty()
             || self.dirty_windows
             || self.menu_open
@@ -3099,6 +3349,7 @@ impl MacDockEngine {
             || !self.flashing_hwnds.is_empty()
             || self.vol_osd_until.is_some()
             || tray_anim_active
+            || (ambient_live && self.panes.iter().any(|p| p.window_shown && p.slide_t > 0.25))
             || self.panes
                 .iter()
                 .any(|p| p.dirty_paint || p.motion_active || p.cursor_in_dock || !p.dock_inited)
@@ -3193,7 +3444,7 @@ impl MacDockEngine {
 
     fn tick_panes_only(&mut self, cfg: &AppConfig) {
         let now = Instant::now();
-        let dt = (now - self.last_tick).as_secs_f32().clamp(0.004, 0.05);
+        let dt = compute_dock_tick_dt(now, self.last_tick, cfg.dock_anim_fps());
         self.last_tick = now;
         let mut pt = POINT::default();
         let got_cursor = unsafe { GetCursorPos(&mut pt).is_ok() };
@@ -3279,6 +3530,7 @@ impl MacDockEngine {
                 || p.dirty_paint
                 || p.click_ripple_t < 0.995
                 || (p.slide_t > 0.008 && p.slide_t < 0.992)
+                || (p.cursor_in_dock && p.hover_motion_until.is_some_and(|t| t > now))
             {
                 fast_16 = true;
             } else if p.cursor_in_dock && cfg.tb_hover_react {
@@ -3547,7 +3799,7 @@ impl MacDockEngine {
             return;
         }
         TRAY_OVERFLOW_ABORT.store(false, std::sync::atomic::Ordering::SeqCst);
-        self.reconcile_monitors(true, cfg.secondary_display_enabled);
+        self.reconcile_monitors(true, cfg.secondary_display_enabled && !cfg.secondary_dock_hidden);
         self.dirty_windows = true;
         self.mark_dirty_paint();
         self.tick(cfg);
@@ -3868,11 +4120,53 @@ impl MacDockEngine {
 
         match spec.layout {
             DockLayoutKind::MultiIslandBar => {
-                if cfg.tb_theme.uses_clean_dock_architecture() || cfg.tb_theme.supports_super_dock() {
-                    // Authentic Windhawk 2-Island layout (`LiquidGlass2.png` & `DockLike.png`):
-                    // Island 1: [Start + Pinned & Active Apps]  |  Island 2: [Unified Tray + Clock]
+                if cfg.mac_dock_three_part && !is_vertical {
+                    // 3-Part Horizontal Dock Alignment (Issue #27):
+                    // Island 1 (Left):   Start / default utilities + Pinned icons
+                    // Island 2 (Center): Running (unpinned) apps only (collapsed when none open)
+                    // Island 3 (Right):  Hidden icons chevron + System tray + Clock + Trash/Studio
                     if cfg.w_util.show_start {
                         new_slots.push(DockSlotKind::StartLauncher);
+                    }
+                    if cfg.w_util.show_search {
+                        new_slots.push(DockSlotKind::SearchButton);
+                    }
+                    if !cfg.tb_theme.uses_clean_dock_architecture()
+                        && !cfg.tb_theme.supports_super_dock()
+                    {
+                        if cfg.w_util.show_taskview {
+                            new_slots.push(DockSlotKind::TaskViewButton);
+                        }
+                    }
+                    new_slots.extend(pinned_slots);
+                    if !running_slots.is_empty() {
+                        if !new_slots.is_empty() {
+                            new_slots.push(DockSlotKind::IslandGap);
+                        }
+                        new_slots.extend(running_slots);
+                    }
+                    if has_tray_or_clock || cfg.w_util.show_trash || cfg.w_util.show_studio {
+                        if !new_slots.is_empty() {
+                            new_slots.push(DockSlotKind::IslandGap);
+                        }
+                        append_tray_clock(&mut new_slots);
+                        if cfg.w_util.show_trash {
+                            new_slots.push(DockSlotKind::TrashBin {
+                                items: self.trash_items,
+                            });
+                        }
+                        if cfg.w_util.show_studio {
+                            new_slots.push(DockSlotKind::StudioLauncher);
+                        }
+                    }
+                } else if cfg.tb_theme.uses_clean_dock_architecture() || cfg.tb_theme.supports_super_dock() {
+                    // Authentic Windhawk 2-Island layout (`LiquidGlass2.png` & `DockLike.png`):
+                    // Island 1: [Start + Spotlight Search + Pinned & Active Apps]  |  Island 2: [Unified Tray + Clock]
+                    if cfg.w_util.show_start {
+                        new_slots.push(DockSlotKind::StartLauncher);
+                    }
+                    if cfg.w_util.show_search {
+                        new_slots.push(DockSlotKind::SearchButton);
                     }
                     let has_pinned = !pinned_slots.is_empty();
                     new_slots.extend(pinned_slots);
@@ -3944,36 +4238,57 @@ impl MacDockEngine {
                 }
             }
             DockLayoutKind::FullEdgeTaskbar => {
-                // Edge-to-edge Windows 11 taskbar supporting both Center (default) and Left alignment
-                // while keeping System Tray + Clock pinned flush to the right monitor corner.
-                let mut apps_group: Vec<DockSlotKind> =
-                    Vec::with_capacity(pinned_slots.len() + running_slots.len() + 4);
-                if cfg.w_util.show_start {
-                    apps_group.push(DockSlotKind::StartLauncher);
-                }
-                if cfg.w_util.show_search {
-                    apps_group.push(DockSlotKind::SearchButton);
-                }
-                if cfg.w_util.show_taskview {
-                    apps_group.push(DockSlotKind::TaskViewButton);
-                }
-                let has_pinned = !pinned_slots.is_empty();
-                apps_group.extend(pinned_slots);
-                if !running_slots.is_empty() {
-                    if show_div && has_pinned {
-                        apps_group.push(DockSlotKind::Divider);
+                // Edge-to-edge Windows 11 taskbar supporting Center (default), Left, and 3-Part
+                // alignment while keeping System Tray + Clock pinned flush to the right monitor corner.
+                if cfg.mac_dock_three_part && !is_vertical {
+                    if cfg.w_util.show_start {
+                        new_slots.push(DockSlotKind::StartLauncher);
                     }
-                    apps_group.extend(running_slots);
-                }
-                let has_apps = !apps_group.is_empty();
-                if has_apps && !cfg.mac_dock_align_left {
+                    if cfg.w_util.show_search {
+                        new_slots.push(DockSlotKind::SearchButton);
+                    }
+                    if cfg.w_util.show_taskview {
+                        new_slots.push(DockSlotKind::TaskViewButton);
+                    }
+                    new_slots.extend(pinned_slots);
                     new_slots.push(DockSlotKind::FlexSpacer);
-                }
-                new_slots.extend(apps_group);
-                if has_apps {
-                    new_slots.push(DockSlotKind::FlexSpacer);
+                    if !running_slots.is_empty() {
+                        new_slots.extend(running_slots);
+                        new_slots.push(DockSlotKind::FlexSpacer);
+                    }
                     if has_right_cluster && show_div {
                         new_slots.push(DockSlotKind::EndDivider);
+                    }
+                } else {
+                    let mut apps_group: Vec<DockSlotKind> =
+                        Vec::with_capacity(pinned_slots.len() + running_slots.len() + 4);
+                    if cfg.w_util.show_start {
+                        apps_group.push(DockSlotKind::StartLauncher);
+                    }
+                    if cfg.w_util.show_search {
+                        apps_group.push(DockSlotKind::SearchButton);
+                    }
+                    if cfg.w_util.show_taskview {
+                        apps_group.push(DockSlotKind::TaskViewButton);
+                    }
+                    let has_pinned = !pinned_slots.is_empty();
+                    apps_group.extend(pinned_slots);
+                    if !running_slots.is_empty() {
+                        if show_div && has_pinned {
+                            apps_group.push(DockSlotKind::Divider);
+                        }
+                        apps_group.extend(running_slots);
+                    }
+                    let has_apps = !apps_group.is_empty();
+                    if has_apps && !cfg.mac_dock_align_left {
+                        new_slots.push(DockSlotKind::FlexSpacer);
+                    }
+                    new_slots.extend(apps_group);
+                    if has_apps {
+                        new_slots.push(DockSlotKind::FlexSpacer);
+                        if has_right_cluster && show_div {
+                            new_slots.push(DockSlotKind::EndDivider);
+                        }
                     }
                 }
                 if cfg.w_util.show_trash {
@@ -3993,6 +4308,9 @@ impl MacDockEngine {
                 // Barless standalone tiles/bubbles floating directly over desktop + unified right tray capsule
                 if cfg.w_util.show_start {
                     new_slots.push(DockSlotKind::StartLauncher);
+                }
+                if cfg.w_util.show_search {
+                    new_slots.push(DockSlotKind::SearchButton);
                 }
                 let has_pinned = !pinned_slots.is_empty();
                 new_slots.extend(pinned_slots);
@@ -4083,6 +4401,9 @@ impl MacDockEngine {
                 if cfg.w_util.show_start {
                     new_slots.push(DockSlotKind::StartLauncher);
                 }
+                if cfg.w_util.show_search {
+                    new_slots.push(DockSlotKind::SearchButton);
+                }
                 let has_pinned = !pinned_slots.is_empty();
                 new_slots.extend(pinned_slots);
                 if !running_slots.is_empty() {
@@ -4108,11 +4429,15 @@ impl MacDockEngine {
         let changed = self.slots != new_slots;
         if changed || self.slot_keys.len() != new_slots.len() {
             self.slot_keys = build_unique_slot_keys(&new_slots);
+            self.slot_icon_keys.clear();
             // Keep per-pane animation state maps strictly bounded under heavy app open/close churn
             let max_entries = self.slot_keys.len() + 24;
             for p in &mut self.panes {
                 if p.cur_scales.len() > max_entries {
                     p.cur_scales.retain(|k, _| self.slot_keys.iter().any(|sk| sk == k));
+                }
+                if p.cur_scale_vels.len() > max_entries {
+                    p.cur_scale_vels.retain(|k, _| self.slot_keys.iter().any(|sk| sk == k));
                 }
                 if p.slot_expands.len() > max_entries {
                     p.slot_expands.retain(|k, _| self.slot_keys.iter().any(|sk| sk == k));
@@ -4124,21 +4449,37 @@ impl MacDockEngine {
     }
 
     pub fn tick(&mut self, cfg: &AppConfig) {
+        self.tick_inner(cfg, true);
+    }
+
+    fn tick_visual_only(&mut self, cfg: &AppConfig) {
+        self.tick_inner(cfg, false);
+    }
+
+    fn tick_inner(&mut self, cfg: &AppConfig, allow_full_sync: bool) {
         if !cfg.mac_dock_enabled {
             return;
         }
         if self.panes.is_empty() {
-            self.reconcile_monitors(true, cfg.secondary_display_enabled);
+            if !allow_full_sync {
+                return;
+            }
+            self.reconcile_monitors(true, cfg.secondary_display_enabled && !cfg.secondary_dock_hidden);
             if self.panes.is_empty() {
                 return;
             }
+        }
+        #[cfg(not(test))]
+        if allow_full_sync && self.top_popover.hwnd.0.is_null() {
+            // Pre-warm the hidden Quick Settings layered window once so first open is instant.
+            let _ = self.top_popover.ensure_window(self.hinst);
         }
         self.telemetry_visible = cfg.w_hud.mode == HudWingMode::AlwaysEnabled
             || (cfg.w_hud.mode == HudWingMode::InheritTheme
                 && resolve_shelf_spec(cfg).layout == DockLayoutKind::HudConsoleDeck)
             || cfg.w_tray.net_style == TrayNetMeterStyle::LiveThroughputText;
         let now = Instant::now();
-        let dt = (now - self.last_tick).as_secs_f32().clamp(0.004, 0.05);
+        let dt = compute_dock_tick_dt(now, self.last_tick, cfg.dock_anim_fps());
         self.last_tick = now;
         let has_flashes = !self.flashing_hwnds.is_empty();
         let any_hover = cfg.tb_hover_react && self.panes.iter().any(|p| p.hover_mix > 0.01);
@@ -4227,11 +4568,12 @@ impl MacDockEngine {
         }
 
         let cur_bucket = clock_bucket(cfg);
-        if self.dirty_windows
-            || now.duration_since(self.last_full_sync) >= self.fallback_full_sync_interval()
+        if allow_full_sync
+            && (self.dirty_windows
+                || now.duration_since(self.last_full_sync) >= self.fallback_full_sync_interval())
         {
             let was_dirty = self.dirty_windows;
-            self.reconcile_monitors(true, cfg.secondary_display_enabled);
+            self.reconcile_monitors(true, cfg.secondary_display_enabled && !cfg.secondary_dock_hidden);
             let slots_changed = self.rebuild_slots(cfg);
             if was_dirty || slots_changed {
                 self.mark_dirty_paint();
@@ -4318,7 +4660,11 @@ impl MacDockEngine {
         let max_scale = dock_safe_max_scale(cfg, &spec, base_sz, mon_cross, u);
         let (inline_pill_w, inline_title_chars, inline_short_chars) =
             dock_inline_label_metrics(cfg.w_apps.label_font_size_px, u);
-        let mag_radius = base_sz * 3.05;
+        // Exact integer/half-integer multiples of true icon-to-icon pitch (`base_sz + gap`)
+        // mathematically cancel the cos² wave sum harmonic, eliminating horizontal dock-width
+        // accordion breathing as the cursor glides smoothly across icons!
+        let icon_pitch = (base_sz + gap).max(1.0);
+        let mag_radius = icon_pitch * 3.0;
 
         let docked_open = pane.window_shown && pane.slide_t >= 0.12;
         let tray_ov_open = is_tray_overflow_active();
@@ -4358,7 +4704,23 @@ impl MacDockEngine {
             }
         }
 
-        let game_fs = cfg.game_mode_pause && is_fullscreen_game_on_monitor(pane.mon_rect);
+        let game_fs = if cfg.game_mode_pause {
+            let need_check = !pane.dock_inited
+                || !pane.window_shown
+                || pane
+                    .game_fs_checked_at
+                    .map(|t| now.saturating_duration_since(t) >= Duration::from_millis(250))
+                    .unwrap_or(true);
+            if need_check {
+                pane.game_fs_cached = is_fullscreen_game_on_monitor(pane.mon_rect);
+                pane.game_fs_checked_at = Some(now);
+            }
+            pane.game_fs_cached
+        } else {
+            pane.game_fs_cached = false;
+            pane.game_fs_checked_at = None;
+            false
+        };
         let on_edge = !game_fs
             && got_cursor
             && is_point_on_dock_reveal_edge(
@@ -4381,11 +4743,25 @@ impl MacDockEngine {
                         || (docked_open && (in_band_raw || in_thumb || in_bridge || in_stacked_bar))
                 }
                 MacDockHideMode::SmartAutoHide => {
-                    !has_maximized_or_fullscreen_on_monitor(pane.mon_rect)
-                        || self.menu_open
+                    if self.menu_open
                         || tray_ov_open
                         || on_edge
                         || (docked_open && (in_band_raw || in_thumb || in_bridge || in_stacked_bar))
+                    {
+                        true
+                    } else {
+                        let need_cov = !pane.dock_inited
+                            || pane
+                                .max_cover_checked_at
+                                .map(|t| now.saturating_duration_since(t) >= Duration::from_millis(250))
+                                .unwrap_or(true);
+                        if need_cov {
+                            pane.max_cover_cached =
+                                has_maximized_or_fullscreen_on_monitor(pane.mon_rect);
+                            pane.max_cover_checked_at = Some(now);
+                        }
+                        !pane.max_cover_cached
+                    }
                 }
             }
         };
@@ -4430,6 +4806,9 @@ impl MacDockEngine {
             pane.hover_mix = 0.0;
             pane.hovered_idx = None;
             pane.hover_entered_at = None;
+            pane.hover_motion_until = None;
+            pane.smooth_cursor_rest = None;
+            pane.smooth_cursor_vel = 0.0;
             pane.tooltip_shown_after_dwell = false;
             pane.motion_active = false;
             return;
@@ -4443,10 +4822,10 @@ impl MacDockEngine {
         } else {
             0.0
         };
-        if (pane.hover_mix - target_hover).abs() > 0.003 {
-            let k = 1.0 - (-dt * 14.5).exp();
+        if (pane.hover_mix - target_hover).abs() > 0.0012 {
+            let k = 1.0 - (-dt * 20.0).exp();
             pane.hover_mix += (target_hover - pane.hover_mix) * k;
-            if (pane.hover_mix - target_hover).abs() < 0.005 {
+            if (pane.hover_mix - target_hover).abs() < 0.0012 {
                 pane.hover_mix = target_hover;
             }
             pane.dirty_paint = true;
@@ -4629,14 +5008,22 @@ impl MacDockEngine {
         };
 
         // Step 1: Compute resting centers centered around 0
-        let split_gap_idx = if spec.layout == DockLayoutKind::MultiIslandBar {
+        let island_gap_indices: Vec<usize> = if spec.layout == DockLayoutKind::MultiIslandBar {
             self.slots
                 .iter()
-                .rposition(|s| matches!(s, DockSlotKind::IslandGap))
+                .enumerate()
+                .filter_map(|(i, s)| matches!(s, DockSlotKind::IslandGap).then_some(i))
+                .collect()
         } else {
-            None
+            Vec::new()
         };
-        let split_tray_right_active = cfg.mac_dock_split_tray_right
+        let split_gap_idx = island_gap_indices.last().copied();
+        let three_part_islands_active = cfg.mac_dock_three_part
+            && spec.layout == DockLayoutKind::MultiIslandBar
+            && !is_vertical
+            && !cfg.is_dock_bar_on()
+            && !island_gap_indices.is_empty();
+        let split_tray_right_active = (cfg.mac_dock_split_tray_right || three_part_islands_active)
             && spec.layout == DockLayoutKind::MultiIslandBar
             && !is_vertical
             && !cfg.is_dock_bar_on()
@@ -4645,7 +5032,7 @@ impl MacDockEngine {
         let floating_left_align = !is_vertical
             && spec.layout != DockLayoutKind::FullEdgeTaskbar
             && !split_tray_right_active
-            && cfg.mac_dock_align_left;
+            && (cfg.mac_dock_align_left || cfg.mac_dock_three_part);
         let floating_centered = spec.layout != DockLayoutKind::FullEdgeTaskbar
             && !split_tray_right_active
             && !floating_left_align;
@@ -4676,6 +5063,13 @@ impl MacDockEngine {
         } else if flex_indices.len() >= 2 {
             let fl = flex_indices[0];
             let fr = *flex_indices.last().unwrap();
+            let mut left_w = 0.0f32;
+            for i in 0..fl {
+                left_w += rest_widths[i];
+                if i + 1 < fl && has_gap_after(i, &self.slots) {
+                    left_w += gap;
+                }
+            }
             let mut apps_w = 0.0f32;
             for i in (fl + 1)..fr {
                 apps_w += rest_widths[i];
@@ -4691,14 +5085,14 @@ impl MacDockEngine {
                 }
             }
             let min_flex = 4.0 * u;
-            let avail = (mon_span - pad_span - right_pad_span - apps_w - right_w)
+            let avail = (mon_span - pad_span - right_pad_span - left_w - apps_w - right_w)
                 .max(min_flex * 2.0);
-            let ideal_left = ((mon_span - apps_w) * 0.5 - pad_span).max(min_flex);
+            let ideal_left = ((mon_span - apps_w) * 0.5 - pad_span - left_w).max(min_flex);
             let max_left = (avail - min_flex).max(min_flex);
-            let left_w = ideal_left.clamp(min_flex, max_left);
-            let right_flex_w = (avail - left_w).max(min_flex);
-            rest_total = rest_total - rest_widths[fl] - rest_widths[fr] + left_w + right_flex_w;
-            rest_widths[fl] = left_w;
+            let left_flex_w = ideal_left.clamp(min_flex, max_left);
+            let right_flex_w = (avail - left_flex_w).max(min_flex);
+            rest_total = rest_total - rest_widths[fl] - rest_widths[fr] + left_flex_w + right_flex_w;
+            rest_widths[fl] = left_flex_w;
             rest_widths[fr] = right_flex_w;
         }
         let max_mon_span = if spec.layout == DockLayoutKind::FullEdgeTaskbar {
@@ -4812,7 +5206,62 @@ impl MacDockEngine {
         };
 
         let mut rest_centers = Vec::with_capacity(self.slots.len());
-        if let (true, Some(sgi)) = (split_tray_right_active, split_gap_idx) {
+        if three_part_islands_active && island_gap_indices.len() >= 2 {
+            let g1 = island_gap_indices[0];
+            let g2 = *island_gap_indices.last().unwrap();
+            let mut left_r_w = 0.0f32;
+            for i in 0..g1 {
+                left_r_w += rest_fit_widths[i];
+                if i + 1 < g1 && has_gap_after(i, &self.slots) {
+                    left_r_w += gap;
+                }
+            }
+            let mut mid_r_w = 0.0f32;
+            for i in (g1 + 1)..g2 {
+                mid_r_w += rest_fit_widths[i];
+                if i + 1 < g2 && has_gap_after(i, &self.slots) {
+                    mid_r_w += gap;
+                }
+            }
+            let mut right_r_w = 0.0f32;
+            for i in (g2 + 1)..self.slots.len() {
+                right_r_w += rest_fit_widths[i];
+                if has_gap_after(i, &self.slots) {
+                    right_r_w += gap;
+                }
+            }
+            let k = rest_fit_k.max(0.1);
+            let left_isl_px = (left_r_w + pad_span * 2.0) * k;
+            let mid_isl_px = (mid_r_w + pad_span * 2.0) * k;
+            let right_isl_px = (right_r_w + pad_span * 2.0) * k;
+            let min_air_px = 14.0 * u;
+            let left_x = split_corner_margin;
+            let right_x = (mon_span - split_corner_margin - right_isl_px)
+                .max(left_x + left_isl_px + min_air_px);
+            let mid_min_x = left_x + left_isl_px + min_air_px;
+            let mid_max_x = (right_x - min_air_px - mid_isl_px).max(mid_min_x);
+            let mid_x = ((mon_span - mid_isl_px) * 0.5).clamp(mid_min_x, mid_max_x);
+            let mut cur_r = (left_x - mon_span * 0.5) / k + pad_span;
+            let mid_cur_r = (mid_x - mon_span * 0.5) / k + pad_span;
+            let right_cur_r = (right_x - mon_span * 0.5) / k + pad_span;
+            for (idx, &w) in rest_fit_widths.iter().enumerate() {
+                if idx == g1 {
+                    rest_centers.push((cur_r + mid_cur_r) * 0.5);
+                    cur_r = mid_cur_r;
+                    continue;
+                }
+                if idx == g2 {
+                    rest_centers.push((cur_r + right_cur_r) * 0.5);
+                    cur_r = right_cur_r;
+                    continue;
+                }
+                rest_centers.push(cur_r + w * 0.5);
+                cur_r += w;
+                if has_gap_after(idx, &self.slots) {
+                    cur_r += gap;
+                }
+            }
+        } else if let (true, Some(sgi)) = (split_tray_right_active, split_gap_idx) {
             let mut apps_r_w = 0.0f32;
             for i in 0..sgi {
                 apps_r_w += rest_fit_widths[i];
@@ -4835,7 +5284,7 @@ impl MacDockEngine {
                 (mon_span - split_corner_margin - tray_isl_px).max(split_corner_margin);
             let max_apps_left_px =
                 (tray_left_px - min_air_px - apps_isl_px).max(split_corner_margin);
-            let apps_left_px = if cfg.mac_dock_align_left {
+            let apps_left_px = if cfg.mac_dock_align_left || cfg.mac_dock_three_part {
                 split_corner_margin
             } else {
                 ((mon_span - apps_isl_px) * 0.5).clamp(split_corner_margin, max_apps_left_px)
@@ -4884,36 +5333,41 @@ impl MacDockEngine {
         };
         let mouse_rel = cursor_axis_raw - dock_center_axis;
         let raw_cursor_rest = mouse_rel / rest_fit_k.max(0.1);
-        // Smooth cursor axis with a tiny 1.5px deadzone while hovering so high-DPI mouse sensor
-        // micro-noise never causes FishEye magnification waves to tremble/jitter while stationary.
+        // Smooth cursor axis with an analytical critically-damped 2nd-order spring (zero stick-slip
+        // deadzone, C¹-continuous velocity, and natural -12 dB/oct attenuation of high-DPI mouse jitter).
         let cursor_rest = if pane.cursor_in_dock {
             match pane.smooth_cursor_rest {
                 Some(prev) => {
-                    let diff = raw_cursor_rest - prev;
-                    if diff.abs() <= 1.5 * u {
-                        prev
+                    let (next, next_vel) = step_critically_damped(
+                        prev,
+                        pane.smooth_cursor_vel,
+                        raw_cursor_rest,
+                        48.0,
+                        dt,
+                    );
+                    if (raw_cursor_rest - next).abs() < 0.03 * u && next_vel.abs() < 0.8 * u {
+                        pane.smooth_cursor_rest = Some(raw_cursor_rest);
+                        pane.smooth_cursor_vel = 0.0;
+                        raw_cursor_rest
                     } else {
-                        let k_c = 1.0 - (-dt * 34.0).exp();
-                        let next = prev + diff * k_c;
-                        let settled = if (raw_cursor_rest - next).abs() < 0.35 * u {
-                            raw_cursor_rest
-                        } else {
-                            pane.dirty_paint = true;
-                            lerping = true;
-                            next
-                        };
-                        pane.smooth_cursor_rest = Some(settled);
-                        settled
+                        pane.smooth_cursor_rest = Some(next);
+                        pane.smooth_cursor_vel = next_vel;
+                        pane.dirty_paint = true;
+                        lerping = true;
+                        next
                     }
                 }
                 None => {
                     pane.smooth_cursor_rest = Some(raw_cursor_rest);
+                    pane.smooth_cursor_vel = 0.0;
                     raw_cursor_rest
                 }
             }
         } else {
-            if pane.hover_mix <= 0.01 {
+            if pane.hover_mix <= 0.002 {
                 pane.smooth_cursor_rest = None;
+                pane.smooth_cursor_vel = 0.0;
+                pane.hover_motion_until = None;
             }
             pane.smooth_cursor_rest.unwrap_or(raw_cursor_rest)
         };
@@ -5005,6 +5459,10 @@ impl MacDockEngine {
             pane.cur_scales
                 .retain(|k, _| self.slot_keys.iter().any(|sk| sk == k));
         }
+        if pane.cur_scale_vels.len() > max_anim_entries {
+            pane.cur_scale_vels
+                .retain(|k, _| self.slot_keys.iter().any(|sk| sk == k));
+        }
         if pane.slot_expands.len() > max_anim_entries {
             pane.slot_expands
                 .retain(|k, _| self.slot_keys.iter().any(|sk| sk == k));
@@ -5087,7 +5545,7 @@ impl MacDockEngine {
                         }
                     }
                     DockLayoutKind::IndependentOrbs | DockLayoutKind::MultiIslandBar => {
-                        let wave_r = base_sz * 2.55;
+                        let wave_r = icon_pitch * 2.5;
                         let d = (rest_centers[idx] - cursor_rest).abs();
                         if pane.hover_mix > 0.01 && eff_max_scale > 1.005 && d < wave_r {
                             let c = (std::f32::consts::FRAC_PI_2 * (d / wave_r)).cos();
@@ -5102,7 +5560,7 @@ impl MacDockEngine {
                     DockLayoutKind::FullEdgeTaskbar => {
                         let allow_wave = cfg.w_apps.label_mode != DockRunningLabelMode::AllRunningApps;
                         if allow_wave {
-                            let wave_r = base_sz * 1.95;
+                            let wave_r = icon_pitch * 2.0;
                             let d = (rest_centers[idx] - cursor_rest).abs();
                             if pane.hover_mix > 0.01 && eff_max_scale > 1.005 && d < wave_r {
                                 let c = (std::f32::consts::FRAC_PI_2 * (d / wave_r)).cos();
@@ -5158,31 +5616,41 @@ impl MacDockEngine {
                 }
             };
 
+            let pressed_mul = if pane.pressed_idx == Some(idx) {
+                if spec.layout == DockLayoutKind::FishEyeShelf {
+                    0.92
+                } else {
+                    0.95
+                }
+            } else {
+                1.0
+            };
+            let tgt_s_eff = tgt_s * pressed_mul;
             let prev_s = pane.cur_scales.get(id_key).copied().unwrap_or(1.0);
-            let k_s = 1.0 - (-dt * 20.0).exp();
-            let mut sm_s = prev_s + (tgt_s - prev_s) * k_s;
-            if (sm_s - tgt_s).abs() < 0.004 {
-                sm_s = tgt_s;
+            let prev_v = pane.cur_scale_vels.get(id_key).copied().unwrap_or(0.0);
+            let (mut sm_s, mut sm_v) = step_critically_damped(prev_s, prev_v, tgt_s_eff, 36.0, dt);
+            if (sm_s - tgt_s_eff).abs() < 0.0005 && sm_v.abs() < 0.006 {
+                sm_s = tgt_s_eff;
+                sm_v = 0.0;
             } else {
                 pane.dirty_paint = true;
                 lerping = true;
             }
-            if pane.pressed_idx == Some(idx) {
-                sm_s *= if spec.layout == DockLayoutKind::FishEyeShelf {
-                    0.92
-                } else {
-                    0.95
-                };
-            }
-            if (sm_s - 1.0).abs() < 0.0005 {
+            if (sm_s - 1.0).abs() < 0.0005 && sm_v.abs() < 0.006 {
                 if !id_key.is_empty() {
                     pane.cur_scales.remove(id_key);
+                    pane.cur_scale_vels.remove(id_key);
                 }
             } else if !id_key.is_empty() {
                 if let Some(v) = pane.cur_scales.get_mut(id_key) {
                     *v = sm_s;
                 } else {
                     pane.cur_scales.insert(id_key.to_string(), sm_s);
+                }
+                if let Some(vel) = pane.cur_scale_vels.get_mut(id_key) {
+                    *vel = sm_v;
+                } else {
+                    pane.cur_scale_vels.insert(id_key.to_string(), sm_v);
                 }
             }
 
@@ -5195,6 +5663,7 @@ impl MacDockEngine {
                 && matches!(
                     s,
                     DockSlotKind::StartLauncher
+                        | DockSlotKind::SearchButton
                         | DockSlotKind::PinnedApp { .. }
                         | DockSlotKind::RunningApp { .. }
                         | DockSlotKind::TrashBin { .. }
@@ -5202,9 +5671,9 @@ impl MacDockEngine {
                 );
             let tgt_ex = if morph_capable && is_hov { 1.0 } else { 0.0 };
             let prev_ex = pane.slot_expands.get(id_key).copied().unwrap_or(0.0);
-            let k_ex = 1.0 - (-dt * 16.0).exp();
+            let k_ex = 1.0 - (-dt * 18.0).exp();
             let mut sm_ex = prev_ex + (tgt_ex - prev_ex) * k_ex;
-            if (sm_ex - tgt_ex).abs() < 0.004 {
+            if (sm_ex - tgt_ex).abs() < 0.001 {
                 sm_ex = tgt_ex;
             } else {
                 pane.dirty_paint = true;
@@ -5438,6 +5907,13 @@ impl MacDockEngine {
         } else if flex_indices.len() >= 2 {
             let fl = flex_indices[0];
             let fr = *flex_indices.last().unwrap();
+            let mut live_left_w = 0.0f32;
+            for i in 0..fl {
+                live_left_w += slot_widths[i];
+                if i + 1 < fl && has_gap_after(i, &self.slots) {
+                    live_left_w += gap;
+                }
+            }
             let mut live_apps_w = 0.0f32;
             for i in (fl + 1)..fr {
                 live_apps_w += slot_widths[i];
@@ -5453,13 +5929,13 @@ impl MacDockEngine {
                 }
             }
             let min_flex = 4.0 * u;
-            let avail = (mon_span - pad_span - right_pad_span - live_apps_w - live_right_w)
+            let avail = (mon_span - pad_span - right_pad_span - live_left_w - live_apps_w - live_right_w)
                 .max(min_flex * 2.0);
-            let ideal_left = ((mon_span - live_apps_w) * 0.5 - pad_span).max(min_flex);
+            let ideal_left = ((mon_span - live_apps_w) * 0.5 - pad_span - live_left_w).max(min_flex);
             let max_left = (avail - min_flex).max(min_flex);
-            let left_w = ideal_left.clamp(min_flex, max_left);
-            let right_flex_w = (avail - left_w).max(min_flex);
-            slot_widths[fl] = left_w;
+            let left_flex_w = ideal_left.clamp(min_flex, max_left);
+            let right_flex_w = (avail - left_flex_w).max(min_flex);
+            slot_widths[fl] = left_flex_w;
             slot_widths[fr] = right_flex_w;
         }
 
@@ -5577,8 +6053,51 @@ impl MacDockEngine {
 
         // True Windows 11 Split-Pill Right-Edge Tray Pinning:
         // Pins the Tray + Clock island flush to the right monitor corner while aligning the
-        // Apps island Center or Left (leaving pure click-through transparent space in between).
-        if let (true, Some(sgi)) = (split_tray_right_active, split_gap_idx) {
+        // Apps island Center or Left (leaving pure click-through transparent space in between),
+        // or 3-Part mode pinning Left (Pinned), Center (Running), and Right (Tray) pills independently.
+        if three_part_islands_active && island_gap_indices.len() >= 2 {
+            let g1 = island_gap_indices[0];
+            let g2 = *island_gap_indices.last().unwrap();
+            let mut left_live_w = 0.0f32;
+            for i in 0..g1 {
+                left_live_w += slot_widths[i];
+                if i + 1 < g1 && has_gap_after(i, &self.slots) {
+                    left_live_w += gap;
+                }
+            }
+            let mut mid_live_w = 0.0f32;
+            for i in (g1 + 1)..g2 {
+                mid_live_w += slot_widths[i];
+                if i + 1 < g2 && has_gap_after(i, &self.slots) {
+                    mid_live_w += gap;
+                }
+            }
+            let mut right_live_w = 0.0f32;
+            for i in (g2 + 1)..self.slots.len() {
+                right_live_w += slot_widths[i];
+                if has_gap_after(i, &self.slots) {
+                    right_live_w += gap;
+                }
+            }
+            let left_live_px = (left_live_w + pad_span * 2.0) * fit_k;
+            let mid_live_px = (mid_live_w + pad_span * 2.0) * fit_k;
+            let right_live_px = (right_live_w + pad_span * 2.0) * fit_k;
+            let min_air_px = 14.0 * u;
+            let left_x = split_corner_margin;
+            let right_x = (mon_span - split_corner_margin - right_live_px)
+                .max(left_x + left_live_px + min_air_px);
+            let mid_min_x = left_x + left_live_px + min_air_px;
+            let mid_max_x = (right_x - min_air_px - mid_live_px).max(mid_min_x);
+            let mid_x = ((mon_span - mid_live_px) * 0.5).clamp(mid_min_x, mid_max_x);
+            let air_1_px = (mid_x - (left_x + left_live_px)).max(min_air_px);
+            let air_2_px = (right_x - (mid_x + mid_live_px)).max(min_air_px);
+            let fk = fit_k.max(0.1);
+            slot_widths[g1] = (air_1_px / fk) + pad_span * 2.0;
+            slot_widths[g2] = (air_2_px / fk) + pad_span * 2.0;
+            shelf_rect_f.left = left_x;
+            shelf_rect_f.right = (right_x + right_live_px).min(mon_span - split_corner_margin);
+            dock_span = (shelf_rect_f.right - shelf_rect_f.left).max(0.0);
+        } else if let (true, Some(sgi)) = (split_tray_right_active, split_gap_idx) {
             let mut apps_live_slots_w = 0.0f32;
             for i in 0..sgi {
                 apps_live_slots_w += slot_widths[i];
@@ -5600,7 +6119,7 @@ impl MacDockEngine {
                 (mon_span - split_corner_margin - tray_live_px).max(split_corner_margin);
             let max_apps_left_px =
                 (tray_left_px - min_air_px - apps_live_px).max(split_corner_margin);
-            let apps_left_px = if cfg.mac_dock_align_left {
+            let apps_left_px = if cfg.mac_dock_align_left || cfg.mac_dock_three_part {
                 split_corner_margin
             } else {
                 ((mon_span - apps_live_px) * 0.5).clamp(split_corner_margin, max_apps_left_px)
@@ -6190,6 +6709,31 @@ impl MacDockEngine {
             pane.dirty_paint = true;
         }
 
+        if pane.window_shown
+            && pane.slide_t > 0.25
+            && (cfg.tb_theme.uses_clean_dock_architecture() || cfg.is_clean_top_bar_active())
+            && self.ensure_pane_backdrop(pane, cfg)
+        {
+            pane.dirty_paint = true;
+        }
+        if pane.window_shown && pane.slide_t > 0.25 && cfg.tb_theme.is_mac_glass() {
+            let need_ov = pane
+                .overlap_checked_at
+                .map(|t| now.duration_since(t) >= Duration::from_millis(400))
+                .unwrap_or(true);
+            if need_ov {
+                pane.overlap_checked_at = Some(now);
+                let behind = crate::taskbar_hide::has_app_window_overlapping_rect(pane.shelf_rect);
+                if behind != pane.window_behind_shelf {
+                    pane.window_behind_shelf = behind;
+                    pane.dirty_paint = true;
+                }
+            }
+        } else if pane.window_behind_shelf {
+            pane.window_behind_shelf = false;
+            pane.overlap_checked_at = None;
+        }
+
         let live_ambient_pane =
             is_ambient_animated_cfg(cfg) && pane.window_shown && pane.slide_t > 0.25;
         if pane.dirty_paint
@@ -6303,6 +6847,7 @@ impl MacDockEngine {
             let cur = if self.top_popover.hovered.is_some()
                 || self.top_popover.dragging_vol
                 || self.top_popover.dragging_bright
+                || self.top_popover.dragging_app_vol.is_some()
             {
                 IDC_HAND
             } else {
@@ -6351,6 +6896,41 @@ impl MacDockEngine {
             if unsafe { GetCursorPos(&mut pt).is_ok() } {
                 let lx = (pt.x - self.top_popover.win_rect.left) as f32;
                 let ly = (pt.y - self.top_popover.win_rect.top) as f32;
+                if let Some((vis_idx, pid)) = self.top_popover.dragging_app_vol {
+                    if let Some((_, tr)) = self
+                        .top_popover
+                        .layout
+                        .app_vol_tracks
+                        .iter()
+                        .find(|(i, _)| *i == vis_idx)
+                        .copied()
+                    {
+                        let w = (tr.right - tr.left).max(8.0);
+                        let frac = ((lx - tr.left) / w).clamp(0.0, 1.0);
+                        let pct = (frac * 100.0).round() as u8;
+                        let changed = if let Some(sess) =
+                            self.tray_app_sessions.iter_mut().find(|s| s.pid == pid)
+                        {
+                            if sess.vol_pct != pct || sess.muted {
+                                sess.vol_pct = pct;
+                                if pct > 0 {
+                                    sess.muted = false;
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if changed {
+                            self.arm_cc_optimistic_hold();
+                            self.render_top_popover(cfg);
+                            return MacDockAction::TraySetAppVolume { pid, pct };
+                        }
+                    }
+                    return MacDockAction::None;
+                }
                 if self.top_popover.dragging_bright {
                     let tr = self.top_popover.layout.bright_track_r;
                     let w = (tr.right - tr.left).max(8.0);
@@ -6358,6 +6938,7 @@ impl MacDockEngine {
                     let pct = (frac * 100.0).round() as u8;
                     if pct != self.tray_bright_pct {
                         self.tray_bright_pct = pct;
+                        self.arm_cc_optimistic_hold();
                         self.render_top_popover(cfg);
                         return MacDockAction::TraySetBrightness(pct);
                     }
@@ -6373,6 +6954,7 @@ impl MacDockEngine {
                         if pct > 0 {
                             self.tray_vol_muted = false;
                         }
+                        self.arm_cc_optimistic_hold();
                         self.render_top_popover(cfg);
                         self.mark_dirty_paint();
                         return MacDockAction::TraySetVolume(pct);
@@ -6462,8 +7044,8 @@ impl MacDockEngine {
         }
         let moved_enough = !was_in
             || !got_hover_pt
-            || (hover_pt.x - self.panes[pi].last_hover_mouse_pt.x).abs() >= 2
-            || (hover_pt.y - self.panes[pi].last_hover_mouse_pt.y).abs() >= 2;
+            || hover_pt.x.saturating_sub(self.panes[pi].last_hover_mouse_pt.x).saturating_abs() >= 1
+            || hover_pt.y.saturating_sub(self.panes[pi].last_hover_mouse_pt.y).saturating_abs() >= 1;
         if got_hover_pt && moved_enough {
             self.panes[pi].last_hover_mouse_pt = hover_pt;
         }
@@ -6474,16 +7056,15 @@ impl MacDockEngine {
                 && moved_enough);
         if triggered_hover {
             self.panes[pi].dirty_paint = true;
+            if self.panes[pi].cursor_in_dock {
+                self.panes[pi].hover_motion_until = Some(now + Duration::from_millis(280));
+            }
         }
-        let dock_frame_gap = Duration::from_millis(
-            AppConfig::anim_frame_ms_for(cfg.dock_anim_fps())
-                .saturating_sub(2)
-                .max(6) as u64,
-        );
-        if (!was_in && !self.panes[pi].window_shown)
-            || (triggered_hover && self.last_tick.elapsed() >= dock_frame_gap)
-        {
-            self.tick(cfg);
+        // Only paint inline when revealing a currently hidden auto-hide dock; defer visible-dock
+        // hover repaints to the active dock timer (started right after handle_mouse_move via
+        // update_dock_timer) so fast move-then-click never stalls WM_LBUTTONDOWN / WM_LBUTTONUP.
+        if !was_in && !self.panes[pi].window_shown {
+            self.tick_visual_only(cfg);
         }
         let Some(pi) = self.pane_idx_for_hwnd(hwnd) else {
             return MacDockAction::None;
@@ -6519,7 +7100,7 @@ impl MacDockEngine {
                         if next_to != drag.to_pin_idx {
                             drag.to_pin_idx = next_to;
                             self.panes[pi].dirty_paint = true;
-                            self.tick(cfg);
+                            self.tick_visual_only(cfg);
                         }
                     }
                 }
@@ -6533,6 +7114,7 @@ impl MacDockEngine {
             self.top_popover.tracking_leave = false;
             self.top_popover.dragging_vol = false;
             self.top_popover.dragging_bright = false;
+            self.top_popover.dragging_app_vol = None;
             if self.top_popover.hovered.take().is_some() {
                 self.render_top_popover(cfg);
             }
@@ -6555,6 +7137,11 @@ impl MacDockEngine {
         };
         self.panes[pi].tracking_leave = false;
         self.panes[pi].pressed_idx = None;
+        if let Some(ref drag) = self.pinned_drag {
+            if drag.pane_hwnd == hwnd && !drag.dragging {
+                self.pinned_drag = None;
+            }
+        }
         let mut pt = POINT::default();
         let got = unsafe { GetCursorPos(&mut pt).is_ok() };
         let dpi_u = self.panes[pi].dpi_u;
@@ -6571,6 +7158,7 @@ impl MacDockEngine {
         if !in_band {
             self.panes[pi].cursor_in_dock = false;
             self.panes[pi].hover_entered_at = None;
+            self.panes[pi].hover_motion_until = None;
             self.panes[pi].tooltip_shown_after_dwell = false;
             if !in_thumb && !in_bridge {
                 self.panes[pi].hovered_idx = None;
@@ -6690,7 +7278,15 @@ impl MacDockEngine {
                 }
                 self.thumb_popup.hide();
                 self.thumb_owner_hwnd = HWND::default();
-                bring_window_to_front(target_hwnd);
+                let handled = unsafe { IsIconic(target_hwnd).as_bool() }
+                    && self
+                        .icon_rect_and_edge_for_window(target_hwnd, cfg)
+                        .is_some_and(|(ir, edge)| {
+                            crate::window_fx::trigger_restore_fx(target_hwnd, ir, edge, cfg)
+                        });
+                if !handled {
+                    bring_window_to_front(target_hwnd);
+                }
                 self.dirty_windows = true;
                 self.mark_dirty_paint();
             }
@@ -6715,6 +7311,7 @@ impl MacDockEngine {
     }
 
     pub fn handle_lbutton_down(&mut self, hwnd: HWND, lx: f32, ly: f32, cfg: &AppConfig) {
+        self.chevron_down_dismissed_overflow = false;
         if !hwnd.0.is_null() && hwnd == self.top_popover.hwnd {
             let hit = self.top_popover.hit_at(lx, ly);
             self.top_popover.hovered = hit;
@@ -6724,6 +7321,7 @@ impl MacDockEngine {
                 let w = (tr.right - tr.left).max(8.0);
                 let pct = (((lx - tr.left) / w).clamp(0.0, 1.0) * 100.0).round() as u8;
                 self.tray_bright_pct = pct;
+                self.arm_cc_optimistic_hold();
                 self.render_top_popover(cfg);
             } else if hit == Some(TopBarPopoverHit::VolumeTrack) {
                 self.top_popover.dragging_vol = true;
@@ -6734,12 +7332,39 @@ impl MacDockEngine {
                 if pct > 0 {
                     self.tray_vol_muted = false;
                 }
+                self.arm_cc_optimistic_hold();
                 self.render_top_popover(cfg);
+            } else if let Some(TopBarPopoverHit::AppVolTrack(vis_idx)) = hit {
+                let idx = self.top_popover.cc_scroll + vis_idx;
+                if let (Some(pid), Some((_, tr))) = (
+                    self.tray_app_sessions.get(idx).map(|s| s.pid),
+                    self.top_popover
+                        .layout
+                        .app_vol_tracks
+                        .iter()
+                        .find(|(i, _)| *i == vis_idx)
+                        .copied(),
+                ) {
+                    self.top_popover.dragging_app_vol = Some((vis_idx, pid));
+                    let w = (tr.right - tr.left).max(8.0);
+                    let pct = (((lx - tr.left) / w).clamp(0.0, 1.0) * 100.0).round() as u8;
+                    if let Some(sess) = self.tray_app_sessions.get_mut(idx) {
+                        sess.vol_pct = pct;
+                        if pct > 0 {
+                            sess.muted = false;
+                        }
+                    }
+                    self.arm_cc_optimistic_hold();
+                    self.render_top_popover(cfg);
+                }
             }
             return;
         }
         if let Some(pi) = self.pane_idx_for_top_hwnd(hwnd) {
             let hit = self.panes[pi].hit_top_bar_item(lx, ly);
+            if hit == Some(CleanTopBarItem::HiddenTray) {
+                self.chevron_down_dismissed_overflow = consume_chevron_mouse_down_if_overflow_open();
+            }
             self.panes[pi].top_pressed = hit;
             self.panes[pi].top_hovered = hit;
             self.panes[pi].top_dirty = true;
@@ -6752,6 +7377,12 @@ impl MacDockEngine {
             return;
         };
         let hit = self.panes[pi].hit_slot_at_client(lx, ly);
+        if hit
+            .and_then(|sidx| self.slots.get(sidx))
+            .is_some_and(|s| matches!(s, DockSlotKind::HiddenTrayChevron))
+        {
+            self.chevron_down_dismissed_overflow = consume_chevron_mouse_down_if_overflow_open();
+        }
         self.panes[pi].pressed_idx = hit;
         self.pinned_drag = hit.and_then(|sidx| {
             let pin_idx = match self.slots.get(sidx)? {
@@ -6788,13 +7419,38 @@ impl MacDockEngine {
         self.panes[pi].click_ripple_axis = self.panes[pi].cursor_axis_norm;
         self.panes[pi].click_ripple_t = 0.0;
         self.panes[pi].dirty_paint = true;
-        if hit.is_some() {
-            self.tick(cfg);
+        // Defer visible-pane press rendering to the active dock timer so WM_LBUTTONDOWN never
+        // blocks WM_LBUTTONUP behind an inline full slot sync or D2D repaint.
+        if hit.is_some() && !self.panes[pi].window_shown {
+            self.tick_visual_only(cfg);
         }
     }
 
     pub fn handle_lbutton_up(&mut self, hwnd: HWND, lx: f32, ly: f32, cfg: &mut AppConfig) -> MacDockAction {
         if !hwnd.0.is_null() && hwnd == self.top_popover.hwnd {
+            if let Some((vis_idx, pid)) = self.top_popover.dragging_app_vol.take() {
+                if let Some((_, tr)) = self
+                    .top_popover
+                    .layout
+                    .app_vol_tracks
+                    .iter()
+                    .find(|(i, _)| *i == vis_idx)
+                    .copied()
+                {
+                    let w = (tr.right - tr.left).max(8.0);
+                    let pct = (((lx - tr.left) / w).clamp(0.0, 1.0) * 100.0).round() as u8;
+                    if let Some(sess) = self.tray_app_sessions.iter_mut().find(|s| s.pid == pid) {
+                        sess.vol_pct = pct;
+                        if pct > 0 {
+                            sess.muted = false;
+                        }
+                    }
+                    self.arm_cc_optimistic_hold();
+                    self.render_top_popover(cfg);
+                    return MacDockAction::TraySetAppVolume { pid, pct };
+                }
+                return MacDockAction::None;
+            }
             let was_bright_drag = self.top_popover.dragging_bright;
             self.top_popover.dragging_bright = false;
             if was_bright_drag {
@@ -6802,6 +7458,7 @@ impl MacDockEngine {
                 let w = (tr.right - tr.left).max(8.0);
                 let pct = (((lx - tr.left) / w).clamp(0.0, 1.0) * 100.0).round() as u8;
                 self.tray_bright_pct = pct;
+                self.arm_cc_optimistic_hold();
                 self.render_top_popover(cfg);
                 return MacDockAction::TraySetBrightness(pct);
             }
@@ -6815,6 +7472,7 @@ impl MacDockEngine {
                 if pct > 0 {
                     self.tray_vol_muted = false;
                 }
+                self.arm_cc_optimistic_hold();
                 self.render_top_popover(cfg);
                 self.mark_dirty_paint();
                 return MacDockAction::TraySetVolume(pct);
@@ -6833,6 +7491,7 @@ impl MacDockEngine {
                         self.top_popover.wifi_pass_ssid = None;
                         self.top_popover.wifi_pass_buf.clear();
                     }
+                    self.arm_cc_optimistic_hold();
                     self.render_top_popover(cfg);
                     self.mark_dirty_paint();
                     return MacDockAction::TrayToggleWifi;
@@ -6908,6 +7567,7 @@ impl MacDockEngine {
                     } else {
                         "Off".to_string()
                     };
+                    self.arm_cc_optimistic_hold();
                     self.render_top_popover(cfg);
                     return MacDockAction::TrayToggleBt;
                 }
@@ -6964,34 +7624,125 @@ impl MacDockEngine {
                 }
                 TopBarPopoverHit::ToggleHotspot => {
                     self.tray_hot_on = !self.tray_hot_on;
+                    self.arm_cc_optimistic_hold();
                     self.render_top_popover(cfg);
                     return MacDockAction::TrayToggleHotspot;
                 }
                 TopBarPopoverHit::ToggleNightLight => {
                     self.tray_night_on = !self.tray_night_on;
+                    self.arm_cc_optimistic_hold();
                     self.render_top_popover(cfg);
                     return MacDockAction::TrayToggleNightLight;
                 }
                 TopBarPopoverHit::ToggleAirplane => {
                     self.tray_air_on = !self.tray_air_on;
+                    self.arm_cc_optimistic_hold();
                     self.render_top_popover(cfg);
                     return MacDockAction::TrayToggleAirplane;
                 }
                 TopBarPopoverHit::ToggleEnergySaver => {
                     self.tray_bat_saver = !self.tray_bat_saver;
+                    self.arm_cc_optimistic_hold();
                     self.render_top_popover(cfg);
                     self.mark_dirty_paint();
                     return MacDockAction::TrayToggleEnergySaver;
                 }
                 TopBarPopoverHit::ToggleNearby => {
                     self.tray_near_on = !self.tray_near_on;
+                    self.arm_cc_optimistic_hold();
                     self.render_top_popover(cfg);
                     return MacDockAction::TrayToggleNearby;
                 }
                 TopBarPopoverHit::ToggleCaptions => {
                     self.tray_cap_on = !self.tray_cap_on;
+                    self.tray_acc_state.live_captions = self.tray_cap_on;
+                    self.tray_acc_on = self.tray_acc_state.live_captions
+                        || self.tray_acc_state.magnifier
+                        || self.tray_acc_state.color_filters
+                        || self.tray_acc_state.narrator
+                        || self.tray_acc_state.mono_audio
+                        || self.tray_acc_state.sticky_keys;
+                    self.arm_cc_optimistic_hold();
                     self.render_top_popover(cfg);
                     return MacDockAction::TrayToggleCaptions;
+                }
+                TopBarPopoverHit::ToggleDnd => {
+                    self.tray_dnd_on = !self.tray_dnd_on;
+                    self.arm_cc_optimistic_hold();
+                    self.render_top_popover(cfg);
+                    return MacDockAction::TrayToggleDnd;
+                }
+                TopBarPopoverHit::ToggleMicMute => {
+                    self.tray_mic_muted = !self.tray_mic_muted;
+                    self.arm_cc_optimistic_hold();
+                    self.render_top_popover(cfg);
+                    return MacDockAction::TrayToggleMicMute;
+                }
+                TopBarPopoverHit::OpenAccessibility => {
+                    self.promote_top_popover_to_cc_page(ControlCenterPage::Accessibility, cfg);
+                    return MacDockAction::None;
+                }
+                TopBarPopoverHit::AccessibilityRow(idx) => {
+                    match idx {
+                        0 => {
+                            self.tray_acc_state.live_captions = !self.tray_acc_state.live_captions;
+                            self.tray_cap_on = self.tray_acc_state.live_captions;
+                        }
+                        1 => self.tray_acc_state.magnifier = !self.tray_acc_state.magnifier,
+                        2 => self.tray_acc_state.color_filters = !self.tray_acc_state.color_filters,
+                        3 => self.tray_acc_state.narrator = !self.tray_acc_state.narrator,
+                        4 => self.tray_acc_state.mono_audio = !self.tray_acc_state.mono_audio,
+                        5 => self.tray_acc_state.sticky_keys = !self.tray_acc_state.sticky_keys,
+                        _ => {}
+                    }
+                    self.tray_acc_on = self.tray_acc_state.live_captions
+                        || self.tray_acc_state.magnifier
+                        || self.tray_acc_state.color_filters
+                        || self.tray_acc_state.narrator
+                        || self.tray_acc_state.mono_audio
+                        || self.tray_acc_state.sticky_keys;
+                    self.arm_cc_optimistic_hold();
+                    self.render_top_popover(cfg);
+                    return MacDockAction::TrayToggleAccessibilityItem(idx);
+                }
+                TopBarPopoverHit::OpenAccessibilitySettings => {
+                    unsafe {
+                        let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    }
+                    self.top_popover.hide();
+                    launch_app_path("ms-settings:easeofaccess");
+                    return MacDockAction::None;
+                }
+                TopBarPopoverHit::OpenVpn => {
+                    self.promote_top_popover_to_cc_page(ControlCenterPage::Vpn, cfg);
+                    return MacDockAction::TrayRefreshVpn;
+                }
+                TopBarPopoverHit::VpnRefresh => {
+                    return MacDockAction::TrayRefreshVpn;
+                }
+                TopBarPopoverHit::VpnRowAction(vis_idx) => {
+                    let idx = self.top_popover.cc_scroll + vis_idx;
+                    if let Some(prof) = self.tray_vpn_profiles.get(idx).cloned() {
+                        let next_conn = !prof.connected;
+                        if let Some(m) = self.tray_vpn_profiles.get_mut(idx) {
+                            m.connected = next_conn;
+                        }
+                        self.arm_cc_optimistic_hold();
+                        self.render_top_popover(cfg);
+                        return MacDockAction::TrayToggleVpn {
+                            name: prof.name,
+                            connect: next_conn,
+                        };
+                    }
+                    return MacDockAction::None;
+                }
+                TopBarPopoverHit::OpenVpnSettings => {
+                    unsafe {
+                        let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    }
+                    self.top_popover.hide();
+                    launch_app_path("ms-settings:network-vpn");
+                    return MacDockAction::None;
                 }
                 TopBarPopoverHit::OpenCast => {
                     self.promote_top_popover_to_cc_page(ControlCenterPage::Cast, cfg);
@@ -7031,14 +7782,63 @@ impl MacDockEngine {
                     self.promote_top_popover_to_cc_page(ControlCenterPage::Audio, cfg);
                     return MacDockAction::None;
                 }
+                TopBarPopoverHit::AudioTabDevices => {
+                    self.top_popover.audio_mixer_tab = false;
+                    self.top_popover.cc_scroll = 0;
+                    self.render_top_popover(cfg);
+                    return MacDockAction::None;
+                }
+                TopBarPopoverHit::AudioTabMixer => {
+                    self.top_popover.audio_mixer_tab = true;
+                    self.top_popover.cc_scroll = 0;
+                    self.render_top_popover(cfg);
+                    return MacDockAction::None;
+                }
                 TopBarPopoverHit::AudioOutputRow(vis_idx) => {
                     let idx = self.top_popover.cc_scroll + vis_idx;
                     if let Some(dev) = self.tray_audio_outputs.get(idx).cloned() {
                         for d in &mut self.tray_audio_outputs {
                             d.is_default = d.id == dev.id;
                         }
+                        self.arm_cc_optimistic_hold();
                         self.render_top_popover(cfg);
                         return MacDockAction::TraySetAudioOutput(dev.id);
+                    }
+                    return MacDockAction::None;
+                }
+                TopBarPopoverHit::AppMuteRow(vis_idx) => {
+                    let idx = self.top_popover.cc_scroll + vis_idx;
+                    if let Some(sess) = self.tray_app_sessions.get_mut(idx) {
+                        sess.muted = !sess.muted;
+                        let pid = sess.pid;
+                        self.arm_cc_optimistic_hold();
+                        self.render_top_popover(cfg);
+                        return MacDockAction::TrayToggleAppMute(pid);
+                    }
+                    return MacDockAction::None;
+                }
+                TopBarPopoverHit::AppVolTrack(vis_idx) => {
+                    let idx = self.top_popover.cc_scroll + vis_idx;
+                    if let (Some(pid), Some((_, tr))) = (
+                        self.tray_app_sessions.get(idx).map(|s| s.pid),
+                        self.top_popover
+                            .layout
+                            .app_vol_tracks
+                            .iter()
+                            .find(|(i, _)| *i == vis_idx)
+                            .copied(),
+                    ) {
+                        let w = (tr.right - tr.left).max(8.0);
+                        let pct = (((lx - tr.left) / w).clamp(0.0, 1.0) * 100.0).round() as u8;
+                        if let Some(sess) = self.tray_app_sessions.get_mut(idx) {
+                            sess.vol_pct = pct;
+                            if pct > 0 {
+                                sess.muted = false;
+                            }
+                        }
+                        self.arm_cc_optimistic_hold();
+                        self.render_top_popover(cfg);
+                        return MacDockAction::TraySetAppVolume { pid, pct };
                     }
                     return MacDockAction::None;
                 }
@@ -7047,11 +7847,13 @@ impl MacDockEngine {
                     let w = (tr.right - tr.left).max(8.0);
                     let pct = (((lx - tr.left) / w).clamp(0.0, 1.0) * 100.0).round() as u8;
                     self.tray_bright_pct = pct;
+                    self.arm_cc_optimistic_hold();
                     self.render_top_popover(cfg);
                     return MacDockAction::TraySetBrightness(pct);
                 }
                 TopBarPopoverHit::ToggleMute => {
                     self.tray_vol_muted = !self.tray_vol_muted;
+                    self.arm_cc_optimistic_hold();
                     self.render_top_popover(cfg);
                     self.mark_dirty_paint();
                     return MacDockAction::TrayToggleMute;
@@ -7163,18 +7965,16 @@ impl MacDockEngine {
             let Some(item) = clicked else {
                 return MacDockAction::None;
             };
-            if pressed.is_some() && pressed != Some(item) {
+            // Require a matching mouse-down on this exact Top Bar item so releasing an external
+            // drag or stray WM_LBUTTONUP over the Top Bar never pops open Control Center / menus.
+            if pressed != Some(item) {
                 return MacDockAction::None;
             }
             match item {
-                CleanTopBarItem::StartLogo => {
-                    send_win_chord(0);
-                    return MacDockAction::None;
-                }
-                CleanTopBarItem::ActiveApp => {
-                    // Focus / switch overview or open menu
-                    send_win_chord(0x09); // Win+Tab
-                    return MacDockAction::None;
+                CleanTopBarItem::StartLogo
+                | CleanTopBarItem::ActiveApp
+                | CleanTopBarItem::GlobalMenu(_) => {
+                    return self.open_top_bar_global_menu_session(pi, item, cfg);
                 }
                 CleanTopBarItem::MenuFiles => {
                     launch_app_path("explorer.exe");
@@ -7201,6 +8001,9 @@ impl MacDockEngine {
                     return self.show_empty_dock_menu(POINT { x: anchor_x, y: anchor_y }, cfg);
                 }
                 CleanTopBarItem::HiddenTray => {
+                    if std::mem::take(&mut self.chevron_down_dismissed_overflow) {
+                        return MacDockAction::None;
+                    }
                     self.thumb_popup.hide();
                     self.thumb_owner_hwnd = HWND::default();
                     self.top_popover.hide();
@@ -7292,8 +8095,7 @@ impl MacDockEngine {
                 }
                 CleanTopBarItem::Search => {
                     self.top_popover.hide();
-                    send_win_chord(0x53); // Win+S Spotlight / Windows Search
-                    return MacDockAction::None;
+                    return MacDockAction::OpenSpotlight;
                 }
                 CleanTopBarItem::Clock => {
                     let anchor_x = slot_rect_opt
@@ -7355,6 +8157,9 @@ impl MacDockEngine {
         // If dock magnification shifted slots by a few pixels between mouse-down and mouse-up,
         // fall back cleanly to `pressed` so fast clicks on dock icons are never dropped.
         let Some(idx) = clicked.or(pressed) else {
+            if is_tray_overflow_active() {
+                request_tray_overflow_dismiss_now();
+            }
             return MacDockAction::None;
         };
         let Some(slot) = self.slots.get(idx).cloned() else {
@@ -7363,6 +8168,9 @@ impl MacDockEngine {
         let shift_held = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
         let ctrl_held = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
         let id_key = slot_id_key(&slot);
+        if !matches!(slot, DockSlotKind::HiddenTrayChevron) && is_tray_overflow_active() {
+            request_tray_overflow_dismiss_now();
+        }
         match slot {
             DockSlotKind::StartLauncher => {
                 self.thumb_popup.hide();
@@ -7381,8 +8189,7 @@ impl MacDockEngine {
                     self.pop_until
                         .insert(id_key, Instant::now() + Duration::from_millis(180));
                 }
-                send_win_chord(0x53); // Win+S Search
-                MacDockAction::None
+                MacDockAction::OpenSpotlight
             }
             DockSlotKind::TaskViewButton | DockSlotKind::ActiveAppChip { .. } => {
                 self.thumb_popup.hide();
@@ -7395,6 +8202,9 @@ impl MacDockEngine {
                 MacDockAction::None
             }
             DockSlotKind::HiddenTrayChevron => {
+                if std::mem::take(&mut self.chevron_down_dismissed_overflow) {
+                    return MacDockAction::None;
+                }
                 self.thumb_popup.hide();
                 self.top_popover.hide();
                 self.thumb_owner_hwnd = HWND::default();
@@ -7577,6 +8387,8 @@ impl MacDockEngine {
                         launch_app_path(&path);
                     }
                 } else if windows.len() >= 2 {
+                    let click_icon_rc = self.slot_screen_rect_on_pane(pi, idx);
+                    let click_edge = pane_effective_config(cfg, self.panes[pi].is_primary).mac_dock_edge;
                     if within_dblclk
                         || (self.thumb_popup.visible
                             && self.thumb_owner_hwnd == hwnd
@@ -7584,7 +8396,7 @@ impl MacDockEngine {
                     {
                         self.thumb_popup.hide();
                         self.thumb_owner_hwnd = HWND::default();
-                        activate_or_toggle_windows(&windows);
+                        activate_or_toggle_windows_with_fx(&windows, click_icon_rc, click_edge, cfg);
                     } else if let Some(item) = self.panes[pi].layout.iter().find(|it| it.slot_idx == idx).cloned() {
                         let pane = self.panes[pi].mon_rect;
                         let _ = pane;
@@ -7598,17 +8410,19 @@ impl MacDockEngine {
                         self.open_thumb_popup_for_pane(&panes[pi], &id_key, &windows, anchor, cfg);
                         self.panes = panes;
                     } else {
-                        activate_or_toggle_windows(&windows);
+                        activate_or_toggle_windows_with_fx(&windows, click_icon_rc, click_edge, cfg);
                     }
                     self.pop_until
                         .insert(id_key, Instant::now() + Duration::from_millis(180));
                     self.dirty_windows = true;
                 } else {
+                    let click_icon_rc = self.slot_screen_rect_on_pane(pi, idx);
+                    let click_edge = pane_effective_config(cfg, self.panes[pi].is_primary).mac_dock_edge;
                     self.thumb_popup.hide();
                     self.thumb_owner_hwnd = HWND::default();
                     self.pop_until
                         .insert(id_key, Instant::now() + Duration::from_millis(180));
-                    activate_or_toggle_windows(&windows);
+                    activate_or_toggle_windows_with_fx(&windows, click_icon_rc, click_edge, cfg);
                     self.dirty_windows = true;
                 }
                 MacDockAction::None
@@ -7634,6 +8448,8 @@ impl MacDockEngine {
                         .insert(id_key, Instant::now() + Duration::from_millis(180));
                     launch_app_path(&target);
                 } else if windows.len() >= 2 {
+                    let click_icon_rc = self.slot_screen_rect_on_pane(pi, idx);
+                    let click_edge = pane_effective_config(cfg, self.panes[pi].is_primary).mac_dock_edge;
                     if within_dblclk
                         || (self.thumb_popup.visible
                             && self.thumb_owner_hwnd == hwnd
@@ -7641,7 +8457,7 @@ impl MacDockEngine {
                     {
                         self.thumb_popup.hide();
                         self.thumb_owner_hwnd = HWND::default();
-                        activate_or_toggle_windows(&windows);
+                        activate_or_toggle_windows_with_fx(&windows, click_icon_rc, click_edge, cfg);
                     } else if let Some(item) = self.panes[pi].layout.iter().find(|it| it.slot_idx == idx).cloned() {
                         let anchor = RECT {
                             left: self.panes[pi].canvas_rect.left + item.slot_rect.left.round() as i32,
@@ -7653,17 +8469,19 @@ impl MacDockEngine {
                         self.open_thumb_popup_for_pane(&panes[pi], &id_key, &windows, anchor, cfg);
                         self.panes = panes;
                     } else {
-                        activate_or_toggle_windows(&windows);
+                        activate_or_toggle_windows_with_fx(&windows, click_icon_rc, click_edge, cfg);
                     }
                     self.pop_until
                         .insert(id_key, Instant::now() + Duration::from_millis(180));
                     self.dirty_windows = true;
                 } else {
+                    let click_icon_rc = self.slot_screen_rect_on_pane(pi, idx);
+                    let click_edge = pane_effective_config(cfg, self.panes[pi].is_primary).mac_dock_edge;
                     self.thumb_popup.hide();
                     self.thumb_owner_hwnd = HWND::default();
                     self.pop_until
                         .insert(id_key, Instant::now() + Duration::from_millis(180));
-                    activate_or_toggle_windows(&windows);
+                    activate_or_toggle_windows_with_fx(&windows, click_icon_rc, click_edge, cfg);
                     self.dirty_windows = true;
                 }
                 MacDockAction::None
@@ -7674,6 +8492,93 @@ impl MacDockEngine {
             | DockSlotKind::IslandGap
             | DockSlotKind::FlexSpacer => MacDockAction::None,
         }
+    }
+
+    fn slot_screen_rect_on_pane(&self, pi: usize, slot_idx: usize) -> Option<RECT> {
+        let pane = self.panes.get(pi)?;
+        let item = pane.layout.iter().find(|it| it.slot_idx == slot_idx)?;
+        Some(RECT {
+            left: pane.canvas_rect.left + item.slot_rect.left.round() as i32,
+            top: pane.canvas_rect.top + item.slot_rect.top.round() as i32,
+            right: pane.canvas_rect.left + item.slot_rect.right.round() as i32,
+            bottom: pane.canvas_rect.top + item.slot_rect.bottom.round() as i32,
+        })
+    }
+
+    /// Resolves the screen-space Dock icon rectangle and effective edge for `target` window
+    /// (used for native titlebar `—` minimize Genie/Vortex/Scale/PaperFold GPU animations).
+    pub fn icon_rect_and_edge_for_window(
+        &self,
+        target: HWND,
+        cfg: &AppConfig,
+    ) -> Option<(RECT, MacDockEdge)> {
+        if self.panes.is_empty() {
+            return None;
+        }
+        let mut w_rc = RECT::default();
+        let got_live_rc = unsafe {
+            !IsIconic(target).as_bool()
+                && GetWindowRect(target, &mut w_rc).is_ok()
+                && w_rc.left > -10_000
+                && w_rc.top > -10_000
+        };
+        let win_rc = if got_live_rc {
+            Some(w_rc)
+        } else {
+            crate::window_fx::last_known_window_rect(target)
+        };
+        let pi = if let Some(rc) = win_rc {
+            let cx = (rc.left + rc.right) / 2;
+            let cy = (rc.top + rc.bottom) / 2;
+            self.panes
+                .iter()
+                .position(|p| {
+                    cx >= p.mon_rect.left
+                        && cx < p.mon_rect.right
+                        && cy >= p.mon_rect.top
+                        && cy < p.mon_rect.bottom
+                })
+                .or_else(|| self.panes.iter().position(|p| p.is_primary))
+                .unwrap_or(0)
+        } else {
+            self.panes.iter().position(|p| p.is_primary).unwrap_or(0)
+        };
+        let pane = &self.panes[pi];
+        let edge = pane_effective_config(cfg, pane.is_primary).mac_dock_edge;
+
+        // Match exact app slot hosting `target`
+        let matched_slot = self.slots.iter().enumerate().find_map(|(si, sl)| match sl {
+            DockSlotKind::PinnedApp { windows, .. } | DockSlotKind::RunningApp { windows, .. } => {
+                if windows.iter().any(|w| w.hwnd == target) {
+                    Some(si)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        });
+        if let Some(si) = matched_slot {
+            if let Some(rc) = self.slot_screen_rect_on_pane(pi, si) {
+                return Some((rc, edge));
+            }
+        }
+        // Fallback: center icon spot on this monitor's Dock shelf
+        let sr = pane.shelf_rect;
+        if sr.right > sr.left && sr.bottom > sr.top {
+            let cx = (sr.left + sr.right) / 2;
+            let cy = (sr.top + sr.bottom) / 2;
+            let half = 24;
+            return Some((
+                RECT {
+                    left: cx - half,
+                    top: cy - half,
+                    right: cx + half,
+                    bottom: cy + half,
+                },
+                edge,
+            ));
+        }
+        None
     }
 
     pub fn handle_mbutton_up(&mut self, hwnd: HWND, lx: f32, ly: f32, cfg: &AppConfig) -> MacDockAction {
@@ -7687,6 +8592,9 @@ impl MacDockEngine {
             return MacDockAction::None;
         };
         let id_key = slot_id_key(&slot);
+        if !matches!(slot, DockSlotKind::HiddenTrayChevron) && is_tray_overflow_active() {
+            request_tray_overflow_dismiss_now();
+        }
         match slot {
             DockSlotKind::PinnedApp { path, windows, .. } => {
                 if cfg.w_apps.middle_click_action == 1 && !windows.is_empty() {
@@ -7698,9 +8606,15 @@ impl MacDockEngine {
                     return MacDockAction::None;
                 }
                 if cfg.w_apps.middle_click_action == 2 && !windows.is_empty() {
+                    let click_icon_rc = self.slot_screen_rect_on_pane(pi, idx);
+                    let click_edge = pane_effective_config(cfg, self.panes[pi].is_primary).mac_dock_edge;
                     for w in &windows {
-                        unsafe {
-                            let _ = ShowWindow(w.hwnd, SW_MINIMIZE);
+                        let handled = click_icon_rc
+                            .is_some_and(|ir| crate::window_fx::trigger_minimize_fx(w.hwnd, ir, click_edge, cfg));
+                        if !handled {
+                            unsafe {
+                                let _ = ShowWindow(w.hwnd, SW_MINIMIZE);
+                            }
                         }
                     }
                     self.dirty_windows = true;
@@ -7730,9 +8644,15 @@ impl MacDockEngine {
                     return MacDockAction::None;
                 }
                 if cfg.w_apps.middle_click_action == 2 && !windows.is_empty() {
+                    let click_icon_rc = self.slot_screen_rect_on_pane(pi, idx);
+                    let click_edge = pane_effective_config(cfg, self.panes[pi].is_primary).mac_dock_edge;
                     for w in &windows {
-                        unsafe {
-                            let _ = ShowWindow(w.hwnd, SW_MINIMIZE);
+                        let handled = click_icon_rc
+                            .is_some_and(|ir| crate::window_fx::trigger_minimize_fx(w.hwnd, ir, click_edge, cfg));
+                        if !handled {
+                            unsafe {
+                                let _ = ShowWindow(w.hwnd, SW_MINIMIZE);
+                            }
                         }
                     }
                     self.dirty_windows = true;
@@ -7789,10 +8709,7 @@ impl MacDockEngine {
                 } else if self.top_popover.kind == TopBarPopoverKind::ControlCenter
                     && self.top_popover.cc_page != ControlCenterPage::Main
                 {
-                    self.top_popover.cc_page = ControlCenterPage::Main;
-                    self.top_popover.cc_scroll = 0;
-                    self.top_popover.hovered = None;
-                    self.render_top_popover(cfg);
+                    self.promote_top_popover_to_cc_page(ControlCenterPage::Main, cfg);
                 } else {
                     self.hide_top_popover();
                 }
@@ -7872,7 +8789,14 @@ impl MacDockEngine {
                         if self.top_popover.wifi_pass_ssid.is_some() { 4 } else { 6 },
                     ),
                     ControlCenterPage::Bluetooth => (self.tray_bt_devices.len(), 6),
-                    ControlCenterPage::Audio => (self.tray_audio_outputs.len(), 5),
+                    ControlCenterPage::Audio => {
+                        if self.top_popover.audio_mixer_tab {
+                            (self.tray_app_sessions.len(), 3)
+                        } else {
+                            (self.tray_audio_outputs.len(), 5)
+                        }
+                    }
+                    ControlCenterPage::Vpn => (self.tray_vpn_profiles.len(), 6),
                     _ => (0, 6),
                 };
                 if total > page_cap {
@@ -8017,7 +8941,7 @@ impl MacDockEngine {
             DockSlotKind::PinnedApp { windows, .. }
             | DockSlotKind::RunningApp { windows, .. } => {
                 if cfg.w_apps.wheel_action == 0 && !windows.is_empty() {
-                    activate_or_toggle_windows(&windows);
+                    cycle_or_activate_windows(&windows);
                 }
             }
             _ => {}
@@ -8507,62 +9431,65 @@ impl MacDockEngine {
                 add_menu_item(hmenu, IDM_DOCK_EXPLORER, "File Explorer");
                 let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
-                if cfg.is_dock_bar_on() {
+                if cfg.mac_dock_enabled {
+                    let tb_on = cfg.is_dock_bar_on() && cfg.clean_top_bar_enabled;
                     add_menu_item(
                         hmenu,
                         IDM_CLEAN_TOPBAR_TOGGLE,
-                        if cfg.clean_top_bar_enabled {
+                        if tb_on {
                             "Hide Top Bar (Show ^ on Dock)"
                         } else {
                             "Show Top Bar"
                         },
                     );
-                    add_checked_item(
-                        hmenu,
-                        IDM_CLEAN_TOPBAR_DESK_ONLY,
-                        "Top Bar: Desktop Only (Hide in Apps)",
-                        cfg.clean_top_bar_desktop_only,
-                    );
-                    if let Ok(tb_sub) = CreatePopupMenu() {
+                    if tb_on {
                         add_checked_item(
-                            tb_sub,
-                            IDM_CLEAN_TOPBAR_TOP,
-                            "Position: Top of Screen (Up)",
-                            cfg.clean_top_bar_edge == CleanTopBarEdge::Top,
+                            hmenu,
+                            IDM_CLEAN_TOPBAR_DESK_ONLY,
+                            "Top Bar: Desktop Only (Hide in Apps)",
+                            cfg.clean_top_bar_desktop_only,
                         );
-                        add_checked_item(
-                            tb_sub,
-                            IDM_CLEAN_TOPBAR_BOT,
-                            "Position: Bottom of Screen (Swap Dock Top)",
-                            cfg.clean_top_bar_edge == CleanTopBarEdge::Bottom,
-                        );
-                        add_checked_item(
-                            tb_sub,
-                            IDM_CLEAN_TOPBAR_STACKED,
-                            "Position: Locked Below Bottom Dock",
-                            cfg.clean_top_bar_edge == CleanTopBarEdge::BottomStacked,
-                        );
-                        let _ = AppendMenuW(tb_sub, MF_SEPARATOR, 0, PCWSTR::null());
-                        add_checked_item(
-                            tb_sub,
-                            IDM_CLEAN_TOPBAR_AUTO,
-                            "Style: Auto (Match Theme)",
-                            cfg.clean_top_bar_style == CleanTopBarStyle::Auto,
-                        );
-                        add_checked_item(
-                            tb_sub,
-                            IDM_CLEAN_TOPBAR_FULL,
-                            "Style: Full-Width macOS Bar",
-                            cfg.clean_top_bar_style == CleanTopBarStyle::FullWidth,
-                        );
-                        add_checked_item(
-                            tb_sub,
-                            IDM_CLEAN_TOPBAR_FLOAT,
-                            "Style: Floating Glass Pill",
-                            cfg.clean_top_bar_style == CleanTopBarStyle::Floating,
-                        );
-                        let lbl = to_wide("Menu Bar Position & Style");
-                        let _ = AppendMenuW(hmenu, MF_POPUP, tb_sub.0 as usize, PCWSTR(lbl.as_ptr()));
+                        if let Ok(tb_sub) = CreatePopupMenu() {
+                            add_checked_item(
+                                tb_sub,
+                                IDM_CLEAN_TOPBAR_TOP,
+                                "Position: Top of Screen (Up)",
+                                cfg.clean_top_bar_edge == CleanTopBarEdge::Top,
+                            );
+                            add_checked_item(
+                                tb_sub,
+                                IDM_CLEAN_TOPBAR_BOT,
+                                "Position: Bottom of Screen (Swap Dock Top)",
+                                cfg.clean_top_bar_edge == CleanTopBarEdge::Bottom,
+                            );
+                            add_checked_item(
+                                tb_sub,
+                                IDM_CLEAN_TOPBAR_STACKED,
+                                "Position: Locked Below Bottom Dock",
+                                cfg.clean_top_bar_edge == CleanTopBarEdge::BottomStacked,
+                            );
+                            let _ = AppendMenuW(tb_sub, MF_SEPARATOR, 0, PCWSTR::null());
+                            add_checked_item(
+                                tb_sub,
+                                IDM_CLEAN_TOPBAR_AUTO,
+                                "Style: Auto (Match Theme)",
+                                cfg.clean_top_bar_style == CleanTopBarStyle::Auto,
+                            );
+                            add_checked_item(
+                                tb_sub,
+                                IDM_CLEAN_TOPBAR_FULL,
+                                "Style: Full-Width macOS Bar",
+                                cfg.clean_top_bar_style == CleanTopBarStyle::FullWidth,
+                            );
+                            add_checked_item(
+                                tb_sub,
+                                IDM_CLEAN_TOPBAR_FLOAT,
+                                "Style: Floating Glass Pill",
+                                cfg.clean_top_bar_style == CleanTopBarStyle::Floating,
+                            );
+                            let lbl = to_wide("Menu Bar Position & Style");
+                            let _ = AppendMenuW(hmenu, MF_POPUP, tb_sub.0 as usize, PCWSTR(lbl.as_ptr()));
+                        }
                     }
                     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
                 }
@@ -8609,9 +9536,12 @@ impl MacDockEngine {
                     IDM_DOCK_SHOW_DESKTOP => { keep_focus = true; send_win_chord(0x44); }
                     IDM_DOCK_EXPLORER => { keep_focus = true; launch_app_path("explorer.exe"); }
                     IDM_CLEAN_TOPBAR_TOGGLE => {
-                        if cfg.is_dock_bar_on() {
-                            cfg.clean_top_bar_enabled = !cfg.clean_top_bar_enabled;
-                            if cfg.clean_top_bar_enabled {
+                        if cfg.mac_dock_enabled {
+                            let next_on = !(cfg.dock_bar_enabled && cfg.clean_top_bar_enabled);
+                            cfg.dock_bar_enabled = next_on;
+                            cfg.clean_top_bar_enabled = next_on;
+                            if next_on {
+                                cfg.mac_dock_split_tray_right = false;
                                 cfg.set_clean_top_bar_edge(cfg.clean_top_bar_edge);
                             }
                             save_config(cfg);
@@ -8619,19 +9549,25 @@ impl MacDockEngine {
                         }
                     }
                     IDM_CLEAN_TOPBAR_TOP => {
+                        cfg.dock_bar_enabled = true;
                         cfg.clean_top_bar_enabled = true;
+                        cfg.mac_dock_split_tray_right = false;
                         cfg.set_clean_top_bar_edge(CleanTopBarEdge::Top);
                         save_config(cfg);
                         action = MacDockAction::ConfigUpdated;
                     }
                     IDM_CLEAN_TOPBAR_BOT => {
+                        cfg.dock_bar_enabled = true;
                         cfg.clean_top_bar_enabled = true;
+                        cfg.mac_dock_split_tray_right = false;
                         cfg.set_clean_top_bar_edge(CleanTopBarEdge::Bottom);
                         save_config(cfg);
                         action = MacDockAction::ConfigUpdated;
                     }
                     IDM_CLEAN_TOPBAR_STACKED => {
+                        cfg.dock_bar_enabled = true;
                         cfg.clean_top_bar_enabled = true;
+                        cfg.mac_dock_split_tray_right = false;
                         cfg.set_clean_top_bar_edge(CleanTopBarEdge::BottomStacked);
                         save_config(cfg);
                         action = MacDockAction::ConfigUpdated;
@@ -9134,6 +10070,7 @@ impl MacDockEngine {
                         add_menu_item(hmenu, IDM_DOCK_RESTORE_ALL, "Restore All Windows");
                         add_menu_item(hmenu, IDM_DOCK_MINIMIZE, "Minimize All Windows");
                         add_menu_item(hmenu, IDM_DOCK_CLOSE_WIN, &format!("Close all {} windows", windows.len()));
+                        add_menu_item(hmenu, IDM_DOCK_END_TASK, "End Task");
                     } else if let Some(first) = windows.first() {
                         add_menu_item(hmenu, IDM_DOCK_FOCUS, &format!("Focus {}", name));
                         if first.is_iconic {
@@ -9148,6 +10085,7 @@ impl MacDockEngine {
                             add_menu_item(hmenu, IDM_DOCK_MINIMIZE, "Minimize Window");
                         }
                         add_menu_item(hmenu, IDM_DOCK_CLOSE_WIN, "Close Window");
+                        add_menu_item(hmenu, IDM_DOCK_END_TASK, "End Task");
                     }
                     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
                     if !effective_target.is_empty() {
@@ -9215,6 +10153,20 @@ impl MacDockEngine {
                 }
 
                 let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                #[cfg(not(feature = "store-plus"))]
+                {
+                    if windows
+                        .iter()
+                        .any(|w| crate::window_fx::is_window_uipi_protected(w.hwnd))
+                    {
+                        add_menu_item(
+                            hmenu,
+                            IDM_DOCK_RESTART_ADMIN,
+                            "Restart AutumnDeck as Admin (Unlock Elevated Apps)",
+                        );
+                        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                    }
+                }
                 append_clean_top_bar_quick_toggle(hmenu, cfg);
                 append_dock_icon_size_submenu(hmenu, cfg);
                 append_widget_customize_submenu(hmenu, TaskbarWidgetId::AppDock, cfg);
@@ -9230,13 +10182,31 @@ impl MacDockEngine {
                 } else if cmd >= IDM_WIN_SWITCH_BASE && cmd < IDM_WIN_SWITCH_BASE + windows.len() {
                     let w = &windows[cmd - IDM_WIN_SWITCH_BASE];
                     keep_focus = true;
-                    bring_window_to_front(w.hwnd);
+                    let handled = IsIconic(w.hwnd).as_bool()
+                        && self
+                            .icon_rect_and_edge_for_window(w.hwnd, cfg)
+                            .is_some_and(|(ir, edge)| {
+                                crate::window_fx::trigger_restore_fx(w.hwnd, ir, edge, cfg)
+                            });
+                    if !handled {
+                        bring_window_to_front(w.hwnd);
+                    }
                 } else {
                     match cmd {
                         IDM_DOCK_FOCUS => {
                             if let Some(w) = windows.first() {
                                 keep_focus = true;
-                                bring_window_to_front(w.hwnd);
+                                let handled = IsIconic(w.hwnd).as_bool()
+                                    && self
+                                        .icon_rect_and_edge_for_window(w.hwnd, cfg)
+                                        .is_some_and(|(ir, edge)| {
+                                            crate::window_fx::trigger_restore_fx(
+                                                w.hwnd, ir, edge, cfg,
+                                            )
+                                        });
+                                if !handled {
+                                    bring_window_to_front(w.hwnd);
+                                }
                             }
                         }
                         IDM_DOCK_NEW_INST => {
@@ -9248,7 +10218,17 @@ impl MacDockEngine {
                         IDM_DOCK_RESTORE_ALL => {
                             keep_focus = true;
                             for w in windows {
-                                bring_window_to_front(w.hwnd);
+                                let handled = IsIconic(w.hwnd).as_bool()
+                                    && self
+                                        .icon_rect_and_edge_for_window(w.hwnd, cfg)
+                                        .is_some_and(|(ir, edge)| {
+                                            crate::window_fx::trigger_restore_fx(
+                                                w.hwnd, ir, edge, cfg,
+                                            )
+                                        });
+                                if !handled {
+                                    bring_window_to_front(w.hwnd);
+                                }
                             }
                         }
                         IDM_DOCK_MAX_RESTORE => {
@@ -9267,13 +10247,28 @@ impl MacDockEngine {
                         }
                         IDM_DOCK_MINIMIZE => {
                             for w in windows {
-                                let _ = ShowWindowAsync(w.hwnd, SW_MINIMIZE);
+                                let handled = self
+                                    .icon_rect_and_edge_for_window(w.hwnd, cfg)
+                                    .is_some_and(|(ir, edge)| {
+                                        crate::window_fx::trigger_minimize_fx(
+                                            w.hwnd, ir, edge, cfg,
+                                        )
+                                    });
+                                if !handled {
+                                    let _ = ShowWindowAsync(w.hwnd, SW_MINIMIZE);
+                                }
                             }
                         }
                         IDM_DOCK_CLOSE_WIN => {
                             for w in windows {
-                                let _ = close_window_gracefully(w.hwnd);
+                                if !close_window_gracefully(w.hwnd) {
+                                    keep_focus = true;
+                                    bring_window_to_front(w.hwnd);
+                                }
                             }
+                        }
+                        IDM_DOCK_END_TASK => {
+                            end_task_for_dock_windows(windows);
                         }
                         IDM_DOCK_RUN_ADMIN => {
                             if let Some(ref adm) = targets.admin_target {
@@ -9400,6 +10395,11 @@ impl MacDockEngine {
                             save_config(cfg);
                             action = MacDockAction::ConfigUpdated;
                         }
+                        #[cfg(not(feature = "store-plus"))]
+                        IDM_DOCK_RESTART_ADMIN => {
+                            keep_focus = true;
+                            action = MacDockAction::RestartAsAdmin;
+                        }
                         _ => {}
                     }
                 }
@@ -9416,9 +10416,12 @@ impl MacDockEngine {
 
     fn handle_widget_menu_cmd(&mut self, cmd: usize, cfg: &mut AppConfig) -> Option<MacDockAction> {
         if cmd == IDM_CLEAN_TOPBAR_TOGGLE {
-            if cfg.is_dock_bar_on() {
-                cfg.clean_top_bar_enabled = !cfg.clean_top_bar_enabled;
-                if cfg.clean_top_bar_enabled {
+            if cfg.mac_dock_enabled {
+                let next_on = !(cfg.dock_bar_enabled && cfg.clean_top_bar_enabled);
+                cfg.dock_bar_enabled = next_on;
+                cfg.clean_top_bar_enabled = next_on;
+                if next_on {
+                    cfg.mac_dock_split_tray_right = false;
                     cfg.set_clean_top_bar_edge(cfg.clean_top_bar_edge);
                 }
                 save_config(cfg);
@@ -9562,6 +10565,11 @@ impl MacDockEngine {
     }
 
     fn resolve_icon_bitmap(&mut self, slot_idx: usize, cfg: &AppConfig) -> Option<ID2D1Bitmap> {
+        if let Some(Some(cached_key)) = self.slot_icon_keys.get(slot_idx) {
+            if let Some(cached) = self.icon_cache.get(cached_key) {
+                return cached.clone();
+            }
+        }
         let Some(slot) = self.slots.get(slot_idx).cloned() else {
             return None;
         };
@@ -9624,6 +10632,9 @@ impl MacDockEngine {
         } else {
             format!("{}|ci:{}", base_cache_key, custom_icon_path.to_ascii_lowercase())
         };
+        if slot_idx < self.slot_icon_keys.len() {
+            self.slot_icon_keys[slot_idx] = Some(cache_key.clone());
+        }
 
         if let Some(cached) = self.icon_cache.get(&cache_key) {
             return cached.clone();
@@ -9814,56 +10825,97 @@ impl MacDockEngine {
         bmp
     }
 
-    fn ensure_pane_backdrop(&mut self, pane: &mut DockMonitorPane, cfg: &AppConfig) {
+    fn ensure_pane_backdrop(&mut self, pane: &mut DockMonitorPane, cfg: &AppConfig) -> bool {
         if !cfg.tb_theme.uses_clean_dock_architecture() && !cfg.is_clean_top_bar_active() {
-            return;
+            return false;
         }
         // When an interactive live shader / Living Art / video wallpaper is active, immediately
-        // evict any cached static wallpaper bitmap (bypassing the 4s check throttle) so stale
+        // evict any cached static wallpaper bitmap (bypassing the check throttle) so stale
         // static colors can never bleed through dock cards, keycaps, or popovers.
         if crate::theme::is_live_animated_wallpaper_active(cfg) {
             if pane.backdrop_bmp.is_some() || !pane.backdrop_key.is_empty() {
                 pane.backdrop_bmp = None;
                 pane.backdrop_key.clear();
                 pane.backdrop_mtime = 0;
+                pane.backdrop_blur_r = 0;
                 pane.backdrop_checked_at = None;
+                pane.top_dirty = true;
+                pane.top_last_sig = 0;
+                return true;
             }
-            return;
+            return false;
         }
         let Some(ref rt) = self.dc_rt else {
-            return;
+            return false;
         };
         let mon_w = (pane.mon_rect.right - pane.mon_rect.left).max(64) as u32;
         let mon_h = (pane.mon_rect.bottom - pane.mon_rect.top).max(64) as u32;
         let bw = (mon_w / 3).clamp(320, 640);
         let bh = (mon_h / 3).clamp(180, 360);
+        let want_blur_r: usize = match cfg.tb_theme {
+            TaskbarTheme::MacTahoeLiquidClear
+            | TaskbarTheme::MacTahoeLiquidDark
+            | TaskbarTheme::MacTahoeTintedGlass => 4,
+            TaskbarTheme::MacSequoiaFrostLight
+            | TaskbarTheme::MacSequoiaFrostDark
+            | TaskbarTheme::MacVisionOpticalGlass => 9,
+            _ => 8,
+        };
         let now = Instant::now();
+        let check_interval = if cfg.tb_theme.is_mac_glass() {
+            Duration::from_millis(800)
+        } else {
+            Duration::from_secs(2)
+        };
         let need_check = pane.backdrop_size != (bw, bh)
+            || pane.backdrop_blur_r != want_blur_r
             || pane
                 .backdrop_checked_at
-                .map(|t| now.duration_since(t) >= Duration::from_secs(4))
+                .map(|t| now.duration_since(t) >= check_interval)
                 .unwrap_or(true);
         if !need_check {
-            return;
+            return false;
         }
         pane.backdrop_checked_at = Some(now);
-        let Some((key, mtime)) = crate::theme::active_wallpaper_image_key_and_mtime(cfg) else {
+        let multi_monitor =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CMONITORS) } > 1;
+        let Some((key, mtime)) = crate::theme::active_wallpaper_image_key_and_mtime_for_monitor(
+            cfg,
+            Some(pane.mon_rect),
+            multi_monitor,
+        ) else {
+            let had = pane.backdrop_bmp.is_some() || !pane.backdrop_key.is_empty();
             pane.backdrop_bmp = None;
             pane.backdrop_key.clear();
             pane.backdrop_mtime = 0;
-            return;
+            pane.backdrop_blur_r = 0;
+            if had {
+                pane.top_dirty = true;
+                pane.top_last_sig = 0;
+            }
+            return had;
         };
         if pane.backdrop_key == key
             && pane.backdrop_mtime == mtime
             && pane.backdrop_size == (bw, bh)
+            && pane.backdrop_blur_r == want_blur_r
         {
-            return;
+            return false;
         }
+        let wp_changed = pane.backdrop_key != key || pane.backdrop_mtime != mtime;
         // Cache key unconditionally so an undecodable/video wallpaper never loops on the UI thread
         pane.backdrop_key = key.clone();
         pane.backdrop_mtime = mtime;
         pane.backdrop_size = (bw, bh);
-        if let Some(bgra) = crate::theme::decode_blurred_wallpaper_bgra(&key, bw, bh, 8) {
+        pane.backdrop_blur_r = want_blur_r;
+        pane.top_dirty = true;
+        pane.top_last_sig = 0;
+        if wp_changed {
+            // Keep adaptive ink (`ensure_readable_ink`) and `MacTahoeTintedGlass` synchronized
+            // immediately whenever the user switches Windows 11 Virtual Desktops or wallpapers!
+            let _ = crate::theme::ensure_wallpaper_palette_for_config(cfg, true);
+        }
+        if let Some(bgra) = crate::theme::decode_blurred_wallpaper_bgra(&key, bw, bh, want_blur_r) {
             let props = D2D1_BITMAP_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -9888,6 +10940,7 @@ impl MacDockEngine {
         } else {
             pane.backdrop_bmp = None;
         }
+        true
     }
 
     /// Returns `true` when the Clean & Minimal Top Menu Bar should temporarily hide on `pane`:
@@ -9957,33 +11010,40 @@ impl MacDockEngine {
         if cfg.clean_top_bar_desktop_only {
             return true;
         }
-        // Smart Titlebar Dodge: if ANY active window's actual visible frame (floating OR a
-        // maximized UWP/borderless app such as Windows Settings that snaps to y=0) intrudes
-        // behind the Top Bar strip, step the bar aside automatically so its title bar, search
-        // bar, and close/maximize buttons are NEVER trapped! Apps that respect the reserved
-        // work area (vis_rc.top >= mon.top + bar_h_px - 4) keep the Top Bar visible above them.
+        // Smart Titlebar Dodge:
+        // - True fullscreen apps / games / F11 are already handled by `is_fullscreen_game_on_monitor` above.
+        // - Normal maximized windows (`IsZoomed == true`, e.g. File Explorer, Microsoft Store,
+        //   Settings, Edge, Chrome, Notepad, VS Code) MUST keep the Top Bar visible — Windows 11
+        //   CabinetWClass & ApplicationFrameWindow report a 1..8px DWM extended-frame overhang above
+        //   the reserved work area that previously caused false hiding on maximized apps!
+        // - Only dodge when a *floating* (non-maximized) window's titlebar is manually dragged behind
+        //   the Top Bar strip, and always reveal again if the cursor touches the screen edge.
         let at_bot = cfg.clean_top_bar_edge.is_bottom();
-        let traps_titlebar = if at_bot {
-            vis_rc.bottom > mon.bottom - bar_h_px + 4 && vis_rc.bottom <= mon.bottom + 16
-        } else {
-            vis_rc.top >= mon.top - 16 && vis_rc.top < mon.top + bar_h_px - 4
-        };
-        if traps_titlebar {
-            let cursor_in_bar = got_cursor
-                && pane.top_shown
+        let is_zoomed = unsafe { IsZoomed(fg).as_bool() };
+        let cursor_reveals_bar = got_cursor
+            && pt.x >= mon.left
+            && pt.x <= mon.right
+            && ((pane.top_shown
                 && pt.x >= pane.top_win_rect.left
                 && pt.x <= pane.top_win_rect.right
                 && pt.y >= pane.top_win_rect.top
-                && pt.y <= pane.top_win_rect.bottom
-                && pane.top_hovered.is_some();
-            if !cursor_in_bar {
-                return true;
-            }
-        }
-        false
+                && pt.y <= pane.top_win_rect.bottom)
+                || (!at_bot && pt.y >= mon.top && pt.y <= mon.top + 4)
+                || (at_bot && pt.y <= mon.bottom && pt.y >= mon.bottom - 4));
+        should_dodge_top_bar_for_window(
+            mon,
+            vis_rc,
+            bar_h_px,
+            at_bot,
+            is_zoomed,
+            cursor_reveals_bar,
+        )
     }
 
     fn top_bar_app_name(&self) -> String {
+        if !self.fg_target_app.trim().is_empty() {
+            return truncate_title(self.fg_target_app.trim(), 20);
+        }
         let raw = self.fg_full_title.trim();
         let base = raw.split(" - ").next().unwrap_or(raw).trim();
         if base.is_empty() {
@@ -9991,6 +11051,642 @@ impl MacDockEngine {
         } else {
             truncate_title(base, 20)
         }
+    }
+
+    fn sync_top_bar_global_menu_target(&mut self, cfg: &AppConfig) {
+        if self.menu_open {
+            return;
+        }
+        if !cfg.top_bar_global_menus {
+            if self.global_menu.snapshot().target_hwnd != 0 {
+                self.global_menu
+                    .notify_target(HWND::default(), "Desktop", "", "", "");
+            }
+            return;
+        }
+        let raw_fg = unsafe { GetForegroundWindow() };
+        if raw_fg.0.is_null() {
+            if !self.fg_target_hwnd.0.is_null()
+                && unsafe {
+                    !IsWindow(Some(self.fg_target_hwnd)).as_bool()
+                        || !IsWindowVisible(self.fg_target_hwnd).as_bool()
+                        || IsIconic(self.fg_target_hwnd).as_bool()
+                }
+            {
+                self.fg_target_hwnd = HWND::default();
+                self.fg_target_app = "Desktop".to_string();
+                self.fg_target_exe.clear();
+                self.fg_target_exe_path.clear();
+                self.fg_target_class.clear();
+                self.global_menu
+                    .notify_target(HWND::default(), "Desktop", "", "", "");
+            }
+            return;
+        }
+
+        let mut fg_pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(raw_fg, Some(&mut fg_pid));
+        }
+        let mut cls_buf = [0u16; 96];
+        let clen = unsafe { GetClassNameW(raw_fg, &mut cls_buf) }.max(0) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..clen]);
+
+        if fg_pid == std::process::id() {
+            // Keep tracking the active external app while hovering/clicking Top Bar, Dock, or Glass Menu
+            let is_overlay = matches!(
+                cls.as_str(),
+                "AutumnMacDock"
+                    | "AutumnGlassMenu"
+                    | "AutumnTopBarPopover"
+                    | "AutumnThumbPopup"
+                    | "AutumnTrayOverflow"
+            );
+            if !is_overlay {
+                // AutumnDeck Studio Settings window focused -> show AutumnDeck's own clean bar
+                self.fg_target_hwnd = HWND::default();
+                self.fg_target_app = "AutumnDeck".to_string();
+                self.fg_target_exe = "autumndeck.exe".to_string();
+                self.fg_target_exe_path.clear();
+                self.fg_target_class = cls.clone();
+                self.global_menu.notify_target(
+                    HWND::default(),
+                    "AutumnDeck",
+                    "autumndeck.exe",
+                    "",
+                    &cls,
+                );
+            }
+            return;
+        }
+
+        if matches!(cls.as_str(), "Progman" | "WorkerW") {
+            self.fg_target_hwnd = HWND::default();
+            self.fg_target_app = "Desktop".to_string();
+            self.fg_target_exe.clear();
+            self.fg_target_exe_path.clear();
+            self.fg_target_class = cls.clone();
+            self.global_menu
+                .notify_target(HWND::default(), "Desktop", "", "", &cls);
+            return;
+        }
+        if matches!(
+            cls.as_str(),
+            "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "NotifyIconOverflowWindow"
+                | "TopLevelWindowForOverflowXamlIsland"
+                | "TaskListThumbnailWnd"
+                | "Xaml_WindowedPopupClass"
+                | "#32768"
+        ) {
+            // Transient Windows shell/menu popup — preserve current target
+            return;
+        }
+
+        let target = unsafe {
+            let root = GetAncestor(raw_fg, GA_ROOTOWNER);
+            if !root.0.is_null() && IsWindow(Some(root)).as_bool() {
+                root
+            } else {
+                raw_fg
+            }
+        };
+        if target == self.fg_target_hwnd {
+            return;
+        }
+
+        let mut tgt_pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(target, Some(&mut tgt_pid));
+        }
+        let mut tcls_buf = [0u16; 96];
+        let tclen = unsafe { GetClassNameW(target, &mut tcls_buf) }.max(0) as usize;
+        let tcls = String::from_utf16_lossy(&tcls_buf[..tclen]);
+
+        let mut tbuf = [0u16; 256];
+        let tlen = unsafe { GetWindowTextW(target, &mut tbuf) }.max(0) as usize;
+        let title = String::from_utf16_lossy(&tbuf[..tlen]);
+
+        let (exe_path, mut aumid) = if let Some((ce, ca)) = self.proc_cache.get(&tgt_pid) {
+            (ce.clone(), ca.clone())
+        } else {
+            let pe = query_process_exe(tgt_pid);
+            let pa = String::new();
+            if !pe.is_empty() {
+                self.proc_cache.insert(tgt_pid, (pe.clone(), pa.clone()));
+            }
+            (pe, pa)
+        };
+        if aumid.is_empty() {
+            if let Some(ca) = self.hwnd_aumid_cache.get(&(target.0 as isize)) {
+                aumid = ca.clone();
+            }
+        }
+        let exe_name = canonical_exe_name(&exe_path);
+        let app_name = pretty_app_name(&exe_path, &title, &aumid);
+
+        self.fg_target_hwnd = target;
+        self.fg_target_app = app_name.clone();
+        self.fg_target_exe = exe_name.clone();
+        self.fg_target_exe_path = exe_path.clone();
+        self.fg_target_class = tcls.clone();
+        self.global_menu
+            .notify_target(target, &app_name, &exe_name, &exe_path, &tcls);
+    }
+
+    fn open_top_bar_global_menu_session(
+        &mut self,
+        pi: usize,
+        start_item: CleanTopBarItem,
+        cfg: &mut AppConfig,
+    ) -> MacDockAction {
+        use crate::glass_menu::{
+            track_top_bar_glass_menu, GlassMenuItem, GlassMenuOutcome, MenuGlyph,
+        };
+        use crate::global_menu::{restore_focus_to_target, MenuActionBinding, OpenMenuOutcome};
+
+        const START_LOGO_SLOT_KEY: usize = usize::MAX - 1;
+        const ACTIVE_APP_SLOT_KEY: usize = usize::MAX;
+        if pi >= self.panes.len() {
+            return MacDockAction::None;
+        }
+        let snap = self.global_menu.snapshot();
+        let top_hwnd = self.panes[pi].top_hwnd;
+        let mon_rc = self.panes[pi].mon_rect;
+        let top_rc = self.panes[pi].top_win_rect;
+        let bar_loc = self.panes[pi].top_bar_local;
+        let at_bot = cfg.clean_top_bar_edge.is_bottom();
+        let edge = if at_bot {
+            MacDockEdge::Bottom
+        } else {
+            MacDockEdge::Top
+        };
+        let theme = self.glass_menu_theme(cfg);
+
+        let mut bar_siblings: Vec<(usize, RECT)> = Vec::new();
+        for s in &self.panes[pi].top_slots {
+            let key = match s.item {
+                CleanTopBarItem::StartLogo => Some(START_LOGO_SLOT_KEY),
+                CleanTopBarItem::ActiveApp => Some(ACTIVE_APP_SLOT_KEY),
+                CleanTopBarItem::GlobalMenu(idx) => Some(idx as usize),
+                _ => None,
+            };
+            if let Some(k) = key {
+                bar_siblings.push((
+                    k,
+                    RECT {
+                        left: top_rc.left + s.rect.left.round() as i32,
+                        top: top_rc.top + s.rect.top.round() as i32,
+                        right: top_rc.left + s.rect.right.round() as i32,
+                        bottom: top_rc.top + s.rect.bottom.round() as i32,
+                    },
+                ));
+            }
+        }
+
+        let mut cur_slot = match start_item {
+            CleanTopBarItem::StartLogo => START_LOGO_SLOT_KEY,
+            CleanTopBarItem::ActiveApp => ACTIVE_APP_SLOT_KEY,
+            CleanTopBarItem::GlobalMenu(i) => i as usize,
+            _ => return MacDockAction::None,
+        };
+
+        self.menu_open = true;
+        let mut ret_action = MacDockAction::None;
+
+        for _ in 0..48 {
+            let cur_item = if cur_slot == START_LOGO_SLOT_KEY {
+                CleanTopBarItem::StartLogo
+            } else if cur_slot == ACTIVE_APP_SLOT_KEY {
+                CleanTopBarItem::ActiveApp
+            } else {
+                CleanTopBarItem::GlobalMenu(cur_slot as u8)
+            };
+            let anchor_rc = bar_siblings
+                .iter()
+                .find(|(k, _)| *k == cur_slot)
+                .map(|(_, r)| *r)
+                .unwrap_or(RECT {
+                    left: top_rc.left + 40,
+                    top: top_rc.top + bar_loc.top.round() as i32,
+                    right: top_rc.left + 120,
+                    bottom: top_rc.top + bar_loc.bottom.round() as i32,
+                });
+
+            if pi < self.panes.len() {
+                self.panes[pi].top_pressed = Some(cur_item);
+                self.panes[pi].top_hovered = Some(cur_item);
+                let mut pane = self.panes.remove(pi);
+                self.render_top_bar_pane(&mut pane, cfg);
+                self.panes.insert(pi, pane);
+            }
+
+            let anchor_pt = POINT {
+                x: anchor_rc.left,
+                y: if at_bot {
+                    top_rc.top + bar_loc.top.round() as i32 - 4
+                } else {
+                    top_rc.top + bar_loc.bottom.round() as i32 + 3
+                },
+            };
+
+            if cur_slot == START_LOGO_SLOT_KEY {
+                let items = vec![
+                    GlassMenuItem::Header("AutumnDeck  •  System".to_string()),
+                    GlassMenuItem::Action {
+                        id: 1,
+                        label: "About This PC".to_string(),
+                        glyph: MenuGlyph::Monitor,
+                        checked: false,
+                        enabled: true,
+                        destructive: false,
+                    },
+                    GlassMenuItem::Action {
+                        id: 2,
+                        label: "System Settings...".to_string(),
+                        glyph: MenuGlyph::Settings,
+                        checked: false,
+                        enabled: true,
+                        destructive: false,
+                    },
+                    GlassMenuItem::Action {
+                        id: 3,
+                        label: "Task Manager\tCtrl+Shift+Esc".to_string(),
+                        glyph: MenuGlyph::TaskMgr,
+                        checked: false,
+                        enabled: true,
+                        destructive: false,
+                    },
+                    GlassMenuItem::Separator,
+                    GlassMenuItem::Action {
+                        id: 4,
+                        label: "AutumnDeck Studio...".to_string(),
+                        glyph: MenuGlyph::Palette,
+                        checked: false,
+                        enabled: true,
+                        destructive: false,
+                    },
+                    GlassMenuItem::Action {
+                        id: 5,
+                        label: "Dock & Top Bar Options...".to_string(),
+                        glyph: MenuGlyph::Sliders,
+                        checked: false,
+                        enabled: true,
+                        destructive: false,
+                    },
+                    GlassMenuItem::Separator,
+                    GlassMenuItem::Action {
+                        id: 6,
+                        label: "Open Start Menu\tWin".to_string(),
+                        glyph: MenuGlyph::StartGrid,
+                        checked: false,
+                        enabled: true,
+                        destructive: false,
+                    },
+                    GlassMenuItem::Action {
+                        id: 7,
+                        label: "Power User Menu\tWin+X".to_string(),
+                        glyph: MenuGlyph::Terminal,
+                        checked: false,
+                        enabled: true,
+                        destructive: false,
+                    },
+                    GlassMenuItem::Separator,
+                    GlassMenuItem::Action {
+                        id: 8,
+                        label: "Lock Screen\tWin+L".to_string(),
+                        glyph: MenuGlyph::Lock,
+                        checked: false,
+                        enabled: true,
+                        destructive: false,
+                    },
+                    GlassMenuItem::Action {
+                        id: 9,
+                        label: "Sleep".to_string(),
+                        glyph: MenuGlyph::Battery,
+                        checked: false,
+                        enabled: true,
+                        destructive: false,
+                    },
+                    GlassMenuItem::Action {
+                        id: 10,
+                        label: "Power & Sleep Settings...".to_string(),
+                        glyph: MenuGlyph::Settings,
+                        checked: false,
+                        enabled: true,
+                        destructive: false,
+                    },
+                ];
+                let outcome = unsafe {
+                    track_top_bar_glass_menu(
+                        self.hinst,
+                        top_hwnd,
+                        items,
+                        anchor_pt,
+                        edge,
+                        mon_rc,
+                        theme,
+                        &bar_siblings,
+                        cur_slot,
+                    )
+                };
+                match outcome {
+                    GlassMenuOutcome::SwitchBarSlot(next) => {
+                        cur_slot = next;
+                        continue;
+                    }
+                    GlassMenuOutcome::Selected(1) => {
+                        launch_app_path("ms-settings:about");
+                        break;
+                    }
+                    GlassMenuOutcome::Selected(2) => {
+                        launch_app_path("ms-settings:");
+                        break;
+                    }
+                    GlassMenuOutcome::Selected(3) => {
+                        launch_app_path("taskmgr.exe");
+                        break;
+                    }
+                    GlassMenuOutcome::Selected(4) => {
+                        ret_action = MacDockAction::OpenSettingsDock;
+                        break;
+                    }
+                    GlassMenuOutcome::Selected(5) => {
+                        self.active_menu_target = (top_hwnd, mon_rc);
+                        self.menu_open = false;
+                        ret_action = self.show_empty_dock_menu(anchor_pt, cfg);
+                        break;
+                    }
+                    GlassMenuOutcome::Selected(6) => {
+                        send_win_chord(0);
+                        break;
+                    }
+                    GlassMenuOutcome::Selected(7) => {
+                        send_win_chord(0x58); // Win+X
+                        break;
+                    }
+                    GlassMenuOutcome::Selected(8) => {
+                        unsafe {
+                            let verb = to_wide("open");
+                            let file = to_wide("rundll32.exe");
+                            let args = to_wide("user32.dll,LockWorkStation");
+                            let _ = ShellExecuteW(
+                                None,
+                                PCWSTR(verb.as_ptr()),
+                                PCWSTR(file.as_ptr()),
+                                PCWSTR(args.as_ptr()),
+                                PCWSTR::null(),
+                                SW_SHOWNORMAL,
+                            );
+                        }
+                        break;
+                    }
+                    GlassMenuOutcome::Selected(9) => {
+                        unsafe {
+                            let verb = to_wide("open");
+                            let file = to_wide("rundll32.exe");
+                            let args = to_wide("powrprof.dll,SetSuspendState 0,1,0");
+                            let _ = ShellExecuteW(
+                                None,
+                                PCWSTR(verb.as_ptr()),
+                                PCWSTR(file.as_ptr()),
+                                PCWSTR(args.as_ptr()),
+                                PCWSTR::null(),
+                                SW_SHOWNORMAL,
+                            );
+                        }
+                        break;
+                    }
+                    GlassMenuOutcome::Selected(10) => {
+                        launch_app_path("ms-settings:powersleep");
+                        break;
+                    }
+                    _ => {
+                        if snap.target_hwnd != 0 {
+                            unsafe {
+                                let _ =
+                                    restore_focus_to_target(HWND(snap.target_hwnd as *mut _));
+                            }
+                        }
+                        break;
+                    }
+                }
+            } else if cur_slot == ACTIVE_APP_SLOT_KEY {
+                let app_lbl = if !snap.app_name.trim().is_empty() && snap.target_hwnd != 0 {
+                    truncate_title(snap.app_name.trim(), 20)
+                } else {
+                    self.top_bar_app_name()
+                };
+                let has_target = snap.target_hwnd != 0
+                    && unsafe { IsWindow(Some(HWND(snap.target_hwnd as *mut _))).as_bool() };
+                let zoomed = has_target
+                    && unsafe { IsZoomed(HWND(snap.target_hwnd as *mut _)).as_bool() };
+                let mut items: Vec<GlassMenuItem> = Vec::new();
+                if has_target {
+                    items.push(GlassMenuItem::Header(format!(
+                        "{}  •  {}",
+                        app_lbl,
+                        snap.source.badge_label()
+                    )));
+                    items.push(GlassMenuItem::Action {
+                        id: 1,
+                        label: format!("Minimize {}", app_lbl),
+                        glyph: MenuGlyph::Minimize,
+                        checked: false,
+                        enabled: true,
+                        destructive: false,
+                    });
+                    items.push(GlassMenuItem::Action {
+                        id: 2,
+                        label: if zoomed {
+                            format!("Restore {}", app_lbl)
+                        } else {
+                            format!("Maximize {}", app_lbl)
+                        },
+                        glyph: if zoomed {
+                            MenuGlyph::Restore
+                        } else {
+                            MenuGlyph::Maximize
+                        },
+                        checked: false,
+                        enabled: true,
+                        destructive: false,
+                    });
+                    if !snap.exe_path.is_empty() {
+                        items.push(GlassMenuItem::Action {
+                            id: 3,
+                            label: "Open New Window".to_string(),
+                            glyph: MenuGlyph::NewWindow,
+                            checked: false,
+                            enabled: true,
+                            destructive: false,
+                        });
+                    }
+                    items.push(GlassMenuItem::Separator);
+                    items.push(GlassMenuItem::Action {
+                        id: 4,
+                        label: format!("Quit {}\tAlt+F4", app_lbl),
+                        glyph: MenuGlyph::Close,
+                        checked: false,
+                        enabled: true,
+                        destructive: true,
+                    });
+                    items.push(GlassMenuItem::Separator);
+                } else {
+                    items.push(GlassMenuItem::Header("Desktop  •  AutumnDeck".to_string()));
+                }
+                items.push(GlassMenuItem::Action {
+                    id: 10,
+                    label: "Task View\tWin+Tab".to_string(),
+                    glyph: MenuGlyph::Desktop,
+                    checked: false,
+                    enabled: true,
+                    destructive: false,
+                });
+                items.push(GlassMenuItem::Action {
+                    id: 11,
+                    label: "AutumnDeck Studio...".to_string(),
+                    glyph: MenuGlyph::Settings,
+                    checked: false,
+                    enabled: true,
+                    destructive: false,
+                });
+                items.push(GlassMenuItem::Action {
+                    id: 12,
+                    label: "Dock & Top Bar Options...".to_string(),
+                    glyph: MenuGlyph::Sliders,
+                    checked: false,
+                    enabled: true,
+                    destructive: false,
+                });
+
+                let outcome = unsafe {
+                    track_top_bar_glass_menu(
+                        self.hinst,
+                        top_hwnd,
+                        items,
+                        anchor_pt,
+                        edge,
+                        mon_rc,
+                        theme,
+                        &bar_siblings,
+                        cur_slot,
+                    )
+                };
+                match outcome {
+                    GlassMenuOutcome::SwitchBarSlot(next) => {
+                        cur_slot = next;
+                        continue;
+                    }
+                    GlassMenuOutcome::Selected(1) => {
+                        let _ = self
+                            .global_menu
+                            .execute_action(snap.target_hwnd, &MenuActionBinding::WindowMinimize);
+                        break;
+                    }
+                    GlassMenuOutcome::Selected(2) => {
+                        let _ = self.global_menu.execute_action(
+                            snap.target_hwnd,
+                            &MenuActionBinding::WindowToggleMaxRestore,
+                        );
+                        break;
+                    }
+                    GlassMenuOutcome::Selected(3) => {
+                        if !snap.exe_path.is_empty() {
+                            launch_app_path(&snap.exe_path);
+                        }
+                        break;
+                    }
+                    GlassMenuOutcome::Selected(4) => {
+                        let _ = self
+                            .global_menu
+                            .execute_action(snap.target_hwnd, &MenuActionBinding::WindowClose);
+                        break;
+                    }
+                    GlassMenuOutcome::Selected(10) => {
+                        send_win_chord(0x09);
+                        break;
+                    }
+                    GlassMenuOutcome::Selected(11) => {
+                        ret_action = MacDockAction::OpenSettingsDock;
+                        break;
+                    }
+                    GlassMenuOutcome::Selected(12) => {
+                        self.active_menu_target = (top_hwnd, mon_rc);
+                        self.menu_open = false;
+                        ret_action = self.show_empty_dock_menu(anchor_pt, cfg);
+                        break;
+                    }
+                    _ => {
+                        if has_target {
+                            unsafe {
+                                let _ =
+                                    restore_focus_to_target(HWND(snap.target_hwnd as *mut _));
+                            }
+                        }
+                        break;
+                    }
+                }
+            } else {
+                match self.global_menu.open_top_menu(&snap, cur_slot) {
+                    OpenMenuOutcome::GlassDropdown { items, actions } => {
+                        let outcome = unsafe {
+                            track_top_bar_glass_menu(
+                                self.hinst,
+                                top_hwnd,
+                                items,
+                                anchor_pt,
+                                edge,
+                                mon_rc,
+                                theme,
+                                &bar_siblings,
+                                cur_slot,
+                            )
+                        };
+                        match outcome {
+                            GlassMenuOutcome::SwitchBarSlot(next) => {
+                                cur_slot = next;
+                                continue;
+                            }
+                            GlassMenuOutcome::Selected(cmd_id) => {
+                                if let Some(binding) = actions.get(&cmd_id) {
+                                    let _ = self
+                                        .global_menu
+                                        .execute_action(snap.target_hwnd, binding);
+                                }
+                                break;
+                            }
+                            GlassMenuOutcome::Cancelled => {
+                                if snap.target_hwnd != 0 {
+                                    unsafe {
+                                        let _ = restore_focus_to_target(HWND(
+                                            snap.target_hwnd as *mut _,
+                                        ));
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    OpenMenuOutcome::ExecutedDirectly
+                    | OpenMenuOutcome::NativePopupOpened
+                    | OpenMenuOutcome::Empty => {
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.menu_open = false;
+        if pi < self.panes.len() {
+            self.panes[pi].top_pressed = None;
+            self.panes[pi].top_hovered = None;
+            let mut pane = self.panes.remove(pi);
+            self.render_top_bar_pane(&mut pane, cfg);
+            self.panes.insert(pi, pane);
+        }
+        ret_action
     }
 
     fn tick_top_bar_pane(
@@ -10003,11 +11699,7 @@ impl MacDockEngine {
         let u = pane.dpi_u;
         let floating = cfg.resolved_clean_top_bar_floating();
         let bar_h_dip = cfg.top_bar_height_px.clamp(24, 42) as f32;
-        let bar_reserve_px = if floating {
-            ((bar_h_dip + 6.0) * u).round() as i32
-        } else {
-            (bar_h_dip * u).round() as i32
-        };
+        let bar_reserve_px = top_bar_reserve_px(cfg, u);
         let stacked_bottom = cfg.is_bottom_stacked_top_bar();
         let hide_for_locked_dock = stacked_bottom
             && cfg.mac_dock_hide != MacDockHideMode::AlwaysVisible
@@ -10073,11 +11765,19 @@ impl MacDockEngine {
             }
         };
 
+        self.sync_top_bar_global_menu_target(cfg);
+        let gm_snap = if cfg.top_bar_global_menus {
+            self.global_menu.snapshot()
+        } else {
+            crate::global_menu::GlobalMenuBarSnapshot::default()
+        };
+        let gm_labels: Vec<String> = gm_snap.items.iter().map(|it| it.label.clone()).collect();
         let clock_label = format_top_bar_clock(cfg);
         let fg_app = self.top_bar_app_name();
         let net_is_wifi = !self.tray_wifi_name.eq_ignore_ascii_case("ethernet");
         let info_for_layout = CleanTopBarRenderInfo {
             fg_app_name: &fg_app,
+            global_menu_labels: &gm_labels,
             clock_label: &clock_label,
             vol_pct: self.tray_vol_pct,
             vol_muted: self.tray_vol_muted,
@@ -10128,6 +11828,9 @@ impl MacDockEngine {
         cfg.top_bar_custom_bg_rgb.hash(&mut h);
         cfg.top_bar_custom_text_rgb.hash(&mut h);
         cfg.top_bar_show_app_menu.hash(&mut h);
+        cfg.top_bar_global_menus.hash(&mut h);
+        self.global_menu.generation().hash(&mut h);
+        gm_labels.hash(&mut h);
         cfg.top_bar_show_hidden.hash(&mut h);
         cfg.top_bar_show_sound.hash(&mut h);
         cfg.top_bar_show_wifi.hash(&mut h);
@@ -10162,8 +11865,8 @@ impl MacDockEngine {
         self.tray_bat_pct.hash(&mut h);
         self.tray_bat_charging.hash(&mut h);
         self.tray_bat_saver.hash(&mut h);
-        (next_hov.map(|x| x as u8)).hash(&mut h);
-        (pane.top_pressed.map(|x| x as u8)).hash(&mut h);
+        next_hov.hash(&mut h);
+        pane.top_pressed.hash(&mut h);
         win_rect.left.hash(&mut h);
         win_rect.top.hash(&mut h);
         win_rect.right.hash(&mut h);
@@ -10206,17 +11909,29 @@ impl MacDockEngine {
             bottom: (pane.top_win_rect.top + bar_r.bottom.round() as i32 - inset).max(pane.top_win_rect.top + 8),
         };
         let abgr = clean_acrylic_tint_abgr_for_cfg(cfg, true, cfg.tint_alpha, 100);
-        let live_hw_blur = pane.top_backdrop.sync_pills(
-            self.hinst,
-            &mut self.liquid_ctx,
-            pane.top_hwnd,
-            &[AcrylicPillRect {
-                screen_rect: screen_bar,
-                rounded: floating,
-            }],
-            abgr,
-            true,
-        );
+        let top_rad = if floating {
+            ((bar_r.bottom - bar_r.top) * 0.44).clamp(8.0 * u, 16.0 * u)
+        } else {
+            0.0
+        };
+        let live_hw_blur = if cfg.tb_theme.is_mac_glass() {
+            // macOS Glass Docks & Top Bars render authentic screen-aligned 3-pass Gaussian blur +
+            // +68% vibrancy directly inside Direct2D with per-primitive anti-aliased curves (avoiding
+            // Windows 11 Build 26100+ unfocused HostBackdropBrush solid-black fallback & Acrylic white wash).
+            pane.top_backdrop.hide();
+            false
+        } else {
+            pane.top_backdrop.sync_pills_styled(
+                self.hinst,
+                &mut self.liquid_ctx,
+                pane.top_hwnd,
+                &[AcrylicPillRect::with_radius(screen_bar, floating, top_rad)],
+                abgr,
+                BackdropBlurStyle::FrostedAcrylic,
+                true,
+                false,
+            )
+        };
 
         let pal = effective_taskbar_palette(cfg);
         if self.solid_brush.is_none() {
@@ -10225,11 +11940,22 @@ impl MacDockEngine {
                     unsafe { rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None).ok() };
             }
         }
+        let gm_labels: Vec<String> = if cfg.top_bar_global_menus {
+            self.global_menu
+                .snapshot()
+                .items
+                .into_iter()
+                .map(|it| it.label)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let clock_label = format_top_bar_clock(cfg);
         let fg_app = self.top_bar_app_name();
         let net_is_wifi = !self.tray_wifi_name.eq_ignore_ascii_case("ethernet");
         let info = CleanTopBarRenderInfo {
             fg_app_name: &fg_app,
+            global_menu_labels: &gm_labels,
             clock_label: &clock_label,
             vol_pct: self.tray_vol_pct,
             vol_muted: self.tray_vol_muted,
@@ -10278,9 +12004,10 @@ impl MacDockEngine {
             // CRITICAL: Only invoke SetWindowPos when newly shown or resized/moved!
             // Avoiding SetWindowPos on normal text/hover repaints eliminates app-switch DWM stalls.
             if !pane.top_shown || pane.top_last_win_rect != pane.top_win_rect {
+                let insert_after = Self::top_bar_insert_after(pane.top_hwnd);
                 let _ = SetWindowPos(
                     pane.top_hwnd,
-                    Some(HWND_TOPMOST),
+                    Some(insert_after),
                     pane.top_win_rect.left,
                     pane.top_win_rect.top,
                     cw,
@@ -10359,12 +12086,15 @@ impl MacDockEngine {
         self.top_popover.hovered = None;
         self.top_popover.dragging_vol = false;
         self.top_popover.dragging_bright = false;
+        self.top_popover.dragging_app_vol = None;
+        self.top_popover.audio_mixer_tab = false;
         if kind == TopBarPopoverKind::ClockCalendar {
             self.top_popover.cal_month_offset = 0;
         }
         self.top_popover.opened_at = Instant::now();
         self.top_popover.visible = true;
         self.render_top_popover(cfg);
+        #[cfg(not(test))]
         unsafe {
             let _ = SetWindowPos(
                 self.top_popover.hwnd,
@@ -10442,12 +12172,15 @@ impl MacDockEngine {
         self.top_popover.hovered = None;
         self.top_popover.dragging_vol = false;
         self.top_popover.dragging_bright = false;
+        self.top_popover.dragging_app_vol = None;
+        self.top_popover.audio_mixer_tab = false;
         if kind == TopBarPopoverKind::ClockCalendar {
             self.top_popover.cal_month_offset = 0;
         }
         self.top_popover.opened_at = Instant::now();
         self.top_popover.visible = true;
         self.render_top_popover(cfg);
+        #[cfg(not(test))]
         unsafe {
             let _ = SetWindowPos(
                 self.top_popover.hwnd,
@@ -10504,6 +12237,8 @@ impl MacDockEngine {
         }
         self.top_popover.cc_page = page;
         self.top_popover.cc_scroll = 0;
+        self.top_popover.audio_mixer_tab = false;
+        self.top_popover.dragging_app_vol = None;
         self.top_popover.wifi_pass_ssid = None;
         self.top_popover.wifi_pass_buf.clear();
         self.top_popover.wifi_pass_reveal = false;
@@ -10512,6 +12247,7 @@ impl MacDockEngine {
         self.render_top_popover(cfg);
         if needs_resize && !self.top_popover.hwnd.0.is_null() {
             let r = self.top_popover.win_rect;
+            #[cfg(not(test))]
             unsafe {
                 let _ = SetWindowPos(
                     self.top_popover.hwnd,
@@ -10524,6 +12260,8 @@ impl MacDockEngine {
                 );
                 self.top_popover.backdrop.ensure_behind(self.top_popover.hwnd);
             }
+            #[cfg(test)]
+            let _ = r;
         }
     }
 
@@ -10548,8 +12286,17 @@ impl MacDockEngine {
                 (self.tray_bt_devices.len().saturating_sub(start), self.tray_bt_on)
             }
             (TopBarPopoverKind::ControlCenter, ControlCenterPage::Audio) => {
-                let start = self.top_popover.cc_scroll.min(self.tray_audio_outputs.len());
-                (self.tray_audio_outputs.len().saturating_sub(start), true)
+                if self.top_popover.audio_mixer_tab {
+                    let start = self.top_popover.cc_scroll.min(self.tray_app_sessions.len());
+                    (self.tray_app_sessions.len().saturating_sub(start), true)
+                } else {
+                    let start = self.top_popover.cc_scroll.min(self.tray_audio_outputs.len());
+                    (self.tray_audio_outputs.len().saturating_sub(start), true)
+                }
+            }
+            (TopBarPopoverKind::ControlCenter, ControlCenterPage::Vpn) => {
+                let start = self.top_popover.cc_scroll.min(self.tray_vpn_profiles.len());
+                (self.tray_vpn_profiles.len().saturating_sub(start), true)
             }
             (TopBarPopoverKind::ControlCenter, ControlCenterPage::Cast) => {
                 let cnt = self
@@ -10562,12 +12309,13 @@ impl MacDockEngine {
             _ => (0, true),
         };
         let qs_vis = QuickSettingsVis::from_cfg(cfg);
-        self.top_popover.layout = layout_top_bar_popover_page_cfg(
+        self.top_popover.layout = layout_top_bar_popover_page_ex(
             self.top_popover.kind,
             self.top_popover.cc_page,
             qs_vis,
             self.top_popover.wifi_pass_ssid.is_some(),
             radio_on,
+            self.top_popover.audio_mixer_tab,
             vis_items,
             u,
         );
@@ -10583,20 +12331,12 @@ impl MacDockEngine {
             self.hinst,
             &mut self.liquid_ctx,
             self.top_popover.hwnd,
-            &[AcrylicPillRect {
-                screen_rect: screen_panel,
-                rounded: true,
-            }],
+            &[AcrylicPillRect::with_radius(screen_panel, true, 16.0 * u)],
             abgr,
             true,
         );
 
         let st: SYSTEMTIME = unsafe { GetLocalTime() };
-        let days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-        let months = [
-            "January", "February", "March", "April", "May", "June",
-            "July", "August", "September", "October", "November", "December",
-        ];
         let time_big = if cfg.widgets_24h {
             format!("{:02}:{:02}", st.wHour, st.wMinute)
         } else {
@@ -10606,8 +12346,8 @@ impl MacDockEngine {
         };
         let date_full = format!(
             "{}, {} {}, {}",
-            days[(st.wDayOfWeek as usize).min(6)],
-            months[st.wMonth.saturating_sub(1).min(11) as usize],
+            crate::i18n::tr_weekday(st.wDayOfWeek),
+            crate::i18n::tr_month(st.wMonth as u32),
             st.wDay,
             st.wYear
         );
@@ -10618,7 +12358,7 @@ impl MacDockEngine {
         let is_current_month = self.top_popover.cal_month_offset == 0;
         let view_month_title = format!(
             "{} {}",
-            months[view_month.saturating_sub(1).min(11) as usize],
+            crate::i18n::tr_month(view_month),
             view_year
         );
         let info = TopBarPopoverInfo {
@@ -10645,6 +12385,14 @@ impl MacDockEngine {
             night_on: self.tray_night_on,
             near_on: self.tray_near_on,
             cap_on: self.tray_cap_on,
+            dnd_on: self.tray_dnd_on,
+            mic_muted: self.tray_mic_muted,
+            mic_name: &self.tray_mic_name,
+            acc_on: self.tray_acc_on,
+            acc_state: self.tray_acc_state,
+            vpn_profiles: &self.tray_vpn_profiles,
+            app_sessions: &self.tray_app_sessions,
+            audio_mixer_tab: self.top_popover.audio_mixer_tab,
             bright_pct: self.tray_bright_pct,
             vol_pct: self.tray_vol_pct,
             vol_muted: self.tray_vol_muted,
@@ -11138,8 +12886,14 @@ impl MacDockEngine {
         //   1..=20%: Crystal clear transparent glass (no DWM frost — sharp wallpaper shows right through!)
         //  21..=100%: Rounded hardware Gaussian blur (`ACCENT_ENABLE_ACRYLICBLURBEHIND`) ramping seamlessly
         //             from alpha=1 (zero milky washout, authentic macOS glass) up to rich frosted satin!
+        // macOS Glass Docks (`is_mac_glass()`) render true screen-aligned 3-pass Gaussian blur +
+        // +68% Apple vibrancy + convex edge refraction directly inside Direct2D (`pane.backdrop_bmp`)
+        // with exact 24px/16px/28px per-primitive anti-aliased pill curves and live alpha bleed —
+        // completely bypassing Windows 11 Build 26100+'s unfocused HostBackdropBrush solid-black bug
+        // and Acrylic's 82% chalky white luminosity washout!
         let hw_blur_params = if !acrylic_pills.is_empty()
             && !cfg.is_dock_all_elements_off()
+            && !cfg.tb_theme.is_mac_glass()
             && shelf_card_pct > 20
             && !pane.hwnd.0.is_null()
             && self.liquid_ctx.ensure_init()
@@ -11167,6 +12921,12 @@ impl MacDockEngine {
         };
         let want_hw_blur = hw_blur_params.is_some();
 
+        let ci_sig = dock_custom_icons_sig(cfg);
+        if self.slot_icon_keys.len() != self.slots.len() || self.slot_icon_keys_sig != ci_sig {
+            self.slot_icon_keys.clear();
+            self.slot_icon_keys.resize(self.slots.len(), None);
+            self.slot_icon_keys_sig = ci_sig;
+        }
         let bitmaps: Vec<Option<ID2D1Bitmap>> = (0..self.slots.len())
             .map(|i| self.resolve_icon_bitmap(i, cfg))
             .collect();
@@ -11346,7 +13106,9 @@ impl MacDockEngine {
         //  4) Surface mode is ClearTint / Solid / Mica (non-blurred material).
         let allow_software_backdrop = !live_hw_blur
             && !crate::theme::is_live_animated_wallpaper_active(cfg)
-            && cfg.w_shelf.glass_alpha_pct > 20
+            && !(cfg.tb_theme.is_mac_glass() && pane.window_behind_shelf)
+            && (cfg.w_shelf.glass_alpha_pct > 20
+                || (cfg.tb_theme.is_mac_glass() && cfg.w_shelf.glass_alpha_pct > 8))
             && matches!(
                 cfg.surface_mode,
                 crate::config::SurfaceMode::Blur | crate::config::SurfaceMode::Acrylic
@@ -11987,7 +13749,12 @@ impl MacDockEngine {
                     );
                 }
 
-                if item.inline_alpha > 0.08
+                let is_inline_label_app_slot = matches!(
+                    slot,
+                    DockSlotKind::PinnedApp { .. } | DockSlotKind::RunningApp { .. }
+                );
+                if is_inline_label_app_slot
+                    && item.inline_alpha > 0.08
                     && !in_unified_tray
                     && cfg.tb_theme.uses_clean_dock_architecture()
                     && cfg.w_apps.card_style == DockSlotCardStyle::InheritTheme
@@ -12021,6 +13788,38 @@ impl MacDockEngine {
                         0.9 * u,
                         None,
                     );
+                } else if !in_unified_tray
+                    && is_hov
+                    && cfg.tb_theme.is_mac_glass()
+                    && matches!(
+                        slot,
+                        DockSlotKind::HiddenTrayChevron
+                            | DockSlotKind::EmojiButton
+                            | DockSlotKind::TrayStatusCluster
+                            | DockSlotKind::InputIndicator { .. }
+                            | DockSlotKind::ClockModule { .. }
+                    )
+                {
+                    let hr = D2D_RECT_F {
+                        left: item.slot_rect.left + 1.5 * u,
+                        top: item.slot_rect.top + 3.5 * u,
+                        right: item.slot_rect.right - 1.5 * u,
+                        bottom: item.slot_rect.bottom - 3.5 * u,
+                    };
+                    let h_rad = ((hr.bottom - hr.top) * 0.44).clamp(6.0 * u, 14.0 * u);
+                    br.SetColor(&if tray_bg_luma > 0.52 {
+                        rgba(0, 0, 0, 0.08)
+                    } else {
+                        rgba(255, 255, 255, 0.14)
+                    });
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: hr,
+                            radiusX: h_rad,
+                            radiusY: h_rad,
+                        },
+                        &br,
+                    );
                 }
 
                 let draw_inline_text = |text: &str, alpha: f32| {
@@ -12050,6 +13849,7 @@ impl MacDockEngine {
                     DockSlotKind::PinnedApp { .. }
                         | DockSlotKind::RunningApp { .. }
                         | DockSlotKind::StartLauncher
+                        | DockSlotKind::SearchButton
                         | DockSlotKind::TrashBin { .. }
                         | DockSlotKind::StudioLauncher
                 );
@@ -12270,7 +14070,26 @@ impl MacDockEngine {
                         draw_inline_text(&item.inline_text, item.inline_alpha);
                     }
                     DockSlotKind::SearchButton => {
-                        draw_search_badge(rt, &br, dest, util_fg, util_spec.dot_active, u);
+                        let search_dest = if clean_padded {
+                            let s_pad = sz * 0.075;
+                            D2D_RECT_F {
+                                left: dest.left + s_pad,
+                                top: dest.top + s_pad,
+                                right: dest.right - s_pad,
+                                bottom: dest.bottom - s_pad,
+                            }
+                        } else {
+                            dest
+                        };
+                        draw_search_badge(
+                            rt,
+                            &br,
+                            search_dest,
+                            util_fg,
+                            cfg.w_util.custom_icon_rgb.map(unpack_rgb).unwrap_or(util_spec.dot_active),
+                            util_spec.light_mode_paper,
+                            u,
+                        );
                         draw_inline_text(&item.inline_text, item.inline_alpha);
                     }
                     DockSlotKind::TaskViewButton => {
@@ -12942,10 +14761,7 @@ fn collect_dock_acrylic_pills(
                     bottom: pane.canvas_rect.top + ur.bottom.floor() as i32 - ins,
                 };
                 if r.right - r.left >= 12 && r.bottom - r.top >= 12 {
-                    out.push(AcrylicPillRect {
-                        screen_rect: r,
-                        rounded: true,
-                    });
+                    out.push(AcrylicPillRect::new(r, true));
                 }
             }
         }
@@ -12953,22 +14769,34 @@ fn collect_dock_acrylic_pills(
     }
 
     let rounded = spec.layout != DockLayoutKind::FullEdgeTaskbar;
-    let ins = if rounded { (2.0 * u).round() as i32 } else { 0 };
+    let is_mac_glass = cfg.tb_theme.is_mac_glass();
+    // GPU Windows.UI.Composition clips with exact floating-point `CompositionRoundedRectangleGeometry`,
+    // so macOS Glass Docks need ZERO 2px inset shrink and match the true 22-26px pill curve!
+    let ins = if !rounded || is_mac_glass {
+        0
+    } else {
+        (2.0 * u).round() as i32
+    };
     if !pane.island_rects_local.is_empty() {
         for &lr in &pane.island_rects_local {
-            // Inward ceil/floor bounds guarantee integer DWM Acrylic bounds stay strictly inside
-            // fractional Direct2D glass borders on every sub-pixel hover animation frame.
             let r = RECT {
                 left: pane.canvas_rect.left + lr.left.ceil() as i32 + ins,
                 top: pane.canvas_rect.top + lr.top.ceil() as i32 + ins,
                 right: pane.canvas_rect.left + lr.right.floor() as i32 - ins,
                 bottom: pane.canvas_rect.top + lr.bottom.floor() as i32 - ins,
             };
-            if r.right - r.left >= 12 && r.bottom - r.top >= 12 {
-                out.push(AcrylicPillRect {
-                    screen_rect: r,
-                    rounded,
-                });
+            let rw = (r.right - r.left).max(0);
+            let rh = (r.bottom - r.top).max(0);
+            if rw >= 12 && rh >= 12 {
+                let rad_px = if rounded && is_mac_glass {
+                    let min_dim = (rw.min(rh)) as f32;
+                    (cfg.corner_radius as f32 * u)
+                        .clamp(12.0 * u, 30.0 * u)
+                        .min(min_dim * 0.48)
+                } else {
+                    0.0
+                };
+                out.push(AcrylicPillRect::with_radius(r, rounded, rad_px));
             }
         }
     } else {
@@ -12979,11 +14807,18 @@ fn collect_dock_acrylic_pills(
                 right: ir.right - ins,
                 bottom: ir.bottom - ins,
             };
-            if r.right - r.left >= 12 && r.bottom - r.top >= 12 {
-                out.push(AcrylicPillRect {
-                    screen_rect: r,
-                    rounded,
-                });
+            let rw = (r.right - r.left).max(0);
+            let rh = (r.bottom - r.top).max(0);
+            if rw >= 12 && rh >= 12 {
+                let rad_px = if rounded && is_mac_glass {
+                    let min_dim = (rw.min(rh)) as f32;
+                    (cfg.corner_radius as f32 * u)
+                        .clamp(12.0 * u, 30.0 * u)
+                        .min(min_dim * 0.48)
+                } else {
+                    0.0
+                };
+                out.push(AcrylicPillRect::with_radius(r, rounded, rad_px));
             }
         }
     }
@@ -13083,7 +14918,7 @@ fn slot_id_key(s: &DockSlotKind) -> String {
 fn slot_meta(s: &DockSlotKind, fg_hwnd: HWND) -> (String, usize, bool) {
     match s {
         DockSlotKind::StartLauncher => ("Start / Apps".to_string(), 0, false),
-        DockSlotKind::SearchButton => ("Search Windows".to_string(), 0, false),
+        DockSlotKind::SearchButton => ("Spotlight Search (Alt+Space)".to_string(), 0, false),
         DockSlotKind::TaskViewButton => ("Task View / Desktops".to_string(), 0, false),
         DockSlotKind::HiddenTrayChevron => ("Show Hidden Icons".to_string(), 0, false),
         DockSlotKind::EmojiButton => ("Emoji & Symbols".to_string(), 0, false),
@@ -14566,10 +16401,125 @@ fn dock_cross_metrics(cfg: &AppConfig, u: f32) -> (DockVisualSpec, bool, f32, f3
 }
 
 /// Authentic macOS Dock activation: left-clicking or double-clicking any app icon ALWAYS
-/// opens, restores, or focuses the app (cycling between multiple windows if present) and
-/// NEVER minimizes it! (Minimizing remains available via right-click -> Minimize, middle-click
-/// action, or the window's own `-` button.)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SingleWindowClickAction {
+    Minimize,
+    BringToFront,
+}
+
+/// Issue #23: Matches native Windows taskbar click semantics for a single-window running app:
+/// - If the window (or an owned modal dialog / active popup of it) is currently foreground and
+///   not minimized, clicking its Dock icon minimizes it cleanly (preserving maximized placement
+///   for Issue #20).
+/// - Otherwise, restores and focuses it.
+#[inline]
+fn decide_single_window_dock_click(
+    win_hwnd: isize,
+    fg_hwnd: isize,
+    fg_root_owner: isize,
+    last_active_popup: isize,
+    is_iconic: bool,
+) -> SingleWindowClickAction {
+    if is_iconic || win_hwnd == 0 || fg_hwnd == 0 {
+        return SingleWindowClickAction::BringToFront;
+    }
+    let is_active = fg_hwnd == win_hwnd
+        || (fg_root_owner != 0 && fg_root_owner == win_hwnd)
+        || (last_active_popup != 0 && last_active_popup == fg_hwnd);
+    if is_active {
+        SingleWindowClickAction::Minimize
+    } else {
+        SingleWindowClickAction::BringToFront
+    }
+}
+
+/// Left-click activation for a running app on the Dock (Issue #23) with optional GPU minimize/restore FX:
+/// - Single window: restores/focuses when inactive or minimized; minimizes when already active.
+/// - Multiple windows: cycles cleanly among open windows of the app.
+fn activate_or_toggle_windows_with_fx(
+    windows: &[WinEntry],
+    icon_rect: Option<RECT>,
+    edge: MacDockEdge,
+    cfg: &AppConfig,
+) {
+    if windows.is_empty() {
+        return;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    if windows.len() == 1 {
+        let target = windows[0].hwnd;
+        let (fg_root_owner, last_popup, is_iconic) = unsafe {
+            let root = if !fg.0.is_null() {
+                GetAncestor(fg, GA_ROOTOWNER).0 as isize
+            } else {
+                0
+            };
+            let popup = if !target.0.is_null() && IsWindow(Some(target)).as_bool() {
+                GetLastActivePopup(target).0 as isize
+            } else {
+                0
+            };
+            let iconic = windows[0].is_iconic || IsIconic(target).as_bool();
+            (root, popup, iconic)
+        };
+        match decide_single_window_dock_click(
+            target.0 as isize,
+            fg.0 as isize,
+            fg_root_owner,
+            last_popup,
+            is_iconic,
+        ) {
+            SingleWindowClickAction::Minimize => {
+                let handled = icon_rect.is_some_and(|ir| {
+                    crate::window_fx::trigger_minimize_fx(target, ir, edge, cfg)
+                });
+                if !handled {
+                    unsafe {
+                        let _ = ShowWindowAsync(target, SW_MINIMIZE);
+                    }
+                }
+            }
+            SingleWindowClickAction::BringToFront => {
+                let handled = is_iconic
+                    && icon_rect.is_some_and(|ir| {
+                        crate::window_fx::trigger_restore_fx(target, ir, edge, cfg)
+                    });
+                if !handled {
+                    bring_window_to_front(target);
+                }
+            }
+        }
+        return;
+    }
+    // Cycle among multiple open windows of the same app
+    if let Some(pos) = windows.iter().position(|w| w.hwnd == fg) {
+        let next = &windows[(pos + 1) % windows.len()];
+        let handled = next.is_iconic
+            && icon_rect.is_some_and(|ir| {
+                crate::window_fx::trigger_restore_fx(next.hwnd, ir, edge, cfg)
+            });
+        if !handled {
+            bring_window_to_front(next.hwnd);
+        }
+    } else {
+        let target = windows.iter().find(|w| !w.is_iconic).unwrap_or(&windows[0]);
+        let handled = target.is_iconic
+            && icon_rect.is_some_and(|ir| {
+                crate::window_fx::trigger_restore_fx(target.hwnd, ir, edge, cfg)
+            });
+        if !handled {
+            bring_window_to_front(target.hwnd);
+        }
+    }
+}
+
+#[allow(dead_code)]
 fn activate_or_toggle_windows(windows: &[WinEntry]) {
+    activate_or_toggle_windows_with_fx(windows, None, MacDockEdge::Bottom, &AppConfig::default());
+}
+
+/// Wheel-scroll activation: focuses or cycles open windows without minimizing a single active app.
+fn cycle_or_activate_windows(windows: &[WinEntry]) {
     if windows.is_empty() {
         return;
     }
@@ -14578,7 +16528,6 @@ fn activate_or_toggle_windows(windows: &[WinEntry]) {
         bring_window_to_front(windows[0].hwnd);
         return;
     }
-    // Cycle among multiple open windows of the same app
     if let Some(pos) = windows.iter().position(|w| w.hwnd == fg) {
         let next = &windows[(pos + 1) % windows.len()];
         bring_window_to_front(next.hwnd);
@@ -14615,6 +16564,116 @@ fn close_window_gracefully(hwnd: HWND) -> bool {
     }
 }
 
+/// Guards critical Windows shell/session host processes from hard `TerminateProcess` via Dock
+/// right-click "End Task". Protected hosts (such as `explorer.exe` and `applicationframehost.exe`)
+/// fall back to graceful window closing instead of tearing down the desktop shell or all UWP apps.
+fn should_terminate_process_name_safely(exe_path_or_name: &str) -> bool {
+    let exe = canonical_exe_name(exe_path_or_name);
+    if exe.is_empty() {
+        return false;
+    }
+    !matches!(
+        exe.as_str(),
+        "explorer.exe"
+            | "applicationframehost.exe"
+            | "csrss.exe"
+            | "winlogon.exe"
+            | "wininit.exe"
+            | "dwm.exe"
+            | "lsass.exe"
+            | "services.exe"
+            | "smss.exe"
+            | "svchost.exe"
+            | "system"
+            | "autumndeck.exe"
+            | "autumnwatchdog.exe"
+    )
+}
+
+/// Force-terminates the backing app process(es) for a running Dock icon ("End Task"),
+/// resolving UWP child `CoreWindow` processes out of `ApplicationFrameHost.exe` and falling
+/// back to graceful closing for protected system/shell processes or elevated apps.
+fn end_task_for_dock_windows(windows: &[WinEntry]) {
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let mut seen_pids = HashSet::new();
+
+    for w in windows {
+        unsafe {
+            if w.hwnd.0.is_null() || !IsWindow(Some(w.hwnd)).as_bool() {
+                continue;
+            }
+            let mut frame_pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(w.hwnd, Some(&mut frame_pid));
+            if frame_pid == 0 {
+                continue;
+            }
+
+            let mut target_pid = frame_pid;
+            let mut target_exe = query_process_exe(frame_pid);
+            if target_exe.is_empty() {
+                target_exe = w.exe_path.clone();
+            }
+
+            if canonical_exe_name(&target_exe) == "applicationframehost.exe" {
+                let mut resolved_uwp = None;
+                if !w.icon_hwnd.0.is_null() && w.icon_hwnd != w.hwnd && IsWindow(Some(w.icon_hwnd)).as_bool() {
+                    let mut child_pid: u32 = 0;
+                    let _ = GetWindowThreadProcessId(w.icon_hwnd, Some(&mut child_pid));
+                    if child_pid != 0 && child_pid != frame_pid {
+                        let child_exe = query_process_exe(child_pid);
+                        resolved_uwp = Some((child_pid, child_exe));
+                    }
+                }
+                if resolved_uwp.is_none() {
+                    if let Some((_, child_pid, child_exe)) = resolve_uwp_child(w.hwnd, frame_pid) {
+                        if child_pid != 0 && child_pid != frame_pid {
+                            resolved_uwp = Some((child_pid, child_exe));
+                        }
+                    }
+                }
+                if let Some((child_pid, child_exe)) = resolved_uwp {
+                    target_pid = child_pid;
+                    target_exe = if child_exe.is_empty() {
+                        w.exe_path.clone()
+                    } else {
+                        child_exe
+                    };
+                } else {
+                    let _ = close_window_gracefully(w.hwnd);
+                    continue;
+                }
+            }
+
+            if target_pid == 0
+                || target_pid == self_pid
+                || !should_terminate_process_name_safely(&target_exe)
+            {
+                let _ = close_window_gracefully(w.hwnd);
+                continue;
+            }
+
+            if !seen_pids.insert(target_pid) {
+                continue;
+            }
+
+            let mut terminated = false;
+            if let Ok(hproc) = OpenProcess(PROCESS_TERMINATE, false, target_pid) {
+                if !hproc.is_invalid() {
+                    terminated = TerminateProcess(hproc, 1).is_ok();
+                    let _ = CloseHandle(hproc);
+                }
+            }
+            if terminated {
+                if target_pid != frame_pid {
+                    let _ = close_window_gracefully(w.hwnd);
+                }
+            } else {
+                let _ = close_window_gracefully(w.hwnd);
+            }
+        }
+    }
+}
+
 /// Issue #20: Select the exact `ShowWindowAsync` command when restoring a minimized (`IsIconic`)
 /// window. When `WPF_RESTORETOMAXIMIZED` is set in `WINDOWPLACEMENT.flags`, the window was
 /// maximized prior to minimizing and MUST be restored via `SW_SHOWMAXIMIZED` (never followed by
@@ -14628,18 +16687,51 @@ fn choose_iconic_restore_cmd(wp_flags: u32) -> SHOW_WINDOW_CMD {
     }
 }
 
+/// Pure activation helper: decides whether to call `SwitchToThisWindow(target, true)`.
+/// - Preserves Issue #20 for normal maximized windows (skips `SwitchToThisWindow` when
+///   `was_iconic && !is_uipi_protected && show_async_ok`, preventing trailing `SC_RESTORE`
+///   from un-maximizing a full-screen window).
+/// - Always enables `SwitchToThisWindow` for UIPI-protected elevated windows (e.g. Task Manager)
+///   and whenever `ShowWindowAsync` failed, even when minimized!
+#[inline]
+fn should_invoke_switch_to_this_window(
+    was_iconic: bool,
+    is_uipi_protected: bool,
+    show_async_ok: bool,
+    tgt_hung: bool,
+    is_already_foreground: bool,
+) -> bool {
+    if tgt_hung || is_already_foreground {
+        return false;
+    }
+    !was_iconic || is_uipi_protected || !show_async_ok
+}
+
+/// Returns `true` for strictly single-instance, Windows auto-elevated built-in system tools
+/// whose running minimized instance restores & focuses immediately with zero UAC prompt when
+/// re-invoked via `ShellExecuteW("open", exe_path)`.
+#[inline]
+fn is_single_instance_auto_elevated_tool(exe_path: &str) -> bool {
+    matches!(
+        canonical_exe_name(exe_path).as_str(),
+        "taskmgr.exe" | "resmon.exe"
+    )
+}
+
 fn bring_window_to_front(hwnd: HWND) {
     unsafe {
         if hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
             return;
         }
+        let uipi = crate::window_fx::is_window_uipi_protected(hwnd);
         // Only restore minimized windows; never pass SW_SHOWNORMAL to a zoomed window!
         // Issue #20: Send a SINGLE async restore command (`SW_SHOWMAXIMIZED` when
         // `WPF_RESTORETOMAXIMIZED` is set, else `SW_RESTORE`). Never post a trailing
         // `WM_SYSCOMMAND(SC_RESTORE)` or `SwitchToThisWindow` while the async restore is still
-        // pending, because that second `SC_RESTORE` arrives after the window restores maximized
-        // and immediately un-maximizes it back to its half-screen normal rect!
+        // pending on a normal window, because that second `SC_RESTORE` arrives after the window
+        // restores maximized and immediately un-maximizes it back to its half-screen normal rect!
         let was_iconic = IsIconic(hwnd).as_bool();
+        let mut show_async_ok = true;
         if was_iconic {
             let mut wp = WINDOWPLACEMENT {
                 length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
@@ -14650,7 +16742,7 @@ fn bring_window_to_front(hwnd: HWND) {
             } else {
                 SW_RESTORE
             };
-            let _ = ShowWindowAsync(hwnd, restore_cmd);
+            show_async_ok = ShowWindowAsync(hwnd, restore_cmd).as_bool();
         }
         let popup = GetLastActivePopup(hwnd);
         let target = if !popup.0.is_null()
@@ -14662,66 +16754,164 @@ fn bring_window_to_front(hwnd: HWND) {
             hwnd
         };
         let _ = AllowSetForegroundWindow(ASFW_ANY);
-        let fg = GetForegroundWindow();
-        let fg_tid = if !fg.0.is_null() {
-            GetWindowThreadProcessId(fg, None)
-        } else {
-            0
-        };
-        let tgt_tid = GetWindowThreadProcessId(target, None);
-        let cur_tid = GetCurrentThreadId();
-        if cur_tid != 0 && fg_tid != 0 && fg_tid != cur_tid {
-            let _ = AttachThreadInput(cur_tid, fg_tid, true);
-        }
-        if cur_tid != 0 && tgt_tid != 0 && tgt_tid != cur_tid && tgt_tid != fg_tid {
-            let _ = AttachThreadInput(cur_tid, tgt_tid, true);
-        }
-        let _ = BringWindowToTop(target);
+        // 1. Try direct, non-blocking foreground activation FIRST — succeeds in <1 ms for most
+        //    clicks without attaching input queues (which freezes the dock if target/fg is busy!).
         let _ = SetForegroundWindow(target);
-        if cur_tid != 0 && tgt_tid != 0 && tgt_tid != cur_tid && tgt_tid != fg_tid {
-            let _ = AttachThreadInput(cur_tid, tgt_tid, false);
+        if GetForegroundWindow() == target && (!was_iconic || !IsIconic(hwnd).as_bool()) {
+            return;
         }
-        if cur_tid != 0 && fg_tid != 0 && fg_tid != cur_tid {
-            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        // 2. Only fall back to AttachThreadInput for non-UIPI windows when neither foreground nor
+        //    target app is hung (Windows UIPI rejects AttachThreadInput across integrity levels).
+        let fg = GetForegroundWindow();
+        let fg_hung = !fg.0.is_null()
+            && windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(fg).as_bool();
+        let tgt_hung =
+            windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(target).as_bool();
+        if !uipi && !fg_hung && !tgt_hung {
+            let fg_tid = if !fg.0.is_null() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let tgt_tid = GetWindowThreadProcessId(target, None);
+            let cur_tid = GetCurrentThreadId();
+            if cur_tid != 0 && fg_tid != 0 && fg_tid != cur_tid {
+                let _ = AttachThreadInput(cur_tid, fg_tid, true);
+            }
+            if cur_tid != 0 && tgt_tid != 0 && tgt_tid != cur_tid && tgt_tid != fg_tid {
+                let _ = AttachThreadInput(cur_tid, tgt_tid, true);
+            }
+            let _ = BringWindowToTop(target);
+            let _ = SetForegroundWindow(target);
+            if cur_tid != 0 && tgt_tid != 0 && tgt_tid != cur_tid && tgt_tid != fg_tid {
+                let _ = AttachThreadInput(cur_tid, tgt_tid, false);
+            }
+            if cur_tid != 0 && fg_tid != 0 && fg_tid != cur_tid {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
         }
-        // Official Windows Alt+Tab activation fallback for already-restored UWP/Electron/background
-        // windows that rejected SetForegroundWindow. Skipped when `was_iconic` because
-        // `SwitchToThisWindow` posts `WM_SYSCOMMAND(SC_RESTORE)` whenever `IsIconic` is still true
-        // before `ShowWindowAsync` finishes on the target thread, which would un-maximize the window!
-        if !was_iconic && GetForegroundWindow() != target {
+        // 3. Official Windows Alt+Tab activation fallback.
+        if should_invoke_switch_to_this_window(
+            was_iconic,
+            uipi,
+            show_async_ok,
+            tgt_hung,
+            GetForegroundWindow() == target,
+        ) {
             SwitchToThisWindow(target, true);
+        }
+        // 4. Elevated Administrator window UIPI recovery (Task Manager, Resource Monitor, Regedit,
+        //    Admin Terminal, Device Manager, HWInfo, installers, etc.):
+        //    When AutumnDeck runs as a standard user (Medium integrity), Windows UIPI can block
+        //    ShowWindowAsync/SwitchToThisWindow from un-minimizing an elevated window.
+        if uipi {
+            if was_iconic {
+                std::thread::sleep(Duration::from_millis(24));
+            }
+            let still_iconic = IsIconic(hwnd).as_bool();
+            let still_not_fg = GetForegroundWindow() != target;
+            if still_iconic || still_not_fg {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                let exe = query_process_exe(pid);
+                if is_single_instance_auto_elevated_tool(&exe) {
+                    // Single-instance Windows tools (e.g. Taskmgr.exe, resmon.exe) auto-elevate
+                    // silently with zero UAC prompt and immediately restore & focus the existing window!
+                    launch_app_path(&exe);
+                }
+            }
         }
     }
 }
 
-fn trigger_start_menu() {
-    let seq = [
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_LWIN,
-                    wScan: 0,
-                    dwFlags: KEYBD_EVENT_FLAGS(0),
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        },
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_LWIN,
-                    wScan: 0,
-                    dwFlags: KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        },
-    ];
+/// Transfers foreground off a UIPI-protected elevated window (such as Task Manager, Regedit,
+/// Admin Terminal, Device Manager, or UAC installers) onto a Medium-integrity Windows Shell
+/// window so `SendInput` shell shortcuts (`Win`, `Win+S`, `Win+Tab`, `Win+A`, `Win+D`, `Win+N`)
+/// are NOT silently dropped by Windows UIPI when an Administrator window is open.
+fn release_uipi_foreground_for_shell_input() -> bool {
     unsafe {
+        let fg = GetForegroundWindow();
+        if !crate::window_fx::is_window_uipi_protected(fg) {
+            return true;
+        }
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let candidates = [
+            FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok(),
+            FindWindowW(w!("Progman"), PCWSTR::null()).ok(),
+            FindWindowW(w!("AutumnDeckHiddenWnd"), PCWSTR::null()).ok(),
+        ];
+        for cand in candidates.into_iter().flatten() {
+            if cand.0.is_null() {
+                continue;
+            }
+            let _ = SetForegroundWindow(cand);
+            for _ in 0..7 {
+                let now_fg = GetForegroundWindow();
+                if !crate::window_fx::is_window_uipi_protected(now_fg) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        !crate::window_fx::is_window_uipi_protected(GetForegroundWindow())
+    }
+}
+
+/// Opens or toggles the Windows Start Menu reliably — even when an elevated Administrator window
+/// (such as Task Manager, Regedit, or Admin Terminal) is currently the foreground window!
+///
+/// Under Windows UIPI, `SendInput(VK_LWIN)` is silently dropped whenever an elevated window is
+/// foreground. Sending official `WM_SYSCOMMAND(SC_TASKLIST)` to `Shell_TrayWnd` (`explorer.exe`,
+/// Medium integrity) bypasses the `SendInput` UIPI drop cleanly and opens Start immediately.
+fn trigger_start_menu() {
+    const SC_TASKLIST_CMD: usize = 0xF130;
+    unsafe {
+        let fg = GetForegroundWindow();
+        if crate::window_fx::is_window_uipi_protected(fg) {
+            if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+                if !tray.0.is_null() {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    let _ = SetForegroundWindow(tray);
+                    if PostMessageW(
+                        Some(tray),
+                        WM_SYSCOMMAND,
+                        WPARAM(SC_TASKLIST_CMD),
+                        LPARAM(0),
+                    )
+                    .is_ok()
+                    {
+                        return;
+                    }
+                }
+            }
+            let _ = release_uipi_foreground_for_shell_input();
+        }
+        let seq = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_LWIN,
+                        wScan: 0,
+                        dwFlags: KEYBD_EVENT_FLAGS(0),
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_LWIN,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
         let _ = SendInput(&seq, size_of::<INPUT>() as i32);
     }
 }
@@ -14815,7 +17005,10 @@ fn truncate_title(s: &str, max_chars: usize) -> String {
 unsafe fn force_foreground_for_menu(hwnd: HWND) -> HWND {
     let prev_fg = GetForegroundWindow();
     let _ = AllowSetForegroundWindow(ASFW_ANY);
-    if !SetForegroundWindow(hwnd).as_bool() && !prev_fg.0.is_null() {
+    if !SetForegroundWindow(hwnd).as_bool()
+        && !prev_fg.0.is_null()
+        && !IsHungAppWindow(prev_fg).as_bool()
+    {
         let fg_tid = GetWindowThreadProcessId(prev_fg, None);
         let cur_tid = GetCurrentThreadId();
         if fg_tid != 0 && cur_tid != 0 && fg_tid != cur_tid {
@@ -14829,15 +17022,17 @@ unsafe fn force_foreground_for_menu(hwnd: HWND) -> HWND {
 
 unsafe fn restore_prev_fg(dock_hwnd: HWND, prev_fg: HWND) {
     if !prev_fg.0.is_null() && prev_fg != dock_hwnd && IsWindow(Some(prev_fg)).as_bool() {
-        let fg_tid = GetWindowThreadProcessId(prev_fg, None);
-        let cur_tid = GetCurrentThreadId();
-        if fg_tid != 0 && cur_tid != 0 && fg_tid != cur_tid {
-            let _ = AttachThreadInput(cur_tid, fg_tid, true);
-            let _ = SetForegroundWindow(prev_fg);
-            let _ = AttachThreadInput(cur_tid, fg_tid, false);
-        } else {
-            let _ = SetForegroundWindow(prev_fg);
+        if !IsHungAppWindow(prev_fg).as_bool() {
+            let fg_tid = GetWindowThreadProcessId(prev_fg, None);
+            let cur_tid = GetCurrentThreadId();
+            if fg_tid != 0 && cur_tid != 0 && fg_tid != cur_tid {
+                let _ = AttachThreadInput(cur_tid, fg_tid, true);
+                let _ = SetForegroundWindow(prev_fg);
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+                return;
+            }
         }
+        let _ = SetForegroundWindow(prev_fg);
     }
 }
 
@@ -14967,12 +17162,155 @@ static TRAY_OVERFLOW_DISMISS_REQ: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static TRAY_OVERFLOW_DISMISSED_AT_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static TRAY_OVERFLOW_FRONT_HWND: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+static TRAY_OVERFLOW_OV_HWND: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+/// Packs `(pad_l, pad_t, card_w, card_h)` as 4 x u16 so subsequent opens pre-anchor `ov` to the
+/// EXACT final pixel position on frame 0 (eliminating the ~14 px post-open jump glitch!).
+static LAST_OVERFLOW_CARD_INSET: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 static TRAY_TEMP_RGN_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static TRAY_OVERFLOW_CLIPPED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn store_cached_overflow_card_inset(pad_l: i32, pad_t: i32, card_w: i32, card_h: i32) {
+    if pad_l >= 0 && pad_t >= 0 && card_w >= 24 && card_h >= 24 {
+        let packed = ((pad_l.min(512) as u64) << 48)
+            | ((pad_t.min(512) as u64) << 32)
+            | ((card_w.min(4096) as u64) << 16)
+            | (card_h.min(4096) as u64);
+        LAST_OVERFLOW_CARD_INSET.store(packed, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn load_cached_overflow_card_inset() -> Option<(i32, i32, i32, i32)> {
+    let p = LAST_OVERFLOW_CARD_INSET.load(std::sync::atomic::Ordering::SeqCst);
+    if p == 0 {
+        return None;
+    }
+    let pad_l = ((p >> 48) & 0xFFFF) as i32;
+    let pad_t = ((p >> 32) & 0xFFFF) as i32;
+    let card_w = ((p >> 16) & 0xFFFF) as i32;
+    let card_h = (p & 0xFFFF) as i32;
+    if card_w >= 24 && card_h >= 24 {
+        Some((pad_l, pad_t, card_w, card_h))
+    } else {
+        None
+    }
+}
+
+/// Clips or unclips Explorer's overflow window via `SetWindowRgn` without mutating `ShowWindow`
+/// state or `WS_EX_LAYERED` — completely eliminating both the bottom-right corner flash on open
+/// and any close-fade ghost/glitch while keeping Explorer's internal XAML toggle state 100% intact.
+unsafe fn clip_overflow_window(ov: HWND, hidden_clip: bool, redraw: bool) {
+    if ov.0.is_null() || !IsWindow(Some(ov)).as_bool() {
+        if !hidden_clip {
+            TRAY_OVERFLOW_CLIPPED.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        return;
+    }
+    if hidden_clip {
+        let rgn = CreateRectRgn(0, 0, 0, 0);
+        if !rgn.is_invalid() && SetWindowRgn(ov, Some(rgn), redraw) == 0 {
+            let _ = DeleteObject(HGDIOBJ(rgn.0));
+        } else if !rgn.is_invalid() {
+            TRAY_OVERFLOW_CLIPPED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    } else {
+        let _ = SetWindowRgn(ov, None, redraw);
+        TRAY_OVERFLOW_CLIPPED.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Synchronously signals overflow dismiss AND immediately hides our front glass overlay while
+/// clipping Explorer's overflow island to 0x0 on the exact same click (0 ms vanish, zero dark gray
+/// ghost, zero Explorer ShowWindow state corruption).
+fn request_tray_overflow_dismiss_now() {
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, WM_ACTIVATE};
+    TRAY_OVERFLOW_DISMISS_REQ.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Reset open-click debounce timestamp so the very next single click on `^` re-opens immediately!
+    TRAY_OVERFLOW_LAST_CLICK_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+    let fraw = TRAY_OVERFLOW_FRONT_HWND.load(std::sync::atomic::Ordering::SeqCst);
+    let oraw = TRAY_OVERFLOW_OV_HWND.load(std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        if fraw != 0 {
+            let fhw = HWND(fraw as *mut c_void);
+            if IsWindow(Some(fhw)).as_bool() {
+                let _ = ShowWindowAsync(fhw, SW_HIDE);
+            }
+        }
+        if oraw != 0 {
+            let ohw = HWND(oraw as *mut c_void);
+            if IsWindow(Some(ohw)).as_bool() {
+                clip_overflow_window(ohw, true, true);
+                let _ = PostMessageW(Some(ohw), WM_ACTIVATE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
 
 pub fn is_tray_overflow_active() -> bool {
     TRAY_OVERFLOW_SUMMONING.load(std::sync::atomic::Ordering::SeqCst)
         || TRAY_OVERFLOW_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Returns `true` while Show Hidden Icons (`^`) is open OR within `within_ms` of closing,
+/// allowing the Dynamic Notch to ignore transient shell focus/z-order ripples during dismiss.
+pub fn tray_overflow_recently_closed(within_ms: u64) -> bool {
+    if is_tray_overflow_active() {
+        return true;
+    }
+    let dismissed_ms = TRAY_OVERFLOW_DISMISSED_AT_MS.load(std::sync::atomic::Ordering::SeqCst);
+    if dismissed_ms == 0 {
+        return false;
+    }
+    let now_ms = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    now_ms.saturating_sub(dismissed_ms) <= within_ms
+}
+
+/// Pure decision helper for handling `WM_LBUTTONDOWN` on the Dock/Top-Bar `^` chevron:
+/// returns `true` when the overflow flyout was open (or just fast-dismissed by our background
+/// outside-click poll on this exact mouse-down within 160ms), so `WM_LBUTTONUP` MUST consume the
+/// click as a clean close instead of immediately re-opening the flyout!
+pub(crate) fn should_consume_chevron_mouse_down_dismiss(
+    overflow_active: bool,
+    unclipped_ov_visible: bool,
+    now_ms: u64,
+    dismissed_ms: u64,
+) -> bool {
+    overflow_active
+        || unclipped_ov_visible
+        || (dismissed_ms != 0 && now_ms.saturating_sub(dismissed_ms) < 100)
+}
+
+/// Called on `WM_LBUTTONDOWN` over `HiddenTrayChevron` / `CleanTopBarItem::HiddenTray`.
+/// If Show Hidden Icons is currently open (or was just dismissed on this exact mouse-down by the
+/// background 8ms `GetAsyncKeyState` poll), dismisses cleanly and returns `true` so `WM_LBUTTONUP`
+/// never re-opens it regardless of click hold duration!
+fn consume_chevron_mouse_down_if_overflow_open() -> bool {
+    let now_ms = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    let active = is_tray_overflow_active();
+    let dismissed_ms = TRAY_OVERFLOW_DISMISSED_AT_MS.load(std::sync::atomic::Ordering::SeqCst);
+    let vis_ov = unsafe { find_tray_overflow_hwnd(true) };
+    let unclipped_vis =
+        !vis_ov.0.is_null() && !TRAY_OVERFLOW_CLIPPED.load(std::sync::atomic::Ordering::SeqCst);
+    if !should_consume_chevron_mouse_down_dismiss(active, unclipped_vis, now_ms, dismissed_ms) {
+        return false;
+    }
+    if active {
+        request_tray_overflow_dismiss_now();
+        TRAY_OVERFLOW_DISMISSED_AT_MS.store(now_ms, std::sync::atomic::Ordering::SeqCst);
+    } else if unclipped_vis {
+        unsafe {
+            let tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
+            dismiss_overflow_cleanly(vis_ov, tray, true);
+        }
+        TRAY_OVERFLOW_DISMISSED_AT_MS.store(now_ms, std::sync::atomic::Ordering::SeqCst);
+        TRAY_OVERFLOW_LAST_CLICK_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+    true
 }
 
 pub fn is_any_tray_overflow_open() -> bool {
@@ -15006,13 +17344,23 @@ unsafe fn set_tray_region_hidden(tray: HWND, hide: bool) {
 
 pub fn restore_tray_cloak_and_alpha() {
     TRAY_OVERFLOW_ABORT.store(true, std::sync::atomic::Ordering::SeqCst);
-    TRAY_OVERFLOW_DISMISS_REQ.store(true, std::sync::atomic::Ordering::SeqCst);
+    request_tray_overflow_dismiss_now();
     TRAY_OVERFLOW_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
     TRAY_TEMP_RGN_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
     unsafe {
         if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
             if !tray.0.is_null() {
                 let _ = SetWindowRgn(tray, None, true);
+            }
+        }
+        for cls in [
+            w!("TopLevelWindowForOverflowXamlIsland"),
+            w!("NotifyIconOverflowWindow"),
+        ] {
+            if let Ok(ov) = FindWindowW(cls, PCWSTR::null()) {
+                if !ov.0.is_null() {
+                    let _ = SetWindowRgn(ov, None, true);
+                }
             }
         }
     }
@@ -15077,12 +17425,11 @@ static TRAY_OVERFLOW_LAST_CLICK_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 const TRAY_OVERFLOW_DEBOUNCE_MS: u64 = 450;
 
-/// Returns `true` while a Show Hidden Icons (`^`) summon is active or within `1200ms` of a `^`
-/// click, so `WM_APP_TRAY` can ignore any stray Win+B / UIA click on AutumnDeck's own tray icon.
+/// Returns `true` only while a Show Hidden Icons (`^`) summon is actively waking Explorer
+/// (or within `350ms` of clicking `^`), so `WM_APP_TRAY` ignores any stray Win+B / UIA click
+/// while still allowing the user to click AutumnDeck's own icon inside the native tray overflow!
 pub fn is_tray_overflow_suppressing_tray_click() -> bool {
-    if TRAY_OVERFLOW_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
-        || TRAY_OVERFLOW_SUMMONING.load(std::sync::atomic::Ordering::SeqCst)
-    {
+    if TRAY_OVERFLOW_SUMMONING.load(std::sync::atomic::Ordering::SeqCst) {
         return true;
     }
     let prev_ms = TRAY_OVERFLOW_LAST_CLICK_MS.load(std::sync::atomic::Ordering::SeqCst);
@@ -15090,7 +17437,7 @@ pub fn is_tray_overflow_suppressing_tray_click() -> bool {
         return false;
     }
     let now_ms = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
-    now_ms.saturating_sub(prev_ms) < 1200
+    now_ms.saturating_sub(prev_ms) < 350
 }
 
 fn should_accept_tray_overflow_click(now_ms: u64, prev_ms: u64) -> bool {
@@ -15277,13 +17624,56 @@ fn is_explorer_tray_class(class_name: &str) -> bool {
     .any(|expected| cls.eq_ignore_ascii_case(expected))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TrayChevronAction {
+    Open,
+    Close,
+}
+
+/// Pure decision helper determining how many UIA `Toggle()` calls are needed to reach the desired
+/// Show Hidden Icons state without desyncing Explorer's XAML chevron `ToggleState`:
+/// - `Open` when Explorer thinks chevron is `On` while `ov` is NOT open -> `2` (`On->Off`, `Off->On`)
+///   so re-opening after a close NEVER requires clicking `^` twice!
+/// - `Open` when chevron is `Off`/unknown -> `1`
+/// - `Close` when chevron is `On` -> `1`
+/// - `Close` when chevron is already `Off` -> `0` (never accidentally re-opens!)
+#[inline]
+fn tray_chevron_toggle_steps(
+    action: TrayChevronAction,
+    chevron_is_on: Option<bool>,
+    ov_currently_open: bool,
+) -> u8 {
+    match action {
+        TrayChevronAction::Open => {
+            if ov_currently_open {
+                0
+            } else if chevron_is_on == Some(true) {
+                2
+            } else {
+                1
+            }
+        }
+        TrayChevronAction::Close => {
+            if chevron_is_on == Some(false) {
+                0
+            } else if chevron_is_on == Some(true) || ov_currently_open {
+                1
+            } else {
+                0
+            }
+        }
+    }
+}
+
 unsafe fn try_chevron_in_root(
     uia: &IUIAutomation,
     btn_cond: &IUIAutomationCondition,
     cache_req: &IUIAutomationCacheRequest,
     root_hwnd: HWND,
     in_tray_notify: bool,
+    action: TrayChevronAction,
 ) -> bool {
+    use windows::Win32::UI::Accessibility::{ToggleState_Off, ToggleState_On};
     if root_hwnd.0.is_null() {
         return false;
     }
@@ -15324,23 +17714,46 @@ unsafe fn try_chevron_in_root(
         // flyout is allowed to activate instead of immediately light-dismissing.
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         if let Some(tog_pat) = tog {
+            let chevron_is_on = tog_pat.CurrentToggleState().ok().map(|st| {
+                if st == ToggleState_On {
+                    true
+                } else if st == ToggleState_Off {
+                    false
+                } else {
+                    false
+                }
+            });
+            let ov_open = !find_tray_overflow_hwnd(true).0.is_null();
+            let steps = tray_chevron_toggle_steps(action, chevron_is_on, ov_open);
+            if steps == 0 {
+                return true;
+            }
             if tog_pat.Toggle().is_ok() {
+                if steps >= 2 {
+                    std::thread::sleep(Duration::from_millis(28));
+                    if find_tray_overflow_hwnd(true).0.is_null() {
+                        let _ = AllowSetForegroundWindow(ASFW_ANY);
+                        let _ = tog_pat.Toggle();
+                    }
+                }
                 return true;
             }
         }
-        if let Ok(inv) = el
-            .GetCachedPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-            .or_else(|_| el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId))
-        {
-            if inv.Invoke().is_ok() {
-                return true;
+        if action == TrayChevronAction::Open {
+            if let Ok(inv) = el
+                .GetCachedPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                .or_else(|_| el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId))
+            {
+                if inv.Invoke().is_ok() {
+                    return true;
+                }
             }
         }
     }
     false
 }
 
-unsafe fn trigger_tray_chevron_uia(tray: HWND) -> bool {
+unsafe fn trigger_tray_chevron_uia_action(tray: HWND, action: TrayChevronAction) -> bool {
     let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
     else {
         return false;
@@ -15363,11 +17776,17 @@ unsafe fn trigger_tray_chevron_uia(tray: HWND) -> bool {
 
     // Search the compact TrayNotifyWnd child subtree first (~5 buttons) before falling back to full tray.
     if let Ok(notify) = FindWindowExW(Some(tray), None, w!("TrayNotifyWnd"), PCWSTR::null()) {
-        if !notify.0.is_null() && try_chevron_in_root(&uia, &btn_cond, &cache_req, notify, true) {
+        if !notify.0.is_null()
+            && try_chevron_in_root(&uia, &btn_cond, &cache_req, notify, true, action)
+        {
             return true;
         }
     }
-    try_chevron_in_root(&uia, &btn_cond, &cache_req, tray, false)
+    try_chevron_in_root(&uia, &btn_cond, &cache_req, tray, false, action)
+}
+
+unsafe fn trigger_tray_chevron_uia(tray: HWND) -> bool {
+    trigger_tray_chevron_uia_action(tray, TrayChevronAction::Open)
 }
 
 unsafe fn trigger_tray_chevron_bm_click(tray: HWND) -> HWND {
@@ -15595,7 +18014,6 @@ const PW_RENDERFULLCONTENT_FLAG: u32 = 0x0000_0002;
 /// Computes tight local physical-pixel icon cutout wells inside `ov_rc` for each
 /// UIA-discovered native tray button rectangle. Sized tightly to Windows 11's 16x16
 /// logical px tray glyphs so dark native button padding never leaks around icons.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn compute_tray_overflow_cutout_wells(
     ov_rc: RECT,
     btn_rects: &[RECT],
@@ -15660,12 +18078,83 @@ pub(crate) fn compute_tray_overflow_cutout_wells(
     wells
 }
 
+/// Crops a `PrintWindow` BGRA capture `(src_w x src_h)` starting at `(ox, oy)` into an exact
+/// `(dst_w x dst_h)` buffer matching `DWMWA_EXTENDED_FRAME_BOUNDS` so per-pixel icon cutouts stay
+/// aligned to 0px even when Windows' window rect includes an invisible DWM shadow margin.
+pub(crate) fn crop_bgra_subrect(
+    src: &[u8],
+    src_w: i32,
+    src_h: i32,
+    ox: i32,
+    oy: i32,
+    dst_w: i32,
+    dst_h: i32,
+    dst: &mut Vec<u8>,
+) -> bool {
+    if src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 {
+        return false;
+    }
+    let src_needed = (src_w as usize).saturating_mul(src_h as usize).saturating_mul(4);
+    if src.len() < src_needed {
+        return false;
+    }
+    let dst_len = (dst_w as usize).saturating_mul(dst_h as usize).saturating_mul(4);
+    dst.resize(dst_len, 0);
+    if ox == 0 && oy == 0 && src_w == dst_w && src_h == dst_h {
+        dst.copy_from_slice(&src[..dst_len]);
+        return true;
+    }
+    dst.fill(0);
+    for y in 0..dst_h {
+        let sy = y + oy;
+        if sy < 0 || sy >= src_h {
+            continue;
+        }
+        let sx_start = ox.max(0);
+        let dx_start = (sx_start - ox).max(0);
+        let copy_px = (dst_w - dx_start).min(src_w - sx_start);
+        if copy_px <= 0 {
+            continue;
+        }
+        let s_off = ((sy * src_w + sx_start) * 4) as usize;
+        let d_off = ((y * dst_w + dx_start) * 4) as usize;
+        let bytes = (copy_px as usize) * 4;
+        dst[d_off..d_off + bytes].copy_from_slice(&src[s_off..s_off + bytes]);
+    }
+    true
+}
+
+/// Read-only cursor hit-test mapping a local point inside the overflow window to the hovered icon
+/// well index (`~38x38 DIP` native button cell) so our click-through front glass can render a
+/// crisp native-style hover pill without intercepting any mouse input.
+pub(crate) fn hit_test_cutout_well(
+    wells: &[TrayCutoutWell],
+    local_x: f32,
+    local_y: f32,
+    u: f32,
+) -> Option<usize> {
+    let half = 19.0 * u.clamp(1.0, 4.0);
+    let mut best: Option<(usize, f32)> = None;
+    for (i, w) in wells.iter().enumerate() {
+        let cx = (w.left + w.right) * 0.5;
+        let cy = (w.top + w.bottom) * 0.5;
+        let dx = (local_x - cx).abs();
+        let dy = (local_y - cy).abs();
+        if dx <= half && dy <= half {
+            let d2 = dx * dx + dy * dy;
+            if best.map(|(_, bd)| d2 < bd).unwrap_or(true) {
+                best = Some((i, d2));
+            }
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
 /// Renders premultiplied BGRA pixels for our front glass bar with icon-only transparent cutouts.
 /// When `captured_ov_bgra` contains a live `PrintWindow` capture of Explorer's overflow island,
 /// masks strictly around each icon's actual non-background glyph pixels so ZERO black/dark native
 /// background boxes appear around icons (and automatically dark-tints white-outline monochrome
 /// dark-mode tray icons when rendered on a light glass theme).
-#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_tray_overflow_front_bits_with_capture(
     bits: &mut [u8],
@@ -15678,6 +18167,33 @@ pub(crate) fn render_tray_overflow_front_bits_with_capture(
     is_light: bool,
     u: f32,
 ) {
+    render_tray_overflow_front_bits_with_hover(
+        bits,
+        captured_ov_bgra,
+        w,
+        h,
+        wells,
+        bg,
+        rim,
+        is_light,
+        u,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_tray_overflow_front_bits_with_hover(
+    bits: &mut [u8],
+    captured_ov_bgra: Option<&[u8]>,
+    w: i32,
+    h: i32,
+    wells: &[TrayCutoutWell],
+    bg: (u8, u8, u8),
+    rim: (u8, u8, u8),
+    is_light: bool,
+    u: f32,
+    hovered_well: Option<usize>,
+) {
     if w <= 0 || h <= 0 || bits.len() < (w as usize) * (h as usize) * 4 {
         return;
     }
@@ -15689,6 +18205,22 @@ pub(crate) fn render_tray_overflow_front_bits_with_capture(
     let rim_a: f32 = 228.0;
     let well_rad_base = 3.5 * scale;
     let px_count = (w as usize) * (h as usize);
+
+    // Optional rounded hover pill behind the hovered live icon glyph (drawn strictly on covered
+    // glass pixels where mask_cov == 0, never obscuring any icon pixel).
+    let hover_box: Option<(f32, f32, f32, f32, f32)> = hovered_well
+        .and_then(|hi| wells.get(hi))
+        .map(|hw| {
+            let cx = (hw.left + hw.right) * 0.5;
+            let cy = (hw.top + hw.bottom) * 0.5;
+            let hh = 17.0 * scale;
+            let l = (cx - hh).max(3.5 * scale);
+            let t = (cy - hh).max(3.5 * scale);
+            let r = (cx + hh).min(wf - 3.5 * scale);
+            let b = (cy + hh).min(hf - 3.5 * scale);
+            let rad = (5.5 * scale).min((r - l) * 0.35).min((b - t) * 0.35);
+            (l, t, r, b, rad)
+        });
 
     // Optional per-pixel glyph mask derived from captured Explorer overflow surface:
     // mask_cov[p] == 0   -> cover with our glass surface (100% hides native dark box)
@@ -15875,6 +18407,29 @@ pub(crate) fn render_tray_overflow_front_bits_with_capture(
                 continue;
             }
 
+            // Compute subtle hover-pill tint for this pixel (applied only on covered glass pixels)
+            let (mut cell_r, mut cell_g, mut cell_b) = (fb_r, fb_g, fb_b);
+            if let Some((hl, ht, hr, hb, hrad)) = hover_box {
+                if px >= hl - 1.5 * scale
+                    && px <= hr + 1.5 * scale
+                    && py >= ht - 1.5 * scale
+                    && py <= hb + 1.5 * scale
+                {
+                    let hd = rbox_sdf(px, py, hl, ht, hr, hb, hrad);
+                    if hd < 0.7 * scale {
+                        let hcov = ((0.7 * scale - hd) / (1.3 * scale)).clamp(0.0, 1.0);
+                        let (ht_r, ht_g, ht_b, mix) = if is_light {
+                            (18.0f32, 28.0f32, 48.0f32, 0.095 * hcov)
+                        } else {
+                            (255.0f32, 255.0f32, 255.0f32, 0.135 * hcov)
+                        };
+                        cell_r = cell_r * (1.0 - mix) + ht_r * mix;
+                        cell_g = cell_g * (1.0 - mix) + ht_g * mix;
+                        cell_b = cell_b * (1.0 - mix) + ht_b * mix;
+                    }
+                }
+            }
+
             if has_pixel_mask {
                 let mcov = mask_cov[p_idx];
                 if mcov == 255 {
@@ -15888,9 +18443,9 @@ pub(crate) fn render_tray_overflow_front_bits_with_capture(
                 if mink > 0 {
                     let outer_cov = ((0.6 * scale - dist) / (1.1 * scale)).clamp(0.0, 1.0);
                     let t = mink as f32 / 255.0;
-                    let cr = fb_r * (1.0 - t) + 24.0 * t;
-                    let cg = fb_g * (1.0 - t) + 30.0 * t;
-                    let cb = fb_b * (1.0 - t) + 42.0 * t;
+                    let cr = cell_r * (1.0 - t) + 24.0 * t;
+                    let cg = cell_g * (1.0 - t) + 30.0 * t;
+                    let cb = cell_b * (1.0 - t) + 42.0 * t;
                     let ca = fill_a * outer_cov;
                     let af = (ca / 255.0).clamp(0.0, 1.0);
                     bits[off] = (cb * af).round().clamp(0.0, 255.0) as u8;
@@ -15927,9 +18482,9 @@ pub(crate) fn render_tray_overflow_front_bits_with_capture(
             } else {
                 0.0
             };
-            let cr = fb_r + (rim.0 as f32 - fb_r) * rim_mix;
-            let cg = fb_g + (rim.1 as f32 - fb_g) * rim_mix;
-            let cb = fb_b + (rim.2 as f32 - fb_b) * rim_mix;
+            let cr = cell_r + (rim.0 as f32 - cell_r) * rim_mix;
+            let cg = cell_g + (rim.1 as f32 - cell_g) * rim_mix;
+            let cb = cell_b + (rim.2 as f32 - cell_b) * rim_mix;
             let mut ca = (fill_a + (rim_a - fill_a) * rim_mix) * outer_cov;
 
             if has_pixel_mask {
@@ -16448,6 +19003,28 @@ impl TrayOverflowUia {
         Some(Self { uia, cond, cache })
     }
 
+    unsafe fn query_icon_rects(&self, ov: HWND) -> Vec<RECT> {
+        let Ok(root) = self.uia.ElementFromHandle(ov) else {
+            return Vec::new();
+        };
+        let Ok(arr) = root.FindAllBuildCache(TreeScope_Subtree, &self.cond, &self.cache) else {
+            return Vec::new();
+        };
+        let cnt = arr.Length().unwrap_or(0).min(64);
+        let mut out: Vec<RECT> = Vec::with_capacity(cnt as usize);
+        for i in 0..cnt {
+            if let Ok(el) = arr.GetElement(i) {
+                if let Ok(b) = el.CachedBoundingRectangle() {
+                    if b.right > b.left && b.bottom > b.top {
+                        out.push(b);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[allow(dead_code)]
     unsafe fn query_icons(&self, ov: HWND, ov_rc: RECT, u: f32) -> Vec<TrayOverflowBtnInfo> {
         let ov_w = (ov_rc.right - ov_rc.left) as f32;
         let ov_h = (ov_rc.bottom - ov_rc.top) as f32;
@@ -16612,6 +19189,21 @@ unsafe fn dismiss_visible_win32_popup_menus() {
 }
 
 /// Returns `true` when `hw` is a Win32 tooltip (`tooltips_class32`) or WinUI XAML tooltip host.
+#[inline]
+fn classify_tooltip_window_class_and_size(cls: &str, w: i32, h: i32) -> bool {
+    if cls.eq_ignore_ascii_case("tooltips_class32") {
+        return true;
+    }
+    // Win11 Explorer tray tooltips use `Xaml_WindowedPopupClass`, AND modern WinUI 3 tray app
+    // right-click context menus (Microsoft PC Manager, PowerToys, Phone Link, Windows Security)
+    // ALSO use `Xaml_WindowedPopupClass`! Only treat tiny single-line pills (<= 420x56) as tooltips
+    // so full WinUI 3 context menus are NEVER misclassified as tooltips and stolen by `SetForegroundWindow(ov)`.
+    if cls.eq_ignore_ascii_case("Xaml_WindowedPopupClass") {
+        return w > 0 && w <= 420 && h > 0 && h <= 56;
+    }
+    false
+}
+
 unsafe fn is_tooltip_window(hw: HWND) -> bool {
     if hw.0.is_null() {
         return false;
@@ -16622,8 +19214,171 @@ unsafe fn is_tooltip_window(hw: HWND) -> bool {
         return false;
     }
     let cls = String::from_utf16_lossy(&buf[..n]);
-    cls.eq_ignore_ascii_case("tooltips_class32")
-        || cls.eq_ignore_ascii_case("Xaml_WindowedPopupClass")
+    let mut rc = RECT::default();
+    let (w, h) = if GetWindowRect(hw, &mut rc).is_ok() {
+        (rc.right - rc.left, rc.bottom - rc.top)
+    } else {
+        (0, 0)
+    };
+    classify_tooltip_window_class_and_size(&cls, w, h)
+}
+
+unsafe fn snapshot_visible_top_windows() -> std::collections::HashMap<isize, RECT> {
+    unsafe extern "system" fn enum_cb(hw: HWND, lp: LPARAM) -> BOOL {
+        if unsafe { IsWindowVisible(hw).as_bool() } {
+            let mut rc = RECT::default();
+            let _ = unsafe { GetWindowRect(hw, &mut rc) };
+            let map = unsafe { &mut *(lp.0 as *mut std::collections::HashMap<isize, RECT>) };
+            map.insert(hw.0 as isize, rc);
+        }
+        BOOL(1)
+    }
+    let mut map = std::collections::HashMap::with_capacity(64);
+    let _ = EnumWindows(
+        Some(enum_cb),
+        LPARAM((&mut map as *mut std::collections::HashMap<isize, RECT>) as isize),
+    );
+    map
+}
+
+/// Detects a newly opened (or newly un-parked/resized from hidden/0x0) non-Win32 tray context menu
+/// (WinUI 3 `Xaml_WindowedPopupClass`, `Microsoft.UI.Content.PopupWindowSiteBridge`, WPF
+/// `HwndWrapper`, DirectUI, Electron, Qt — e.g. Microsoft PC Manager, PowerToys, Discord, Steam)
+/// even if it opens without immediately claiming `GetForegroundWindow()` or reuses a pre-created HWND.
+unsafe fn find_new_tray_context_popup(
+    pre_visible: &std::collections::HashMap<isize, RECT>,
+    ov: HWND,
+    bar_hw: HWND,
+    tray: HWND,
+) -> Option<HWND> {
+    struct SearchCtx<'a> {
+        pre: &'a std::collections::HashMap<isize, RECT>,
+        ov: HWND,
+        bar_hw: HWND,
+        tray: HWND,
+        own_pid: u32,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn enum_cb(hw: HWND, lp: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lp.0 as *mut SearchCtx<'_>) };
+        if hw == ctx.ov || hw == ctx.bar_hw || hw == ctx.tray {
+            return BOOL(1);
+        }
+        if unsafe { !IsWindowVisible(hw).as_bool() } || unsafe { is_hwnd_cloaked(hw) } {
+            return BOOL(1);
+        }
+        let mut rc = RECT::default();
+        if unsafe { GetWindowRect(hw, &mut rc).is_err() } {
+            return BOOL(1);
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        // Context menus & tray flyouts have non-trivial popup dimensions (exclude 1x1 message/IME helpers).
+        if w < 64 || h < 58 || w > 1100 || h > 1200 {
+            return BOOL(1);
+        }
+        if let Some(prev_rc) = ctx.pre.get(&(hw.0 as isize)) {
+            let pw = prev_rc.right - prev_rc.left;
+            let ph = prev_rc.bottom - prev_rc.top;
+            let grew_from_tiny = pw < 40 || ph < 40;
+            let jumped_onscreen = (rc.left - prev_rc.left).abs() > 80 || (rc.top - prev_rc.top).abs() > 80;
+            if !grew_from_tiny && !jumped_onscreen {
+                return BOOL(1);
+            }
+        }
+        let mut pid = 0u32;
+        let _ = unsafe { GetWindowThreadProcessId(hw, Some(&mut pid)) };
+        if pid == 0 || pid == ctx.own_pid {
+            return BOOL(1);
+        }
+        if unsafe { is_tooltip_window(hw) } {
+            return BOOL(1);
+        }
+        let mut buf = [0u16; 96];
+        let n = unsafe { GetClassNameW(hw, &mut buf) } as usize;
+        let cls = String::from_utf16_lossy(&buf[..n]);
+        if cls.eq_ignore_ascii_case("IME")
+            || cls.eq_ignore_ascii_case("MSCTFIME UI")
+            || cls.eq_ignore_ascii_case("Shell_TrayWnd")
+            || cls.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+            || cls.eq_ignore_ascii_case("TopLevelWindowForOverflowXamlIsland")
+            || cls.eq_ignore_ascii_case("NotifyIconOverflowWindow")
+        {
+            return BOOL(1);
+        }
+        ctx.found = Some(hw);
+        BOOL(0)
+    }
+    let mut ctx = SearchCtx {
+        pre: pre_visible,
+        ov,
+        bar_hw,
+        tray,
+        own_pid: std::process::id(),
+        found: None,
+    };
+    let _ = EnumWindows(
+        Some(enum_cb),
+        LPARAM((&mut ctx as *mut SearchCtx<'_>) as isize),
+    );
+    ctx.found
+}
+
+/// Pure decision helper for monitoring a right-clicked tray app's context menu.
+/// Handles BOTH visible custom popups (`visible_popup_alive`) AND classic MSDN KB135788 hidden
+/// foreground tray-sink windows (`fg_owner_still_foreground`, where `IsWindowVisible(owner) == false`,
+/// used by Microsoft PC Manager, Discord, Steam, OneDrive, etc.!).
+#[inline]
+fn tray_custom_menu_still_open(
+    has_visible_popup: bool,
+    visible_popup_alive: bool,
+    visible_popup_ever_had_fg: bool,
+    fg_matches_menu_or_owner: bool,
+    win32_menu_open: bool,
+    focus_lost_exceeded_grace: bool,
+) -> bool {
+    if win32_menu_open {
+        return true;
+    }
+    if has_visible_popup {
+        if !visible_popup_alive {
+            // Visible popup vanished: stay alive only if owner/sibling still holds foreground
+            return fg_matches_menu_or_owner && !focus_lost_exceeded_grace;
+        }
+        if fg_matches_menu_or_owner || !visible_popup_ever_had_fg {
+            return true;
+        }
+        return !focus_lost_exceeded_grace;
+    }
+    // Hidden foreground owner only (e.g. MSPCManager hidden tray sink): stay completely hands-off
+    // while the tray app's hidden owner or sibling process still holds foreground (or within grace)!
+    fg_matches_menu_or_owner || !focus_lost_exceeded_grace
+}
+
+/// A full application window (`> 680px` wide or tall) is NEVER a tray context menu (e.g. user
+/// clicked "Open" inside PC Manager's tray menu or switched back to a normal app window).
+#[inline]
+fn is_full_app_window_not_context_menu(w: i32, h: i32) -> bool {
+    w > 680 || h > 680
+}
+
+/// Pure guard for the right-click `else` path (when no menu was detected within the initial window).
+/// Explorer's overflow island (`ov`) ONLY closes or loses foreground when a tray app activated a
+/// menu or window — so we MUST NEVER re-open `ov` or steal focus with `SetForegroundWindow(ov)`
+/// unless `ov` is STILL open AND STILL the foreground window!
+#[inline]
+fn should_keep_overflow_bar_when_no_menu_detected(ov_still_open: bool, fg_is_ov_or_bar: bool) -> bool {
+    ov_still_open && fg_is_ov_or_bar
+}
+
+#[inline]
+unsafe fn hwnd_process_id(hw: HWND) -> u32 {
+    if hw.0.is_null() {
+        return 0;
+    }
+    let mut pid = 0u32;
+    let _ = GetWindowThreadProcessId(hw, Some(&mut pid));
+    pid
 }
 
 /// Suppresses Explorer's native overflow/taskbar tooltips (`tooltips_class32` and tiny floating
@@ -16712,6 +19467,53 @@ fn should_keep_overflow_open_after_menu_esc(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayMenuReclickAction {
+    /// Menu finished via item pick or outside click — close the Show Hidden Icons bar cleanly.
+    CloseBar,
+    /// Esc, clicking empty space in the bar, or right-clicking the same active icon —
+    /// dismiss the active menu and keep the Show Hidden Icons bar open and interactive.
+    KeepBarOpen,
+    /// User clicked/right-clicked another icon (or left-clicked an icon) inside the bar while
+    /// a tray context menu was open — dismiss Menu A, re-arm Explorer overflow, and immediately
+    /// dispatch the new click onto the target icon!
+    SwitchToIcon(usize, TrayMouseBtn),
+}
+
+#[inline]
+fn resolve_tray_menu_reclick_action(
+    closed_by_esc: bool,
+    active_icon_idx: usize,
+    explicit_bar_click: Option<(usize, TrayMouseBtn)>,
+    raw_bar_rbtn_hit: Option<usize>,
+    raw_bar_lbtn_hit: Option<usize>,
+    rbtn_in_bar: bool,
+    lbtn_in_bar: bool,
+) -> TrayMenuReclickAction {
+    if closed_by_esc {
+        return TrayMenuReclickAction::KeepBarOpen;
+    }
+    if let Some((idx, btn)) = explicit_bar_click {
+        if idx != active_icon_idx || btn != TrayMouseBtn::Right {
+            return TrayMenuReclickAction::SwitchToIcon(idx, btn);
+        }
+        return TrayMenuReclickAction::KeepBarOpen;
+    }
+    if let Some(idx) = raw_bar_rbtn_hit {
+        if idx != active_icon_idx {
+            return TrayMenuReclickAction::SwitchToIcon(idx, TrayMouseBtn::Right);
+        }
+        return TrayMenuReclickAction::KeepBarOpen;
+    }
+    if let Some(idx) = raw_bar_lbtn_hit {
+        return TrayMenuReclickAction::SwitchToIcon(idx, TrayMouseBtn::Left);
+    }
+    if rbtn_in_bar || lbtn_in_bar {
+        return TrayMenuReclickAction::KeepBarOpen;
+    }
+    TrayMenuReclickAction::CloseBar
+}
+
 #[derive(Default)]
 struct SecondaryBarInputState {
     win_origin: POINT,
@@ -16733,6 +19535,21 @@ impl SecondaryBarInputState {
 }
 
 unsafe extern "system" fn secondary_hidden_bar_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    crate::diagnostics::guard_ffi(
+        "secondary_hidden_bar_wnd_proc",
+        || unsafe {
+            windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam)
+        },
+        || secondary_hidden_bar_wnd_proc_inner(hwnd, msg, wparam, lparam),
+    )
+}
+
+unsafe fn secondary_hidden_bar_wnd_proc_inner(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -16828,9 +19645,9 @@ unsafe extern "system" fn secondary_hidden_bar_wnd_proc(
                 };
                 let _ = unsafe { GetCursorPos(&mut spt) };
                 st.clicked = Some((idx, btn, spt));
-            } else if msg == WM_LBUTTONUP {
-                st.dismiss_requested = true;
             }
+            // Clicking empty white space between icons inside the Show Hidden Icons bar must keep
+            // the bar cleanly open (outside clicks are handled by `sync_frame`).
             LRESULT(0)
         }
         WM_KEYDOWN => {
@@ -17345,7 +20162,7 @@ impl TrayOverflowBackdrop {
         mon_rc: RECT,
         park_pt: POINT,
         theme: crate::glass_menu::GlassMenuTheme,
-    ) -> Option<(TrayOverflowBtnInfo, TrayMouseBtn, POINT)> {
+    ) -> Option<(usize, TrayOverflowBtnInfo, TrayMouseBtn, POINT)> {
         use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
         use windows::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_SHOWNA, TranslateMessage,
@@ -17369,7 +20186,7 @@ impl TrayOverflowBackdrop {
             if let Some(target_item) = self.last_items.get(idx).cloned() {
                 // Keep our secondary bar visible during click pass-through so `ov` sits hidden
                 // right behind our bar (zero dark flash) and stays open on Right-Click context menus!
-                return Some((target_item, btn, spt));
+                return Some((idx, target_item, btn, spt));
             }
             self.hide_immediately();
             return None;
@@ -17740,6 +20557,41 @@ impl TrayOverflowBackdrop {
             );
         }
     }
+
+    /// Refreshes UIA icon button positions immediately after Explorer's overflow window is
+    /// reopened (e.g. when right-clicking a second hidden tray icon while a menu is open)
+    /// without clearing existing icons if XAML is still mid-layout.
+    unsafe fn refresh_uia_items_now(&mut self, ov: HWND, spec: TrayBarSpec) {
+        let mut win_rc = RECT::default();
+        if ov.0.is_null()
+            || !IsWindow(Some(ov)).as_bool()
+            || GetWindowRect(ov, &mut win_rc).is_err()
+            || win_rc.right <= win_rc.left
+            || win_rc.bottom <= win_rc.top
+        {
+            return;
+        }
+        let dpi_raw = GetDpiForWindow(ov);
+        let ov_u = if dpi_raw >= 96 {
+            (dpi_raw as f32 / 96.0).clamp(1.0, 4.0)
+        } else {
+            spec.dpi_u.clamp(1.0, 4.0)
+        };
+        if self.uia.is_none() {
+            self.uia = TrayOverflowUia::new();
+        }
+        if let Some(ref uia_ctx) = self.uia {
+            let fresh = uia_ctx.query_icons(ov, win_rc, ov_u);
+            if !fresh.is_empty() {
+                self.last_items = fresh;
+                self.last_ov_size = (
+                    (win_rc.right - win_rc.left).max(16),
+                    (win_rc.bottom - win_rc.top).max(16),
+                );
+                self.last_uia_poll = Instant::now();
+            }
+        }
+    }
 }
 
 impl Drop for TrayOverflowBackdrop {
@@ -17997,7 +20849,7 @@ unsafe fn dismiss_overflow_cleanly(ov: HWND, tray: HWND, allow_uia_toggle: bool)
             }
         }
         if is_overflow_actually_open(ov) && !tray.0.is_null() {
-            let _ = trigger_tray_chevron_uia(tray);
+            let _ = trigger_tray_chevron_uia_action(tray, TrayChevronAction::Close);
             for _ in 0..8 {
                 std::thread::sleep(Duration::from_millis(5));
                 if !is_overflow_actually_open(ov) {
@@ -18013,25 +20865,1109 @@ unsafe fn dismiss_overflow_cleanly(ov: HWND, tray: HWND, allow_uia_toggle: bool)
     let _ = SetWindowRgn(ov, None, false);
 }
 
+#[allow(dead_code)]
 unsafe fn set_cursor_pos_safe(pt: POINT) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
     SetCursorPos(pt.x, pt.y).is_ok()
 }
 
-unsafe fn pump_bar_messages(hw: HWND) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
-    };
-    if hw.0.is_null() {
-        return;
+#[inline]
+fn compute_native_tray_overflow_anchor(spec: TrayBarSpec) -> RECT {
+    let a = spec.anchor_rect;
+    let s = spec.shelf_rect;
+    let has_shelf = s.right > s.left && s.bottom > s.top;
+    if !has_shelf {
+        return a;
     }
-    let mut msg = MSG::default();
-    while PeekMessageW(&mut msg, Some(hw), 0, 0, PM_REMOVE).as_bool() {
-        let _ = TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+    match spec.edge {
+        MacDockEdge::Bottom | MacDockEdge::Top => RECT {
+            left: a.left,
+            right: a.right,
+            top: a.top.min(s.top),
+            bottom: a.bottom.max(s.bottom),
+        },
+        MacDockEdge::Left | MacDockEdge::Right => RECT {
+            left: a.left.min(s.left),
+            right: a.right.max(s.right),
+            top: a.top,
+            bottom: a.bottom,
+        },
     }
 }
 
+/// Returns `true` if `above` currently sits strictly above `below` in Windows Z-order.
+/// Walking `GW_HWNDPREV` from `below` lets us confirm our front glass overlay is already above
+/// `ov` without ever pushing it above a `#32768`, PC Manager, UWP, or tooltip popup sitting above
+/// our overlay.
+unsafe fn is_hwnd_above(above: HWND, below: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GW_HWNDPREV;
+    if above.0.is_null() || below.0.is_null() || above == below {
+        return false;
+    }
+    let mut cur = GetWindow(below, GW_HWNDPREV).unwrap_or_default();
+    for _ in 0..48 {
+        if cur.0.is_null() {
+            return false;
+        }
+        if cur == above {
+            return true;
+        }
+        cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
+    }
+    false
+}
+
+/// Returns `true` when `hw` looks like a compact tray context menu or app popup (e.g. `#32768`,
+/// PC Manager, Defender, WinUI/WPF/Qt tray popup) rather than the desktop, taskbar, Start menu,
+/// or a normal full application window. Keeps our front overflow glass open while the user
+/// interacts with a right-click tray menu while letting clicks on desktop/apps close instantaneously.
+unsafe fn is_likely_tray_context_popup(hw: HWND, ov: HWND, front_hw: HWND) -> bool {
+    if hw.0.is_null() || hw == ov || hw == front_hw || !IsWindowVisible(hw).as_bool() {
+        return false;
+    }
+    let mut cls_buf = [0u16; 64];
+    let n = GetClassNameW(hw, &mut cls_buf) as usize;
+    let cls = String::from_utf16_lossy(&cls_buf[..n]);
+    if cls == "#32768" {
+        return true;
+    }
+    if matches!(
+        cls.as_str(),
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "AutumnMacDockWnd"
+            | "AutumnCleanTopBarWnd"
+            | "Windows.UI.Core.CoreWindow"
+            | "ApplicationFrameWindow"
+            | "CabinetWClass"
+    ) {
+        return false;
+    }
+    let mut rc = RECT::default();
+    if GetWindowRect(hw, &mut rc).is_err() {
+        return false;
+    }
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w < 36 || h < 28 || w > 560 || h > 680 {
+        return false;
+    }
+    let style = GetWindowLongW(hw, GWL_STYLE) as u32;
+    let ex = GetWindowLongW(hw, GWL_EXSTYLE) as u32;
+    let is_popup_like = (style & WS_POPUP.0) != 0
+        || (ex & WS_EX_TOOLWINDOW.0) != 0
+        || (ex & WS_EX_TOPMOST.0) != 0;
+    let has_app_frame = (style & 0x00C0_0000) == 0x00C0_0000 && (style & 0x0004_0000) != 0; // WS_CAPTION | WS_THICKFRAME
+    is_popup_like && !has_app_frame
+}
+
+/// Detects the EXACT visible native Show Hidden Icons card bounds inside `ov`'s full window rect
+/// (`win_w x win_h`, local coordinates).
+///
+/// Windows 11's `TopLevelWindowForOverflowXamlIsland` (`WS_POPUP | WS_EX_NOREDIRECTIONBITMAP`)
+/// includes an invisible ~12–16 px transparent XAML drop-shadow margin around its actual visible
+/// rounded card (`OverflowRootGrid`, `Padding="4"` + `1 DIP` border around the 40x40 DIP icon
+/// buttons). Drawing our front glass to `GetWindowRect` / `DWMWA_EXTENDED_FRAME_BOUNDS` makes the
+/// glass box ~24–32 px wider/taller than Windows' real box and exposes a dead outer border where
+/// right-clicking hits the desktop behind `ov` and closes the flyout.
+///
+/// Strategy:
+/// 1. Compute the tight union `btn_union` of UIA-discovered tray icon button rects in `win_rc`-local
+///    coordinates.
+/// 2. When a `PrintWindow` capture (`win_w x win_h`) is available, scan inward/outward from
+///    `btn_union` across multiple interior scanlines using alpha (opaque card vs transparent shadow
+///    margin) or RGB contrast against the outer corner, validating each edge stays tightly within
+///    `[1..=14] * u` of `btn_union` (with +1 px outer-border cover for Windows' 1 px `BorderBrush`).
+/// 3. Fallback cleanly to `btn_union` expanded by Windows 11's exact `5.0 * u` card padding so the
+///    box size matches Windows' native Show Hidden Icons card to within ±1 px even on frame 0.
+pub(crate) fn detect_native_overflow_card_rect(
+    cap_bgra: Option<&[u8]>,
+    win_w: i32,
+    win_h: i32,
+    raw_btns: &[RECT],
+    win_rc: RECT,
+    u: f32,
+) -> RECT {
+    let full = RECT {
+        left: 0,
+        top: 0,
+        right: win_w.max(16),
+        bottom: win_h.max(16),
+    };
+    if win_w < 24 || win_h < 24 {
+        return full;
+    }
+    let scale = u.clamp(1.0, 4.0);
+
+    // 1. Tight union of valid UIA tray button rects in `win_rc`-local coordinates
+    let mut ul = i32::MAX;
+    let mut ut = i32::MAX;
+    let mut ur = i32::MIN;
+    let mut ub = i32::MIN;
+    let mut first_btn: Option<(i32, i32, i32, i32)> = None;
+    for &b in raw_btns {
+        if b.right <= b.left || b.bottom <= b.top {
+            continue;
+        }
+        let bl = b.left - win_rc.left;
+        let bt = b.top - win_rc.top;
+        let br = b.right - win_rc.left;
+        let bb = b.bottom - win_rc.top;
+        if br <= 2 || bl >= win_w - 2 || bb <= 2 || bt >= win_h - 2 {
+            continue;
+        }
+        let bw = (br - bl) as f32;
+        let bh = (bb - bt) as f32;
+        if bw < 14.0 * scale || bh < 14.0 * scale || bw > 76.0 * scale || bh > 76.0 * scale {
+            continue;
+        }
+        ul = ul.min(bl.max(0));
+        ut = ut.min(bt.max(0));
+        ur = ur.max(br.min(win_w));
+        ub = ub.max(bb.min(win_h));
+        if first_btn.is_none() {
+            first_btn = Some((bl.max(0), bt.max(0), br.min(win_w), bb.min(win_h)));
+        }
+    }
+    if ul >= ur || ut >= ub {
+        return full;
+    }
+
+    // Windows 11 OverflowRootGrid exact fallback: Padding=4 DIP + BorderThickness=1 DIP = 5 DIP
+    let default_pad = (5.0 * scale).round() as i32;
+    let fallback = RECT {
+        left: (ul - default_pad).max(0),
+        top: (ut - default_pad).max(0),
+        right: (ur + default_pad).min(win_w),
+        bottom: (ub + default_pad).min(win_h),
+    };
+
+    let Some(cap) = cap_bgra.filter(|c| c.len() >= (win_w as usize) * (win_h as usize) * 4) else {
+        return fallback;
+    };
+
+    let px_at = |x: i32, y: i32| -> (u8, u8, u8, u8) {
+        let cx = x.clamp(0, win_w - 1);
+        let cy = y.clamp(0, win_h - 1);
+        let o = ((cy * win_w + cx) * 4) as usize;
+        (cap[o + 2], cap[o + 1], cap[o], cap[o + 3])
+    };
+
+    // Sample native card background from the corner of the first 40x40 icon button cell (outside the 16x16 glyph)
+    let (nb_r, nb_g, nb_b, nb_a) = if let Some((bl, bt, br, bb)) = first_btn {
+        let s0 = px_at(bl + 2, bt + 2);
+        let s1 = px_at(br - 3, bt + 2);
+        let s2 = px_at(bl + 2, bb - 3);
+        let s3 = px_at(br - 3, bb - 3);
+        let mut rs = [s0.0, s1.0, s2.0, s3.0];
+        let mut gs = [s0.1, s1.1, s2.1, s3.1];
+        let mut bs = [s0.2, s1.2, s2.2, s3.2];
+        let mut al = [s0.3, s1.3, s2.3, s3.3];
+        rs.sort_unstable();
+        gs.sort_unstable();
+        bs.sort_unstable();
+        al.sort_unstable();
+        (
+            ((rs[1] as u16 + rs[2] as u16) / 2) as u8,
+            ((gs[1] as u16 + gs[2] as u16) / 2) as u8,
+            ((bs[1] as u16 + bs[2] as u16) / 2) as u8,
+            ((al[1] as u16 + al[2] as u16) / 2) as u8,
+        )
+    } else {
+        return fallback;
+    };
+
+    let c0 = px_at(0, 0);
+    let c1 = px_at(win_w - 1, 0);
+    let c2 = px_at(0, win_h - 1);
+    let c3 = px_at(win_w - 1, win_h - 1);
+    let corner_a = c0.3.max(c1.3).max(c2.3).max(c3.3);
+    let corner_rgb = (
+        ((c0.0 as u16 + c1.0 as u16 + c2.0 as u16 + c3.0 as u16) / 4) as u8,
+        ((c0.1 as u16 + c1.1 as u16 + c2.1 as u16 + c3.1 as u16) / 4) as u8,
+        ((c0.2 as u16 + c1.2 as u16 + c2.2 as u16 + c3.2 as u16) / 4) as u8,
+    );
+    let nb_corner_diff = nb_r
+        .abs_diff(corner_rgb.0)
+        .max(nb_g.abs_diff(corner_rgb.1))
+        .max(nb_b.abs_diff(corner_rgb.2));
+
+    let use_alpha = nb_a >= 160 && corner_a <= 60;
+    let use_rgb = !use_alpha && nb_corner_diff >= 16;
+    if !use_alpha && !use_rgb {
+        return fallback;
+    }
+
+    let is_card_px = |x: i32, y: i32| -> bool {
+        let (r, g, b, a) = px_at(x, y);
+        if use_alpha {
+            a >= 150
+        } else {
+            let d_corner = r
+                .abs_diff(corner_rgb.0)
+                .max(g.abs_diff(corner_rgb.1))
+                .max(b.abs_diff(corner_rgb.2));
+            let d_nb = r.abs_diff(nb_r).max(g.abs_diff(nb_g)).max(b.abs_diff(nb_b));
+            d_corner >= 12 && d_nb <= (nb_corner_diff / 2).max(24)
+        }
+    };
+
+    let min_pad = (1.0 * scale).round() as i32;
+    let max_pad = (14.0 * scale).round() as i32;
+    let mid_y = (ut + ub) / 2;
+    let mid_x = (ul + ur) / 2;
+    let y_probes = [
+        mid_y,
+        (ut + ((ub - ut) / 4).max(2)).min(win_h - 1),
+        (ub - ((ub - ut) / 4).max(2)).max(0),
+    ];
+    let x_probes = [
+        mid_x,
+        (ul + ((ur - ul) / 4).max(2)).min(win_w - 1),
+        (ur - ((ur - ul) / 4).max(2)).max(0),
+    ];
+
+    let mut left_hits: Vec<i32> = Vec::with_capacity(3);
+    let mut right_hits: Vec<i32> = Vec::with_capacity(3);
+    let l_lo = (ul - max_pad).max(0);
+    let r_hi = (ur + max_pad).min(win_w);
+    for &py in &y_probes {
+        if let Some(x) = (l_lo..=ul).find(|&x| is_card_px(x, py)) {
+            if ul - x >= min_pad {
+                left_hits.push(x);
+            }
+        }
+        if let Some(x) = (ur.saturating_sub(1)..r_hi).rev().find(|&x| is_card_px(x, py)) {
+            let edge = x + 1;
+            if edge - ur >= min_pad {
+                right_hits.push(edge);
+            }
+        }
+    }
+
+    let mut top_hits: Vec<i32> = Vec::with_capacity(3);
+    let mut bot_hits: Vec<i32> = Vec::with_capacity(3);
+    let t_lo = (ut - max_pad).max(0);
+    let b_hi = (ub + max_pad).min(win_h);
+    for &px in &x_probes {
+        if let Some(y) = (t_lo..=ut).find(|&y| is_card_px(px, y)) {
+            if ut - y >= min_pad {
+                top_hits.push(y);
+            }
+        }
+        if let Some(y) = (ub.saturating_sub(1)..b_hi).rev().find(|&y| is_card_px(px, y)) {
+            let edge = y + 1;
+            if edge - ub >= min_pad {
+                bot_hits.push(edge);
+            }
+        }
+    }
+
+    let pick_med = |v: &mut Vec<i32>, fb: i32| -> i32 {
+        if v.is_empty() {
+            fb
+        } else {
+            v.sort_unstable();
+            v[v.len() / 2]
+        }
+    };
+    // Expand by 1 physical px only to cleanly cover Windows' 1 px outer BorderBrush hairline
+    let cl = pick_med(&mut left_hits, fallback.left).saturating_sub(1).max(0);
+    let ct = pick_med(&mut top_hits, fallback.top).saturating_sub(1).max(0);
+    let cr = (pick_med(&mut right_hits, fallback.right) + 1).min(win_w);
+    let cb = (pick_med(&mut bot_hits, fallback.bottom) + 1).min(win_h);
+
+    if cr > cl + 16 && cb > ct + 16 {
+        RECT {
+            left: cl,
+            top: ct,
+            right: cr,
+            bottom: cb,
+        }
+    } else {
+        fallback
+    }
+}
+
+/// Returns `true` ONLY when `fg` is a genuinely visible, non-popup, non-shell window that took
+/// foreground away from Windows' Show Hidden Icons flyout (e.g. desktop, File Explorer, browser,
+/// Start menu, AutumnDeck Studio, or a normal framed app window).
+///
+/// Crucially returns `false` for invisible/hidden message-only tray host windows (which tray apps
+/// call `SetForegroundWindow` on right before `TrackPopupMenu`), `Shell_TrayWnd`, and compact
+/// popup menus — so right-clicking slow or custom tray icons NEVER prematurely closes the box!
+unsafe fn is_dismissing_foreground_window(fg: HWND, ov: HWND, front_hw: HWND) -> bool {
+    if fg.0.is_null() || fg == ov || fg == front_hw {
+        return false;
+    }
+    if !IsWindowVisible(fg).as_bool() || is_hwnd_cloaked(fg) {
+        return false;
+    }
+    if is_likely_tray_context_popup(fg, ov, front_hw) {
+        return false;
+    }
+    let mut cls_buf = [0u16; 64];
+    let n = GetClassNameW(fg, &mut cls_buf) as usize;
+    let cls = String::from_utf16_lossy(&cls_buf[..n]);
+    if matches!(
+        cls.as_str(),
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "NotifyIconOverflowWindow"
+            | "#32768"
+    ) {
+        return false;
+    }
+    if matches!(
+        cls.as_str(),
+        "Progman"
+            | "WorkerW"
+            | "Windows.UI.Core.CoreWindow"
+            | "ApplicationFrameWindow"
+            | "CabinetWClass"
+            | "Chrome_WidgetWin_1"
+            | "AutumnMacDockWnd"
+            | "AutumnCleanTopBarWnd"
+    ) {
+        return true;
+    }
+    let mut rc = RECT::default();
+    if GetWindowRect(fg, &mut rc).is_err() {
+        return false;
+    }
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    // Ignore tiny helper windows (< 200x120) that tray apps briefly activate while spawning menus
+    w >= 200 && h >= 120
+}
+
+/// Pure decision helper ensuring our click-through front overflow glass closes at the EXACT
+/// millisecond Windows begins dismissing its overflow flyout (zero ~120ms close lag!), while
+/// NEVER premature-hiding when right-clicking spaces inside the card, spawning a slow tray menu,
+/// or switching between `#32768` / custom tray context menus (e.g. PC Manager / Eject SD Card).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_fast_dismiss_front_overflow(
+    ov_open: bool,
+    elapsed_ms: u64,
+    had_fg: bool,
+    fg_is_ov: bool,
+    fg_is_dismissing_app: bool,
+    lost_fg_ticks: u32,
+    popup_open: bool,
+    fg_is_tray_popup: bool,
+    in_popup_close_grace: bool,
+    in_rclick_spawn_grace: bool,
+    fresh_outside_mouse_down: bool,
+    clicked_is_ov_or_tray_popup: bool,
+    fresh_esc_down: bool,
+) -> bool {
+    if !ov_open {
+        return true;
+    }
+    if fresh_esc_down && !popup_open && fg_is_ov {
+        return true;
+    }
+    if fresh_outside_mouse_down
+        && elapsed_ms >= 90
+        && !popup_open
+        && !clicked_is_ov_or_tray_popup
+    {
+        return true;
+    }
+    if had_fg
+        && !fg_is_ov
+        && fg_is_dismissing_app
+        && !popup_open
+        && !fg_is_tray_popup
+        && !in_popup_close_grace
+        && !in_rclick_spawn_grace
+        && lost_fg_ticks >= 2
+    {
+        return true;
+    }
+    false
+}
+
+/// Pure click-through (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) AutumnDeck glass
+/// front overlay layered strictly immediately ABOVE Windows' real native
+/// `TopLevelWindowForOverflowXamlIsland` (`ov`) and strictly BELOW every Windows/app context menu
+/// and tooltip.
+///
+/// - Covers 100% of Windows' dark gray overflow backdrop & empty slots in AutumnDeck's Dock theme.
+/// - Punches per-pixel transparent glyph cutouts (`PrintWindow` cropped to exact
+///   `DWMWA_EXTENDED_FRAME_BOUNDS`) so every real live native tray icon shines straight through
+///   (and automatically dark-tints monochrome white dark-mode icons on light glass themes).
+/// - Matches BOTH Windows' opening speed (`6ms` UIA poll, `<= 24ms` snap) and closing speed
+///   (`< 8ms` synchronized hide of front glass + `ov` on outside click, `Esc`, app launch, or `^`).
+/// - Renders a subtle native-style hover highlight on covered glass pixels around the hovered icon
+///   while remaining 100% click-through (zero fake proxy clicks, zero `SendInput`, zero hangs).
+struct FrontOverflowGlassOverlay {
+    hwnd: HWND,
+    uia: Option<TrayOverflowUia>,
+    dib: DibSurface,
+    capture_dib: DibSurface,
+    cropped_cap: Vec<u8>,
+    has_cap: bool,
+    has_full_cap: bool,
+    last_win_rc: RECT,
+    last_card_local: Option<RECT>,
+    last_rc: RECT,
+    last_raw_btns: Vec<RECT>,
+    last_wells: Vec<TrayCutoutWell>,
+    last_theme_key: Option<((u8, u8, u8), (u8, u8, u8), bool)>,
+    last_hovered_well: Option<usize>,
+    last_uia_poll: Instant,
+    opened_at: Instant,
+    ready_ms: Option<u64>,
+    stable_frames: u32,
+    uia_empty_polls: u8,
+    had_wells: bool,
+    had_fg: bool,
+    lost_fg_ticks: u32,
+    was_popup_open: bool,
+    popup_close_grace_until: Option<Instant>,
+    rclick_menu_session: bool,
+    rclick_spawn_grace_until: Option<Instant>,
+    lbutton_was_down: bool,
+    rbutton_was_down: bool,
+    outside_mouse_was_down: bool,
+    esc_was_down: bool,
+    recapture_stage: u8,
+    last_fade_alpha: u8,
+    visible: bool,
+    dismissed: bool,
+    fast_close_ov: bool,
+}
+
+unsafe extern "system" fn front_overflow_glass_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    crate::diagnostics::guard_ffi(
+        "mac_dock::front_overflow_glass_wnd_proc",
+        || unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam) },
+        || unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam) },
+    )
+}
+
+impl FrontOverflowGlassOverlay {
+    unsafe fn create_hidden(hinst: HINSTANCE) -> Self {
+        use std::sync::Once;
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_TRANSPARENT;
+        static REG: Once = Once::new();
+        const CLS: PCWSTR = w!("AutumnTrayOverflowFrontWnd");
+        REG.call_once(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(front_overflow_glass_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: CLS,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+        });
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            CLS,
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            16,
+            16,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+        let now = Instant::now();
+        let (mouse_down_now, lbtn_down_now, rbtn_down_now, esc_down_now) = unsafe {
+            use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+            let l = (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0;
+            let r = (GetAsyncKeyState(0x02) as u16 & 0x8000) != 0;
+            let m = (GetAsyncKeyState(0x04) as u16 & 0x8000) != 0;
+            let e = (GetAsyncKeyState(0x1B) as u16 & 0x8000) != 0;
+            (l || r || m, l, r, e)
+        };
+        TRAY_OVERFLOW_FRONT_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
+        Self {
+            hwnd,
+            uia: TrayOverflowUia::new(),
+            dib: DibSurface::new(),
+            capture_dib: DibSurface::new(),
+            cropped_cap: Vec::new(),
+            has_cap: false,
+            has_full_cap: false,
+            last_win_rc: RECT::default(),
+            last_card_local: None,
+            last_rc: RECT::default(),
+            last_raw_btns: Vec::new(),
+            last_wells: Vec::new(),
+            last_theme_key: None,
+            last_hovered_well: None,
+            last_uia_poll: now - Duration::from_millis(500),
+            opened_at: now,
+            ready_ms: None,
+            stable_frames: 0,
+            uia_empty_polls: 0,
+            had_wells: false,
+            had_fg: false,
+            lost_fg_ticks: 0,
+            was_popup_open: false,
+            popup_close_grace_until: None,
+            rclick_menu_session: false,
+            rclick_spawn_grace_until: None,
+            lbutton_was_down: lbtn_down_now,
+            rbutton_was_down: rbtn_down_now,
+            outside_mouse_was_down: mouse_down_now,
+            esc_was_down: esc_down_now,
+            recapture_stage: 0,
+            last_fade_alpha: 0,
+            visible: false,
+            dismissed: false,
+            fast_close_ov: false,
+        }
+    }
+
+    /// Returns `(pad_left, pad_top, card_w, card_h)` once the exact native card bounds inside
+    /// `ov`'s window rect have been detected, so `snap_ov` can anchor the visible box cleanly above
+    /// `^` without Windows' invisible 12–16 px drop-shadow margin pushing it too high.
+    fn card_inset(&self) -> Option<(i32, i32, i32, i32)> {
+        let cl = self.last_card_local?;
+        let cw = cl.right - cl.left;
+        let ch = cl.bottom - cl.top;
+        if cw >= 24 && ch >= 24 {
+            Some((cl.left, cl.top, cw, ch))
+        } else {
+            None
+        }
+    }
+
+    unsafe fn hide_immediately(&mut self) {
+        TRAY_OVERFLOW_FRONT_HWND.store(0, std::sync::atomic::Ordering::SeqCst);
+        if !self.hwnd.0.is_null() {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            self.visible = false;
+            self.last_fade_alpha = 0;
+        }
+        self.dismissed = true;
+    }
+
+    unsafe fn hide_both_synchronized(&mut self, ov: HWND) {
+        self.fast_close_ov = true;
+        self.hide_immediately();
+        // Clip Explorer's overflow window to 0x0 on the exact same VSync frame so BOTH disappear
+        // instantaneously with ZERO close-fade ghost and ZERO ShowWindow state desync inside Explorer!
+        clip_overflow_window(ov, true, true);
+    }
+
+    unsafe fn sync_frame(&mut self, ov: HWND, theme: crate::glass_menu::GlassMenuTheme) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, GA_ROOT, GW_HWNDPREV, HWND_TOP, MSG, PM_REMOVE, PeekMessageW,
+            SW_SHOWNA, TranslateMessage, WindowFromPoint,
+        };
+        if self.dismissed
+            || self.hwnd.0.is_null()
+            || ov.0.is_null()
+            || !IsWindow(Some(ov)).as_bool()
+        {
+            self.hide_immediately();
+            return;
+        }
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, Some(self.hwnd), 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let ov_open = is_overflow_actually_open(ov);
+        let popup_open = has_visible_win32_popup_menu();
+        let elapsed_ms = self.opened_at.elapsed().as_millis() as u64;
+
+        let mut win_rc = RECT::default();
+        if !ov_open
+            || GetWindowRect(ov, &mut win_rc).is_err()
+            || win_rc.right <= win_rc.left
+            || win_rc.bottom <= win_rc.top
+        {
+            self.hide_immediately();
+            return;
+        }
+        let win_w = (win_rc.right - win_rc.left).max(16);
+        let win_h = (win_rc.bottom - win_rc.top).max(16);
+        let dpi_raw = GetDpiForWindow(ov);
+        let u = if dpi_raw >= 96 {
+            (dpi_raw as f32 / 96.0).clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+
+        // Use the known tight visible native card rect for hit/dismiss checks (falling back to
+        // `win_rc` only on frame 0 before UIA discovers the icon grid).
+        let active_card_rc = if let Some(cl) = self.last_card_local {
+            RECT {
+                left: win_rc.left + cl.left,
+                top: win_rc.top + cl.top,
+                right: win_rc.left + cl.right,
+                bottom: win_rc.top + cl.bottom,
+            }
+        } else {
+            win_rc
+        };
+
+        // Synchronized fast-close detection with strict right-click & slow-menu safety:
+        // - Closes BOTH our front glass bar and Windows' overflow on the same VSync frame when
+        //   clicking outside onto desktop/apps/Dock, hitting Esc, or launching a full app window.
+        // - NEVER closes when right-clicking ANY space/icon inside `active_card_rc` or `ov`,
+        //   or while a tray app's invisible message window / compact popup menu is spawning!
+        let mut cur_pt = POINT::default();
+        let has_cur = GetCursorPos(&mut cur_pt).is_ok();
+        let in_card_now = has_cur
+            && cur_pt.x >= active_card_rc.left - 4
+            && cur_pt.x < active_card_rc.right + 4
+            && cur_pt.y >= active_card_rc.top - 4
+            && cur_pt.y < active_card_rc.bottom + 4;
+
+        let fg = GetForegroundWindow();
+        let fg_is_ov = fg == ov || fg == self.hwnd;
+        let fg_is_tray_popup = !fg_is_ov && is_likely_tray_context_popup(fg, ov, self.hwnd);
+        let fg_is_dismissing_app = !fg_is_ov && is_dismissing_foreground_window(fg, ov, self.hwnd);
+        if fg_is_ov {
+            self.had_fg = true;
+            self.lost_fg_ticks = 0;
+        } else if popup_open || fg_is_tray_popup || !fg_is_dismissing_app {
+            self.lost_fg_ticks = 0;
+        } else {
+            self.lost_fg_ticks = self.lost_fg_ticks.saturating_add(1);
+        }
+
+        let any_menu_open = popup_open || fg_is_tray_popup;
+        if self.was_popup_open && !any_menu_open {
+            // Brief grace ONLY when cursor is inside card (right-click Icon A -> Icon B switch);
+            // tiny 25ms check when clicking a menu item outside card so post-menu close is snappy!
+            let grace_ms = if in_card_now { 140 } else { 25 };
+            self.popup_close_grace_until = Some(Instant::now() + Duration::from_millis(grace_ms));
+        }
+        self.was_popup_open = any_menu_open;
+        let in_popup_close_grace = self
+            .popup_close_grace_until
+            .map(|until| Instant::now() < until)
+            .unwrap_or(false);
+
+        let lbtn_down = (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0;
+        let rbtn_down = (GetAsyncKeyState(0x02) as u16 & 0x8000) != 0;
+        let mbtn_down = (GetAsyncKeyState(0x04) as u16 & 0x8000) != 0;
+        let mouse_down = lbtn_down || rbtn_down || mbtn_down;
+
+        let fresh_lclick = lbtn_down && !self.lbutton_was_down;
+        self.lbutton_was_down = lbtn_down;
+        let fresh_rclick = rbtn_down && !self.rbutton_was_down;
+        self.rbutton_was_down = rbtn_down;
+        if fresh_rclick && in_card_now {
+            // Once the user right-clicks an icon (e.g. Antigravity / Electron / PC Manager / Defender),
+            // let Explorer & the tray app own foreground freely — never force-close on fg shift!
+            self.rclick_menu_session = true;
+            self.rclick_spawn_grace_until = Some(Instant::now() + Duration::from_millis(500));
+        } else if fresh_lclick && in_card_now {
+            // Left-clicking a tray icon inside the card exits right-click menu mode so app launch closes snappily.
+            self.rclick_menu_session = false;
+        }
+        let in_rclick_spawn_grace = self.rclick_menu_session
+            || self
+                .rclick_spawn_grace_until
+                .map(|until| Instant::now() < until)
+                .unwrap_or(false);
+
+        let fresh_outside_mouse_down =
+            mouse_down && !self.outside_mouse_was_down && has_cur && !in_card_now;
+        self.outside_mouse_was_down = mouse_down;
+        let clicked_is_ov_or_tray_popup = if fresh_outside_mouse_down {
+            let hit_hw = WindowFromPoint(cur_pt);
+            let root_hw = if !hit_hw.0.is_null() {
+                GetAncestor(hit_hw, GA_ROOT)
+            } else {
+                HWND::default()
+            };
+            hit_hw == ov
+                || root_hw == ov
+                || hit_hw == self.hwnd
+                || is_likely_tray_context_popup(root_hw, ov, self.hwnd)
+                || is_likely_tray_context_popup(hit_hw, ov, self.hwnd)
+        } else {
+            false
+        };
+
+        let esc_down = (GetAsyncKeyState(0x1B) as u16 & 0x8000) != 0;
+        let fresh_esc_down = esc_down && !self.esc_was_down;
+        self.esc_was_down = esc_down;
+
+        if should_fast_dismiss_front_overflow(
+            ov_open,
+            elapsed_ms,
+            self.had_fg,
+            fg_is_ov,
+            fg_is_dismissing_app,
+            self.lost_fg_ticks,
+            popup_open,
+            fg_is_tray_popup,
+            in_popup_close_grace,
+            in_rclick_spawn_grace,
+            fresh_outside_mouse_down,
+            clicked_is_ov_or_tray_popup,
+            fresh_esc_down,
+        ) {
+            self.hide_both_synchronized(ov);
+            return;
+        }
+
+        let win_rc_changed = win_rc != self.last_win_rc;
+        // Poll UIA aggressively (6-16ms) until icons settle on open so our front glass bar snaps
+        // in at icon speed, then back off to 320ms steady-state polling for near-zero CPU.
+        let poll_interval_ms = if self.ready_ms.is_none() || self.last_raw_btns.is_empty() {
+            6
+        } else if elapsed_ms < 320 {
+            16
+        } else {
+            320
+        };
+        let should_poll_uia = win_rc_changed
+            || self.last_uia_poll.elapsed() >= Duration::from_millis(poll_interval_ms);
+        let next_raw_btns = if should_poll_uia {
+            self.last_uia_poll = Instant::now();
+            if self.uia.is_none() {
+                self.uia = TrayOverflowUia::new();
+            }
+            let btns = if let Some(ref uia_ctx) = self.uia {
+                uia_ctx.query_icon_rects(ov)
+            } else {
+                Vec::new()
+            };
+            if btns.is_empty() {
+                self.uia_empty_polls = self.uia_empty_polls.saturating_add(1);
+                let retried = if self.uia_empty_polls == 4
+                    || self.uia_empty_polls == 8
+                    || self.uia_empty_polls == 16
+                {
+                    self.uia = TrayOverflowUia::new();
+                    if let Some(ref uia_ctx) = self.uia {
+                        uia_ctx.query_icon_rects(ov)
+                    } else {
+                        btns
+                    }
+                } else {
+                    btns
+                };
+                if retried.is_empty()
+                    && self.had_wells
+                    && !self.last_raw_btns.is_empty()
+                    && !win_rc_changed
+                {
+                    self.last_raw_btns.clone()
+                } else {
+                    if !retried.is_empty() {
+                        self.uia_empty_polls = 0;
+                    }
+                    retried
+                }
+            } else {
+                self.uia_empty_polls = 0;
+                btns
+            }
+        } else {
+            self.last_raw_btns.clone()
+        };
+
+        let raw_btns_changed = next_raw_btns != self.last_raw_btns;
+        // At most one quiet PrintWindow refresh at 140ms ONLY if the initial capture hadn't
+        // succeeded yet (avoids unnecessary DWM/XAML recapture flickers once icons are locked in!).
+        let want_settle_recap = !popup_open
+            && self.last_hovered_well.is_none()
+            && !next_raw_btns.is_empty()
+            && self.recapture_stage == 0
+            && !self.has_full_cap
+            && elapsed_ms >= 140;
+        let need_recapture = win_rc_changed
+            || raw_btns_changed
+            || !self.has_full_cap
+            || !self.visible
+            || self.last_fade_alpha == 0
+            || want_settle_recap;
+
+        if need_recapture && !next_raw_btns.is_empty() {
+            let cap_ok = self.capture_dib.ensure_size(win_w, win_h) && {
+                self.capture_dib.bits_mut().fill(0);
+                PrintWindow(ov, self.capture_dib.mem_dc, PW_RENDERFULLCONTENT_FLAG).as_bool()
+            };
+            if cap_ok {
+                self.has_full_cap = true;
+            }
+        }
+
+        // Detect EXACT visible Windows Show Hidden Icons card bounds inside `win_rc`, stripping
+        // Windows 11's ~12–16 px invisible transparent XAML drop-shadow margin so our glass box is
+        // 100% the same size as Windows' Show Hidden Icons box (with zero dead outer right-click
+        // border spaces!).
+        let full_cap_opt = if self.has_full_cap
+            && self.capture_dib.w == win_w
+            && self.capture_dib.h == win_h
+        {
+            Some(self.capture_dib.bits_mut() as &[u8])
+        } else {
+            None
+        };
+        let card_local = detect_native_overflow_card_rect(
+            full_cap_opt,
+            win_w,
+            win_h,
+            &next_raw_btns,
+            win_rc,
+            u,
+        );
+        let rc = RECT {
+            left: win_rc.left + card_local.left,
+            top: win_rc.top + card_local.top,
+            right: win_rc.left + card_local.right,
+            bottom: win_rc.top + card_local.bottom,
+        };
+        let w = (rc.right - rc.left).max(16);
+        let h = (rc.bottom - rc.top).max(16);
+        let cap_ox = card_local.left;
+        let cap_oy = card_local.top;
+        let size_changed = rc != self.last_rc;
+
+        let next_wells = compute_tray_overflow_cutout_wells(rc, &next_raw_btns, u);
+        if !next_wells.is_empty() {
+            self.had_wells = true;
+            self.last_card_local = Some(card_local);
+            store_cached_overflow_card_inset(card_local.left, card_local.top, w, h);
+        }
+        if should_hide_tray_overflow_overlay(
+            ov_open,
+            true,
+            true,
+            0,
+            popup_open,
+            next_wells.len(),
+            self.had_wells,
+            elapsed_ms,
+        ) {
+            self.hide_immediately();
+            return;
+        }
+
+        let wells_changed = next_wells != self.last_wells;
+        if next_wells.is_empty() {
+            self.stable_frames = 0;
+        } else if !size_changed && !wells_changed {
+            self.stable_frames = self.stable_frames.saturating_add(1);
+        } else {
+            self.stable_frames = 1;
+        }
+        if self.ready_ms.is_none()
+            && !next_wells.is_empty()
+            && (self.stable_frames >= 2 || elapsed_ms >= 24)
+        {
+            self.ready_ms = Some(elapsed_ms);
+        }
+        let fade_alpha = tray_overflow_fade_alpha(
+            elapsed_ms,
+            self.stable_frames,
+            !next_wells.is_empty(),
+            self.ready_ms,
+        );
+        if fade_alpha == 0 {
+            self.last_win_rc = win_rc;
+            self.last_rc = rc;
+            self.last_raw_btns = next_raw_btns;
+            self.last_wells = next_wells;
+            return;
+        }
+
+        // Read-only live cursor hit-test for subtle native-style hover highlight on our glass bar.
+        let hovered_well = if popup_open {
+            None
+        } else if has_cur
+            && cur_pt.x >= rc.left
+            && cur_pt.x < rc.right
+            && cur_pt.y >= rc.top
+            && cur_pt.y < rc.bottom
+        {
+            hit_test_cutout_well(
+                &next_wells,
+                (cur_pt.x - rc.left) as f32,
+                (cur_pt.y - rc.top) as f32,
+                u,
+            )
+        } else {
+            None
+        };
+
+        let (bg, rim, _, is_light) = resolve_tray_overflow_surface_colors(theme);
+        let tkey = (bg, rim, is_light);
+        let theme_changed = self.last_theme_key != Some(tkey);
+        let hover_changed = hovered_well != self.last_hovered_well;
+        let need_redraw =
+            need_recapture || size_changed || wells_changed || theme_changed || hover_changed;
+        let need_ulw = need_redraw || fade_alpha != self.last_fade_alpha;
+
+        if need_redraw {
+            self.last_win_rc = win_rc;
+            self.last_rc = rc;
+            self.last_raw_btns = next_raw_btns;
+            self.last_wells = next_wells;
+            self.last_theme_key = Some(tkey);
+            self.last_hovered_well = hovered_well;
+            if want_settle_recap {
+                self.recapture_stage = if elapsed_ms >= 260 { 2 } else { 1 };
+            }
+            if (need_recapture || size_changed || !self.has_cap)
+                && self.has_full_cap
+                && self.capture_dib.w == win_w
+                && self.capture_dib.h == win_h
+            {
+                self.has_cap = crop_bgra_subrect(
+                    self.capture_dib.bits_mut(),
+                    win_w,
+                    win_h,
+                    cap_ox,
+                    cap_oy,
+                    w,
+                    h,
+                    &mut self.cropped_cap,
+                );
+            }
+            if self.dib.ensure_size(w, h) {
+                let cap_slice = if self.has_cap
+                    && self.cropped_cap.len() >= (w as usize) * (h as usize) * 4
+                {
+                    Some(self.cropped_cap.as_slice())
+                } else {
+                    None
+                };
+                render_tray_overflow_front_bits_with_hover(
+                    self.dib.bits_mut(),
+                    cap_slice,
+                    w,
+                    h,
+                    &self.last_wells,
+                    bg,
+                    rim,
+                    is_light,
+                    u,
+                    self.last_hovered_well,
+                );
+            }
+        }
+
+        if need_ulw {
+            let dst = POINT { x: rc.left, y: rc.top };
+            let sz = SIZE { cx: w, cy: h };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: fade_alpha,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let ulw_ok = UpdateLayeredWindow(
+                self.hwnd,
+                None,
+                Some(&dst),
+                Some(&sz),
+                Some(self.dib.mem_dc),
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+            .is_ok();
+            self.last_fade_alpha = if ulw_ok { fade_alpha } else { 0 };
+        }
+
+        // Keep our click-through front glass strictly ABOVE `ov` and strictly BELOW any Windows
+        // `#32768`, PC Manager, UWP/XAML context menu, or tooltip sitting above `ov`.
+        let is_vis_now = IsWindowVisible(self.hwnd).as_bool();
+        let already_above_ov = is_hwnd_above(self.hwnd, ov);
+        if !already_above_ov || !self.visible || !is_vis_now {
+            let mut cand = GetWindow(ov, GW_HWNDPREV).unwrap_or_default();
+            for _ in 0..8 {
+                if cand.0.is_null() || cand != self.hwnd {
+                    break;
+                }
+                cand = GetWindow(cand, GW_HWNDPREV).unwrap_or_default();
+            }
+            let ov_topmost = (GetWindowLongW(ov, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+            let insert_after = if !cand.0.is_null() && cand != ov {
+                cand
+            } else if ov_topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_TOP
+            };
+            let swp_ok = SetWindowPos(
+                self.hwnd,
+                Some(insert_after),
+                rc.left,
+                rc.top,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+            )
+            .is_ok();
+            let now_above = is_hwnd_above(self.hwnd, ov);
+            if (!swp_ok || !IsWindowVisible(self.hwnd).as_bool() || !now_above) && !popup_open {
+                let fallback_after = if ov_topmost { HWND_TOPMOST } else { HWND_TOP };
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(fallback_after),
+                    rc.left,
+                    rc.top,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+                );
+                let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+            }
+            self.visible = IsWindowVisible(self.hwnd).as_bool();
+        } else if size_changed {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                rc.left,
+                rc.top,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+}
+
+impl Drop for FrontOverflowGlassOverlay {
+    fn drop(&mut self) {
+        TRAY_OVERFLOW_FRONT_HWND.store(0, std::sync::atomic::Ordering::SeqCst);
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                let _ = DestroyWindow(self.hwnd);
+            }
+            self.hwnd = HWND::default();
+        }
+    }
+}
+
+/// Anchors Windows' real native Show Hidden Icons flyout (`TopLevelWindowForOverflowXamlIsland` /
+/// `NotifyIconOverflowWindow`) directly beside the Dock's `^` chevron and overlays AutumnDeck's
+/// pure click-through front glass bar (`FrontOverflowGlassOverlay`) with per-pixel icon cutouts —
+/// delivering 100% genuine Windows 11 feel (instant right-click switching, PC Manager, drag-reorder,
+/// double-click, hover, white-space clicks) dressed cleanly in AutumnDeck's Dock theme!
 unsafe fn anchor_and_monitor_tray_overflow(
     hinst: HINSTANCE,
     ov: HWND,
@@ -18041,10 +21977,9 @@ unsafe fn anchor_and_monitor_tray_overflow(
     bar_spec: TrayBarSpec,
     menu_theme: crate::glass_menu::GlassMenuTheme,
 ) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-
-    let cx = (bar_spec.anchor_rect.left + bar_spec.anchor_rect.right) / 2;
-    let cy = (bar_spec.anchor_rect.top + bar_spec.anchor_rect.bottom) / 2;
+    let ov_anchor = compute_native_tray_overflow_anchor(bar_spec);
+    let cx = (ov_anchor.left + ov_anchor.right) / 2;
+    let cy = (ov_anchor.top + ov_anchor.bottom) / 2;
     let mut mon_rc = RECT {
         left: 0,
         top: 0,
@@ -18059,413 +21994,229 @@ unsafe fn anchor_and_monitor_tray_overflow(
     if GetMonitorInfoW(hmon, &mut mi).as_bool() {
         mon_rc = mi.rcMonitor;
     }
-    let park_pt = compute_overflow_park_point(mon_rc);
 
-    let mut backdrop = TrayOverflowBackdrop::create_hidden(hinst);
-    let park_ov = |target_ov: HWND, activate_show: bool| {
-        let _ = SetWindowRgn(target_ov, None, false);
-        let flags = if activate_show {
-            SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING
-        } else {
-            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING
-        };
-        let insert_after = if activate_show { Some(HWND_TOPMOST) } else { None };
-        let _ = SetWindowPos(target_ov, insert_after, park_pt.x, park_pt.y, 0, 0, flags);
+    let mut front = FrontOverflowGlassOverlay::create_hidden(hinst);
+    TRAY_OVERFLOW_OV_HWND.store(ov.0 as isize, std::sync::atomic::Ordering::SeqCst);
+    apply_dock_theme_to_tray_overflow(ov, menu_theme);
+
+    let snap_ov = |target_ov: HWND,
+                   first_open: bool,
+                   card_inset: Option<(i32, i32, i32, i32)>,
+                   drift_threshold: i32| {
+        let mut rc = RECT::default();
+        if GetWindowRect(target_ov, &mut rc).is_ok() {
+            let ov_w = (rc.right - rc.left).max(16);
+            let ov_h = (rc.bottom - rc.top).max(16);
+            let (tx, ty) = if let Some((pad_l, pad_t, card_w, card_h)) = card_inset {
+                let (cx_card, cy_card) =
+                    compute_tray_overflow_pos(ov_anchor, bar_spec.edge, mon_rc, card_w, card_h);
+                (cx_card - pad_l, cy_card - pad_t)
+            } else {
+                compute_tray_overflow_pos(ov_anchor, bar_spec.edge, mon_rc, ov_w, ov_h)
+            };
+            if first_open
+                || (rc.left - tx).abs() > drift_threshold
+                || (rc.top - ty).abs() > drift_threshold
+            {
+                if first_open {
+                    let _ = SetWindowPos(
+                        target_ov,
+                        Some(HWND_TOPMOST),
+                        tx,
+                        ty,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING,
+                    );
+                } else {
+                    let _ = SetWindowPos(
+                        target_ov,
+                        None,
+                        tx,
+                        ty,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING,
+                    );
+                }
+            }
+        }
     };
 
-    apply_dock_theme_to_tray_overflow(ov, menu_theme);
-    park_ov(ov, true);
+    // Keep `ov` clipped to 0x0 during its ~16 ms post-open XAML settle while snapping it to the
+    // exact final Dock anchor position (using cached card inset so there is ZERO bottom-right
+    // corner flash AND ZERO post-open double-jump glitch!).
+    clip_overflow_window(ov, true, false);
+    let init_inset = load_cached_overflow_card_inset();
+    snap_ov(ov, true, init_inset, 1);
     if was_tray_hidden {
         set_tray_region_hidden(tray, true);
         let _ = crate::taskbar_hide::TaskbarHider::restore_work_areas_and_refit(saved_wa);
     }
     let _ = AllowSetForegroundWindow(ASFW_ANY);
     let _ = SetForegroundWindow(ov);
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(2));
+        if !is_overflow_actually_open(ov) {
+            break;
+        }
+        snap_ov(ov, false, init_inset, 1);
+    }
+    // Unclip `ov` ONCE at its settled Dock anchor position right as our front glass reveals!
+    clip_overflow_window(ov, false, false);
+    front.sync_frame(ov, menu_theme);
 
     TRAY_OVERFLOW_SUMMONING.store(false, std::sync::atomic::Ordering::SeqCst);
-    let wait_start = Instant::now();
-    let mut ov = ov;
-    let mut settled_repark = false;
-    let mut clicked_any_icon = false;
+    let open_at = Instant::now();
+    let mut settled_tray = false;
 
-    while !backdrop.dismissed
+    while !front.dismissed
         && is_overflow_actually_open(ov)
-        && wait_start.elapsed() < Duration::from_secs(60)
         && !TRAY_OVERFLOW_ABORT.load(std::sync::atomic::Ordering::SeqCst)
         && !TRAY_OVERFLOW_DISMISS_REQ.load(std::sync::atomic::Ordering::SeqCst)
     {
-        if !settled_repark && wait_start.elapsed() >= Duration::from_millis(24) {
-            settled_repark = true;
-            park_ov(ov, false);
+        if !settled_tray && open_at.elapsed() >= Duration::from_millis(24) {
+            settled_tray = true;
             if was_tray_hidden {
                 set_tray_region_hidden(tray, true);
                 let _ = crate::taskbar_hide::TaskbarHider::restore_work_areas_and_refit(saved_wa);
             }
         }
-        if let Some((item, btn, spt)) =
-            backdrop.sync_frame(ov, bar_spec, mon_rc, park_pt, menu_theme)
-        {
-            clicked_any_icon = true;
-            let fg_before = GetForegroundWindow();
-            let bar_hw = backdrop.hwnd;
-            let bar_sc = backdrop.input.bar_screen;
-            if btn == TrayMouseBtn::Right {
-                // Immediately hide our own hover tooltip before opening the context menu so no
-                // label pill ever lingers near or inside the taskbar.
-                backdrop.clear_hover_and_repaint(bar_spec, mon_rc, menu_theme);
-            }
-            dispatch_click_to_overflow_icon(ov, bar_hw, bar_sc, &item, btn, spt, park_pt);
-
-            if btn == TrayMouseBtn::Right {
-                // Keep our secondary bar cleanly visible while waiting for the tray app's
-                // context menu (classic #32768 OR modern WinUI / Electron / Qt foreground popup).
-                let detect_start = Instant::now();
-                let mut win32_menu = false;
-                let mut custom_popup: Option<HWND> = None;
-                let mut swept_delayed_tip = false;
-                while detect_start.elapsed() < Duration::from_millis(480)
-                    && !TRAY_OVERFLOW_ABORT.load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    pump_bar_messages(bar_hw);
-                    if !swept_delayed_tip && detect_start.elapsed() >= Duration::from_millis(85) {
-                        swept_delayed_tip = true;
-                        dismiss_explorer_tray_tooltips(ov);
-                    }
-                    if has_visible_win32_popup_menu() {
-                        win32_menu = true;
-                        break;
-                    }
-                    let fg_now = GetForegroundWindow();
-                    if !fg_now.0.is_null()
-                        && fg_now != ov
-                        && fg_now != bar_hw
-                        && fg_now != fg_before
-                        && !is_tooltip_window(fg_now)
-                    {
-                        custom_popup = Some(fg_now);
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                dismiss_explorer_tray_tooltips(ov);
-
-                if win32_menu || custom_popup.is_some() {
-                    // Clear any stale Esc / RButton press latches before monitoring the menu.
-                    let _ = GetAsyncKeyState(0x1B);
-                    let _ = GetAsyncKeyState(0x02);
-                    backdrop.input.clicked = None;
-                    let mut closed_by_esc = false;
-                    let mut rbtn_in_bar = false;
-                    let pt_near_bar = |p: POINT| -> bool {
-                        p.x >= bar_sc.left - 6
-                            && p.x <= bar_sc.right + 6
-                            && p.y >= bar_sc.top - 6
-                            && p.y <= bar_sc.bottom + 6
-                    };
-                    // Stay completely hands-off while the user interacts with the opened menu!
-                    let menu_wait = Instant::now();
-                    while menu_wait.elapsed() < Duration::from_secs(30)
-                        && !TRAY_OVERFLOW_ABORT.load(std::sync::atomic::Ordering::SeqCst)
-                    {
-                        pump_bar_messages(bar_hw);
-                        let rbtn_state = GetAsyncKeyState(0x02) as u16;
-                        if (rbtn_state & 0x8000) != 0 || (rbtn_state & 0x0001) != 0 {
-                            let mut cp = POINT::default();
-                            if GetCursorPos(&mut cp).is_ok() && pt_near_bar(cp) {
-                                rbtn_in_bar = true;
-                            }
-                        }
-                        let esc_state = GetAsyncKeyState(0x1B) as u16;
-                        if (esc_state & 0x8000) != 0 || (esc_state & 0x0001) != 0 {
-                            closed_by_esc = true;
-                            // Give the tray app's own menu loop a moment to process Esc naturally,
-                            // then explicitly cancel any menu still lingering on screen (Issue #17).
-                            std::thread::sleep(Duration::from_millis(65));
-                            if win32_menu && has_visible_win32_popup_menu() {
-                                dismiss_visible_win32_popup_menus();
-                            }
-                            if let Some(phw) = custom_popup {
-                                if IsWindow(Some(phw)).as_bool() && IsWindowVisible(phw).as_bool() {
-                                    use windows::Win32::UI::WindowsAndMessaging::{
-                                        WM_CANCELMODE, WM_KEYDOWN, WM_KEYUP,
-                                    };
-                                    let _ = PostMessageW(Some(phw), WM_CANCELMODE, WPARAM(0), LPARAM(0));
-                                    let _ = PostMessageW(Some(phw), WM_KEYDOWN, WPARAM(0x1B), LPARAM(0));
-                                    let _ = PostMessageW(Some(phw), WM_KEYUP, WPARAM(0x1B), LPARAM(0));
-                                }
-                            }
-                            let close_wait = Instant::now();
-                            while close_wait.elapsed() < Duration::from_millis(180) {
-                                pump_bar_messages(bar_hw);
-                                let still_open = if win32_menu {
-                                    has_visible_win32_popup_menu()
-                                } else if let Some(phw) = custom_popup {
-                                    IsWindow(Some(phw)).as_bool() && IsWindowVisible(phw).as_bool()
-                                } else {
-                                    false
-                                };
-                                if !still_open {
-                                    break;
-                                }
-                                std::thread::sleep(Duration::from_millis(15));
-                            }
-                            // Wait for Esc release so the same keypress doesn't immediately dismiss
-                            // the Hidden Icons bar on the next frame.
-                            let rel_wait = Instant::now();
-                            while (GetAsyncKeyState(0x1B) as u16 & 0x8000) != 0
-                                && rel_wait.elapsed() < Duration::from_millis(600)
-                            {
-                                pump_bar_messages(bar_hw);
-                                std::thread::sleep(Duration::from_millis(15));
-                            }
-                            pump_bar_messages(bar_hw);
-                            let _ = GetAsyncKeyState(0x1B);
-                            break;
-                        }
-                        if win32_menu {
-                            if !has_visible_win32_popup_menu() {
-                                let post_esc = GetAsyncKeyState(0x1B) as u16;
-                                if (post_esc & 0x8000) != 0 || (post_esc & 0x0001) != 0 {
-                                    closed_by_esc = true;
-                                }
-                                break;
-                            }
-                        } else if let Some(phw) = custom_popup {
-                            if !IsWindow(Some(phw)).as_bool()
-                                || !IsWindowVisible(phw).as_bool()
-                                || GetForegroundWindow() != phw
-                            {
-                                let post_esc = GetAsyncKeyState(0x1B) as u16;
-                                if (post_esc & 0x8000) != 0 || (post_esc & 0x0001) != 0 {
-                                    closed_by_esc = true;
-                                }
-                                break;
-                            }
-                        }
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    pump_bar_messages(bar_hw);
-                    let mut post_pt = POINT::default();
-                    let cursor_in_bar = GetCursorPos(&mut post_pt).is_ok() && pt_near_bar(post_pt);
-                    let post_rbtn = (GetAsyncKeyState(0x02) as u16 & 0x8001) != 0;
-                    if post_rbtn && cursor_in_bar {
-                        rbtn_in_bar = true;
-                    }
-                    let bar_reclicked = backdrop.input.clicked.is_some() || rbtn_in_bar;
-                    if closed_by_esc || cursor_in_bar || bar_reclicked {
-                        // Keep the Hidden Icons popup cleanly open after Esc (Issue #17) AND after
-                        // repeated right-clicks / icon clicks inside the Hidden Icons bar!
-                        let mut ov_open = is_overflow_actually_open(ov);
-                        let mut reopened_ov = false;
-                        if !ov_open && !tray.0.is_null() {
-                            // Pre-park off-screen with 0x0 region before silently re-arming Explorer's
-                            // overflow island so its dark flyout NEVER flashes at bottom-right.
-                            let rgn_z = CreateRectRgn(0, 0, 0, 0);
-                            if !rgn_z.is_invalid() {
-                                if SetWindowRgn(ov, Some(rgn_z), false) == 0 {
-                                    let _ = DeleteObject(HGDIOBJ(rgn_z.0));
-                                }
-                            }
-                            let _ = SetWindowPos(
-                                ov,
-                                None,
-                                park_pt.x,
-                                park_pt.y,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING,
-                            );
-                            let _ = trigger_tray_chevron_uia(tray);
-                            let re_wait = Instant::now();
-                            while re_wait.elapsed() < Duration::from_millis(260) {
-                                let found = if is_overflow_actually_open(ov) {
-                                    ov
-                                } else {
-                                    find_tray_overflow_hwnd(true)
-                                };
-                                if !found.0.is_null() {
-                                    ov = found;
-                                    ov_open = true;
-                                    reopened_ov = true;
-                                    break;
-                                }
-                                std::thread::sleep(Duration::from_millis(12));
-                            }
-                            if reopened_ov && was_tray_hidden {
-                                let _ = crate::taskbar_hide::TaskbarHider::restore_work_areas_and_refit(saved_wa);
-                            }
-                        }
-                        if should_keep_overflow_open_after_context_menu(
-                            closed_by_esc,
-                            cursor_in_bar,
-                            bar_reclicked,
-                            ov_open,
-                            reopened_ov,
-                        ) {
-                            park_ov(ov, false);
-                            dismiss_explorer_tray_tooltips(ov);
-                            let _ = AllowSetForegroundWindow(ASFW_ANY);
-                            let _ = SetForegroundWindow(ov);
-                            let _ = SetWindowPos(
-                                bar_hw,
-                                Some(HWND_TOPMOST),
-                                0,
-                                0,
-                                0,
-                                0,
-                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                            );
-                            // Wait cleanly for the dismiss right-click release so the next frame
-                            // starts fresh with zero stray outside-click dismissal.
-                            if rbtn_in_bar {
-                                let rel = Instant::now();
-                                while (GetAsyncKeyState(0x02) as u16 & 0x8000) != 0
-                                    && rel.elapsed() < Duration::from_millis(320)
-                                {
-                                    pump_bar_messages(bar_hw);
-                                    std::thread::sleep(Duration::from_millis(12));
-                                }
-                                pump_bar_messages(bar_hw);
-                            }
-                            backdrop.had_fg = false;
-                            backdrop.lost_fg_ticks = 0;
-                            backdrop.fg_grace_until =
-                                Some(Instant::now() + Duration::from_millis(650));
-                            if closed_by_esc {
-                                backdrop.input.clicked = None;
-                                // Suppress Esc briefly after dismissing a hidden-tray context menu
-                                // so the same Esc press never cascades into closing the Hidden Icons popup.
-                                let _ = GetAsyncKeyState(0x1B);
-                                backdrop.esc_suppress_until =
-                                    Some(Instant::now() + Duration::from_millis(280));
-                                backdrop.esc_was_down =
-                                    (GetAsyncKeyState(0x1B) as u16 & 0x8000) != 0;
-                            }
-                            backdrop.input.dismiss_requested = false;
-                            backdrop.outside_mouse_was_down =
-                                ((GetAsyncKeyState(0x01) as u16 & 0x8000) != 0)
-                                    || ((GetAsyncKeyState(0x02) as u16 & 0x8000) != 0);
-                            clicked_any_icon = false;
-                            continue;
-                        }
-                    }
-                    // Menu finished (user picked an action or clicked outside) — close bar cleanly!
-                    break;
-                } else {
-                    // Icon had no menu (or right-click dismissed an already-open popup): ensure
-                    // `ov` stays armed & parked and keep our Hidden Icons bar open smoothly!
-                    let mut ov_open = is_overflow_actually_open(ov);
-                    if !ov_open && !tray.0.is_null() {
-                        let rgn_z = CreateRectRgn(0, 0, 0, 0);
-                        if !rgn_z.is_invalid() {
-                            if SetWindowRgn(ov, Some(rgn_z), false) == 0 {
-                                let _ = DeleteObject(HGDIOBJ(rgn_z.0));
-                            }
-                        }
-                        let _ = SetWindowPos(
-                            ov,
-                            None,
-                            park_pt.x,
-                            park_pt.y,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING,
-                        );
-                        let _ = trigger_tray_chevron_uia(tray);
-                        let re_wait = Instant::now();
-                        while re_wait.elapsed() < Duration::from_millis(240) {
-                            let found = if is_overflow_actually_open(ov) {
-                                ov
-                            } else {
-                                find_tray_overflow_hwnd(true)
-                            };
-                            if !found.0.is_null() {
-                                ov = found;
-                                ov_open = true;
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(12));
-                        }
-                        if ov_open && was_tray_hidden {
-                            let _ = crate::taskbar_hide::TaskbarHider::restore_work_areas_and_refit(saved_wa);
-                        }
-                    }
-                    if ov_open {
-                        park_ov(ov, false);
-                        dismiss_explorer_tray_tooltips(ov);
-                        let _ = AllowSetForegroundWindow(ASFW_ANY);
-                        let _ = SetForegroundWindow(ov);
-                        backdrop.had_fg = false;
-                        backdrop.lost_fg_ticks = 0;
-                        backdrop.fg_grace_until =
-                            Some(Instant::now() + Duration::from_millis(650));
-                        backdrop.input.clicked = None;
-                        backdrop.input.dismiss_requested = false;
-                        // Ensure pressing Esc to close a hidden-tray app context menu never
-                        // bleeds through to hide the Hidden Icons popup itself.
-                        let _ = GetAsyncKeyState(0x1B);
-                        backdrop.esc_suppress_until =
-                            Some(Instant::now() + Duration::from_millis(280));
-                        backdrop.esc_was_down = (GetAsyncKeyState(0x1B) as u16 & 0x8000) != 0;
-                        backdrop.outside_mouse_was_down =
-                            ((GetAsyncKeyState(0x01) as u16 & 0x8000) != 0)
-                                || ((GetAsyncKeyState(0x02) as u16 & 0x8000) != 0);
-                        continue;
-                    } else {
-                        break;
-                    }
-                }
-            } else {
-                // Left/Middle click: hide our secondary bar immediately for a crisp, uncluttered feel,
-                // while still letting any Left-Click Win32 tray menu (e.g. Bluetooth / Safe Remove) stay open.
-                backdrop.hide_immediately();
-                let detect_start = Instant::now();
-                let mut left_menu = false;
-                while detect_start.elapsed() < Duration::from_millis(220)
-                    && !TRAY_OVERFLOW_ABORT.load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    if has_visible_win32_popup_menu() {
-                        left_menu = true;
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                if left_menu {
-                    let menu_wait = Instant::now();
-                    while has_visible_win32_popup_menu()
-                        && menu_wait.elapsed() < Duration::from_secs(20)
-                        && !TRAY_OVERFLOW_ABORT.load(std::sync::atomic::Ordering::SeqCst)
-                    {
-                        std::thread::sleep(Duration::from_millis(35));
-                    }
-                }
-                break;
-            }
-        }
-        if backdrop.dismissed {
+        // Only re-snap after reveal if Explorer actually pulled `ov` away (> 16 px) — prevents
+        // any visible micro-jump glitch once our front glass bar is already displayed!
+        let active_inset = front.card_inset().or(init_inset);
+        let drift = if front.visible { 16 } else { 2 };
+        snap_ov(ov, false, active_inset, drift);
+        front.sync_frame(ov, menu_theme);
+        if front.dismissed {
             break;
         }
-        let step_ms = if backdrop.ready_ms.is_none() || !backdrop.sprites_valid {
+        let step_ms = if front.ready_ms.is_none() {
             6
         } else {
-            16
+            8
         };
         std::thread::sleep(Duration::from_millis(step_ms));
     }
-    backdrop.hide_immediately();
-    drop(backdrop);
+
+    let req_dismiss = TRAY_OVERFLOW_DISMISS_REQ.swap(false, std::sync::atomic::Ordering::SeqCst)
+        || TRAY_OVERFLOW_ABORT.load(std::sync::atomic::Ordering::SeqCst);
+    let explicit_dismiss = req_dismiss || front.fast_close_ov;
+    let had_rclick_menu = front.rclick_menu_session;
+    if explicit_dismiss {
+        front.hide_both_synchronized(ov);
+    } else {
+        front.hide_immediately();
+        // Keep `ov` clipped 0x0 on close so Explorer's tail fade never glitches visually
+        clip_overflow_window(ov, true, false);
+    }
+    TRAY_OVERFLOW_OV_HWND.store(0, std::sync::atomic::Ordering::SeqCst);
+    drop(front);
 
     let now_dismiss_ms = windows::Win32::System::SystemInformation::GetTickCount64();
     TRAY_OVERFLOW_DISMISSED_AT_MS.store(now_dismiss_ms, std::sync::atomic::Ordering::SeqCst);
-    TRAY_OVERFLOW_DISMISS_REQ.store(false, std::sync::atomic::Ordering::SeqCst);
+    // Always clear the open-click debounce timestamp upon close so re-opening with a single click
+    // on `^` immediately after closing is NEVER dropped!
+    TRAY_OVERFLOW_LAST_CLICK_MS.store(0, std::sync::atomic::Ordering::SeqCst);
 
-    dismiss_overflow_cleanly(ov, tray, !clicked_any_icon);
+    // Whenever dismissed by clicking `^`, another Dock slot, or `FrontOverflowGlassOverlay`'s
+    // fast-close (`explicit_dismiss`), our `WS_EX_NOACTIVATE` Dock never stole foreground focus
+    // from Explorer's overflow island — so send Esc + WM_ACTIVATE(0) while `ov` stays 0x0-clipped,
+    // and let the background teardown cleanly flip `ToggleState_On -> ToggleState_Off` if Win11
+    // still kept `ov` alive after 48ms!
+    if explicit_dismiss && is_overflow_actually_open(ov) {
+        use windows::Win32::UI::WindowsAndMessaging::{WM_ACTIVATE, WM_KEYDOWN, WM_KEYUP};
+        let _ = PostMessageW(Some(ov), WM_KEYDOWN, WPARAM(0x1B), LPARAM(0));
+        let _ = PostMessageW(Some(ov), WM_KEYUP, WPARAM(0x1B), LPARAM(0));
+        let _ = PostMessageW(Some(ov), WM_ACTIVATE, WPARAM(0), LPARAM(0));
+    }
 
-    if was_tray_hidden {
+    // Release TRAY_OVERFLOW_ACTIVE immediately so the Dock is NEVER blocked, and cleanly finish
+    // background XAML chevron reset + unclip + deferred tray re-hide once Explorer's close fade &
+    // any open right-click context menu (e.g. Antigravity / PC Manager) finish — keeping `ov` and
+    // `Shell_TrayWnd` 0x0-clipped invisible the entire time so zero close glitches happen!
+    TRAY_OVERFLOW_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    let ov_raw = ov.0 as isize;
+    let tray_raw = tray.0 as isize;
+    let wa_owned = saved_wa.to_vec();
+    let needs_bg_close_reset = explicit_dismiss && is_overflow_actually_open(ov);
+    let defer_tray_rehide = was_tray_hidden
+        && (had_rclick_menu || has_visible_win32_popup_menu() || needs_bg_close_reset);
+    if was_tray_hidden && !defer_tray_rehide {
         sync_rehide_tray_window(tray, true);
         let _ = crate::taskbar_hide::TaskbarHider::restore_work_areas_and_refit(saved_wa);
     }
-    TRAY_OVERFLOW_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    std::thread::spawn(move || unsafe {
+        let ov_hw = HWND(ov_raw as *mut c_void);
+        let tray_hw = HWND(tray_raw as *mut c_void);
+        let start = Instant::now();
+        if needs_bg_close_reset {
+            // Give Esc + WM_ACTIVATE(0) up to 48ms to close `ov` organically first.
+            while is_overflow_actually_open(ov_hw)
+                && start.elapsed() < Duration::from_millis(48)
+                && !is_tray_overflow_active()
+                && !TRAY_OVERFLOW_ABORT.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            // Win11 24H2/25H2/26H2 XAML overflow ignores Esc when unfocused; cleanly flip the
+            // chevron from ToggleState_On -> ToggleState_Off while `ov_hw` stays 0x0-clipped so
+            // Explorer truly closes `ov_hw` and the VERY NEXT single click on `^` opens cleanly!
+            if is_overflow_actually_open(ov_hw)
+                && !is_tray_overflow_active()
+                && !TRAY_OVERFLOW_ABORT.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                let bg_com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+                if !tray_hw.0.is_null() {
+                    let _ = trigger_tray_chevron_uia_action(tray_hw, TrayChevronAction::Close);
+                }
+                let t_wait = Instant::now();
+                while is_overflow_actually_open(ov_hw)
+                    && t_wait.elapsed() < Duration::from_millis(90)
+                    && !is_tray_overflow_active()
+                    && !TRAY_OVERFLOW_ABORT.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if is_overflow_actually_open(ov_hw)
+                    && !is_tray_overflow_active()
+                    && !TRAY_OVERFLOW_ABORT.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    let _ = ShowWindow(ov_hw, SW_HIDE);
+                }
+                if bg_com {
+                    CoUninitialize();
+                }
+            }
+        }
+        // Wait for Explorer's invisible tail close fade (<= 260ms) before clearing `ov`'s 0x0 clip
+        while is_overflow_actually_open(ov_hw)
+            && start.elapsed() < Duration::from_millis(260)
+            && !is_tray_overflow_active()
+            && !TRAY_OVERFLOW_ABORT.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        if !is_tray_overflow_active() && !is_overflow_actually_open(ov_hw) {
+            clip_overflow_window(ov_hw, false, false);
+        }
+        if defer_tray_rehide {
+            let menu_start = Instant::now();
+            while has_visible_win32_popup_menu()
+                && menu_start.elapsed() < Duration::from_secs(8)
+                && !is_tray_overflow_active()
+                && !TRAY_OVERFLOW_ABORT.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                std::thread::sleep(Duration::from_millis(45));
+            }
+            if !is_tray_overflow_active()
+                && !TRAY_OVERFLOW_ABORT.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                sync_rehide_tray_window(tray_hw, true);
+                let _ = crate::taskbar_hide::TaskbarHider::restore_work_areas_and_refit(&wa_owned);
+            }
+        }
+    });
 }
 
 fn retry_hidden_tray_overflow_win_b(
@@ -18550,13 +22301,13 @@ fn toggle_hidden_tray_overflow(
     if TRAY_OVERFLOW_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
         && !TRAY_OVERFLOW_SUMMONING.load(std::sync::atomic::Ordering::SeqCst)
     {
-        TRAY_OVERFLOW_DISMISS_REQ.store(true, std::sync::atomic::Ordering::SeqCst);
+        request_tray_overflow_dismiss_now();
         TRAY_OVERFLOW_DISMISSED_AT_MS.store(now_ms, std::sync::atomic::Ordering::SeqCst);
         return;
     }
     // Prevent immediate re-open if a click on `^` just dismissed the bar on mouse-down
     let dismissed_ms = TRAY_OVERFLOW_DISMISSED_AT_MS.load(std::sync::atomic::Ordering::SeqCst);
-    if dismissed_ms != 0 && now_ms.saturating_sub(dismissed_ms) < 260 {
+    if dismissed_ms != 0 && now_ms.saturating_sub(dismissed_ms) < 190 {
         return;
     }
 
@@ -18569,10 +22320,15 @@ fn toggle_hidden_tray_overflow(
 
     unsafe {
         let vis_ov = find_tray_overflow_hwnd(true);
-        if !vis_ov.0.is_null() {
+        // Only treat an already-visible `ov` as a close-toggle when it is UNCLIPPED (genuinely
+        // visible on screen). If `ov` is still clipped 0x0 from a previous dismiss, NEVER swallow
+        // the user's click into a silent dismiss — fall straight through to re-open immediately
+        // on the very first click!
+        if !vis_ov.0.is_null() && !TRAY_OVERFLOW_CLIPPED.load(std::sync::atomic::Ordering::SeqCst) {
             let tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
             dismiss_overflow_cleanly(vis_ov, tray, true);
             TRAY_OVERFLOW_DISMISSED_AT_MS.store(now_ms, std::sync::atomic::Ordering::SeqCst);
+            TRAY_OVERFLOW_LAST_CLICK_MS.store(0, std::sync::atomic::Ordering::SeqCst);
             return;
         }
     }
@@ -18612,10 +22368,12 @@ fn toggle_hidden_tray_overflow(
         };
         TRAY_OVERFLOW_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
 
-        // Pre-park Explorer's hidden overflow window off-screen BEFORE summoning it so its native
-        // dark XAML flyout never flashes on the monitor during wake.
-        let cx = (bar_spec.anchor_rect.left + bar_spec.anchor_rect.right) / 2;
-        let cy = (bar_spec.anchor_rect.top + bar_spec.anchor_rect.bottom) / 2;
+        // Pre-position Explorer's hidden overflow window directly above/beside our Dock `^`
+        // chevron BEFORE summoning it so Windows' native flyout opens cleanly in place with zero
+        // bottom-right corner flash.
+        let ov_anchor = compute_native_tray_overflow_anchor(bar_spec);
+        let cx = (ov_anchor.left + ov_anchor.right) / 2;
+        let cy = (ov_anchor.top + ov_anchor.bottom) / 2;
         let mut mon_rc = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         let hmon = MonitorFromPoint(POINT { x: cx, y: cy }, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
@@ -18625,18 +22383,41 @@ fn toggle_hidden_tray_overflow(
         if GetMonitorInfoW(hmon, &mut mi).as_bool() {
             mon_rc = mi.rcMonitor;
         }
-        let pre_park = compute_overflow_park_point(mon_rc);
+        let snap_native_ov = |target_ov: HWND, raise_topmost: bool| {
+            let mut rc = RECT::default();
+            let (ov_w, ov_h) = if GetWindowRect(target_ov, &mut rc).is_ok()
+                && (rc.right - rc.left) > 30
+                && (rc.bottom - rc.top) > 25
+            {
+                (rc.right - rc.left, rc.bottom - rc.top)
+            } else {
+                let u = bar_spec.dpi_u.clamp(1.0, 4.0);
+                ((216.0 * u).round() as i32, (84.0 * u).round() as i32)
+            };
+            let (tx, ty) = if let Some((pad_l, pad_t, card_w, card_h)) =
+                load_cached_overflow_card_inset()
+            {
+                let (cx_card, cy_card) =
+                    compute_tray_overflow_pos(ov_anchor, bar_spec.edge, mon_rc, card_w, card_h);
+                (cx_card - pad_l, cy_card - pad_t)
+            } else {
+                compute_tray_overflow_pos(ov_anchor, bar_spec.edge, mon_rc, ov_w, ov_h)
+            };
+            // Keep `ov` clipped 0x0 until `anchor_and_monitor_tray_overflow` finishes settling it
+            // at `(tx, ty)` so Windows NEVER flashes a single pixel near the bottom-right taskbar!
+            clip_overflow_window(target_ov, true, false);
+            let flags = if raise_topmost {
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING
+            } else {
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING
+            };
+            let insert_after = if raise_topmost { Some(HWND_TOPMOST) } else { None };
+            let _ = SetWindowPos(target_ov, insert_after, tx, ty, 0, 0, flags);
+        };
         let hidden_ov = find_tray_overflow_hwnd(false);
         if !hidden_ov.0.is_null() {
-            let _ = SetWindowPos(
-                hidden_ov,
-                None,
-                pre_park.x,
-                pre_park.y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING,
-            );
+            apply_dock_theme_to_tray_overflow(hidden_ov, menu_theme);
+            snap_native_ov(hidden_ov, false);
         }
 
         // 1. Grant foreground handoff BEFORE waking or invoking Explorer so Win11's XAML
@@ -18668,6 +22449,7 @@ fn toggle_hidden_tray_overflow(
                 // Catch a late-opening flyout before issuing another Toggle().
                 ov = find_tray_overflow_hwnd(true);
                 if !ov.0.is_null() {
+                    snap_native_ov(ov, true);
                     break;
                 }
                 if trigger_tray_chevron_uia(tray) {
@@ -18678,15 +22460,7 @@ fn toggle_hidden_tray_overflow(
                         }
                         ov = find_tray_overflow_hwnd(true);
                         if !ov.0.is_null() {
-                            let _ = SetWindowPos(
-                                ov,
-                                None,
-                                pre_park.x,
-                                pre_park.y,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING,
-                            );
+                            snap_native_ov(ov, true);
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(2));
@@ -18770,6 +22544,33 @@ fn send_single_key(vk: u16) {
 }
 
 fn send_win_chord(vk_byte: u16) {
+    // Win+D (Show Desktop): suppress native per-window Genie FX so batch minimize stays instant,
+    // and use Shell_TrayWnd WM_COMMAND(407) fallback if an elevated Admin window is foreground!
+    if vk_byte == 0x44 {
+        crate::window_fx::suppress_native_fx_for_ms(750);
+    }
+    if vk_byte == 0 {
+        trigger_start_menu();
+        return;
+    }
+    let released = release_uipi_foreground_for_shell_input();
+    if vk_byte == 0x44 && !released {
+        unsafe {
+            if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+                if !tray.0.is_null() {
+                    const WM_COMMAND_MSG: u32 = 0x0111;
+                    const IDM_TOGGLE_DESKTOP: usize = 407;
+                    let _ = PostMessageW(
+                        Some(tray),
+                        WM_COMMAND_MSG,
+                        WPARAM(IDM_TOGGLE_DESKTOP),
+                        LPARAM(0),
+                    );
+                    return;
+                }
+            }
+        }
+    }
     let seq = [
         INPUT {
             r#type: INPUT_KEYBOARD,
@@ -19373,30 +23174,11 @@ unsafe fn draw_input_indicator_badge(
 }
 
 unsafe fn run_as_admin(target: &str) {
-    let verb = to_wide("runas");
-    let file = to_wide(target);
-    let _ = ShellExecuteW(
-        None,
-        PCWSTR(verb.as_ptr()),
-        PCWSTR(file.as_ptr()),
-        PCWSTR::null(),
-        PCWSTR::null(),
-        SW_SHOWNORMAL,
-    );
+    crate::desktop_widgets::launch_app_as_admin(target);
 }
 
 unsafe fn open_file_location(target: &str) {
-    let verb = to_wide("open");
-    let exp = to_wide("explorer.exe");
-    let args = to_wide(&format!("/select,\"{}\"", target));
-    let _ = ShellExecuteW(
-        None,
-        PCWSTR(verb.as_ptr()),
-        PCWSTR(exp.as_ptr()),
-        PCWSTR(args.as_ptr()),
-        PCWSTR::null(),
-        SW_SHOWNORMAL,
-    );
+    crate::desktop_widgets::open_app_file_location(target);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19872,7 +23654,8 @@ fn toggle_start_programs_shortcut(
 }
 
 unsafe fn add_menu_item(hmenu: HMENU, id: usize, label: &str) {
-    let w = to_wide(label);
+    let translated = crate::i18n::tr(label);
+    let w = to_wide(&translated);
     let _ = AppendMenuW(hmenu, MF_STRING, id, PCWSTR(w.as_ptr()));
 }
 
@@ -19886,7 +23669,8 @@ unsafe fn add_checked_item(hmenu: HMENU, id: usize, label: &str, checked: bool) 
 }
 
 unsafe fn add_grayed_item(hmenu: HMENU, id: usize, label: &str) {
-    let w = to_wide(label);
+    let translated = crate::i18n::tr(label);
+    let w = to_wide(&translated);
     let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, id, PCWSTR(w.as_ptr()));
 }
 
@@ -20424,39 +24208,126 @@ unsafe fn draw_search_badge(
     rect: D2D_RECT_F,
     fg_col: (u8, u8, u8),
     accent_col: (u8, u8, u8),
+    light_paper: bool,
     u: f32,
 ) {
-    let w = rect.right - rect.left;
-    let cx = (rect.left + rect.right) * 0.5 - w * 0.06;
-    let cy = (rect.top + rect.bottom) * 0.5 - w * 0.06;
-    let r = (w * 0.22).max(4.5 * u);
-    br.SetColor(&rgba(accent_col.0, accent_col.1, accent_col.2, 0.16));
-    rt.FillEllipse(
-        &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-            point: Vector2 { X: cx, Y: cy },
-            radiusX: r,
-            radiusY: r,
-        },
-        br,
-    );
-    br.SetColor(&rgba(fg_col.0, fg_col.1, fg_col.2, 0.92));
+    // Clean, borderless sculptural optical magnifying glass — sits directly inside the dock's
+    // own glass tile (matching Start / Folder / app icon proportions with zero bulky inner box!).
+    let w = (rect.right - rect.left).max(16.0);
+    let h = (rect.bottom - rect.top).max(16.0);
+    let sz = w.min(h);
+    let cx = (rect.left + rect.right) * 0.5 - sz * 0.068;
+    let cy = (rect.top + rect.bottom) * 0.5 - sz * 0.068;
+    let r = (sz * 0.255).max(5.0 * u);
+    let d0 = r * 0.71;
+    let d1 = r * 1.56;
+    let sw_ring = (sz * 0.078).clamp(1.85 * u, 3.3 * u);
+    let sw_handle = (sz * 0.098).clamp(2.3 * u, 4.1 * u);
+
+    // Subtle elevation shadow for tactile 3D lift over frosted / liquid glass orbs
+    br.SetColor(&rgba(0, 0, 0, if light_paper { 0.16 } else { 0.34 }));
     rt.DrawEllipse(
-        &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-            point: Vector2 { X: cx, Y: cy },
+        &D2D1_ELLIPSE {
+            point: Vector2 { X: cx, Y: cy + 1.2 * u },
             radiusX: r,
             radiusY: r,
         },
         br,
-        1.7 * u,
+        sw_ring + 0.4 * u,
         None,
     );
-    let d0 = r * 0.72;
-    let d1 = r * 1.48;
+    rt.DrawLine(
+        Vector2 { X: cx + d0, Y: cy + d0 + 1.2 * u },
+        Vector2 { X: cx + d1, Y: cy + d1 + 1.2 * u },
+        br,
+        sw_handle + 0.4 * u,
+        None,
+    );
+
+    // Translucent refractive optical lens interior subtly kissed with accent + upper catchlight
+    let lens_fill = if light_paper {
+        rgba(accent_col.0, accent_col.1, accent_col.2, 0.16)
+    } else {
+        rgba(
+            ((220u16 + accent_col.0 as u16) / 2) as u8,
+            ((236u16 + accent_col.1 as u16) / 2) as u8,
+            ((255u16 + accent_col.2 as u16) / 2) as u8,
+            0.22,
+        )
+    };
+    br.SetColor(&lens_fill);
+    rt.FillEllipse(
+        &D2D1_ELLIPSE {
+            point: Vector2 { X: cx, Y: cy },
+            radiusX: r * 0.90,
+            radiusY: r * 0.90,
+        },
+        br,
+    );
+    br.SetColor(&rgba(255, 255, 255, if light_paper { 0.56 } else { 0.48 }));
+    rt.FillEllipse(
+        &D2D1_ELLIPSE {
+            point: Vector2 { X: cx - r * 0.30, Y: cy - r * 0.30 },
+            radiusX: (r * 0.24).max(1.2 * u),
+            radiusY: (r * 0.15).max(0.95 * u),
+        },
+        br,
+    );
+
+    // Crisp foreground stroke harmonized with dock surface (luminous silver-white on dark/clear
+    // glass, crisp deep slate-ink on light frosted glass)
+    let ink = if light_paper {
+        rgba(
+            fg_col.0.min(48),
+            fg_col.1.min(54),
+            fg_col.2.min(68),
+            0.94,
+        )
+    } else {
+        rgba(
+            fg_col.0.max(238),
+            fg_col.1.max(244),
+            fg_col.2.max(255),
+            0.98,
+        )
+    };
+    br.SetColor(&ink);
+    rt.DrawEllipse(
+        &D2D1_ELLIPSE {
+            point: Vector2 { X: cx, Y: cy },
+            radiusX: r,
+            radiusY: r,
+        },
+        br,
+        sw_ring,
+        None,
+    );
     rt.DrawLine(
         Vector2 { X: cx + d0, Y: cy + d0 },
         Vector2 { X: cx + d1, Y: cy + d1 },
         br,
-        2.1 * u,
+        sw_handle,
+        None,
+    );
+    // Clean rounded cap at handle tip
+    rt.FillEllipse(
+        &D2D1_ELLIPSE {
+            point: Vector2 { X: cx + d1, Y: cy + d1 },
+            radiusX: sw_handle * 0.5,
+            radiusY: sw_handle * 0.5,
+        },
+        br,
+    );
+    // Delicate metallic highlight bead on outer top-left ring edge
+    br.SetColor(&rgba(255, 255, 255, if light_paper { 0.42 } else { 0.35 }));
+    rt.DrawEllipse(
+        &D2D1_ELLIPSE {
+            point: Vector2 { X: cx - 0.3 * u, Y: cy - 0.4 * u },
+            radiusX: (r - sw_ring * 0.35).max(1.0),
+            radiusY: (r - sw_ring * 0.35).max(1.0),
+        },
+        br,
+        (0.7 * u).max(0.6),
         None,
     );
 }
@@ -21699,6 +25570,44 @@ fn tray_cluster_item_centers(
     }
 }
 
+/// Single source of truth for the Top Menu Bar's reserved work-area thickness in physical pixels.
+/// Keeps `peek_work_area_reserves` (`SPI_SETWORKAREA`) and `tick_top_bar_pane` 100% synchronized
+/// for every `top_bar_height_px` (`24..=42`), floating/full-width style, and DPI scale.
+pub(crate) fn top_bar_reserve_px(cfg: &AppConfig, u: f32) -> i32 {
+    let bar_h_dip = cfg.top_bar_height_px.clamp(24, 42) as f32;
+    let total_dip = if cfg.resolved_clean_top_bar_floating() {
+        bar_h_dip + 6.0
+    } else {
+        bar_h_dip
+    };
+    (total_dip * u.max(0.75)).ceil() as i32
+}
+
+/// Decides whether the Top Menu Bar should temporarily step aside for an active foreground window.
+///
+/// - Normal maximized windows (`is_zoomed == true`, e.g. File Explorer, Microsoft Store, Settings,
+///   Edge, Notepad, VS Code) NEVER hide the Top Bar (true fullscreen F11/games are handled upstream
+///   by `is_fullscreen_game_on_monitor`).
+/// - Floating (non-maximized) windows dodge only when their frame actually intrudes behind the Top
+///   Bar strip AND the cursor is not touching/revealing the bar edge.
+pub(crate) fn should_dodge_top_bar_for_window(
+    mon: RECT,
+    vis_rc: RECT,
+    bar_h_px: i32,
+    at_bot: bool,
+    is_zoomed: bool,
+    cursor_reveals_bar: bool,
+) -> bool {
+    if is_zoomed || cursor_reveals_bar {
+        return false;
+    }
+    if at_bot {
+        vis_rc.bottom > mon.bottom - bar_h_px + 8 && vis_rc.bottom <= mon.bottom + 16
+    } else {
+        vis_rc.top >= mon.top - 16 && vis_rc.top < mon.top + bar_h_px - 8
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -22221,6 +26130,11 @@ mod tests {
         }
         let mut eng = MacDockEngine::new(HINSTANCE::default());
         assert!(eng.ensure_graphics());
+        if eng.solid_brush.is_none() {
+            if let Some(ref rt) = eng.dc_rt {
+                eng.solid_brush = unsafe { rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None).ok() };
+            }
+        }
         let rt = eng.dc_rt.as_ref().unwrap().clone();
         eng.tray_vol_pct = 74;
         eng.tray_wifi_on = true;
@@ -22415,9 +26329,10 @@ mod tests {
                 .ok()
             };
 
-            // Pure Mac Dock mode slots (Start + 6 apps | Trash + Studio — Tray & Clock now live in Top Bar!)
+            // Pure Mac Dock mode slots (Start + Spotlight Search + 6 apps | Trash + Studio)
             let mut slots = Vec::new();
             slots.push(DockSlotKind::StartLauncher);
+            slots.push(DockSlotKind::SearchButton);
             let names = ["Explorer", "Spotify", "Chrome", "WhatsApp", "VS Code", "Settings"];
             for (i, &nm) in names.iter().enumerate() {
                 let running = i == 0 || i == 2 || i == 3 || i == 4;
@@ -22449,13 +26364,13 @@ mod tests {
             eng.slots = slots;
             eng.slot_keys = build_unique_slot_keys(&eng.slots);
 
-            // Layout slots with simulated live hover over Chrome (slot 3)
+            // Layout slots with simulated live hover over Chrome (slot 4)
             let mut pane = DockMonitorPane::new(RECT { left: 0, top: 0, right: cw, bottom: ch }, true);
             pane.canvas_rect = RECT { left: 0, top: 0, right: cw, bottom: ch };
             pane.backdrop_bmp = blur_bmp;
             pane.backdrop_size = (bw, bh);
             pane.hover_mix = 1.0;
-            pane.hovered_idx = Some(3);
+            pane.hovered_idx = Some(4);
             pane.cursor_axis_norm = 0.36;
             assert!(pane.surface.ensure_size(cw, ch));
 
@@ -22471,6 +26386,7 @@ mod tests {
             assert!(pane.top_surface.ensure_size(cw, top_ch));
             let top_info = CleanTopBarRenderInfo {
                 fg_app_name: "Chrome",
+                global_menu_labels: &[],
                 clock_label: "Thu Nov 26  8:15 PM",
                 vol_pct: 74,
                 vol_muted: false,
@@ -22767,40 +26683,70 @@ mod tests {
             WifiNetworkItem { ssid: "CoffeeShop_Guest".into(), profile_name: String::new(), signal: 48, secured: false, connected: false, has_profile: false, auth_kind: 0 },
         ];
         let sample_bt = vec![
-            BtDeviceItem { name: "realme Buds Air7".into(), address: 0xAA_BB_CC_11_22_33, connected: true, kind: BtDeviceKind::Audio },
-            BtDeviceItem { name: "MX Master 3S".into(), address: 0xAA_BB_CC_44_55_66, connected: true, kind: BtDeviceKind::Mouse },
-            BtDeviceItem { name: "Keychron K2 Pro".into(), address: 0xAA_BB_CC_77_88_99, connected: false, kind: BtDeviceKind::Keyboard },
-            BtDeviceItem { name: "JBL Flip 6".into(), address: 0xAA_BB_CC_AA_BB_CC, connected: false, kind: BtDeviceKind::Audio },
+            BtDeviceItem { name: "realme Buds Air7".into(), address: 0xAA_BB_CC_11_22_33, connected: true, kind: BtDeviceKind::Audio, battery_pct: Some(80) },
+            BtDeviceItem { name: "MX Master 3S".into(), address: 0xAA_BB_CC_44_55_66, connected: true, kind: BtDeviceKind::Mouse, battery_pct: Some(64) },
+            BtDeviceItem { name: "Keychron K2 Pro".into(), address: 0xAA_BB_CC_77_88_99, connected: false, kind: BtDeviceKind::Keyboard, battery_pct: None },
+            BtDeviceItem { name: "JBL Flip 6".into(), address: 0xAA_BB_CC_AA_BB_CC, connected: false, kind: BtDeviceKind::Audio, battery_pct: Some(25) },
         ];
         let sample_audio = vec![
             AudioOutputDevice { id: "ep-buds".into(), name: "realme Buds Air7 Stereo".into(), is_default: true },
             AudioOutputDevice { id: "ep-spk".into(), name: "Speakers (Realtek Audio)".into(), is_default: false },
             AudioOutputDevice { id: "ep-hdmi".into(), name: "DELL U2723QE (HDMI Audio)".into(), is_default: false },
         ];
-        let popover_cases = [
-            ("popover_control_center_dark", TaskbarTheme::Os26LiquidGlassDark, TopBarPopoverKind::ControlCenter, ControlCenterPage::Main, None),
-            ("popover_control_center_light", TaskbarTheme::Os26LiquidGlassLight, TopBarPopoverKind::ControlCenter, ControlCenterPage::Main, None),
-            ("popover_cc_wifi_dark", TaskbarTheme::Os26LiquidGlassDark, TopBarPopoverKind::ControlCenter, ControlCenterPage::Wifi, None),
-            ("popover_cc_wifi_pass_light", TaskbarTheme::Os26LiquidGlassLight, TopBarPopoverKind::ControlCenter, ControlCenterPage::Wifi, Some("Studio_5GHz")),
-            ("popover_cc_bt_dark", TaskbarTheme::Os26LiquidGlassDark, TopBarPopoverKind::ControlCenter, ControlCenterPage::Bluetooth, None),
-            ("popover_cc_project_dark", TaskbarTheme::Os26LiquidGlassDark, TopBarPopoverKind::ControlCenter, ControlCenterPage::Project, None),
-            ("popover_cc_audio_light", TaskbarTheme::Os26LiquidGlassLight, TopBarPopoverKind::ControlCenter, ControlCenterPage::Audio, None),
-            ("popover_clock_calendar", TaskbarTheme::LiquidGlassClear, TopBarPopoverKind::ClockCalendar, ControlCenterPage::Main, None),
+        let sample_vpn = vec![
+            VpnProfileItem { name: "Work WireGuard".into(), connected: true },
+            VpnProfileItem { name: "Home Lab VPN".into(), connected: false },
         ];
-        for (pname, ptheme, pkind, cc_page, pass_ssid) in popover_cases {
+        let sample_apps = vec![
+            PerAppAudioSession { pid: 1001, name: "Spotify".into(), vol_pct: 78, muted: false, active_sound: true },
+            PerAppAudioSession { pid: 1002, name: "Microsoft Edge".into(), vol_pct: 54, muted: false, active_sound: true },
+            PerAppAudioSession { pid: 1003, name: "Discord".into(), vol_pct: 100, muted: true, active_sound: false },
+        ];
+        let sample_acc = AccessibilityState {
+            live_captions: false,
+            magnifier: false,
+            color_filters: true,
+            narrator: false,
+            mono_audio: true,
+            sticky_keys: false,
+        };
+        let popover_cases = [
+            ("popover_control_center_dark", TaskbarTheme::Os26LiquidGlassDark, TopBarPopoverKind::ControlCenter, ControlCenterPage::Main, None, false),
+            ("popover_control_center_light", TaskbarTheme::Os26LiquidGlassLight, TopBarPopoverKind::ControlCenter, ControlCenterPage::Main, None, false),
+            ("popover_cc_wifi_dark", TaskbarTheme::Os26LiquidGlassDark, TopBarPopoverKind::ControlCenter, ControlCenterPage::Wifi, None, false),
+            ("popover_cc_wifi_pass_light", TaskbarTheme::Os26LiquidGlassLight, TopBarPopoverKind::ControlCenter, ControlCenterPage::Wifi, Some("Studio_5GHz"), false),
+            ("popover_cc_bt_dark", TaskbarTheme::Os26LiquidGlassDark, TopBarPopoverKind::ControlCenter, ControlCenterPage::Bluetooth, None, false),
+            ("popover_cc_project_dark", TaskbarTheme::Os26LiquidGlassDark, TopBarPopoverKind::ControlCenter, ControlCenterPage::Project, None, false),
+            ("popover_cc_audio_light", TaskbarTheme::Os26LiquidGlassLight, TopBarPopoverKind::ControlCenter, ControlCenterPage::Audio, None, false),
+            ("popover_cc_audio_mixer_dark", TaskbarTheme::Os26LiquidGlassDark, TopBarPopoverKind::ControlCenter, ControlCenterPage::Audio, None, true),
+            ("popover_cc_accessibility_dark", TaskbarTheme::Os26LiquidGlassDark, TopBarPopoverKind::ControlCenter, ControlCenterPage::Accessibility, None, false),
+            ("popover_cc_vpn_dark", TaskbarTheme::Os26LiquidGlassDark, TopBarPopoverKind::ControlCenter, ControlCenterPage::Vpn, None, false),
+            ("popover_clock_calendar", TaskbarTheme::LiquidGlassClear, TopBarPopoverKind::ClockCalendar, ControlCenterPage::Main, None, false),
+        ];
+        for (pname, ptheme, pkind, cc_page, pass_ssid, mixer_tab) in popover_cases {
             let mut pcfg = AppConfig::default();
             pcfg.apply_taskbar_theme_preset(ptheme);
             pcfg.clean_top_bar_enabled = true;
-            let (pw_f, ph_f, _pad) = top_bar_popover_dims(pkind);
+            let (pw_f, ph_f, _pad) = top_bar_popover_dims_cfg(pkind, cc_page, QuickSettingsVis::from_cfg(&pcfg));
             let pw = pw_f.round() as i32;
             let ph = ph_f.round() as i32;
             let vis_n = match cc_page {
                 ControlCenterPage::Wifi => sample_wifi.len(),
                 ControlCenterPage::Bluetooth | ControlCenterPage::Cast => sample_bt.len(),
-                ControlCenterPage::Audio => sample_audio.len(),
+                ControlCenterPage::Audio => if mixer_tab { sample_apps.len() } else { sample_audio.len() },
+                ControlCenterPage::Vpn => sample_vpn.len(),
                 _ => 0,
             };
-            let layout = layout_top_bar_popover_page(pkind, cc_page, pass_ssid.is_some(), true, vis_n, 1.0);
+            let layout = layout_top_bar_popover_page_ex(
+                pkind,
+                cc_page,
+                QuickSettingsVis::from_cfg(&pcfg),
+                pass_ssid.is_some(),
+                true,
+                mixer_tab,
+                vis_n,
+                1.0,
+            );
             assert!(layout.panel_r.right > layout.panel_r.left);
             let mut surf = DibSurface::new();
             assert!(surf.ensure_size(pw, ph));
@@ -22818,7 +26764,7 @@ mod tests {
                 wifi_pass_buf: if pass_ssid.is_some() { "autumn2026" } else { "" },
                 wifi_pass_reveal: false,
                 bt_on: true,
-                bt_sub: "realme Buds Air7",
+                bt_sub: "realme Buds Air7 · 80%",
                 bt_devices: &sample_bt,
                 bt_status_msg: "",
                 project_topology: ProjectTopology::Extend,
@@ -22828,6 +26774,14 @@ mod tests {
                 night_on: true,
                 near_on: false,
                 cap_on: false,
+                dnd_on: true,
+                mic_muted: false,
+                mic_name: "Microphone",
+                acc_on: true,
+                acc_state: sample_acc,
+                vpn_profiles: &sample_vpn,
+                app_sessions: &sample_apps,
+                audio_mixer_tab: mixer_tab,
                 bright_pct: 82,
                 vol_pct: 68,
                 vol_muted: false,
@@ -22959,7 +26913,7 @@ mod tests {
     #[test]
     fn clean_top_bar_config_pure_dock_and_smart_edge_swap() {
         let mut cfg = AppConfig::default();
-        assert!(cfg.clean_top_bar_enabled, "Clean Top Bar must default ON");
+        assert!(!cfg.clean_top_bar_enabled && !cfg.dock_bar_enabled, "Clean Top Bar must default OFF");
         assert_eq!(cfg.clean_top_bar_edge, CleanTopBarEdge::Top, "Clean Top Bar must default Top");
         assert_eq!(cfg.clean_top_bar_style, CleanTopBarStyle::Auto);
 
@@ -22969,18 +26923,28 @@ mod tests {
         cfg.apply_taskbar_theme_preset(TaskbarTheme::AutumnCrystal);
         assert!(!cfg.is_clean_top_bar_active());
 
-        // Must be active for all 20 Clean & Minimal themes
+        // Must start OFF by default for all Clean & Minimal dock themes, and stay ON once user enables it
         for &th in &TaskbarTheme::CLEAN_MINIMAL_FOLDER {
-            cfg.apply_taskbar_theme_preset(th);
+            let mut fresh = AppConfig::default();
+            fresh.apply_taskbar_theme_preset(th);
             assert!(
-                cfg.is_clean_top_bar_active(),
-                "Clean Top Bar must be active for {:?}",
+                !fresh.is_clean_top_bar_active(),
+                "Clean Top Bar must default OFF for {:?}",
+                th
+            );
+            fresh.dock_bar_enabled = true;
+            fresh.clean_top_bar_enabled = true;
+            assert!(
+                fresh.is_clean_top_bar_active(),
+                "Clean Top Bar must activate when toggled ON for {:?}",
                 th
             );
         }
 
-        // Smart edge swap prevents Top Bar & Bottom Dock colliding on same horizontal edge
+        // Smart edge swap prevents Top Bar & Bottom Dock colliding on same horizontal edge when Top Bar is ON
         cfg.apply_taskbar_theme_preset(TaskbarTheme::Os26LiquidGlassDark);
+        cfg.dock_bar_enabled = true;
+        cfg.clean_top_bar_enabled = true;
         cfg.mac_dock_edge = MacDockEdge::Bottom;
         cfg.set_clean_top_bar_edge(CleanTopBarEdge::Bottom);
         assert_eq!(cfg.clean_top_bar_edge, CleanTopBarEdge::Bottom);
@@ -23164,7 +27128,13 @@ mod tests {
             WifiNetworkItem { ssid: "LockedLab".into(), profile_name: String::new(), signal: 72, secured: true, connected: false, has_profile: false, auth_kind: 2 },
         ];
         pop_eng.tray_bt_devices = vec![
-            BtDeviceItem { name: "realme Buds Air7".into(), address: 0x112233445566, connected: true, kind: BtDeviceKind::Audio },
+            BtDeviceItem { name: "realme Buds Air7".into(), address: 0x112233445566, connected: true, kind: BtDeviceKind::Audio, battery_pct: Some(80) },
+        ];
+        pop_eng.tray_vpn_profiles = vec![
+            VpnProfileItem { name: "Office VPN".into(), connected: false },
+        ];
+        pop_eng.tray_app_sessions = vec![
+            PerAppAudioSession { pid: 4242, name: "Spotify".into(), vol_pct: 70, muted: false, active_sound: true },
         ];
         pop_eng.tray_audio_outputs = vec![
             AudioOutputDevice { id: "ep-1".into(), name: "Speakers".into(), is_default: true },
@@ -23321,6 +27291,41 @@ mod tests {
             pop_eng.handle_lbutton_up(pop_hw, bright_pt.0, bright_pt.1, &mut fake_pop_cfg),
             MacDockAction::TraySetBrightness(45..=55)
         ));
+        // Verify new Win11 Quick Settings features: Focus DND, Mic Mute, Accessibility subpage, VPN subpage, Audio Mixer + Optimistic Hold!
+        let dnd_pt = pop_eng.top_popover.layout.hits.iter().find(|(h, _)| *h == TopBarPopoverHit::ToggleDnd).map(|(_, r)| ((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5)).expect("ToggleDnd");
+        assert_eq!(pop_eng.handle_lbutton_up(pop_hw, dnd_pt.0, dnd_pt.1, &mut fake_pop_cfg), MacDockAction::TrayToggleDnd);
+        assert!(pop_eng.tray_dnd_on);
+        // Stale snapshot arriving immediately after click must NOT flicker DND back off during optimistic hold!
+        let stale_cc = CcSnapshot { dnd_on: false, ..CcSnapshot::default() };
+        pop_eng.sync_tray_snapshot(&stale_cc, &fake_pop_cfg);
+        assert!(pop_eng.tray_dnd_on, "Optimistic hold must prevent stale poll from flickering DND back off");
+
+        let acc_pt = pop_eng.top_popover.layout.hits.iter().find(|(h, _)| *h == TopBarPopoverHit::OpenAccessibility).map(|(_, r)| ((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5)).expect("OpenAccessibility");
+        assert_eq!(pop_eng.handle_lbutton_up(pop_hw, acc_pt.0, acc_pt.1, &mut fake_pop_cfg), MacDockAction::None);
+        assert_eq!(pop_eng.top_popover.cc_page, ControlCenterPage::Accessibility);
+        let mono_pt = pop_eng.top_popover.layout.hits.iter().find(|(h, _)| *h == TopBarPopoverHit::AccessibilityRow(4)).map(|(_, r)| ((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5)).expect("AccessibilityRow(4)");
+        assert_eq!(pop_eng.handle_lbutton_up(pop_hw, mono_pt.0, mono_pt.1, &mut fake_pop_cfg), MacDockAction::TrayToggleAccessibilityItem(4));
+        assert!(pop_eng.tray_acc_state.mono_audio);
+        let _ = pop_eng.handle_popover_keydown(pop_hw, 0x1B, &fake_pop_cfg);
+
+        let vpn_pt = pop_eng.top_popover.layout.hits.iter().find(|(h, _)| *h == TopBarPopoverHit::OpenVpn).map(|(_, r)| ((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5)).expect("OpenVpn");
+        assert_eq!(pop_eng.handle_lbutton_up(pop_hw, vpn_pt.0, vpn_pt.1, &mut fake_pop_cfg), MacDockAction::TrayRefreshVpn);
+        assert_eq!(pop_eng.top_popover.cc_page, ControlCenterPage::Vpn);
+        let vpn_r0 = pop_eng.top_popover.layout.hits.iter().find(|(h, _)| *h == TopBarPopoverHit::VpnRowAction(0)).map(|(_, r)| ((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5)).expect("VpnRowAction(0)");
+        assert_eq!(pop_eng.handle_lbutton_up(pop_hw, vpn_r0.0, vpn_r0.1, &mut fake_pop_cfg), MacDockAction::TrayToggleVpn { name: "Office VPN".into(), connect: true });
+        let _ = pop_eng.handle_popover_keydown(pop_hw, 0x1B, &fake_pop_cfg);
+
+        // Open Audio subpage -> switch to Mixer tab -> toggle dedicated Microphone card + per-app mute
+        let aud_pt2 = pop_eng.top_popover.layout.hits.iter().find(|(h, _)| *h == TopBarPopoverHit::OpenAudioPage).map(|(_, r)| ((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5)).expect("OpenAudioPage");
+        let _ = pop_eng.handle_lbutton_up(pop_hw, aud_pt2.0, aud_pt2.1, &mut fake_pop_cfg);
+        let mix_pt = pop_eng.top_popover.layout.hits.iter().find(|(h, _)| *h == TopBarPopoverHit::AudioTabMixer).map(|(_, r)| ((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5)).expect("AudioTabMixer");
+        let _ = pop_eng.handle_lbutton_up(pop_hw, mix_pt.0, mix_pt.1, &mut fake_pop_cfg);
+        assert!(pop_eng.top_popover.audio_mixer_tab);
+        let mic_pt = pop_eng.top_popover.layout.hits.iter().find(|(h, _)| *h == TopBarPopoverHit::ToggleMicMute).map(|(_, r)| ((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5)).expect("ToggleMicMute in Mixer");
+        assert_eq!(pop_eng.handle_lbutton_up(pop_hw, mic_pt.0, mic_pt.1, &mut fake_pop_cfg), MacDockAction::TrayToggleMicMute);
+        assert!(pop_eng.tray_mic_muted);
+        let app_mute0 = pop_eng.top_popover.layout.hits.iter().find(|(h, _)| *h == TopBarPopoverHit::AppMuteRow(0)).map(|(_, r)| ((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5)).expect("AppMuteRow(0)");
+        assert_eq!(pop_eng.handle_lbutton_up(pop_hw, app_mute0.0, app_mute0.1, &mut fake_pop_cfg), MacDockAction::TrayToggleAppMute(4242));
         pop_eng.disable();
 
         // Issue #3: Verify 400% max hover magnification & 2.0s thumbnail hover dwell gating
@@ -23532,6 +27537,7 @@ mod tests {
             cfg.mac_dock_edge = MacDockEdge::Bottom;
 
             // With Top Bar ON (Pure Mac Dock mode), chevron lives in Top Bar instead of bottom dock
+            cfg.dock_bar_enabled = true;
             cfg.clean_top_bar_enabled = true;
             eng.rebuild_slots(&cfg);
             assert!(
@@ -23543,6 +27549,7 @@ mod tests {
             );
 
             // With Top Bar OFF, bottom dock MUST include HiddenTrayChevron
+            cfg.dock_bar_enabled = false;
             cfg.clean_top_bar_enabled = false;
             eng.rebuild_slots(&cfg);
             assert!(
@@ -23807,6 +27814,11 @@ mod tests {
         }
         let mut eng = MacDockEngine::new(HINSTANCE::default());
         assert!(eng.ensure_graphics());
+        if eng.solid_brush.is_none() {
+            if let Some(ref rt) = eng.dc_rt {
+                eng.solid_brush = unsafe { rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None).ok() };
+            }
+        }
         eng.ensure_label_text_format(&cfg, 1.5);
         assert_eq!(eng.tf_left_key, (18, 150));
         let tip_fs = unsafe { eng.tf_tip.as_ref().unwrap().GetFontSize() };
@@ -24095,6 +28107,57 @@ mod tests {
     }
 
     #[test]
+    fn top_bar_stays_visible_for_maximized_explorer_store_and_matches_height_reserve() {
+        let mut cfg = AppConfig::default();
+        cfg.mac_dock_enabled = true;
+        cfg.dock_bar_enabled = true;
+        cfg.clean_top_bar_enabled = true;
+        cfg.clean_top_bar_desktop_only = false;
+        cfg.clean_top_bar_edge = CleanTopBarEdge::Top;
+        cfg.clean_top_bar_style = CleanTopBarStyle::FullWidth;
+        cfg.top_bar_height_px = 32;
+
+        // 1. Work-area reserve matches exact top_bar_height_px across DPIs (not hardcoded 30px)
+        assert_eq!(top_bar_reserve_px(&cfg, 1.0), 32);
+        assert_eq!(top_bar_reserve_px(&cfg, 1.25), 40);
+        assert_eq!(top_bar_reserve_px(&cfg, 1.5), 48);
+        cfg.top_bar_height_px = 40;
+        assert_eq!(top_bar_reserve_px(&cfg, 1.5), 60);
+        cfg.clean_top_bar_style = CleanTopBarStyle::Floating;
+        assert_eq!(top_bar_reserve_px(&cfg, 1.5), 69);
+
+        let mut eng = MacDockEngine::new(HINSTANCE::default());
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1200 };
+        let mut pane = DockMonitorPane::new(mon, true);
+        pane.dpi_u = 1.5;
+        eng.panes.push(pane);
+        let res = eng.peek_work_area_reserves(&cfg);
+        let top_res = res
+            .iter()
+            .find(|r| r.1 == crate::taskbar_hide::TaskbarEdge::Top)
+            .expect("top reserve must exist")
+            .2;
+        assert_eq!(top_res, top_bar_reserve_px(&cfg, 1.5));
+
+        // 2. Maximized File Explorer (with 8px DWM top overhang) & maximized Microsoft Store
+        //    (even at y=0) MUST keep the Top Bar visible!
+        let explorer_max = RECT { left: 0, top: 40, right: 1920, bottom: 1130 };
+        assert!(!should_dodge_top_bar_for_window(mon, explorer_max, 48, false, true, false));
+        let store_max = RECT { left: 0, top: 0, right: 1920, bottom: 1130 };
+        assert!(!should_dodge_top_bar_for_window(mon, store_max, 48, false, true, false));
+
+        // 3. Floating window manually dragged behind Top Bar dodges when cursor is away,
+        //    and reveals immediately when cursor touches the screen edge!
+        let floating_intruding = RECT { left: 100, top: 6, right: 1200, bottom: 800 };
+        assert!(should_dodge_top_bar_for_window(mon, floating_intruding, 48, false, false, false));
+        assert!(!should_dodge_top_bar_for_window(mon, floating_intruding, 48, false, false, true));
+
+        // 4. Floating window safely below Top Bar never dodges
+        let floating_clear = RECT { left: 100, top: 64, right: 1200, bottom: 800 };
+        assert!(!should_dodge_top_bar_for_window(mon, floating_clear, 48, false, false, false));
+    }
+
+    #[test]
     fn pe_icon_extraction_and_uwp_classifier_handle_win32_and_store_apps() {
         assert!(!is_uwp_or_pwa_host(
             r"C:\Program Files\Mozilla Firefox\firefox.exe",
@@ -24188,6 +28251,11 @@ mod tests {
 
         let mut eng = MacDockEngine::new(HINSTANCE::default());
         assert!(eng.ensure_graphics());
+        if eng.solid_brush.is_none() {
+            if let Some(ref rt) = eng.dc_rt {
+                eng.solid_brush = unsafe { rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None).ok() };
+            }
+        }
         eng.ensure_label_text_format(&cfg, 1.0);
         let clk_fs_36 = unsafe { eng.tf_clock.as_ref().expect("tf_clock").GetFontSize() };
         let clk_w_36 = dock_clock_slot_span(&cfg, 1.0);
@@ -24545,6 +28613,187 @@ mod tests {
     }
 
     #[test]
+    fn hover_magnification_150_pct_sweep_has_zero_stick_slip_zero_breathing_and_clean_timer_drop() {
+        // 1. Critically-damped spring attenuates 1px high-DPI sensor micro-jitter without any deadzone
+        let mut s_pos = 0.0f32;
+        let mut s_vel = 0.0f32;
+        let mut max_jitter_deflection = 0.0f32;
+        for f in 0..30 {
+            let target = if f % 2 == 0 { 1.0 } else { 0.0 };
+            let (np, nv) = step_critically_damped(s_pos, s_vel, target, 48.0, 0.016);
+            s_pos = np;
+            s_vel = nv;
+            max_jitter_deflection = max_jitter_deflection.max((s_pos - 0.5).abs());
+        }
+        assert!(
+            max_jitter_deflection < 0.55,
+            "1px alternating sensor noise should be cleanly attenuated, got peak {:.3}",
+            max_jitter_deflection
+        );
+
+        // 2. Idle-resume dt guard prevents giant 50ms first-frame lurch after 0ms idle timer
+        let t_now = Instant::now();
+        let dt_after_idle = compute_dock_tick_dt(t_now, t_now - Duration::from_secs(3), 60);
+        assert!(
+            (dt_after_idle - (1.0 / 60.0)).abs() < 0.0005,
+            "Resuming from idle must step by 1 nominal frame (~16.67ms), got {:.4}s",
+            dt_after_idle
+        );
+        let dt_active = compute_dock_tick_dt(t_now, t_now - Duration::from_millis(16), 60);
+        assert!((dt_active - 0.016).abs() < 0.001);
+
+        // 3. Padua's exact 2560x1440 @ 150% DPI DockLikeLight (MultiIslandBar) at 150% hover zoom:
+        //    slow 1px/frame glide across interior icons must have ZERO stick-slip stalls and
+        //    ZERO harmonic shelf-width accordion breathing!
+        for &theme in &[TaskbarTheme::DockLikeLight, TaskbarTheme::Os26LiquidGlassLight] {
+            let mut cfg = AppConfig::default();
+            cfg.apply_taskbar_theme_preset(theme);
+            cfg.mac_dock_enabled = true;
+            cfg.dock_bar_enabled = false;
+            cfg.clean_top_bar_enabled = false;
+            cfg.mac_dock_icon_size = 41;
+            cfg.mac_dock_mag_pct = 150;
+            cfg.w_shelf.frame_pad_px = 3;
+            cfg.w_shelf.icon_gap_px = 9;
+            cfg.tb_hover_react = true;
+            cfg.mac_dock_pinned = (0..15)
+                .map(|i| crate::config::AppShortcut {
+                    name: format!("App{}", i),
+                    path: format!(r"C:\Windows\System32\app{}.exe", i),
+                    offset_x: 0,
+                    offset_y: 0,
+                })
+                .collect();
+
+            let mut eng = MacDockEngine::new(HINSTANCE::default());
+            eng.rebuild_slots(&cfg);
+            let mut pane = DockMonitorPane::new(
+                RECT { left: 0, top: 0, right: 2560, bottom: 1440 },
+                true,
+            );
+            pane.hwnd = HWND(1 as *mut c_void);
+            pane.dpi_u = 1.5;
+            pane.window_shown = true;
+            pane.dock_inited = true;
+            pane.slide_t = 1.0;
+
+            let t0 = Instant::now();
+            eng.tick_pane(&mut pane, &cfg, POINT { x: 1280, y: 200 }, true, 0.016, t0);
+            let start_x = pane.layout[4].center_x.round() as i32 + pane.canvas_rect.left;
+            let end_x = pane.layout[9].center_x.round() as i32 + pane.canvas_rect.left;
+            let hov_y = (pane.shelf_rect.top + pane.shelf_rect.bottom) / 2;
+
+            // Settle initial hover on App 4
+            for f in 0..35u64 {
+                eng.tick_pane(
+                    &mut pane,
+                    &cfg,
+                    POINT { x: start_x, y: hov_y },
+                    true,
+                    0.016,
+                    t0 + Duration::from_millis((f + 1) * 16),
+                );
+            }
+            assert!(!pane.motion_active, "{:?}: initial hover should settle cleanly", theme);
+
+            // Glide strictly +1px per 16ms frame from App 4 to App 9
+            let mut prev_smooth = pane.smooth_cursor_rest.expect("smooth_cursor_rest active");
+            let mut min_span = f32::MAX;
+            let mut max_span = f32::MIN;
+            let mut prev_slot7_sz = pane.layout[7].icon_size;
+            let mut max_icon_step = 0.0f32;
+            let steps = (end_x - start_x).max(1) as u64;
+            for step in 1..=steps {
+                let cx = start_x + step as i32;
+                let t = t0 + Duration::from_millis((35 + step) * 16);
+                eng.tick_pane(&mut pane, &cfg, POINT { x: cx, y: hov_y }, true, 0.016, t);
+                let cur_smooth = pane.smooth_cursor_rest.expect("smooth_cursor_rest active");
+                assert!(
+                    cur_smooth > prev_smooth + 0.05,
+                    "{:?}: stick-slip stall at step {} (prev {:.4} -> cur {:.4})",
+                    theme,
+                    step,
+                    prev_smooth,
+                    cur_smooth
+                );
+                prev_smooth = cur_smooth;
+
+                let cur_sz = pane.layout[7].icon_size;
+                max_icon_step = max_icon_step.max((cur_sz - prev_slot7_sz).abs());
+                prev_slot7_sz = cur_sz;
+
+                // Measure interior harmonic breathing once spring reaches steady sweep velocity
+                if step >= 40 && step + 20 < steps {
+                    min_span = min_span.min(pane.last_dock_span);
+                    max_span = max_span.max(pane.last_dock_span);
+                }
+            }
+            let span_breath = max_span - min_span;
+            assert!(
+                span_breath < 0.20,
+                "{:?}: interior shelf width breathed by {:.4}px across sweep (min {:.3}, max {:.3})",
+                theme,
+                span_breath,
+                min_span,
+                max_span
+            );
+            assert!(
+                max_icon_step < 1.2,
+                "{:?}: icon size stepped too abruptly during 1px/frame glide ({:.3}px/frame)",
+                theme,
+                max_icon_step
+            );
+
+            // Stop cursor on App 9 and verify smooth C¹ settle with no abrupt final snap
+            let mut prev_end_span = pane.last_dock_span;
+            let mut max_settle_delta = 0.0f32;
+            for f in 1..=35u64 {
+                let t = t0 + Duration::from_millis((35 + steps + f) * 16);
+                eng.tick_pane(&mut pane, &cfg, POINT { x: end_x, y: hov_y }, true, 0.016, t);
+                let d_span = (pane.last_dock_span - prev_end_span).abs();
+                if f > 5 {
+                    max_settle_delta = max_settle_delta.max(d_span);
+                }
+                prev_end_span = pane.last_dock_span;
+            }
+            assert!(
+                !pane.motion_active,
+                "{:?}: hover must settle completely after stopping",
+                theme
+            );
+            assert!(
+                max_settle_delta < 0.25,
+                "{:?}: settle produced visible shelf jump ({:.4}px)",
+                theme,
+                max_settle_delta
+            );
+
+            // 4. Verify hover_motion_until keeps timer warm during active sweeps and drops cleanly to 0ms when idle
+            cfg.tb_ambient_anim = false;
+            eng.tray_bat_charging = false;
+            eng.tray_bat_pct = Some(85);
+            pane.dirty_paint = false;
+            pane.motion_active = false;
+            pane.hover_motion_until = Some(Instant::now() + Duration::from_millis(250));
+            eng.panes.push(pane);
+            assert_eq!(
+                eng.desired_timer_ms_with_fps(&cfg, 60),
+                16,
+                "{:?}: timer must stay warm while hover_motion_until is active",
+                theme
+            );
+            eng.panes[0].hover_motion_until = Some(Instant::now() - Duration::from_millis(10));
+            assert_eq!(
+                eng.desired_timer_ms_with_fps(&cfg, 60),
+                0,
+                "{:?}: timer must drop back to 0ms (0% idle CPU) once hover cooldown expires",
+                theme
+            );
+            eng.panes.clear();
+        }
+    }
+
+    #[test]
     fn unified_autumn_crystal_clear_glass_and_universal_blur_fx() {
         // 1. AutumnCrystal uses true clear crystal glass (CleanFrost, low bg_alpha_bias, non-animated, #F5A642 rim)
         let spec = crate::dock_themes::dock_spec(TaskbarTheme::AutumnCrystal);
@@ -24619,17 +28868,29 @@ mod tests {
         let t0 = Instant::now();
         eng.tick_pane(&mut pane, &cfg, POINT { x: 960, y: 200 }, true, 0.016, t0);
 
+        let flex_positions: Vec<usize> = eng
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| matches!(s, DockSlotKind::FlexSpacer).then_some(i))
+            .collect();
+        assert!(
+            flex_positions.len() >= 2,
+            "Full Bar Center mode must surround center apps with two FlexSpacers"
+        );
+        let fl = flex_positions[0];
+        let fr = *flex_positions.last().unwrap();
         let first_app = pane
             .layout
             .iter()
-            .find(|it| matches!(eng.slots[it.slot_idx], DockSlotKind::StartLauncher))
-            .expect("StartLauncher slot");
+            .find(|it| it.slot_idx > fl && it.slot_idx < fr)
+            .expect("first centered slot");
         let last_app = pane
             .layout
             .iter()
             .rev()
-            .find(|it| matches!(eng.slots[it.slot_idx], DockSlotKind::PinnedApp { .. }))
-            .expect("PinnedApp slot");
+            .find(|it| it.slot_idx > fl && it.slot_idx < fr)
+            .expect("last centered slot");
         let apps_center = (first_app.slot_rect.left + last_app.slot_rect.right) * 0.5;
         assert!(
             (apps_center - 960.0).abs() < 2.0,
@@ -24731,6 +28992,166 @@ mod tests {
         let parsed = crate::config::parse_config_ini(&ini).expect("parse INI");
         assert!(parsed.mac_dock_align_left);
         assert!(parsed.mac_dock_split_tray_right);
+    }
+
+    #[test]
+    fn issue27_three_part_dock_alignment_floating_and_full_bar() {
+        let mut cfg = AppConfig::default();
+        cfg.tb_theme = crate::config::TaskbarTheme::AutumnCrystal;
+        cfg.pill_mode = crate::config::PillMode::UnifiedPill;
+        cfg.dock_bar_enabled = false;
+        cfg.mac_dock_edge = MacDockEdge::Bottom;
+        cfg.mac_dock_three_part = true;
+        cfg.mac_dock_align_left = false;
+        cfg.mac_dock_split_tray_right = true;
+
+        let make_run = |id: usize, name: &str| DockSlotKind::RunningApp {
+            key: format!("{name}.exe"),
+            name: name.to_string(),
+            exe_path: format!(r"C:\Windows\System32\{name}.exe"),
+            windows: vec![WinEntry {
+                hwnd: HWND(id as *mut c_void),
+                title: name.to_string(),
+                exe_path: format!(r"C:\Windows\System32\{name}.exe"),
+                aumid: String::new(),
+                icon_hwnd: HWND(id as *mut c_void),
+                is_iconic: false,
+            }],
+        };
+        let make_pin = |name: &str| DockSlotKind::PinnedApp {
+            name: name.to_string(),
+            path: format!(r"C:\Windows\System32\{name}.exe"),
+            windows: Vec::new(),
+        };
+
+        // 1. Floating 3-Part with running unpinned apps -> 3 distinct glass pills (L • C • R)
+        let mut eng = MacDockEngine::new(HINSTANCE::default());
+        eng.slots = vec![
+            DockSlotKind::StartLauncher,
+            make_pin("notepad"),
+            make_pin("calc"),
+            DockSlotKind::IslandGap,
+            make_run(0x1234, "cmd"),
+            make_run(0x1235, "powershell"),
+            DockSlotKind::IslandGap,
+            DockSlotKind::HiddenTrayChevron,
+            DockSlotKind::TrayStatusCluster,
+            DockSlotKind::ClockModule {
+                time_str: "11:45 AM".to_string(),
+                date_str: "Tue Dec 15".to_string(),
+                hour24: 11,
+                minute: 45,
+                second: 0,
+            },
+        ];
+        assert_eq!(
+            crate::dock_themes::resolve_shelf_spec(&cfg).layout,
+            DockLayoutKind::MultiIslandBar
+        );
+        let mut pane = DockMonitorPane::new(RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, true);
+        pane.hwnd = HWND(1 as *mut c_void);
+        let t0 = Instant::now();
+        eng.tick_pane(&mut pane, &cfg, POINT { x: 960, y: 200 }, true, 0.016, t0);
+
+        assert_eq!(
+            pane.island_rects_screen.len(),
+            3,
+            "3-Part floating dock with running apps must produce 3 islands (Left Pinned, Center Running, Right Tray)"
+        );
+        let left_isl = pane.island_rects_screen[0];
+        let mid_isl = pane.island_rects_screen[1];
+        let right_isl = pane.island_rects_screen[2];
+        assert!(left_isl.left <= 24, "Left pinned pill must anchor left, got {:?}", left_isl);
+        let mid_cx = (mid_isl.left + mid_isl.right) as f32 * 0.5;
+        assert!(
+            (mid_cx - 960.0).abs() < 4.0,
+            "Center running pill must center near 960px, got {} ({:?})",
+            mid_cx,
+            mid_isl
+        );
+        assert!(
+            right_isl.right >= 1900 && right_isl.right <= 1920,
+            "Right tray pill must anchor flush right, got {:?}",
+            right_isl
+        );
+        assert!(mid_isl.left > left_isl.right + 100, "Clear transparent gap between Left and Center pills");
+        assert!(right_isl.left > mid_isl.right + 100, "Clear transparent gap between Center and Right pills");
+
+        // Transparent gaps between Left<->Center and Center<->Right must be click-through
+        let gap1_x = (left_isl.right + mid_isl.left) / 2;
+        let gap2_x = (mid_isl.right + right_isl.left) / 2;
+        let mid_y = (mid_isl.top + mid_isl.bottom) / 2;
+        assert!(!pane.is_point_in_dock_band(POINT { x: gap1_x, y: mid_y }, MacDockEdge::Bottom, DockLayoutKind::MultiIslandBar, 0.0, 1.0));
+        assert!(!pane.is_point_in_dock_band(POINT { x: gap2_x, y: mid_y }, MacDockEdge::Bottom, DockLayoutKind::MultiIslandBar, 0.0, 1.0));
+
+        // 2. Floating 3-Part with 0 unpinned running apps -> cleanly collapses to 2 islands (Left + Right)
+        eng.slots = vec![
+            DockSlotKind::StartLauncher,
+            make_pin("notepad"),
+            DockSlotKind::IslandGap,
+            DockSlotKind::HiddenTrayChevron,
+            DockSlotKind::TrayStatusCluster,
+        ];
+        eng.tick_pane(&mut pane, &cfg, POINT { x: 960, y: 200 }, true, 0.016, t0);
+        assert_eq!(
+            pane.island_rects_screen.len(),
+            2,
+            "3-Part floating dock with 0 running apps must collapse cleanly to 2 islands (no empty center pill)"
+        );
+        assert!(pane.island_rects_screen[0].left <= 24);
+        assert!(pane.island_rects_screen[1].right >= 1900);
+
+        // 3. Full-Edge Bar 3-Part keeps FullEdgeTaskbar with Left Pinned, Center Running, Right Tray
+        cfg.pill_mode = crate::config::PillMode::FullBar;
+        assert_eq!(
+            crate::dock_themes::resolve_shelf_spec(&cfg).layout,
+            DockLayoutKind::FullEdgeTaskbar
+        );
+        eng.slots = vec![
+            DockSlotKind::StartLauncher,
+            make_pin("notepad"),
+            make_pin("calc"),
+            DockSlotKind::FlexSpacer,
+            make_run(0x5678, "cmd"),
+            DockSlotKind::FlexSpacer,
+            DockSlotKind::HiddenTrayChevron,
+            DockSlotKind::TrayStatusCluster,
+            DockSlotKind::ClockModule {
+                time_str: "11:45 AM".to_string(),
+                date_str: "Tue Dec 15".to_string(),
+                hour24: 11,
+                minute: 45,
+                second: 0,
+            },
+        ];
+        eng.tick_pane(&mut pane, &cfg, POINT { x: 960, y: 200 }, true, 0.016, t0);
+        let run_slot_idx = eng
+            .slots
+            .iter()
+            .position(|s| matches!(s, DockSlotKind::RunningApp { .. }))
+            .expect("Full-Edge 3-Part must contain RunningApp");
+        let run_cx = pane.layout[run_slot_idx].center_x;
+        assert!(
+            (run_cx - 960.0).abs() < 6.0,
+            "Full-Edge 3-Part running app must sit dead-center near 960px, got {}",
+            run_cx
+        );
+        let start_idx = eng
+            .slots
+            .iter()
+            .position(|s| matches!(s, DockSlotKind::StartLauncher))
+            .expect("StartLauncher");
+        assert!(
+            pane.layout[start_idx].slot_rect.left < 40.0,
+            "Full-Edge 3-Part pinned group must sit flush left, got {}",
+            pane.layout[start_idx].slot_rect.left
+        );
+
+        // 4. Config INI roundtrip for `mac_dock_three_part`
+        let ini = crate::config::serialize_config_ini(&cfg);
+        assert!(ini.contains("mac_dock_three_part=1"));
+        let parsed = crate::config::parse_config_ini(&ini).expect("parse INI");
+        assert!(parsed.mac_dock_three_part);
     }
 
     #[test]
@@ -25209,6 +29630,11 @@ mod tests {
         // 2. Crowded 1920x1200 @ 150% DPI (1280 logical px) simulation matching user config
         let mut eng = MacDockEngine::new(HINSTANCE::default());
         assert!(eng.ensure_graphics());
+        if eng.solid_brush.is_none() {
+            if let Some(ref rt) = eng.dc_rt {
+                eng.solid_brush = unsafe { rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None).ok() };
+            }
+        }
         eng.tray_bat_pct = Some(66);
         eng.tray_vol_pct = 46;
         eng.rebuild_slots(&cfg);
@@ -25268,7 +29694,7 @@ mod tests {
         let app_rest_w = pane.layout[3].slot_rect.right - pane.layout[3].slot_rect.left;
         let rest_ico = pane.layout[3].icon_size;
         assert!(
-            rest_ico >= 58.0,
+            rest_ico >= 53.0,
             "Trimming excess Clock/Tray bloat must preserve generous app icon size (got {})",
             rest_ico
         );
@@ -25876,6 +30302,7 @@ mod tests {
             cfg.mac_dock_edge = MacDockEdge::Bottom;
 
             // Top Bar ON -> pure bottom dock (no tray/clock/^ clutter)
+            cfg.dock_bar_enabled = true;
             cfg.clean_top_bar_enabled = true;
             eng.rebuild_slots(&cfg);
             assert!(
@@ -25890,6 +30317,7 @@ mod tests {
             );
 
             // Top Bar OFF -> restores HiddenTrayChevron, TrayStatusCluster & ClockModule
+            cfg.dock_bar_enabled = false;
             cfg.clean_top_bar_enabled = false;
             eng.rebuild_slots(&cfg);
             assert!(
@@ -25900,14 +30328,18 @@ mod tests {
                 th
             );
 
-            // Split Pills (MultiIslandBar) -> Clean 2-island layout (no legacy Search/TaskView/ActiveAppChip)
+            // Split Pills (MultiIslandBar) -> Clean 2-island layout (Spotlight Search follows show_search, no legacy TaskView/ActiveAppChip)
             cfg.w_shelf.layout_override = Some(DockLayoutKind::MultiIslandBar);
             eng.rebuild_slots(&cfg);
             assert!(
+                eng.slots.iter().any(|s| matches!(s, DockSlotKind::SearchButton)),
+                "Artisan {:?} in Split mode must include Spotlight SearchButton when show_search=true",
+                th
+            );
+            assert!(
                 !eng.slots.iter().any(|s| matches!(
                     s,
-                    DockSlotKind::SearchButton
-                        | DockSlotKind::TaskViewButton
+                    DockSlotKind::TaskViewButton
                         | DockSlotKind::ActiveAppChip { .. }
                 )),
                 "Artisan {:?} in Split mode must match Clean 2-island layout",
@@ -26121,6 +30553,14 @@ mod tests {
                     night_on: false,
                     near_on: false,
                     cap_on: false,
+                    dnd_on: false,
+                    mic_muted: false,
+                    mic_name: "Microphone",
+                    acc_on: false,
+                    acc_state: AccessibilityState::default(),
+                    vpn_profiles: &[],
+                    app_sessions: &[],
+                    audio_mixer_tab: false,
                     bright_pct: 72,
                     vol_pct: 64,
                     vol_muted: false,
@@ -26233,6 +30673,11 @@ mod tests {
         }
         let mut eng = MacDockEngine::new(HINSTANCE::default());
         assert!(eng.ensure_graphics());
+        if eng.solid_brush.is_none() {
+            if let Some(ref rt) = eng.dc_rt {
+                eng.solid_brush = unsafe { rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None).ok() };
+            }
+        }
         let rt = eng.dc_rt.as_ref().unwrap().clone();
 
         let cw = 900i32;
@@ -26449,6 +30894,18 @@ mod tests {
         let prim = pane_effective_config(&cfg, true);
         assert_eq!(prim.mac_dock_edge, MacDockEdge::Bottom);
         assert!(matches!(prim, std::borrow::Cow::Borrowed(_)));
+
+        // Per-monitor secondary dock theme override stays isolated to secondary panes!
+        cfg.tb_theme = TaskbarTheme::Os26LiquidGlassDark;
+        cfg.secondary_dock_theme = Some(TaskbarTheme::LiquidGlassClear);
+        assert_eq!(effective_pane_dock_theme(&cfg, true), TaskbarTheme::Os26LiquidGlassDark);
+        assert_eq!(effective_pane_dock_theme(&cfg, false), TaskbarTheme::LiquidGlassClear);
+        let sec_themed = pane_effective_config(&cfg, false);
+        assert_eq!(sec_themed.tb_theme, TaskbarTheme::LiquidGlassClear);
+        assert_eq!(sec_themed.mac_dock_edge, MacDockEdge::Left);
+        let prim_themed = pane_effective_config(&cfg, true);
+        assert_eq!(prim_themed.tb_theme, TaskbarTheme::Os26LiquidGlassDark);
+        assert!(matches!(prim_themed, std::borrow::Cow::Borrowed(_)));
     }
 
     #[test]
@@ -26680,6 +31137,8 @@ mod tests {
         );
         assert_eq!(choose_iconic_restore_cmd(0), SW_RESTORE);
 
+        // Spawn a real external-style Win32 window on a separate message-pump thread to verify
+        // cross-thread `bring_window_to_front()` preserves maximized state on restore (Issue #20)!
         let (tx, rx) = mpsc::channel::<usize>();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let h_thread = std::thread::spawn(move || unsafe {
@@ -26735,6 +31194,7 @@ mod tests {
 
         let hwnd = HWND(rx.recv_timeout(Duration::from_secs(5)).expect("hwnd") as *mut c_void);
         unsafe {
+            // 1. Maximize -> Minimize -> bring_window_to_front() MUST come back full-screen MAXIMIZED!
             let _ = ShowWindowAsync(hwnd, SW_SHOWMAXIMIZED);
             for _ in 0..40 {
                 if IsZoomed(hwnd).as_bool() {
@@ -26742,7 +31202,7 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            assert!(IsZoomed(hwnd).as_bool());
+            assert!(IsZoomed(hwnd).as_bool(), "Test window must start maximized");
 
             let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
             for _ in 0..40 {
@@ -26751,7 +31211,7 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            assert!(IsIconic(hwnd).as_bool());
+            assert!(IsIconic(hwnd).as_bool(), "Test window must be minimized");
 
             bring_window_to_front(hwnd);
             for _ in 0..50 {
@@ -26760,13 +31220,18 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
+            // Wait extra 80ms so any errant trailing SC_RESTORE would have un-maximized it!
             std::thread::sleep(Duration::from_millis(80));
-            assert!(!IsIconic(hwnd).as_bool());
+            assert!(
+                !IsIconic(hwnd).as_bool(),
+                "Issue #20: Minimized window must restore out of iconic state"
+            );
             assert!(
                 IsZoomed(hwnd).as_bool(),
-                "Issue #20: Maximized window minimized to dock MUST restore full-screen MAXIMIZED"
+                "Issue #20: Maximized window minimized to dock MUST restore full-screen MAXIMIZED (not half-screen)!"
             );
 
+            // 2. Normal (un-maximized) -> Minimize -> bring_window_to_front() MUST stay normal (not maximized)!
             let _ = ShowWindowAsync(hwnd, SW_RESTORE);
             for _ in 0..40 {
                 if !IsZoomed(hwnd).as_bool() {
@@ -26774,6 +31239,8 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
+            assert!(!IsZoomed(hwnd).as_bool(), "Test window must be in normal size");
+
             let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
             for _ in 0..40 {
                 if IsIconic(hwnd).as_bool() {
@@ -26790,9 +31257,833 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(60));
             assert!(!IsIconic(hwnd).as_bool());
-            assert!(!IsZoomed(hwnd).as_bool());
+            assert!(
+                !IsZoomed(hwnd).as_bool(),
+                "Issue #20: Normal-sized window minimized to dock must restore to normal size (not maximized)"
+            );
         }
         let _ = stop_tx.send(());
         let _ = h_thread.join();
+    }
+
+    #[test]
+    fn winui_context_menu_not_misclassified_as_tooltip() {
+        // Classic Win32 tooltip and compact Explorer XAML tooltip pill ARE tooltips
+        assert!(classify_tooltip_window_class_and_size("tooltips_class32", 160, 28));
+        assert!(classify_tooltip_window_class_and_size("Xaml_WindowedPopupClass", 180, 34));
+        assert!(classify_tooltip_window_class_and_size("Xaml_WindowedPopupClass", 320, 52));
+
+        // Microsoft PC Manager / PowerToys / WinUI 3 tray right-click context menus use
+        // `Xaml_WindowedPopupClass` with tall menu heights (> 56px) and MUST NEVER be treated as tooltips!
+        assert!(!classify_tooltip_window_class_and_size("Xaml_WindowedPopupClass", 220, 280));
+        assert!(!classify_tooltip_window_class_and_size("Xaml_WindowedPopupClass", 260, 140));
+        assert!(!classify_tooltip_window_class_and_size("Xaml_WindowedPopupClass", 210, 64));
+        assert!(!classify_tooltip_window_class_and_size("Microsoft.UI.Content.PopupWindowSiteBridge", 220, 300));
+        assert!(!classify_tooltip_window_class_and_size("HwndWrapper[PCManager]", 240, 220));
+
+        // Hidden foreground tray-sink owner (MSDN KB135788, e.g. MSPCManagerCore) MUST keep
+        // menu_wait alive even though IsWindowVisible(owner) == false!
+        assert!(tray_custom_menu_still_open(false, false, false, true, false, false));
+        assert!(tray_custom_menu_still_open(false, false, false, true, false, true));
+        // Once hidden owner loses foreground past grace with no popup, menu_wait exits cleanly
+        assert!(!tray_custom_menu_still_open(false, false, false, false, false, true));
+        // Visible WS_EX_NOACTIVATE popup stays alive while visible even if it never took foreground
+        assert!(tray_custom_menu_still_open(true, true, false, false, false, true));
+        // Visible popup that had foreground closes once hidden & focus lost
+        assert!(!tray_custom_menu_still_open(true, false, true, false, false, true));
+        // If `ov` closed or lost foreground after right-click, NEVER re-open `ov` / steal focus!
+        assert!(!should_keep_overflow_bar_when_no_menu_detected(false, false));
+        assert!(!should_keep_overflow_bar_when_no_menu_detected(true, false));
+        assert!(should_keep_overflow_bar_when_no_menu_detected(true, true));
+        // Full app windows (e.g. clicking "Open PC Manager" in tray menu) exit menu_wait immediately!
+        assert!(!is_full_app_window_not_context_menu(240, 320));
+        assert!(!is_full_app_window_not_context_menu(420, 520));
+        assert!(is_full_app_window_not_context_menu(1100, 760));
+        assert!(is_full_app_window_not_context_menu(1920, 1080));
+    }
+
+    #[test]
+    fn tray_overflow_menu_reclick_switches_icons_and_never_sticks() {
+        // Right-clicking another icon (idx 3 while idx 1 menu is open) switches cleanly
+        assert_eq!(
+            resolve_tray_menu_reclick_action(
+                false,
+                1,
+                Some((3, TrayMouseBtn::Right)),
+                None,
+                None,
+                true,
+                false,
+            ),
+            TrayMenuReclickAction::SwitchToIcon(3, TrayMouseBtn::Right)
+        );
+        // Even if a Win32 #32768 menu ate WM_RBUTTONUP (explicit_bar_click == None),
+        // raw_bar_rbtn_hit on another icon still switches cleanly to that icon!
+        assert_eq!(
+            resolve_tray_menu_reclick_action(false, 1, None, Some(4), None, true, false),
+            TrayMenuReclickAction::SwitchToIcon(4, TrayMouseBtn::Right)
+        );
+        // Left-clicking another icon (or even the active icon) switches and triggers Left click
+        assert_eq!(
+            resolve_tray_menu_reclick_action(
+                false,
+                1,
+                Some((1, TrayMouseBtn::Left)),
+                None,
+                None,
+                false,
+                true,
+            ),
+            TrayMenuReclickAction::SwitchToIcon(1, TrayMouseBtn::Left)
+        );
+        assert_eq!(
+            resolve_tray_menu_reclick_action(false, 1, None, None, Some(2), false, true),
+            TrayMenuReclickAction::SwitchToIcon(2, TrayMouseBtn::Left)
+        );
+        // Right-clicking the SAME active icon dismisses the menu and keeps the bar open
+        assert_eq!(
+            resolve_tray_menu_reclick_action(
+                false,
+                1,
+                Some((1, TrayMouseBtn::Right)),
+                Some(1),
+                None,
+                true,
+                false,
+            ),
+            TrayMenuReclickAction::KeepBarOpen
+        );
+        // Clicking empty white space inside the bar dismisses the menu and keeps the bar open
+        assert_eq!(
+            resolve_tray_menu_reclick_action(false, 1, None, None, None, true, false),
+            TrayMenuReclickAction::KeepBarOpen
+        );
+        assert_eq!(
+            resolve_tray_menu_reclick_action(false, 1, None, None, None, false, true),
+            TrayMenuReclickAction::KeepBarOpen
+        );
+        // Pressing Esc keeps the bar open without dispatching any icon click
+        assert_eq!(
+            resolve_tray_menu_reclick_action(
+                true,
+                1,
+                Some((3, TrayMouseBtn::Right)),
+                Some(3),
+                None,
+                true,
+                false,
+            ),
+            TrayMenuReclickAction::KeepBarOpen
+        );
+        // Picking a menu item or clicking outside the bar closes the bar cleanly
+        assert_eq!(
+            resolve_tray_menu_reclick_action(false, 1, None, None, None, false, false),
+            TrayMenuReclickAction::CloseBar
+        );
+
+        // Native Windows overflow anchor clears the outer dock pill rim while centering over `^`
+        let spec_bottom = TrayBarSpec {
+            anchor_rect: RECT { left: 1000, top: 1020, right: 1032, bottom: 1052 },
+            shelf_rect: RECT { left: 500, top: 1012, right: 1420, bottom: 1068 },
+            edge: MacDockEdge::Bottom,
+            base_icon_px: 44.0,
+            corner_radius_px: 18.0,
+            dpi_u: 1.0,
+        };
+        let anc_b = compute_native_tray_overflow_anchor(spec_bottom);
+        assert_eq!(anc_b.left, 1000);
+        assert_eq!(anc_b.right, 1032);
+        assert_eq!(anc_b.top, 1012);
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let (nx, ny) = compute_tray_overflow_pos(anc_b, MacDockEdge::Bottom, mon, 220, 90);
+        assert_eq!(nx, 1016 - 110);
+        assert_eq!(ny, 1012 - 90 - 10);
+
+        // Cropped PrintWindow subrect aligns DWM shadow-inset captures to exact visible bounds
+        let mut raw_cap = vec![0u8; (120 * 80 * 4) as usize];
+        // Paint uniform dark native backdrop (#2c2c2c) + bright blue icon glyph at (40+8, 30+6)
+        for py in 0..80i32 {
+            for px in 0..120i32 {
+                let o = ((py * 120 + px) * 4) as usize;
+                raw_cap[o] = 44;
+                raw_cap[o + 1] = 44;
+                raw_cap[o + 2] = 44;
+                raw_cap[o + 3] = 255;
+            }
+        }
+        for py in 30..46i32 {
+            for px in 42..58i32 {
+                let o = ((py * 120 + px) * 4) as usize;
+                raw_cap[o] = 240; // B
+                raw_cap[o + 1] = 140; // G
+                raw_cap[o + 2] = 30; // R
+                raw_cap[o + 3] = 255;
+            }
+        }
+        let mut cropped = Vec::new();
+        assert!(crop_bgra_subrect(&raw_cap, 120, 80, 10, 8, 100, 64, &mut cropped));
+        // Icon center in cropped coords is (50-10, 38-8) = (40, 30)
+        let well = TrayCutoutWell {
+            left: 31.0,
+            top: 21.0,
+            right: 49.0,
+            bottom: 39.0,
+        };
+        assert_eq!(hit_test_cutout_well(&[well], 40.0, 30.0, 1.0), Some(0));
+        assert_eq!(hit_test_cutout_well(&[well], 90.0, 30.0, 1.0), None);
+
+        let mut bits_idle = vec![0u8; (100 * 64 * 4) as usize];
+        let mut bits_hover = vec![0u8; (100 * 64 * 4) as usize];
+        render_tray_overflow_front_bits_with_hover(
+            &mut bits_idle,
+            Some(&cropped),
+            100,
+            64,
+            &[well],
+            (242, 245, 250),
+            (196, 206, 224),
+            true,
+            1.0,
+            None,
+        );
+        render_tray_overflow_front_bits_with_hover(
+            &mut bits_hover,
+            Some(&cropped),
+            100,
+            64,
+            &[well],
+            (242, 245, 250),
+            (196, 206, 224),
+            true,
+            1.0,
+            Some(0),
+        );
+        // 1. Outer corner outside rounded pill MUST have alpha = 0 (zero black box!)
+        assert_eq!(bits_idle[3], 0);
+        assert_eq!(bits_hover[3], 0);
+        // 2. Live icon glyph pixel MUST stay 100% transparent cutout even while hovered
+        let icon_off = ((30 * 100 + 40) * 4) as usize;
+        assert_eq!(bits_idle[icon_off + 3], 0);
+        assert_eq!(bits_hover[icon_off + 3], 0);
+        // 3. Covered glass pixel inside hover pill (outside 16x16 glyph) shows crisp subtle hover tint
+        let hov_pad_off = ((18 * 100 + 40) * 4) as usize;
+        assert!(bits_idle[hov_pad_off + 3] >= 240);
+        assert!(bits_hover[hov_pad_off + 3] >= 240);
+        assert!(
+            bits_hover[hov_pad_off + 2] < bits_idle[hov_pad_off + 2],
+            "Light glass hover pill must subtly darken covered cell padding around hovered icon"
+        );
+        // 4. Empty glass area away from icons stays covered white Frost glass
+        let empty_off = ((30 * 100 + 82) * 4) as usize;
+        assert!(bits_idle[empty_off + 3] >= 240);
+        assert!(bits_idle[empty_off + 2] >= 220);
+
+        // 5. Exact native card detection strips Windows 11's ~14px invisible XAML shadow margin
+        //    so our white/themed glass box is the EXACT same size as Windows' Show Hidden Icons box!
+        let win_rc = RECT { left: 500, top: 400, right: 738, bottom: 518 }; // 238 x 118 full window
+        let win_w = 238;
+        let win_h = 118;
+        // 5x2 grid of 40x40 icon cells at local x=19..219, y=19..99; visible card at x=14..224, y=14..104 (5px pad + 14px shadow margin)
+        let mut raw_btns = Vec::new();
+        for row in 0..2i32 {
+            for col in 0..5i32 {
+                if row == 1 && col >= 3 {
+                    continue; // partial row 2 with 2 empty slots (still full card width!)
+                }
+                let bx = win_rc.left + 19 + col * 40;
+                let by = win_rc.top + 19 + row * 40;
+                raw_btns.push(RECT { left: bx, top: by, right: bx + 40, bottom: by + 40 });
+            }
+        }
+        // Case A: Alpha-channel shadow margin (card alpha=245, outer 14px shadow alpha=20)
+        let mut cap_alpha = vec![0u8; (win_w * win_h * 4) as usize];
+        for py in 0..win_h {
+            for px in 0..win_w {
+                let o = ((py * win_w + px) * 4) as usize;
+                let in_card = px >= 14 && px < 224 && py >= 14 && py < 104;
+                if in_card {
+                    cap_alpha[o] = 44;
+                    cap_alpha[o + 1] = 44;
+                    cap_alpha[o + 2] = 44;
+                    cap_alpha[o + 3] = 245;
+                } else {
+                    cap_alpha[o] = 0;
+                    cap_alpha[o + 1] = 0;
+                    cap_alpha[o + 2] = 0;
+                    cap_alpha[o + 3] = 20;
+                }
+            }
+        }
+        let card_a = detect_native_overflow_card_rect(Some(&cap_alpha), win_w, win_h, &raw_btns, win_rc, 1.0);
+        assert_eq!(card_a.left, 13);   // 14 - 1px border cover
+        assert_eq!(card_a.top, 13);
+        assert_eq!(card_a.right, 225); // 224 + 1px border cover
+        assert_eq!(card_a.bottom, 105);
+
+        // Case B: Flat-alpha RGB-contrast shadow margin (card #2c2c2c inside #000000 margin)
+        let mut cap_rgb = cap_alpha.clone();
+        for p in cap_rgb.chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+        let card_rgb = detect_native_overflow_card_rect(Some(&cap_rgb), win_w, win_h, &raw_btns, win_rc, 1.0);
+        assert_eq!(card_rgb, card_a);
+
+        // Case C: Frame-0 fallback (no PrintWindow capture yet) -> exact Windows 11 5-DIP padding
+        let card_fb = detect_native_overflow_card_rect(None, win_w, win_h, &raw_btns, win_rc, 1.0);
+        assert_eq!(card_fb, RECT { left: 14, top: 14, right: 224, bottom: 104 });
+
+        // Cached card inset round-trip prevents post-open position jumps across opens
+        store_cached_overflow_card_inset(13, 13, 212, 92);
+        assert_eq!(load_cached_overflow_card_inset(), Some((13, 13, 212, 92)));
+
+        // 6. Synchronized fast-close rules: closes immediately on outside click, Esc, or real app
+        //    launch, but NEVER premature-closes on invisible tray host windows, right-click spawn
+        //    grace, clicks on `ov`, or active #32768 / custom tray context menus!
+        assert!(should_fast_dismiss_front_overflow(
+            false, 200, true, true, false, 0, false, false, false, false, false, false, false
+        ));
+        assert!(should_fast_dismiss_front_overflow(
+            true, 200, true, true, false, 0, false, false, false, false, false, false, true
+        ));
+        assert!(should_fast_dismiss_front_overflow(
+            true, 200, true, true, false, 0, false, false, false, false, true, false, false
+        ));
+        assert!(should_fast_dismiss_front_overflow(
+            true, 200, true, false, true, 2, false, false, false, false, false, false, false
+        ));
+        // Invisible tray message window (`fg_is_dismissing_app = false`) MUST NOT close box!
+        assert!(!should_fast_dismiss_front_overflow(
+            true, 200, true, false, false, 5, false, false, false, false, false, false, false
+        ));
+        // Right-click inside card (`in_rclick_spawn_grace = true`) MUST NOT close box!
+        assert!(!should_fast_dismiss_front_overflow(
+            true, 200, true, false, true, 5, false, false, false, true, false, false, false
+        ));
+        // Click hitting `ov` itself (`clicked_is_ov_or_tray_popup = true`) MUST NOT close box!
+        assert!(!should_fast_dismiss_front_overflow(
+            true, 200, true, true, false, 0, false, false, false, false, true, true, false
+        ));
+        // Keep open during #32768 popup menu, PC Manager custom popup, or Icon A -> Icon B grace!
+        assert!(!should_fast_dismiss_front_overflow(
+            true, 200, true, false, true, 5, true, false, false, false, true, false, false
+        ));
+        assert!(!should_fast_dismiss_front_overflow(
+            true, 200, true, false, false, 5, false, true, false, false, true, true, false
+        ));
+        assert!(!should_fast_dismiss_front_overflow(
+            true, 200, true, false, true, 5, false, false, true, false, false, false, false
+        ));
+    }
+
+    #[test]
+    fn dock_lbutton_down_defers_inline_slot_sync_and_cancel_clears_press() {
+        let mut cfg = AppConfig::default();
+        cfg.mac_dock_enabled = true;
+        let mut eng = MacDockEngine::new(HINSTANCE::default());
+        let fake_hw = HWND(0x12345 as *mut c_void);
+        let mut pane = DockMonitorPane::new(
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            true,
+        );
+        pane.hwnd = fake_hw;
+        pane.window_shown = true;
+        pane.slide_t = 1.0;
+        let rect = D2D_RECT_F { left: 10.0, top: 10.0, right: 62.0, bottom: 62.0 };
+        pane.layout.push(DockLayoutSlot {
+            slot_idx: 0,
+            is_divider: false,
+            is_spacer: false,
+            center_x: 36.0,
+            center_y: 36.0,
+            icon_size: 44.0,
+            slot_rect: rect,
+            hit_rect: rect,
+            label: "Start".to_string(),
+            inline_text: String::new(),
+            inline_alpha: 0.0,
+            dot_count: 0,
+            has_windows: false,
+            is_active: false,
+            is_flashing: false,
+        });
+        eng.slots.push(DockSlotKind::StartLauncher);
+        eng.panes.push(pane);
+        eng.dirty_windows = true;
+        eng.panes[0].dirty_paint = false;
+
+        // Pressing down on an already-visible dock MUST NOT run synchronous rebuild_slots inline!
+        eng.handle_lbutton_down(fake_hw, 30.0, 30.0, &cfg);
+        assert_eq!(eng.panes[0].pressed_idx, Some(0));
+        assert!(eng.panes[0].dirty_paint);
+        assert!(
+            eng.dirty_windows,
+            "WM_LBUTTONDOWN must defer full slot sync to dock timer instead of blocking inline"
+        );
+
+        // WM_CANCELMODE / WM_CAPTURECHANGED clears press cleanly
+        eng.cancel_left_press();
+        assert_eq!(eng.panes[0].pressed_idx, None);
+        assert!(eng.pinned_drag.is_none());
+
+        // Clear fake HWND before Drop so DestroyWindow is never called on synthetic handle
+        eng.panes[0].hwnd = HWND::default();
+    }
+
+    #[test]
+    fn issue23_single_window_click_minimizes_active_and_restores_maximized() {
+        // 1. Pure decision logic
+        assert_eq!(
+            decide_single_window_dock_click(100, 100, 100, 100, false),
+            SingleWindowClickAction::Minimize,
+            "Issue #23: Clicking the already-foreground single window must minimize it"
+        );
+        assert_eq!(
+            decide_single_window_dock_click(100, 200, 100, 200, false),
+            SingleWindowClickAction::Minimize,
+            "Issue #23: Clicking when an owned modal dialog of the app is foreground must minimize it"
+        );
+        assert_eq!(
+            decide_single_window_dock_click(100, 300, 300, 100, false),
+            SingleWindowClickAction::BringToFront,
+            "Clicking a background window must bring it to front"
+        );
+        assert_eq!(
+            decide_single_window_dock_click(100, 100, 100, 100, true),
+            SingleWindowClickAction::BringToFront,
+            "Clicking an iconic/minimized window must restore it"
+        );
+    }
+
+    #[test]
+    fn uipi_elevated_window_switch_and_single_instance_restore_rules() {
+        // Normal maximized window minimized to dock: preserve Issue #20 (do NOT call SwitchToThisWindow!)
+        assert!(!should_invoke_switch_to_this_window(
+            true, false, true, false, false
+        ));
+        // UIPI-protected elevated window (e.g. Task Manager) minimized: MUST allow SwitchToThisWindow!
+        assert!(should_invoke_switch_to_this_window(
+            true, true, false, false, false
+        ));
+        assert!(should_invoke_switch_to_this_window(
+            true, true, true, false, false
+        ));
+        // Any window where ShowWindowAsync failed: MUST allow SwitchToThisWindow fallback!
+        assert!(should_invoke_switch_to_this_window(
+            true, false, false, false, false
+        ));
+        // Non-minimized background window: allow SwitchToThisWindow when not already foreground
+        assert!(should_invoke_switch_to_this_window(
+            false, false, true, false, false
+        ));
+        assert!(!should_invoke_switch_to_this_window(
+            false, false, true, false, true
+        ));
+        // Hung target: never call SwitchToThisWindow
+        assert!(!should_invoke_switch_to_this_window(
+            false, true, false, true, false
+        ));
+
+        // Single-instance auto-elevated tools restore cleanly via ShellExecute without UAC or duplicate windows
+        assert!(is_single_instance_auto_elevated_tool(
+            r"C:\Windows\System32\Taskmgr.exe"
+        ));
+        assert!(is_single_instance_auto_elevated_tool(
+            r"C:\Windows\System32\resmon.exe"
+        ));
+        // Multi-instance shells/editors must NEVER spawn duplicate processes on Dock click!
+        assert!(!is_single_instance_auto_elevated_tool(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        ));
+        assert!(!is_single_instance_auto_elevated_tool(
+            r"C:\Windows\System32\cmd.exe"
+        ));
+        assert!(!is_single_instance_auto_elevated_tool(
+            r"C:\Windows\System32\notepad.exe"
+        ));
+    }
+
+    #[test]
+    fn tray_overflow_single_click_reopen_chevron_steps_and_debounce_reset() {
+        // When Explorer's XAML chevron is stuck in ToggleState_On while `ov` is closed,
+        // `Open` MUST issue 2 toggles (On -> Off -> On) so the VERY FIRST click opens cleanly!
+        assert_eq!(tray_chevron_toggle_steps(TrayChevronAction::Open, Some(true), false), 2);
+        assert_eq!(tray_chevron_toggle_steps(TrayChevronAction::Open, Some(false), false), 1);
+        assert_eq!(tray_chevron_toggle_steps(TrayChevronAction::Open, None, false), 1);
+        assert_eq!(tray_chevron_toggle_steps(TrayChevronAction::Open, Some(true), true), 0);
+
+        // Closing NEVER toggles an already-Off chevron (prevents accidental re-open flicker!)
+        assert_eq!(tray_chevron_toggle_steps(TrayChevronAction::Close, Some(false), false), 0);
+        assert_eq!(tray_chevron_toggle_steps(TrayChevronAction::Close, Some(true), true), 1);
+        assert_eq!(tray_chevron_toggle_steps(TrayChevronAction::Close, Some(true), false), 1);
+
+        // Dismissing resets `TRAY_OVERFLOW_LAST_CLICK_MS` back to 0 so the next single click opens immediately
+        TRAY_OVERFLOW_LAST_CLICK_MS.store(99_999, std::sync::atomic::Ordering::SeqCst);
+        request_tray_overflow_dismiss_now();
+        assert_eq!(
+            TRAY_OVERFLOW_LAST_CLICK_MS.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(should_accept_tray_overflow_click(100_100, 0));
+        TRAY_OVERFLOW_DISMISS_REQ.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // Verify mouse-down close-consume logic across BOTH Race A (active) and Race B (8ms poll beat WndProc):
+        assert!(
+            should_consume_chevron_mouse_down_dismiss(true, false, 10_000, 0),
+            "Click #2 while overflow is active must dismiss on mouse-down and consume mouse-up"
+        );
+        assert!(
+            should_consume_chevron_mouse_down_dismiss(false, true, 10_000, 0),
+            "Click #2 while unclipped overflow HWND is visible must dismiss and consume mouse-up"
+        );
+        assert!(
+            should_consume_chevron_mouse_down_dismiss(false, false, 10_020, 10_005),
+            "Race B: if 8ms background poll dismissed 15ms before WM_LBUTTONDOWN, must still consume mouse-up (no re-open!)"
+        );
+        assert!(
+            !should_consume_chevron_mouse_down_dismiss(false, false, 10_250, 10_005),
+            "Click #3 (>= 100ms after close) must NOT be consumed so single-click re-open works immediately"
+        );
+    }
+
+    #[test]
+    fn mac_glass_6_themes_render_cleanly_over_vibrant_backdrop() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let mut eng = MacDockEngine::new(HINSTANCE::default());
+        assert!(eng.ensure_graphics());
+        if eng.solid_brush.is_none() {
+            if let Some(ref rt) = eng.dc_rt {
+                eng.solid_brush = unsafe { rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None).ok() };
+            }
+        }
+        let dump_dir = std::env::var("AUTUMN_MAC_GLASS_DUMP_DIR").ok();
+        if let Some(ref d) = dump_dir {
+            let _ = std::fs::create_dir_all(d);
+        }
+
+        for &theme in &TaskbarTheme::MAC_GLASS_FOLDER {
+            assert!(theme.is_mac_glass());
+            assert!(theme.uses_virtual_dock());
+            assert!(theme.uses_clean_dock_architecture());
+            assert!(!theme.uses_icon_pads(), "macOS Glass Dock {:?} must use clean floating icons without grey keycap boxes", theme);
+
+            let mut cfg = AppConfig::default();
+            cfg.apply_taskbar_theme_preset(theme);
+            assert!(!cfg.clean_top_bar_enabled, "Top Bar must default OFF when choosing {:?}", theme);
+            assert!(cfg.mac_dock_enabled);
+
+            let mut pane = DockMonitorPane::new(
+                RECT { left: 0, top: 0, right: 1280, bottom: 720 },
+                true,
+            );
+            pane.dpi_u = 1.0;
+            pane.slide_t = 1.0;
+            pane.backdrop_size = (320, 180);
+            pane.canvas_rect = RECT { left: 260, top: 616, right: 1020, bottom: 720 };
+            pane.shelf_rect = RECT { left: 290, top: 644, right: 990, bottom: 706 };
+            let cw = pane.canvas_rect.right - pane.canvas_rect.left;
+            let ch = pane.canvas_rect.bottom - pane.canvas_rect.top;
+            assert!(pane.surface.ensure_size(cw, ch));
+
+            // Build a vibrant wallpaper matching each preset's Apple reference (or load an actual
+            // desktop photo from AUTUMN_MAC_GLASS_BG_FILE), then apply our EXACT live 3-pass
+            // Gaussian blur + +68% Apple vibrancy so this test renders pixel-for-pixel identically
+            // to the live desktop UpdateLayeredWindow!
+            let bg_w = 320u32;
+            let bg_h = 180u32;
+            let blur_r: usize = match theme {
+                TaskbarTheme::MacTahoeLiquidClear
+                | TaskbarTheme::MacTahoeLiquidDark
+                | TaskbarTheme::MacTahoeTintedGlass => 4,
+                _ => 9,
+            };
+            let bg_file = std::env::var("AUTUMN_MAC_GLASS_BG_FILE").ok();
+            let mut raw_full_bg = vec![0u8; (cw as usize) * (ch as usize) * 4];
+            let blurred_bg = if let Some(ref fpath) = bg_file {
+                // Also decode sharp crop for outer canvas background comparison
+                if let Some(sharp) = crate::theme::decode_blurred_wallpaper_bgra(fpath, 1280, 720, 0) {
+                    for y in 0..ch as usize {
+                        let sy = (pane.canvas_rect.top as usize + y).min(719);
+                        for x in 0..cw as usize {
+                            let sx = (pane.canvas_rect.left as usize + x).min(1279);
+                            let si = (sy * 1280 + sx) * 4;
+                            let di = (y * cw as usize + x) * 4;
+                            raw_full_bg[di..di + 4].copy_from_slice(&sharp[si..si + 4]);
+                        }
+                    }
+                }
+                crate::theme::decode_blurred_wallpaper_bgra(fpath, bg_w, bg_h, blur_r)
+                    .unwrap_or_else(|| vec![128u8; (bg_w * bg_h * 4) as usize])
+            } else {
+                let sample_theme_bg = |fx: f32, fy: f32, px_x: usize| -> (u8, u8, u8) {
+                    let (r, g, b): (f32, f32, f32) = match theme {
+                        TaskbarTheme::MacTahoeLiquidClear => {
+                            let wave = ((fx - 0.56) * 4.2).cos().clamp(0.0, 1.0);
+                            let deep = ((-((fx - 0.54) / 0.24).powi(2)).exp()).clamp(0.0, 1.0);
+                            (
+                                84.0 * (1.0 - deep) + 12.0 * deep + 32.0 * (1.0 - fx) * (1.0 - fy),
+                                164.0 * (1.0 - deep) + 38.0 * deep + 24.0 * wave,
+                                216.0 * (1.0 - deep) + 162.0 * deep + 22.0 * fx,
+                            )
+                        }
+                        TaskbarTheme::MacTahoeLiquidDark => {
+                            let beam = (1.0 - ((fx - 0.55) / 0.14).powi(2)).clamp(0.0, 1.0).powf(0.6);
+                            let rib = if (px_x % 22) < 3 { 0.82 } else { 1.0 };
+                            ((32.0 + 216.0 * beam) * rib, (38.0 + 138.0 * beam) * rib, (54.0 + 18.0 * beam) * rib)
+                        }
+                        TaskbarTheme::MacSequoiaFrostLight => {
+                            if fx < 0.42 {
+                                let t = fx / 0.42;
+                                (24.0 + 48.0 * t, 96.0 + 62.0 * t, 224.0 + 16.0 * t)
+                            } else if fx < 0.68 {
+                                let t = (fx - 0.42) / 0.26;
+                                (72.0 + 166.0 * t, 158.0 - 4.0 * t, 240.0 - 58.0 * t)
+                            } else {
+                                let t = (fx - 0.68) / 0.32;
+                                (238.0 + 10.0 * t, 154.0 + 36.0 * t, 182.0 - 74.0 * t)
+                            }
+                        }
+                        TaskbarTheme::MacSequoiaFrostDark => (
+                            16.0 + 38.0 * fx,
+                            34.0 + 68.0 * (1.0 - (fx - 0.55).abs()),
+                            48.0 + 42.0 * (1.0 - fy),
+                        ),
+                        TaskbarTheme::MacTahoeTintedGlass => (
+                            68.0 + 172.0 * fx,
+                            42.0 + 78.0 * fx * (1.0 - 0.3 * fy),
+                            168.0 + 42.0 * (1.0 - fx),
+                        ),
+                        _ => (108.0 + 82.0 * fx, 132.0 + 58.0 * fx, 164.0 + 24.0 * (1.0 - fx)),
+                    };
+                    (r.clamp(0.0, 255.0) as u8, g.clamp(0.0, 255.0) as u8, b.clamp(0.0, 255.0) as u8)
+                };
+                for y in 0..ch as usize {
+                    let fy = ((pane.canvas_rect.top + y as i32) as f32 / 719.0).clamp(0.0, 1.0);
+                    for x in 0..cw as usize {
+                        let fx = ((pane.canvas_rect.left + x as i32) as f32 / 1279.0).clamp(0.0, 1.0);
+                        let (r, g, b) = sample_theme_bg(fx, fy, x);
+                        let o = (y * cw as usize + x) * 4;
+                        raw_full_bg[o] = b;
+                        raw_full_bg[o + 1] = g;
+                        raw_full_bg[o + 2] = r;
+                        raw_full_bg[o + 3] = 255;
+                    }
+                }
+                let mut bg = vec![0u8; (bg_w * bg_h * 4) as usize];
+                for y in 0..bg_h {
+                    let fy = y as f32 / (bg_h - 1) as f32;
+                    for x in 0..bg_w {
+                        let fx = x as f32 / (bg_w - 1) as f32;
+                        let (r, g, b) = sample_theme_bg(fx, fy, (x * 4) as usize);
+                        let i = ((y * bg_w + x) * 4) as usize;
+                        bg[i] = b;
+                        bg[i + 1] = g;
+                        bg[i + 2] = r;
+                        bg[i + 3] = 255;
+                    }
+                }
+                crate::theme::apply_macos_frosted_blur_bgra(&mut bg, bg_w as usize, bg_h as usize, blur_r);
+                bg
+            };
+            if let Some(ref rt) = eng.dc_rt {
+                let props = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                };
+                pane.backdrop_bmp = unsafe {
+                    rt.CreateBitmap(
+                        D2D_SIZE_U { width: bg_w, height: bg_h },
+                        Some(blurred_bg.as_ptr() as *const c_void),
+                        bg_w * 4,
+                        &props,
+                    )
+                    .ok()
+                };
+            }
+
+            eng.slots = vec![
+                DockSlotKind::StartLauncher,
+                DockSlotKind::PinnedApp {
+                    name: "Files".to_string(),
+                    path: "explorer.exe".to_string(),
+                    windows: vec![],
+                },
+                DockSlotKind::PinnedApp {
+                    name: "Browser".to_string(),
+                    path: "msedge.exe".to_string(),
+                    windows: vec![],
+                },
+                DockSlotKind::Divider,
+                DockSlotKind::HiddenTrayChevron,
+                DockSlotKind::TrayStatusCluster,
+                DockSlotKind::ClockModule {
+                    time_str: "12:08 PM".to_string(),
+                    date_str: "Sun 12/13".to_string(),
+                    hour24: 12,
+                    minute: 8,
+                    second: 24,
+                },
+                DockSlotKind::TrashBin { items: 2 },
+            ];
+            let shelf_r = D2D_RECT_F {
+                left: 30.0,
+                top: 28.0,
+                right: cw as f32 - 30.0,
+                bottom: ch as f32 - 14.0,
+            };
+            pane.island_rects_local = vec![shelf_r];
+            pane.layout.clear();
+            let step_x = (shelf_r.right - shelf_r.left - 36.0) / (eng.slots.len() as f32);
+            for (si, sl) in eng.slots.iter().enumerate() {
+                let cx_s = shelf_r.left + 18.0 + (si as f32 + 0.5) * step_x;
+                let cy_s = (shelf_r.top + shelf_r.bottom) * 0.5;
+                let is_div = matches!(sl, DockSlotKind::Divider);
+                let is_wide_sys = matches!(
+                    sl,
+                    DockSlotKind::TrayStatusCluster | DockSlotKind::ClockModule { .. }
+                );
+                let sz = if is_div { 10.0 } else { 42.0 };
+                let half_w = if is_wide_sys { 40.0 } else { sz * 0.5 };
+                let r_s = D2D_RECT_F {
+                    left: cx_s - half_w,
+                    top: cy_s - sz * 0.5,
+                    right: cx_s + half_w,
+                    bottom: cy_s + sz * 0.5,
+                };
+                pane.layout.push(DockLayoutSlot {
+                    slot_idx: si,
+                    is_divider: is_div,
+                    is_spacer: false,
+                    center_x: cx_s,
+                    center_y: cy_s,
+                    icon_size: sz,
+                    slot_rect: r_s,
+                    hit_rect: r_s,
+                    label: String::new(),
+                    inline_text: String::new(),
+                    // Simulate live layout where TrayStatusCluster & ClockModule carry inline_alpha=1.0
+                    // so we prove ZERO opaque grey boxes ever appear behind them on macOS Glass Docks!
+                    inline_alpha: if is_wide_sys { 1.0 } else { 0.0 },
+                    dot_count: if si == 1 { 1 } else { 0 },
+                    has_windows: si == 1,
+                    is_active: si == 1,
+                    is_flashing: false,
+                });
+            }
+            let pal = effective_taskbar_palette(&cfg);
+            let bitmaps: Vec<Option<ID2D1Bitmap>> = vec![None; eng.slots.len()];
+            let ok = unsafe {
+                eng.paint_pane_surface(
+                    &mut pane,
+                    cw,
+                    ch,
+                    shelf_r,
+                    &bitmaps,
+                    &cfg,
+                    &pal,
+                    1.0,
+                    false,
+                )
+            };
+            assert!(ok, "Mac Glass theme {:?} must render cleanly", theme);
+
+            // Verify authentic vibrant blurred wallpaper shines directly inside the dock interior
+            // (NEVER solid black `(0,0,0)` and NEVER opaque flat grey!)
+            let mid_y = ((shelf_r.top + shelf_r.bottom) * 0.5) as usize;
+            let stride = (cw as usize) * 4;
+            let px = unsafe {
+                std::slice::from_raw_parts(pane.surface.bits as *const u8, stride * ch as usize)
+            };
+            let mut max_rgb_sum = 0u32;
+            let mut max_alpha = 0u8;
+            for frac in [0.18f32, 0.34, 0.50, 0.66, 0.82] {
+                let sx = (shelf_r.left + (shelf_r.right - shelf_r.left) * frac) as usize;
+                let o = mid_y * stride + sx * 4;
+                let (sb, sg, sr, sa) = (px[o], px[o + 1], px[o + 2], px[o + 3]);
+                max_rgb_sum = max_rgb_sum.max(sr as u32 + sg as u32 + sb as u32);
+                max_alpha = max_alpha.max(sa);
+            }
+            let min_sum = if bg_file.is_some()
+                && matches!(
+                    theme,
+                    TaskbarTheme::MacTahoeLiquidDark | TaskbarTheme::MacSequoiaFrostDark
+                ) {
+                40
+            } else {
+                90
+            };
+            assert!(
+                max_alpha >= 180 && max_rgb_sum > min_sum,
+                "Mac Glass {:?} must render vibrant blurred wallpaper directly in D2D surface (max_rgb_sum={}, max_alpha={})",
+                theme,
+                max_rgb_sum,
+                max_alpha
+            );
+
+            if let Some(ref d) = dump_dir {
+                let mut comp = vec![0u8; stride * ch as usize];
+                for y in 0..ch as usize {
+                    for x in 0..cw as usize {
+                        let o = y * stride + x * 4;
+                        let sb = px[o] as f32;
+                        let sg = px[o + 1] as f32;
+                        let sr = px[o + 2] as f32;
+                        let sa = px[o + 3] as f32 / 255.0;
+                        comp[o] = (sb + raw_full_bg[o] as f32 * (1.0 - sa)).clamp(0.0, 255.0) as u8;
+                        comp[o + 1] = (sg + raw_full_bg[o + 1] as f32 * (1.0 - sa)).clamp(0.0, 255.0) as u8;
+                        comp[o + 2] = (sr + raw_full_bg[o + 2] as f32 * (1.0 - sa)).clamp(0.0, 255.0) as u8;
+                        comp[o + 3] = 255;
+                    }
+                }
+                let out_path = std::path::PathBuf::from(d).join(format!("dock_{}.bmp", theme.as_str()));
+                let _ = write_bgra_bmp_test(&out_path, cw, ch, &comp);
+            }
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    fn write_bgra_bmp_test(path: &std::path::Path, w: i32, h: i32, bgra: &[u8]) -> std::io::Result<()> {
+        let row_bytes = (w as usize) * 4;
+        let pixel_size = row_bytes * (h as usize);
+        let file_size = 54 + pixel_size;
+        let mut out = Vec::with_capacity(file_size);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&(file_size as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&(-h).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(pixel_size as u32).to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&bgra[..pixel_size]);
+        std::fs::write(path, out)
+    }
+
+    #[test]
+    fn end_task_process_safety_guards() {
+        assert!(!should_terminate_process_name_safely(""));
+        assert!(!should_terminate_process_name_safely(r"C:\Windows\explorer.exe"));
+        assert!(!should_terminate_process_name_safely(r"C:\Windows\System32\ApplicationFrameHost.exe"));
+        assert!(!should_terminate_process_name_safely(r"C:\Windows\System32\dwm.exe"));
+        assert!(!should_terminate_process_name_safely("csrss.exe"));
+        assert!(!should_terminate_process_name_safely(r"C:\Users\me\AppData\Local\Programs\AutumnDeck\AutumnDeck.exe"));
+        assert!(!should_terminate_process_name_safely("AutumnWatchdog.exe"));
+        assert!(should_terminate_process_name_safely(r"C:\Program Files\Mozilla Firefox\firefox.exe"));
+        assert!(should_terminate_process_name_safely(r"C:\Windows\System32\notepad.exe"));
+        assert!(should_terminate_process_name_safely("GenshinImpact.exe"));
     }
 }

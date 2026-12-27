@@ -827,14 +827,18 @@ thread_local! {
 pub fn evict_rt(rt: &ID2D1RenderTarget) {
     let key = rt.as_raw() as usize;
     RT_BITMAP_CACHE.with(|c| {
-        c.borrow_mut().entries.remove(&key);
+        if let Ok(mut store) = c.try_borrow_mut() {
+            store.entries.remove(&key);
+        }
     });
 }
 
 /// Evict all thread-local cached Direct2D PBR bitmaps/brushes/layers before COM teardown (`CoUninitialize`).
 pub fn evict_all() {
     RT_BITMAP_CACHE.with(|c| {
-        c.borrow_mut().entries.clear();
+        if let Ok(mut store) = c.try_borrow_mut() {
+            store.entries.clear();
+        }
     });
 }
 
@@ -845,7 +849,7 @@ unsafe fn get_or_create_bitmap(
     let key = rt.as_raw() as usize;
     let idx = mat as usize;
     let cached = RT_BITMAP_CACHE.with(|c| {
-        let mut store = c.borrow_mut();
+        let mut store = c.try_borrow_mut().ok()?;
         store.touch_get(key).and_then(|entry| entry.bitmaps[idx].clone())
     });
     if cached.is_some() {
@@ -874,9 +878,10 @@ unsafe fn get_or_create_bitmap(
         .ok()?;
 
     RT_BITMAP_CACHE.with(|c| {
-        let mut store = c.borrow_mut();
-        let entry = store.touch_or_insert(key);
-        entry.bitmaps[idx] = Some(bmp.clone());
+        if let Ok(mut store) = c.try_borrow_mut() {
+            let entry = store.touch_or_insert(key);
+            entry.bitmaps[idx] = Some(bmp.clone());
+        }
     });
     Some(bmp)
 }
@@ -888,7 +893,7 @@ unsafe fn get_or_create_bitmap_brush(
     let key = rt.as_raw() as usize;
     let idx = mat as usize;
     let cached = RT_BITMAP_CACHE.with(|c| {
-        let mut store = c.borrow_mut();
+        let mut store = c.try_borrow_mut().ok()?;
         store.touch_get(key).and_then(|entry| entry.brushes[idx].clone())
     });
     if cached.is_some() {
@@ -908,9 +913,10 @@ unsafe fn get_or_create_bitmap_brush(
         .CreateBitmapBrush(&bmp, Some(&bprops), Some(&brush_props))
         .ok()?;
     RT_BITMAP_CACHE.with(|c| {
-        let mut store = c.borrow_mut();
-        let entry = store.touch_or_insert(key);
-        entry.brushes[idx] = Some(brush.clone());
+        if let Ok(mut store) = c.try_borrow_mut() {
+            let entry = store.touch_or_insert(key);
+            entry.brushes[idx] = Some(brush.clone());
+        }
     });
     Some(brush)
 }
@@ -918,7 +924,7 @@ unsafe fn get_or_create_bitmap_brush(
 unsafe fn get_or_create_layer(rt: &ID2D1RenderTarget) -> Option<ID2D1Layer> {
     let key = rt.as_raw() as usize;
     let cached = RT_BITMAP_CACHE.with(|c| {
-        let mut store = c.borrow_mut();
+        let mut store = c.try_borrow_mut().ok()?;
         store.touch_get(key).and_then(|entry| entry.layer.clone())
     });
     if cached.is_some() {
@@ -926,9 +932,10 @@ unsafe fn get_or_create_layer(rt: &ID2D1RenderTarget) -> Option<ID2D1Layer> {
     }
     let layer = rt.CreateLayer(None).ok()?;
     RT_BITMAP_CACHE.with(|c| {
-        let mut store = c.borrow_mut();
-        let entry = store.touch_or_insert(key);
-        entry.layer = Some(layer.clone());
+        if let Ok(mut store) = c.try_borrow_mut() {
+            let entry = store.touch_or_insert(key);
+            entry.layer = Some(layer.clone());
+        }
     });
     Some(layer)
 }

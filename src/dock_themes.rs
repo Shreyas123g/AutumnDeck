@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RadialGradientBrush, ID2D1RenderTarget,
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
     D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES,
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_ROUND,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_ROUND, D2D1_COMBINE_MODE_EXCLUDE,
     D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
     D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
@@ -134,6 +134,20 @@ pub fn resolve_shelf_spec(cfg: &AppConfig) -> DockVisualSpec {
     if let Some(sh) = cfg.w_shelf.shape_override {
         s.shape = sh;
     }
+    // 3-Part horizontal alignment uses 3 floating pills (MultiIslandBar) on floating dock themes,
+    // while keeping Full-Edge Taskbar intact when a full-width bar layout is selected.
+    if cfg.mac_dock_three_part
+        && !matches!(
+            cfg.mac_dock_edge,
+            crate::config::MacDockEdge::Left | crate::config::MacDockEdge::Right
+        )
+        && s.layout != DockLayoutKind::FullEdgeTaskbar
+    {
+        s.layout = DockLayoutKind::MultiIslandBar;
+        if s.shape == DockShelfShape::FloatingZero {
+            s.shape = DockShelfShape::Pill;
+        }
+    }
     if let Some(art) = cfg.w_shelf.art_override {
         s.art = art;
     }
@@ -223,6 +237,10 @@ fn is_art_ambient_live(art: DockArtLayer) -> bool {
             | DockArtLayer::TourbillonNoir
             | DockArtLayer::OrbitalTelemetryDeck
             | DockArtLayer::PrismSpectral
+            | DockArtLayer::VacuumTubeHiFi
+            | DockArtLayer::SwissGuilloche
+            | DockArtLayer::CassetteDeck1984
+            | DockArtLayer::WarmLinenDusk
     )
 }
 
@@ -860,6 +878,91 @@ pub fn dock_palette(theme: TaskbarTheme) -> Option<ThemePalette> {
             ThemePalette::for_realistic_theme("golden_hour_horizon")
                 .unwrap_or_else(ThemePalette::autumn)
         }
+        // macOS Glass Docks (6 authentic Apple Tahoe 26, Sequoia 15 & VisionOS optical glass docks)
+        TaskbarTheme::MacTahoeLiquidClear => ThemePalette {
+            accent: (56, 152, 255),
+            accent_light: (255, 255, 255),
+            accent_deep: (26, 98, 212),
+            rim: (255, 255, 255),
+            text_primary: (20, 26, 38),
+            text_muted: (64, 78, 102),
+            glass_top: (255, 255, 255),
+            glass_bot: (234, 244, 255),
+            preview_a: (24, 118, 218),
+            preview_b: (72, 196, 232),
+            preview_c: (18, 72, 168),
+            swatches: [0xFFFFFF, 0x3898FF, 0xD8ECFF, 0x48C4E8, 0x1858B8],
+        },
+        TaskbarTheme::MacTahoeLiquidDark => ThemePalette {
+            accent: (122, 196, 255),
+            accent_light: (248, 252, 255),
+            accent_deep: (22, 64, 124),
+            rim: (238, 246, 255),
+            text_primary: (248, 251, 255),
+            text_muted: (184, 200, 224),
+            glass_top: (28, 36, 48),
+            glass_bot: (14, 18, 28),
+            preview_a: (10, 24, 54),
+            preview_b: (34, 82, 148),
+            preview_c: (8, 18, 36),
+            swatches: [0x1C2430, 0x7AC4FF, 0xEEF6FF, 0x225294, 0x0A1836],
+        },
+        TaskbarTheme::MacSequoiaFrostLight => ThemePalette {
+            accent: (10, 132, 255),
+            accent_light: (255, 255, 255),
+            accent_deep: (24, 88, 186),
+            rim: (255, 255, 255),
+            text_primary: (22, 26, 34),
+            text_muted: (72, 82, 98),
+            glass_top: (255, 255, 255),
+            glass_bot: (240, 244, 252),
+            preview_a: (42, 118, 152),
+            preview_b: (116, 178, 132),
+            preview_c: (28, 84, 116),
+            swatches: [0xFFFFFF, 0x0A84FF, 0x74B284, 0x2A7698, 0x161A22],
+        },
+        TaskbarTheme::MacSequoiaFrostDark => ThemePalette {
+            accent: (100, 210, 255),
+            accent_light: (244, 248, 255),
+            accent_deep: (32, 72, 128),
+            rim: (228, 236, 248),
+            text_primary: (246, 248, 252),
+            text_muted: (176, 186, 202),
+            glass_top: (42, 44, 52),
+            glass_bot: (26, 28, 34),
+            preview_a: (18, 34, 48),
+            preview_b: (48, 86, 76),
+            preview_c: (12, 22, 32),
+            swatches: [0x262830, 0x64D2FF, 0xE4ECF8, 0x30564C, 0x121620],
+        },
+        TaskbarTheme::MacTahoeTintedGlass => ThemePalette {
+            accent: (132, 188, 255),
+            accent_light: (252, 254, 255),
+            accent_deep: (66, 94, 186),
+            rim: (244, 248, 255),
+            text_primary: (246, 250, 255),
+            text_muted: (186, 202, 226),
+            glass_top: (58, 86, 146),
+            glass_bot: (36, 52, 102),
+            preview_a: (82, 56, 172),
+            preview_b: (218, 104, 168),
+            preview_c: (44, 96, 198),
+            swatches: [0x84BCFF, 0xDA68A8, 0x5238AC, 0x2C60C6, 0xF4F8FF],
+        },
+        TaskbarTheme::MacVisionOpticalGlass => ThemePalette {
+            accent: (255, 255, 255),
+            accent_light: (255, 255, 255),
+            accent_deep: (96, 138, 198),
+            rim: (255, 255, 255),
+            text_primary: (248, 251, 255),
+            text_muted: (198, 210, 228),
+            glass_top: (236, 242, 252),
+            glass_bot: (212, 224, 242),
+            preview_a: (32, 62, 108),
+            preview_b: (102, 146, 198),
+            preview_c: (20, 40, 74),
+            swatches: [0xECF2FC, 0xFFFFFF, 0x6692C6, 0x203E6C, 0x14284A],
+        },
         // Clean & Minimal (20 authentic Windhawk-inspired animated Virtual Docks)
         TaskbarTheme::Os26LiquidGlassLight => ThemePalette {
             accent: (42, 124, 232),
@@ -1184,6 +1287,139 @@ fn native_fx_dock_spec(
 
 pub fn dock_spec(theme: TaskbarTheme) -> DockVisualSpec {
     match theme {
+        // macOS Glass Docks (6 authentic Apple Tahoe 26, Sequoia 15 & VisionOS optical glass docks)
+        TaskbarTheme::MacTahoeLiquidClear => DockVisualSpec {
+            layout: DockLayoutKind::FishEyeShelf,
+            shape: DockShelfShape::Pill,
+            indicator: DockIndicatorStyle::CircleDot,
+            art: DockArtLayer::MacTahoeGlass,
+            bg_top: (255, 255, 255),
+            bg_mid: (244, 249, 255),
+            bg_bot: (234, 243, 255),
+            bg_alpha_bias: 0.14,
+            rim_outer: (255, 255, 255, 0.74),
+            rim_inner: (255, 255, 255, 0.24),
+            divider: (22, 28, 40, 0.22),
+            dot_active: (24, 30, 42),
+            dot_idle: (78, 88, 106),
+            dot_glow: (126, 206, 255),
+            tip_bg: (246, 250, 255, 0.88),
+            tip_border: (255, 255, 255, 0.78),
+            tip_fg: (20, 26, 38, 0.98),
+            ambient_animated: false,
+            light_mode_paper: true,
+            mechanical_lift: false,
+        },
+        TaskbarTheme::MacTahoeLiquidDark => DockVisualSpec {
+            layout: DockLayoutKind::FishEyeShelf,
+            shape: DockShelfShape::Pill,
+            indicator: DockIndicatorStyle::CircleDot,
+            art: DockArtLayer::MacTahoeGlass,
+            bg_top: (26, 30, 40),
+            bg_mid: (16, 19, 27),
+            bg_bot: (11, 14, 21),
+            bg_alpha_bias: 0.42,
+            rim_outer: (244, 249, 255, 0.48),
+            rim_inner: (255, 255, 255, 0.16),
+            divider: (244, 248, 255, 0.22),
+            dot_active: (246, 250, 255),
+            dot_idle: (178, 190, 208),
+            dot_glow: (132, 202, 255),
+            tip_bg: (22, 26, 36, 0.90),
+            tip_border: (232, 244, 255, 0.42),
+            tip_fg: (248, 251, 255, 0.98),
+            ambient_animated: false,
+            light_mode_paper: false,
+            mechanical_lift: false,
+        },
+        TaskbarTheme::MacSequoiaFrostLight => DockVisualSpec {
+            layout: DockLayoutKind::FishEyeShelf,
+            shape: DockShelfShape::Pill,
+            indicator: DockIndicatorStyle::CircleDot,
+            art: DockArtLayer::MacTahoeGlass,
+            bg_top: (255, 255, 255),
+            bg_mid: (246, 249, 253),
+            bg_bot: (238, 242, 249),
+            bg_alpha_bias: 0.34,
+            rim_outer: (255, 255, 255, 0.48),
+            rim_inner: (255, 255, 255, 0.22),
+            divider: (26, 32, 44, 0.22),
+            dot_active: (24, 30, 42),
+            dot_idle: (84, 94, 110),
+            dot_glow: (82, 158, 255),
+            tip_bg: (248, 250, 254, 0.92),
+            tip_border: (218, 228, 242, 0.74),
+            tip_fg: (22, 26, 34, 0.98),
+            ambient_animated: false,
+            light_mode_paper: true,
+            mechanical_lift: false,
+        },
+        TaskbarTheme::MacSequoiaFrostDark => DockVisualSpec {
+            layout: DockLayoutKind::FishEyeShelf,
+            shape: DockShelfShape::Pill,
+            indicator: DockIndicatorStyle::CircleDot,
+            art: DockArtLayer::MacTahoeGlass,
+            bg_top: (38, 40, 46),
+            bg_mid: (28, 30, 36),
+            bg_bot: (20, 22, 27),
+            bg_alpha_bias: 0.48,
+            rim_outer: (255, 255, 255, 0.22),
+            rim_inner: (255, 255, 255, 0.10),
+            divider: (242, 246, 252, 0.22),
+            dot_active: (244, 248, 252),
+            dot_idle: (172, 180, 194),
+            dot_glow: (116, 204, 255),
+            tip_bg: (30, 32, 38, 0.92),
+            tip_border: (255, 255, 255, 0.26),
+            tip_fg: (246, 248, 252, 0.98),
+            ambient_animated: false,
+            light_mode_paper: false,
+            mechanical_lift: false,
+        },
+        TaskbarTheme::MacTahoeTintedGlass => DockVisualSpec {
+            layout: DockLayoutKind::FishEyeShelf,
+            shape: DockShelfShape::Pill,
+            indicator: DockIndicatorStyle::CircleDot,
+            art: DockArtLayer::MacTahoeGlass,
+            bg_top: (68, 92, 168),
+            bg_mid: (48, 66, 134),
+            bg_bot: (32, 46, 102),
+            bg_alpha_bias: 0.28,
+            rim_outer: (248, 252, 255, 0.62),
+            rim_inner: (255, 255, 255, 0.20),
+            divider: (248, 252, 255, 0.24),
+            dot_active: (248, 251, 255),
+            dot_idle: (196, 214, 242),
+            dot_glow: (158, 216, 255),
+            tip_bg: (26, 36, 58, 0.88),
+            tip_border: (236, 246, 255, 0.52),
+            tip_fg: (248, 251, 255, 0.98),
+            ambient_animated: false,
+            light_mode_paper: false,
+            mechanical_lift: false,
+        },
+        TaskbarTheme::MacVisionOpticalGlass => DockVisualSpec {
+            layout: DockLayoutKind::FishEyeShelf,
+            shape: DockShelfShape::Pill,
+            indicator: DockIndicatorStyle::CircleDot,
+            art: DockArtLayer::MacTahoeGlass,
+            bg_top: (196, 204, 218),
+            bg_mid: (158, 166, 182),
+            bg_bot: (128, 136, 152),
+            bg_alpha_bias: 0.28,
+            rim_outer: (255, 255, 255, 0.72),
+            rim_inner: (255, 255, 255, 0.26),
+            divider: (255, 255, 255, 0.26),
+            dot_active: (255, 255, 255),
+            dot_idle: (218, 226, 240),
+            dot_glow: (190, 224, 255),
+            tip_bg: (42, 48, 60, 0.88),
+            tip_border: (255, 255, 255, 0.58),
+            tip_fg: (248, 251, 255, 0.98),
+            ambient_animated: false,
+            light_mode_paper: false,
+            mechanical_lift: false,
+        },
         // Clean & Minimal (20 authentic Windhawk-inspired animated Virtual Docks)
         TaskbarTheme::Os26LiquidGlassLight => DockVisualSpec {
             layout: DockLayoutKind::FishEyeShelf,
@@ -3203,7 +3439,9 @@ pub struct DockBackdropGuard;
 impl Drop for DockBackdropGuard {
     fn drop(&mut self) {
         ACTIVE_DOCK_BACKDROP.with(|c| {
-            *c.borrow_mut() = None;
+            if let Ok(mut b) = c.try_borrow_mut() {
+                *b = None;
+            }
         });
         ACTIVE_LIVE_HW_BLUR.with(|c| c.set(false));
         ACTIVE_DOCK_TINT_ALPHA.with(|c| c.set(None));
@@ -3223,7 +3461,9 @@ pub fn bind_active_dock_backdrop_ex(
     live_hw_blur: bool,
 ) -> DockBackdropGuard {
     ACTIVE_DOCK_BACKDROP.with(|c| {
-        *c.borrow_mut() = ctx;
+        if let Ok(mut b) = c.try_borrow_mut() {
+            *b = ctx;
+        }
     });
     ACTIVE_LIVE_HW_BLUR.with(|c| c.set(live_hw_blur));
     ACTIVE_DOCK_TINT_ALPHA.with(|c| c.set(None));
@@ -3258,7 +3498,9 @@ pub fn bind_active_dock_backdrop_wp(
     wp_tint: Option<DockWallpaperTint>,
 ) -> DockBackdropGuard {
     ACTIVE_DOCK_BACKDROP.with(|c| {
-        *c.borrow_mut() = ctx;
+        if let Ok(mut b) = c.try_borrow_mut() {
+            *b = ctx;
+        }
     });
     ACTIVE_LIVE_HW_BLUR.with(|c| c.set(live_hw_blur));
     ACTIVE_DOCK_TINT_ALPHA.with(|c| c.set(Some(tint_alpha)));
@@ -3279,7 +3521,7 @@ pub fn is_live_hw_blur_active() -> bool {
 
 #[inline]
 pub fn has_active_dock_backdrop() -> bool {
-    ACTIVE_DOCK_BACKDROP.with(|c| c.borrow().is_some())
+    ACTIVE_DOCK_BACKDROP.with(|c| c.try_borrow().map(|b| b.is_some()).unwrap_or(false))
 }
 
 #[inline]
@@ -3366,7 +3608,7 @@ pub unsafe fn draw_backdrop_blurred_rrect(
     if is_live_hw_blur_active() {
         return true;
     }
-    let ctx_opt = ACTIVE_DOCK_BACKDROP.with(|c| c.borrow().clone());
+    let ctx_opt = ACTIVE_DOCK_BACKDROP.with(|c| c.try_borrow().ok().and_then(|g| g.clone()));
     let Some(ctx) = ctx_opt else {
         return false;
     };
@@ -3433,7 +3675,7 @@ pub unsafe fn draw_backdrop_blurred_ellipse(
     if is_live_hw_blur_active() {
         return true;
     }
-    let ctx_opt = ACTIVE_DOCK_BACKDROP.with(|c| c.borrow().clone());
+    let ctx_opt = ACTIVE_DOCK_BACKDROP.with(|c| c.try_borrow().ok().and_then(|g| g.clone()));
     let Some(ctx) = ctx_opt else {
         return false;
     };
@@ -3560,6 +3802,77 @@ pub unsafe fn draw_macos_soft_shadow_alpha(
     alpha_mul: f32,
 ) {
     draw_macos_soft_shadow_rt(rt, br, r, rad, is_circle, is_light, u, alpha_mul);
+}
+
+/// True Apple macOS Sequoia / Tahoe exterior floating drop shadow:
+/// Uses `D2D1_COMBINE_MODE_EXCLUDE` so every diffused ambient & contact occlusion shadow ring is
+/// painted STRICTLY OUTSIDE the glass pill — leaving the transparent glass interior 100% pure and
+/// crystal-clear (zero muddy dark fog underneath transparent glass!).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_macos_exterior_shadow(
+    rt: &ID2D1DCRenderTarget,
+    d2d: Option<&ID2D1Factory>,
+    br: &ID2D1SolidColorBrush,
+    r: D2D_RECT_F,
+    rad: f32,
+    is_light: bool,
+    u: f32,
+    alpha_mul: f32,
+) {
+    let am = alpha_mul.clamp(0.0, 1.0);
+    if am <= 0.01 {
+        return;
+    }
+    let Some(f) = d2d else {
+        draw_macos_soft_shadow_rt(rt, br, r, rad, false, is_light, u, am * 0.35);
+        return;
+    };
+    let inner_rr = D2D1_ROUNDED_RECT {
+        rect: r,
+        radiusX: rad,
+        radiusY: rad,
+    };
+    let Ok(inner_geo) = f.CreateRoundedRectangleGeometry(&inner_rr) else {
+        return;
+    };
+    let k = (if is_light { 0.72 } else { 1.15 }) * am;
+    // Multi-tiered Apple shadow stack: wide diffused ambient + medium lift + crisp contact shadow
+    let passes = [
+        (8.5 * u, 6.2 * u, 0.036 * k),
+        (5.4 * u, 4.2 * u, 0.064 * k),
+        (3.0 * u, 2.5 * u, 0.098 * k),
+        (1.3 * u, 1.3 * u, 0.145 * k),
+        (0.5 * u, 0.7 * u, 0.165 * k),
+    ];
+    for &(ex, dy, a) in &passes {
+        let out_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: r.left - ex * 0.72,
+                top: r.top - ex * 0.20 + dy,
+                right: r.right + ex * 0.72,
+                bottom: r.bottom + ex * 0.68 + dy,
+            },
+            radiusX: rad + ex * 0.42,
+            radiusY: rad + ex * 0.42,
+        };
+        let Ok(out_geo) = f.CreateRoundedRectangleGeometry(&out_rr) else {
+            continue;
+        };
+        let Ok(ring) = f.CreatePathGeometry() else {
+            continue;
+        };
+        let Ok(sink) = ring.Open() else {
+            continue;
+        };
+        let ok = out_geo
+            .CombineWithGeometry(&inner_geo, D2D1_COMBINE_MODE_EXCLUDE, None, 0.25, &sink)
+            .is_ok();
+        let _ = sink.Close();
+        if ok {
+            br.SetColor(&rgba(0, 0, 0, a));
+            rt.FillGeometry(&ring, br, None);
+        }
+    }
 }
 
 /// Photorealistic 5-stop vertical Fresnel optical glass rim (bright curved top catchlight,
@@ -3765,6 +4078,120 @@ pub unsafe fn draw_fresnel_glass_rim_tinted(
     );
 }
 
+/// Authentic Apple macOS 26 Tahoe (Liquid Glass) & macOS 15 Sequoia (Frosted Glass) optical rim.
+/// Draws a single razor-crisp 1px specular glass edge with diagonal corner light catch (Tahoe/VisionOS)
+/// or whisper-thin hairline edge (Sequoia) — ZERO chunky double-walled borders or thick plastic stripes!
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_authentic_macos_glass_rim(
+    rt: &ID2D1DCRenderTarget,
+    br: &ID2D1SolidColorBrush,
+    r: D2D_RECT_F,
+    rad: f32,
+    theme: TaskbarTheme,
+    is_light: bool,
+    u: f32,
+    alpha_mul: f32,
+) {
+    let am = alpha_mul.clamp(0.0, 1.0);
+    if am <= 0.01 {
+        return;
+    }
+    let is_sequoia = matches!(
+        theme,
+        TaskbarTheme::MacSequoiaFrostLight | TaskbarTheme::MacSequoiaFrostDark
+    );
+
+    // 1) Whisper-thin exterior separation hairline so glass stays crisp over both white & dark windows
+    let outer_rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: r.left - 0.5 * u,
+            top: r.top - 0.5 * u,
+            right: r.right + 0.5 * u,
+            bottom: r.bottom + 0.5 * u,
+        },
+        radiusX: rad + 0.5 * u,
+        radiusY: rad + 0.5 * u,
+    };
+    let outer_dark_a = if is_sequoia {
+        if is_light { 0.13 } else { 0.30 }
+    } else if is_light {
+        0.09
+    } else {
+        0.24
+    };
+    br.SetColor(&rgba(0, 0, 0, outer_dark_a * am));
+    rt.DrawRoundedRectangle(&outer_rr, br, 0.65 * u, None);
+
+    let rim_rr = D2D1_ROUNDED_RECT {
+        rect: r,
+        radiusX: rad,
+        radiusY: rad,
+    };
+
+    if is_sequoia {
+        // Authentic macOS 15 Sequoia: single crisp hairline border (no thick Liquid Glass glow)
+        let top_a = if is_light { 0.48 } else { 0.21 };
+        let mid_a = if is_light { 0.34 } else { 0.12 };
+        let bot_a = if is_light { 0.28 } else { 0.15 };
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.00, color: rgba(255, 255, 255, top_a * am) },
+            D2D1_GRADIENT_STOP { position: 0.50, color: rgba(244, 248, 255, mid_a * am) },
+            D2D1_GRADIENT_STOP { position: 1.00, color: rgba(255, 255, 255, bot_a * am) },
+        ];
+        let cx = (r.left + r.right) * 0.5;
+        if let Some(g) = create_grad(
+            rt,
+            Vector2 { X: cx, Y: r.top },
+            Vector2 { X: cx, Y: r.bottom },
+            &stops,
+        ) {
+            rt.DrawRoundedRectangle(&rim_rr, &g, 0.85 * u, None);
+        }
+        return;
+    }
+
+    // 2) Authentic macOS 26 Tahoe / visionOS single razor-thin 1px optical specular rim:
+    //    Diagonal + vertical grazing-angle sheen catching extra light on curved top-left & bottom-right corners.
+    let (hi_a, mid_a, lo_a) = match theme {
+        TaskbarTheme::MacTahoeLiquidClear => (0.68, 0.26, 0.48),
+        TaskbarTheme::MacVisionOpticalGlass => (0.76, 0.30, 0.54),
+        TaskbarTheme::MacTahoeTintedGlass => (0.58, 0.22, 0.40),
+        _ => (0.46, 0.16, 0.32), // MacTahoeLiquidDark: refined smoked obsidian glass edge
+    };
+    let vert_stops = [
+        D2D1_GRADIENT_STOP { position: 0.00, color: rgba(255, 255, 255, hi_a * am) },
+        D2D1_GRADIENT_STOP { position: 0.22, color: rgba(244, 250, 255, (hi_a * 0.56) * am) },
+        D2D1_GRADIENT_STOP { position: 0.52, color: rgba(232, 244, 255, mid_a * am) },
+        D2D1_GRADIENT_STOP { position: 0.80, color: rgba(242, 248, 255, (lo_a * 0.64) * am) },
+        D2D1_GRADIENT_STOP { position: 1.00, color: rgba(255, 255, 255, lo_a * am) },
+    ];
+    let cx = (r.left + r.right) * 0.5;
+    if let Some(vg) = create_grad(
+        rt,
+        Vector2 { X: cx, Y: r.top },
+        Vector2 { X: cx, Y: r.bottom },
+        &vert_stops,
+    ) {
+        rt.DrawRoundedRectangle(&rim_rr, &vg, 1.0 * u, None);
+    }
+
+    // 3) Subtle diagonal corner-glint refraction (Apple Liquid Glass signature top-left & bottom-right catch)
+    let diag_stops = [
+        D2D1_GRADIENT_STOP { position: 0.00, color: rgba(255, 255, 255, (hi_a * 0.42) * am) },
+        D2D1_GRADIENT_STOP { position: 0.14, color: rgba(255, 255, 255, 0.0) },
+        D2D1_GRADIENT_STOP { position: 0.86, color: rgba(255, 255, 255, 0.0) },
+        D2D1_GRADIENT_STOP { position: 1.00, color: rgba(248, 252, 255, (lo_a * 0.44) * am) },
+    ];
+    if let Some(dg) = create_grad(
+        rt,
+        Vector2 { X: r.left, Y: r.top },
+        Vector2 { X: r.right, Y: r.bottom },
+        &diag_stops,
+    ) {
+        rt.DrawRoundedRectangle(&rim_rr, &dg, 1.05 * u, None);
+    }
+}
+
 /// Relative perceptual luminance in `0.0..=1.0` (ITU-R BT.709).
 pub fn rgb_luma(c: (u8, u8, u8)) -> f32 {
     (0.2126 * c.0 as f32 + 0.7152 * c.1 as f32 + 0.0722 * c.2 as f32) / 255.0
@@ -3809,16 +4236,34 @@ pub fn effective_dock_surface_luma(
     } else if spec.shape == DockShelfShape::FloatingZero || shelf_card_k <= 0.01 || glass_gate <= 0.01 {
         (wallpaper_rgb, 0.0)
     } else {
-        let is_clean_glass = matches!(
-            spec.art,
-            DockArtLayer::LiquidGlassRefract
-                | DockArtLayer::CleanFrost
-                | DockArtLayer::LuminosityBloom
-        ) || matches!(
-            cfg.tb_theme,
-            TaskbarTheme::Os26LiquidGlassLight | TaskbarTheme::Os26LiquidGlassDark
-        );
-        let a = if is_clean_glass {
+        let is_mac_tahoe = spec.art == DockArtLayer::MacTahoeGlass || cfg.tb_theme.is_mac_glass();
+        let is_clean_glass = is_mac_tahoe
+            || matches!(
+                spec.art,
+                DockArtLayer::LiquidGlassRefract
+                    | DockArtLayer::CleanFrost
+                    | DockArtLayer::LuminosityBloom
+            )
+            || matches!(
+                cfg.tb_theme,
+                TaskbarTheme::Os26LiquidGlassLight | TaskbarTheme::Os26LiquidGlassDark
+            );
+        let a = if is_mac_tahoe {
+            // macOS Glass uses real GPU Windows.UI.Composition HostBackdropBrush -> GaussianBlur ->
+            // Saturation (zero Win11 Acrylic milky washout!): match the exact Direct2D glaze curve
+            // + subtle upper optical sheen so text/tray ink adapts cleanly over ANY wallpaper!
+            let t_user = (cfg.tint_alpha as f32 / 255.0).clamp(0.0, 1.0);
+            let preset_t = (cfg.tb_theme.preview_preset().2 as f32 / 255.0).max(0.18);
+            let tint_scale = (t_user / preset_t).clamp(0.42, 1.75);
+            let card_scale = (shelf_card_k / 0.85).clamp(0.0, 1.18);
+            let sheen_lift = if cfg.tb_theme == TaskbarTheme::MacTahoeLiquidClear {
+                0.02 * shelf_card_k
+            } else {
+                0.0
+            };
+            ((spec.bg_alpha_bias * tint_scale * card_scale + sheen_lift) * glass_gate)
+                .clamp(0.0, 0.78)
+        } else if is_clean_glass {
             let glass_curve = if shelf_card_k <= 0.20 {
                 let u0 = (shelf_card_k / 0.20).clamp(0.0, 1.0);
                 0.025 + 0.105 * u0
@@ -3850,7 +4295,7 @@ pub fn effective_dock_surface_luma(
                 base_a
             }
         };
-        let bg = if cfg.tb_match_wallpaper {
+        let bg = if cfg.tb_match_wallpaper || cfg.tb_theme == TaskbarTheme::MacTahoeTintedGlass {
             let prof = crate::theme::resolve_wallpaper_profile(cfg);
             let (_, gm, _) = prof.glass_gradient_for_edge(cfg.mac_dock_edge, spec.light_mode_paper);
             gm
@@ -3889,10 +4334,10 @@ pub fn ensure_readable_ink(
         return (fg, muted);
     }
     let fg_luma = rgb_luma(fg);
-    if bg_luma < 0.46 && fg_luma < 0.45 {
-        ((246, 250, 255), (196, 210, 232))
-    } else if bg_luma > 0.56 && fg_luma > 0.58 {
-        ((20, 28, 42), (72, 86, 108))
+    if bg_luma < 0.49 && fg_luma < 0.50 {
+        ((248, 251, 255), (206, 218, 236))
+    } else if bg_luma >= 0.51 && fg_luma > 0.52 {
+        ((18, 24, 34), (62, 74, 94))
     } else {
         (fg, muted)
     }
@@ -4694,7 +5139,18 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
                 .clamp(2.0 * u, 12.0 * u)
                 .min(min_dim * 0.34),
             DockShelfShape::Pill => {
-                if cfg.tb_theme.uses_clean_dock_architecture() && live_hw && !is_preview {
+                if cfg.tb_theme.is_mac_glass() {
+                    // Authentic Apple macOS Tahoe 26 (deep 24px pill) / Sequoia 15 (sleek 16px rounded rect) /
+                    // VisionOS (28px stadium) curve — GPU CompositionRoundedRectangleGeometry matches exactly!
+                    let (min_r, max_r) = if is_preview {
+                        (4.0 * u, 14.0 * u)
+                    } else {
+                        (12.0 * u, 30.0 * u)
+                    };
+                    (cfg.corner_radius as f32 * u)
+                        .clamp(min_r, max_r)
+                        .min(min_dim * 0.48)
+                } else if cfg.tb_theme.uses_clean_dock_architecture() && live_hw && !is_preview {
                     // Authentic MacBook Pro squircle dock radius (cleanly encloses hardware DWMWCP_ROUND Acrylic!)
                     (cfg.corner_radius as f32 * u)
                         .clamp(0.0, 16.0 * u)
@@ -4830,12 +5286,15 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
         return;
     }
 
-    let is_clean_glass_art = matches!(
-        spec.art,
-        DockArtLayer::LiquidGlassRefract
-            | DockArtLayer::CleanFrost
-            | DockArtLayer::LuminosityBloom
-    );
+    let is_mac_tahoe_glass =
+        spec.art == DockArtLayer::MacTahoeGlass || cfg.tb_theme.is_mac_glass();
+    let is_clean_glass_art = is_mac_tahoe_glass
+        || matches!(
+            spec.art,
+            DockArtLayer::LiquidGlassRefract
+                | DockArtLayer::CleanFrost
+                | DockArtLayer::LuminosityBloom
+        );
     let is_os26_rail = matches!(
         cfg.tb_theme,
         TaskbarTheme::Os26LiquidGlassLight | TaskbarTheme::Os26LiquidGlassDark
@@ -4858,7 +5317,17 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
                 };
                 rt.FillRoundedRectangle(&sh_rr, br);
             } else if is_clean_glass_art {
-                draw_macos_soft_shadow_alpha(rt, br, shelf_r, rad, false, spec.light_mode_paper, u, shelf_vis);
+                // Strictly exterior macOS floating shadow (ZERO black fog underneath transparent glass!)
+                draw_macos_exterior_shadow(
+                    rt,
+                    d2d,
+                    br,
+                    shelf_r,
+                    rad,
+                    spec.light_mode_paper,
+                    u,
+                    shelf_vis,
+                );
             } else {
                 let shadow_col = if spec.light_mode_paper { 0.22 } else { 0.14 };
                 for (expand, a) in [(5.0 * u, shadow_col), (2.2 * u, shadow_col + 0.11)] {
@@ -4882,27 +5351,51 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
         // when hardware DWM blur is not active (e.g. static preview or software fallback), only above 20%
         // and never when the user explicitly selects Clear Glass (`SurfaceMode::ClearTint`)!
         let mut has_live_blur = false;
+        let blur_min_k = if is_mac_tahoe_glass { 0.08 } else { 0.20 };
         if is_clean_glass_art
             && !is_clear_surface
             && !is_preview
             && !live_hw
-            && shelf_card_k > 0.20
+            && shelf_card_k > blur_min_k
             && shelf_vis > 0.01
         {
-            let (lens_z, blur_base) = if cfg.tb_theme == TaskbarTheme::LiquidGlassClear {
+            let (lens_z, blur_base) = if is_mac_tahoe_glass {
+                match cfg.tb_theme {
+                    TaskbarTheme::MacTahoeLiquidClear | TaskbarTheme::MacTahoeTintedGlass => (0.94, 0.84),
+                    TaskbarTheme::MacTahoeLiquidDark => (0.95, 0.84),
+                    TaskbarTheme::MacSequoiaFrostLight | TaskbarTheme::MacSequoiaFrostDark => (0.985, 0.88),
+                    _ => (0.97, 0.88),
+                }
+            } else if cfg.tb_theme == TaskbarTheme::LiquidGlassClear {
                 (0.88, 0.88)
             } else if is_os26_rail {
                 (0.95, 0.80)
             } else {
                 (0.97, 0.84)
             };
-            let blur_op = (((shelf_card_k - 0.20) / 0.80).clamp(0.0, 1.0) * blur_base * glass_gate)
+            let span_k = (1.0 - blur_min_k).max(0.1);
+            let blur_op = (((shelf_card_k - blur_min_k) / span_k).clamp(0.0, 1.0) * blur_base * glass_gate)
                 .clamp(0.0, 0.92);
             has_live_blur = draw_backdrop_blurred_rrect(rt, d2d, shelf_r, rad, lens_z, blur_op);
         }
 
         let t_user = (cfg.tint_alpha as f32 / 255.0).clamp(0.0, 1.0);
-        let mut base_a = if is_clean_glass_art || is_os26_rail {
+        let mut base_a = if is_mac_tahoe_glass && !has_custom_fill {
+            // Authentic Apple macOS Tahoe 26 / Sequoia 15 / VisionOS optical glass opacity curve:
+            // stays crystal-clear & genuinely translucent over screen-aligned 3-pass Gaussian blur
+            // (or live open windows / 3D shaders when `!has_live_blur`), zero chalky white wash!
+            let preset_t = (cfg.tb_theme.preview_preset().2 as f32 / 255.0).max(0.18);
+            let tint_scale = (t_user / preset_t).clamp(0.40, 1.75);
+            let card_scale = shelf_card_k.clamp(0.0, 1.0);
+            let clear_k = if is_clear_surface { 0.72 } else { 1.0 };
+            let no_blur_lift = if !has_live_blur && !is_preview {
+                0.08 * card_scale * glass_gate
+            } else {
+                0.0
+            };
+            (spec.bg_alpha_bias * tint_scale * card_scale * clear_k * glass_gate + no_blur_lift)
+                .clamp(0.02, 0.72)
+        } else if is_clean_glass_art || is_os26_rail {
             if is_clear_surface && !has_custom_fill && cfg.tb_theme == TaskbarTheme::AutumnCrystal {
                 // Pure crystal transparency for AutumnCrystal: 0% tint = truly invisible pane (desktop shows sharp!)
                 // scaling smoothly as the user raises tint_alpha or switches to Acrylic/Blur.
@@ -4954,7 +5447,9 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
             let c = unpack_rgb(c_rgb);
             base_a = base_a.max((0.28 + 0.62 * shelf_card_k) * glass_gate).clamp(0.02, 0.94);
             (shade_rgb(c, 16), c, shade_rgb(c, -18))
-        } else if cfg.tb_match_wallpaper {
+        } else if cfg.tb_match_wallpaper
+            || (cfg.tb_theme == TaskbarTheme::MacTahoeTintedGlass && !is_preview)
+        {
             let prof = crate::theme::resolve_wallpaper_profile(cfg);
             prof.glass_gradient_for_edge(cfg.mac_dock_edge, spec.light_mode_paper)
         } else if is_os26_rail {
@@ -5012,6 +5507,15 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
 
     if show_art && art_vis > 0.01 {
         let clip_layer = push_shelf_clip(rt, d2d, shelf_r, rad, spec.shape, cut);
+        let eff_art_vis = if matches!(
+            cfg.tb_theme,
+            TaskbarTheme::MacSequoiaFrostLight | TaskbarTheme::MacSequoiaFrostDark
+        ) {
+            // Authentic macOS 15 Sequoia is pure smooth frosted glass (no heavy Tahoe lens sheen)
+            art_vis * (0.12 + 0.35 * hover_mix)
+        } else {
+            art_vis
+        };
         draw_internal_art(
             rt,
             br,
@@ -5022,7 +5526,7 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
             cursor_axis_norm,
             is_vertical,
             u,
-            art_vis,
+            eff_art_vis,
             wp_match_pal,
         );
         // Live optical click-ripple wave across refractive glass & clean frost shelves
@@ -5030,7 +5534,8 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
             if rip_t < 1.0
                 && matches!(
                     spec.art,
-                    DockArtLayer::LiquidGlassRefract
+                    DockArtLayer::MacTahoeGlass
+                        | DockArtLayer::LiquidGlassRefract
                         | DockArtLayer::CleanFrost
                         | DockArtLayer::LuminosityBloom
                 )
@@ -5086,27 +5591,37 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
     }
 
     if show_rim && rim_vis > 0.01 {
-        if is_clean_glass_art
+        if is_mac_tahoe_glass && spec.layout != DockLayoutKind::FullEdgeTaskbar {
+            // Authentic macOS 26 Tahoe / Sequoia 15 / visionOS razor-clean 1px glass edge
+            draw_authentic_macos_glass_rim(
+                rt,
+                br,
+                shelf_r,
+                rad,
+                cfg.tb_theme,
+                spec.light_mode_paper,
+                u,
+                rim_vis,
+            );
+        } else if is_clean_glass_art
             && cfg.tb_theme.is_clean_minimal()
             && spec.layout != DockLayoutKind::FullEdgeTaskbar
         {
             if cfg.amber_border || shelf_vis > 0.01 {
-                // Authentic macOS physical glass dual-hairline bevel:
-                // 1) Razor-thin dark outer separation stroke around the glass pane
                 let outer_rr = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
-                        left: shelf_r.left - 0.5 * u,
-                        top: shelf_r.top - 0.5 * u,
-                        right: shelf_r.right + 0.5 * u,
-                        bottom: shelf_r.bottom + 0.5 * u,
+                        left: shelf_r.left - 0.55 * u,
+                        top: shelf_r.top - 0.55 * u,
+                        right: shelf_r.right + 0.55 * u,
+                        bottom: shelf_r.bottom + 0.55 * u,
                     },
-                    radiusX: rad + 0.5 * u,
-                    radiusY: rad + 0.5 * u,
+                    radiusX: rad + 0.55 * u,
+                    radiusY: rad + 0.55 * u,
                 };
-                br.SetColor(&rgba(0, 0, 0, (if spec.light_mode_paper { 0.14 } else { 0.30 }) * rim_vis));
+                let outer_dark_a = if spec.light_mode_paper { 0.14 } else { 0.30 };
+                br.SetColor(&rgba(0, 0, 0, outer_dark_a * rim_vis));
                 rt.DrawRoundedRectangle(&outer_rr, br, 0.85 * u, None);
 
-                // 2) Luminous inner Fresnel specular edge (tinted with wallpaper or Custom Accent when active!)
                 let boost = if is_os26_rail {
                     0.76
                 } else if cfg.tb_theme == TaskbarTheme::LiquidGlassClear {
@@ -5124,6 +5639,11 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
                 } else {
                     None
                 };
+                let eff_rim_a = if cfg.amber_border {
+                    rim_vis
+                } else {
+                    rim_vis * 0.45
+                };
                 draw_fresnel_glass_rim_tinted(
                     rt,
                     br,
@@ -5133,7 +5653,7 @@ pub unsafe fn draw_dock_shelf_and_art_with_ripple(
                     spec.light_mode_paper,
                     boost,
                     u,
-                    if cfg.amber_border { rim_vis } else { rim_vis * 0.45 },
+                    eff_rim_a,
                     prism_tint,
                 );
             }
@@ -6638,6 +7158,116 @@ unsafe fn draw_internal_art(
         DockArtLayer::AbyssalTrench | DockArtLayer::GoldenHourHorizon => {
             // Rendered natively via realistic_pbr::draw_pbr_surface_clipped
         }
+        DockArtLayer::MacTahoeGlass => {
+            // Authentic Apple macOS 26 Tahoe / visionOS crystal-clear optical glass optics:
+            // Pure low-haze lens curvature with ZERO opaque white top/bottom bars so the live GPU
+            // blurred & saturated wallpaper gleams straight through the dock!
+            let (tint_a, tint_b) = wp_pal
+                .map(|p| (p.accent_light, p.accent))
+                .unwrap_or(((228, 242, 255), (242, 246, 255)));
+
+            // 1) Whisper-delicate upper curved-glass specular lip (confined to top 18% — zero center milk!)
+            let top_lens = D2D_RECT_F {
+                left: sr.left + 0.5 * u,
+                top: sr.top + 0.5 * u,
+                right: sr.right - 0.5 * u,
+                bottom: sr.top + (h * 0.18).max(4.5 * u),
+            };
+            let top_stops = [
+                D2D1_GRADIENT_STOP { position: 0.00, color: rgba(255, 255, 255, (0.095 + 0.04 * hover_mix) * av) },
+                D2D1_GRADIENT_STOP { position: 0.35, color: rgba(255, 255, 255, (0.032 + 0.02 * hover_mix) * av) },
+                D2D1_GRADIENT_STOP { position: 1.00, color: rgba(255, 255, 255, 0.0) },
+            ];
+            if let Some(g) = create_grad(
+                rt,
+                Vector2 { X: top_lens.left, Y: top_lens.top },
+                Vector2 { X: top_lens.left, Y: top_lens.bottom },
+                &top_stops,
+            ) {
+                rt.FillRectangle(&top_lens, &g);
+            }
+
+            // 2) Feather-light bottom optical edge bounce
+            let bot_lens = D2D_RECT_F {
+                left: sr.left + 0.5 * u,
+                top: sr.bottom - (h * 0.14).max(3.5 * u),
+                right: sr.right - 0.5 * u,
+                bottom: sr.bottom - 0.5 * u,
+            };
+            let bot_stops = [
+                D2D1_GRADIENT_STOP { position: 0.00, color: rgba(255, 255, 255, 0.0) },
+                D2D1_GRADIENT_STOP { position: 1.00, color: rgba(255, 255, 255, (0.055 + 0.03 * hover_mix) * av) },
+            ];
+            if let Some(bg) = create_grad(
+                rt,
+                Vector2 { X: bot_lens.left, Y: bot_lens.top },
+                Vector2 { X: bot_lens.left, Y: bot_lens.bottom },
+                &bot_stops,
+            ) {
+                rt.FillRectangle(&bot_lens, &bg);
+            }
+
+            // 3) Subtle curved-cap refraction glint on left & right capsule bends
+            let cap_w = (h * 0.24).min(w * 0.10).max(4.0 * u);
+            let l_stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: rgba(tint_a.0, tint_a.1, tint_a.2, 0.055 * av) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: rgba(255, 255, 255, 0.0) },
+            ];
+            if let Some(lg) = create_grad(
+                rt,
+                Vector2 { X: sr.left, Y: sr.top },
+                Vector2 { X: sr.left + cap_w, Y: sr.top },
+                &l_stops,
+            ) {
+                rt.FillRectangle(
+                    &D2D_RECT_F { left: sr.left, top: sr.top, right: sr.left + cap_w, bottom: sr.bottom },
+                    &lg,
+                );
+            }
+            let r_stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: rgba(255, 255, 255, 0.0) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: rgba(tint_b.0, tint_b.1, tint_b.2, 0.050 * av) },
+            ];
+            if let Some(rg) = create_grad(
+                rt,
+                Vector2 { X: sr.right - cap_w, Y: sr.top },
+                Vector2 { X: sr.right, Y: sr.top },
+                &r_stops,
+            ) {
+                rt.FillRectangle(
+                    &D2D_RECT_F { left: sr.right - cap_w, top: sr.top, right: sr.right, bottom: sr.bottom },
+                    &rg,
+                );
+            }
+
+            // 4) Interactive cursor-tracking wet-glass sheen (ONLY visible while hovering!)
+            if hover_mix > 0.02 {
+                let beam_a = 0.12 * hover_mix * av;
+                if is_vertical {
+                    let fy = sr.top + h * focus_axis;
+                    let span = (h * 0.18).clamp(24.0 * u, 76.0 * u);
+                    let s_stops = [
+                        D2D1_GRADIENT_STOP { position: 0.0, color: rgba(255, 255, 255, 0.0) },
+                        D2D1_GRADIENT_STOP { position: 0.50, color: rgba(255, 255, 255, beam_a) },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: rgba(255, 255, 255, 0.0) },
+                    ];
+                    if let Some(g) = create_grad(rt, Vector2 { X: sr.left, Y: fy - span }, Vector2 { X: sr.left, Y: fy + span }, &s_stops) {
+                        rt.FillRectangle(&sr, &g);
+                    }
+                } else {
+                    let fx = sr.left + w * focus_axis;
+                    let span = (w * 0.16).clamp(32.0 * u, 92.0 * u);
+                    let s_stops = [
+                        D2D1_GRADIENT_STOP { position: 0.0, color: rgba(255, 255, 255, 0.0) },
+                        D2D1_GRADIENT_STOP { position: 0.50, color: rgba(255, 255, 255, beam_a) },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: rgba(255, 255, 255, 0.0) },
+                    ];
+                    if let Some(g) = create_grad(rt, Vector2 { X: fx - span, Y: sr.top }, Vector2 { X: fx + span, Y: sr.bottom }, &s_stops) {
+                        rt.FillRectangle(&sr, &g);
+                    }
+                }
+            }
+        }
         DockArtLayer::LiquidGlassRefract => {
             // Optical liquid-glass refraction: refined upper meniscus + cursor-tracking specular prism + lower light bounce,
             // scaled smoothly by `av` (`Dock Shelf / Card Opacity`) and wallpaper-tinted when Match Wallpaper is active.
@@ -8034,6 +8664,40 @@ pub unsafe fn draw_dock_indicator(
 
     let count = dot_count.min(3);
     let sep = if spec.indicator == DockIndicatorStyle::PillBar { 7.4 * u } else { 6.2 * u };
+
+    // Authentic Apple macOS Dock running dots: tiny crisp solid 3.8px circles tucked cleanly
+    // right under each running app with ZERO neon cyan glow halo!
+    if theme.is_mac_glass() {
+        let edge_off = 3.6 * u;
+        let (bx, by) = match edge {
+            MacDockEdge::Bottom => (cx, shelf_r.bottom - edge_off),
+            MacDockEdge::Top => (cx, shelf_r.top + edge_off),
+            MacDockEdge::Left => (shelf_r.left + edge_off, cy),
+            MacDockEdge::Right => (shelf_r.right - edge_off, cy),
+        };
+        let dot_rgb = spec.dot_active;
+        let rad_d = if is_active { 1.95 * u } else { 1.65 * u };
+        let alpha_d = if is_active { 0.90 } else { 0.62 };
+        br.SetColor(&rgba(dot_rgb.0, dot_rgb.1, dot_rgb.2, alpha_d));
+        for d_i in 0..count {
+            let off = (d_i as f32 - (count - 1) as f32 * 0.5) * (5.4 * u);
+            let pt = if is_vertical {
+                Vector2 { X: bx, Y: by + off }
+            } else {
+                Vector2 { X: bx + off, Y: by }
+            };
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt,
+                    radiusX: rad_d,
+                    radiusY: rad_d,
+                },
+                br,
+            );
+        }
+        return;
+    }
+
     let (bx, by) = if spec.layout == DockLayoutKind::IndependentOrbs {
         independent_orb_indicator_anchor(cx, cy, slot_rect, shelf_r, edge, u)
     } else {
@@ -8070,12 +8734,46 @@ pub unsafe fn draw_dock_divider_styled(
     if !cfg.w_apps.show_separators {
         return;
     }
-    let (_, spec) = resolve_widget_spec(cfg, TaskbarWidgetId::AppDock);
+    let (eff_theme, spec) = resolve_widget_spec(cfg, TaskbarWidgetId::AppDock);
     let div_style = cfg.w_apps.divider_style;
     if div_style == DockDividerStyle::BlankGap {
         return;
     }
     if div_style == DockDividerStyle::InheritTheme && spec.layout == DockLayoutKind::IndependentOrbs {
+        return;
+    }
+    if eff_theme.is_mac_glass() && div_style == DockDividerStyle::InheritTheme {
+        // Authentic Apple macOS Dock vertical hairline separator (crisp 1px, ~62% height, luma-adapted)
+        let wp_edge = crate::theme::resolve_wallpaper_profile(cfg).edge_zone_rgb(cfg.mac_dock_edge);
+        let surf_luma = effective_dock_surface_luma(cfg, &spec, cfg.w_shelf.custom_bg_rgb, wp_edge, false);
+        let col = if surf_luma > 0.50 {
+            rgba(18, 24, 34, 0.24)
+        } else {
+            rgba(246, 250, 255, 0.24)
+        };
+        br.SetColor(&col);
+        let mac_span = if is_vertical {
+            (shelf_r.right - shelf_r.left) * 0.62
+        } else {
+            (shelf_r.bottom - shelf_r.top) * 0.62
+        };
+        if is_vertical {
+            rt.DrawLine(
+                Vector2 { X: cx - mac_span * 0.5, Y: cy },
+                Vector2 { X: cx + mac_span * 0.5, Y: cy },
+                br,
+                1.0 * u,
+                None,
+            );
+        } else {
+            rt.DrawLine(
+                Vector2 { X: cx, Y: cy - mac_span * 0.5 },
+                Vector2 { X: cx, Y: cy + mac_span * 0.5 },
+                br,
+                1.0 * u,
+                None,
+            );
+        }
         return;
     }
     br.SetColor(&rgba(spec.divider.0, spec.divider.1, spec.divider.2, spec.divider.3.max(0.42)));
@@ -9273,6 +9971,50 @@ pub unsafe fn draw_dock_indicator_styled(
 
     let count = dot_count.min(3);
     let sep = if spec.indicator == DockIndicatorStyle::PillBar { 7.4 * u } else { 6.2 * u };
+
+    // Authentic Apple macOS Dock running dots: tiny crisp solid 3.8px circles tucked cleanly
+    // right under each running app with ZERO neon cyan glow halo, adapting cleanly to glass luma!
+    if eff_theme.is_mac_glass()
+        && cfg.w_apps.indicator_override.is_none()
+        && cfg.w_apps.custom_glow_rgb.is_none()
+        && brand_rgb.is_none()
+    {
+        let edge_off = 3.6 * u;
+        let (bx, by) = match edge {
+            MacDockEdge::Bottom => (cx, shelf_r.bottom - edge_off),
+            MacDockEdge::Top => (cx, shelf_r.top + edge_off),
+            MacDockEdge::Left => (shelf_r.left + edge_off, cy),
+            MacDockEdge::Right => (shelf_r.right - edge_off, cy),
+        };
+        let wp_edge = crate::theme::resolve_wallpaper_profile(cfg).edge_zone_rgb(cfg.mac_dock_edge);
+        let surf_luma = effective_dock_surface_luma(cfg, &spec, cfg.w_shelf.custom_bg_rgb, wp_edge, false);
+        let dot_rgb = if surf_luma > 0.48 {
+            (22u8, 28u8, 38u8)
+        } else {
+            (244u8, 248u8, 255u8)
+        };
+        let rad_d = if is_active { 1.95 * u } else { 1.65 * u };
+        let alpha_d = if is_active { 0.90 } else { 0.62 };
+        br.SetColor(&rgba(dot_rgb.0, dot_rgb.1, dot_rgb.2, alpha_d));
+        for d_i in 0..count {
+            let off = (d_i as f32 - (count - 1) as f32 * 0.5) * (5.4 * u);
+            let pt = if is_vertical {
+                Vector2 { X: bx, Y: by + off }
+            } else {
+                Vector2 { X: bx + off, Y: by }
+            };
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt,
+                    radiusX: rad_d,
+                    radiusY: rad_d,
+                },
+                br,
+            );
+        }
+        return;
+    }
+
     let (bx, by) = if spec.layout == DockLayoutKind::IndependentOrbs {
         independent_orb_indicator_anchor(cx, cy, slot_rect, shelf_r, edge, u)
     } else {
@@ -9621,10 +10363,31 @@ pub unsafe fn draw_dock_clock_module(
             } else {
                 time_str.to_string()
             };
+            if cfg.tb_theme.is_mac_glass() {
+                let sh_c = if rgb_luma(txt_pri) > 0.50 {
+                    rgba(0, 0, 0, 0.34)
+                } else {
+                    rgba(255, 255, 255, 0.30)
+                };
+                let sh_r = D2D_RECT_F {
+                    left: slot_rect.left,
+                    top: slot_rect.top + 0.85 * u,
+                    right: slot_rect.right,
+                    bottom: slot_rect.bottom + 0.85 * u,
+                };
+                br.SetColor(&sh_c);
+                draw_d2d_text(rt, &line, tf, &sh_r, br);
+            }
             br.SetColor(&rgba(txt_pri.0, txt_pri.1, txt_pri.2, 0.96));
             draw_d2d_text(rt, &line, tf, &slot_rect, br);
         }
         DockClockEngine::StackedDigital | DockClockEngine::InheritTheme => {
+            let mac_shadow = cfg.tb_theme.is_mac_glass();
+            let sh_c = if rgb_luma(txt_pri) > 0.50 {
+                rgba(0, 0, 0, 0.36)
+            } else {
+                rgba(255, 255, 255, 0.32)
+            };
             if cfg.w_clock.show_date && !date_str.is_empty() {
                 let mid_y = (slot_rect.top + slot_rect.bottom) * 0.5;
                 let line_h = (h * 0.36).clamp(8.5 * u, (h * 0.44).max(11.0 * u));
@@ -9641,11 +10404,38 @@ pub unsafe fn draw_dock_clock_module(
                     right: slot_rect.right - 2.0 * u,
                     bottom: mid_y + line_h + gap,
                 };
+                if mac_shadow {
+                    br.SetColor(&sh_c);
+                    let top_sh = D2D_RECT_F {
+                        left: top_r.left,
+                        top: top_r.top + 0.85 * u,
+                        right: top_r.right,
+                        bottom: top_r.bottom + 0.85 * u,
+                    };
+                    let bot_sh = D2D_RECT_F {
+                        left: bot_r.left,
+                        top: bot_r.top + 0.75 * u,
+                        right: bot_r.right,
+                        bottom: bot_r.bottom + 0.75 * u,
+                    };
+                    draw_d2d_text(rt, time_str, tf, &top_sh, br);
+                    draw_d2d_text(rt, date_str, tf, &bot_sh, br);
+                }
                 br.SetColor(&rgba(txt_pri.0, txt_pri.1, txt_pri.2, 0.96));
                 draw_d2d_text(rt, time_str, tf, &top_r, br);
-                br.SetColor(&rgba(txt_mut.0, txt_mut.1, txt_mut.2, 0.88));
+                br.SetColor(&rgba(txt_mut.0, txt_mut.1, txt_mut.2, 0.90));
                 draw_d2d_text(rt, date_str, tf, &bot_r, br);
             } else {
+                if mac_shadow {
+                    br.SetColor(&sh_c);
+                    let sh_r = D2D_RECT_F {
+                        left: slot_rect.left,
+                        top: slot_rect.top + 0.85 * u,
+                        right: slot_rect.right,
+                        bottom: slot_rect.bottom + 0.85 * u,
+                    };
+                    draw_d2d_text(rt, time_str, tf, &sh_r, br);
+                }
                 br.SetColor(&rgba(txt_pri.0, txt_pri.1, txt_pri.2, 0.96));
                 draw_d2d_text(rt, time_str, tf, &slot_rect, br);
             }
@@ -9999,6 +10789,510 @@ unsafe fn draw_clean_preview_glyph(
 
 /// Structurally accurate Studio preview thumbnails reflecting each theme's real desktop architecture!
 #[allow(clippy::too_many_arguments)]
+/// Draws authentic Apple macOS 26 Tahoe / Sequoia 15 / VisionOS scenic wallpaper + refractive
+/// glass dock preview cards with distinct scenic palettes and colorful macOS squircle app icons.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_mac_glass_preview_card(
+    rt: &ID2D1DCRenderTarget,
+    d2d: Option<&ID2D1Factory>,
+    br: &ID2D1SolidColorBrush,
+    bg_x: f32,
+    bg_y: f32,
+    bg_w: f32,
+    bg_h: f32,
+    x: f32,
+    w: f32,
+    u: f32,
+    theme: TaskbarTheme,
+    cfg: &AppConfig,
+    pal: &ThemePalette,
+    anim_phase: f32,
+    sweep_n: f32,
+    size_k: f32,
+    mag_k: f32,
+) {
+    let full_r = D2D_RECT_F {
+        left: bg_x * u,
+        top: bg_y * u,
+        right: (bg_x + bg_w) * u,
+        bottom: (bg_y + bg_h) * u,
+    };
+    let fw = (full_r.right - full_r.left).max(1.0);
+    let fh = (full_r.bottom - full_r.top).max(1.0);
+    let card_clip = push_shelf_clip(rt, d2d, full_r, 9.0 * u, DockShelfShape::Pill, 0.0);
+
+    // 1. Authentic Apple WWDC25 (macOS 26 Tahoe) & WWDC24 (macOS 15 Sequoia) scenic wallpapers per
+    //    card so each macOS glass material's true optics (clear refraction, smoked dark-over-gold
+    //    bleed, vibrant Sequoia color sweep, adaptive tint, visionOS studio) are immediately unmistakable!
+    let is_sequoia = matches!(
+        theme,
+        TaskbarTheme::MacSequoiaFrostLight | TaskbarTheme::MacSequoiaFrostDark
+    );
+    match theme {
+        TaskbarTheme::MacTahoeLiquidClear => {
+            // Official Apple WWDC25 Tahoe luminous cobalt-to-cerulean wave
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.00, color: rgba(98, 178, 224, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.42, color: rgba(36, 134, 218, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.78, color: rgba(14, 54, 176, 1.0) },
+                D2D1_GRADIENT_STOP { position: 1.00, color: rgba(24, 96, 198, 1.0) },
+            ];
+            if let Some(g) = create_grad(rt, Vector2 { X: full_r.left, Y: full_r.top }, Vector2 { X: full_r.right, Y: full_r.bottom }, &stops) {
+                rt.FillRectangle(&full_r, &g);
+            }
+            let wave_stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: rgba(186, 228, 246, 0.56) },
+                D2D1_GRADIENT_STOP { position: 0.52, color: rgba(42, 148, 228, 0.24) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: rgba(8, 36, 148, 0.0) },
+            ];
+            if let Some(rg) = create_radial_grad(
+                rt,
+                Vector2 { X: full_r.left + fw * 0.22, Y: full_r.top + fh * 0.62 },
+                Vector2 { X: 0.0, Y: 0.0 },
+                fw * 0.42,
+                fh * 0.72,
+                &wave_stops,
+            ) {
+                rt.FillRectangle(&full_r, &rg);
+            }
+            let deep_stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: rgba(6, 28, 142, 0.76) },
+                D2D1_GRADIENT_STOP { position: 0.62, color: rgba(14, 54, 168, 0.28) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: rgba(14, 54, 168, 0.0) },
+            ];
+            if let Some(dg) = create_radial_grad(
+                rt,
+                Vector2 { X: full_r.left + fw * 0.62, Y: full_r.bottom },
+                Vector2 { X: 0.0, Y: 0.0 },
+                fw * 0.34,
+                fh * 0.64,
+                &deep_stops,
+            ) {
+                rt.FillRectangle(&full_r, &dg);
+            }
+        }
+        TaskbarTheme::MacTahoeLiquidDark => {
+            // Official Apple WWDC25 Tahoe Dark architectural glass: deep slate-blue towers with a
+            // sunlit warm amber beam slicing cleanly through the center of the smoked glass dock!
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.00, color: rgba(24, 30, 44, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.44, color: rgba(20, 26, 38, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.56, color: rgba(232, 164, 62, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.70, color: rgba(244, 184, 82, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.78, color: rgba(26, 32, 46, 1.0) },
+                D2D1_GRADIENT_STOP { position: 1.00, color: rgba(18, 22, 34, 1.0) },
+            ];
+            if let Some(g) = create_grad(rt, Vector2 { X: full_r.left, Y: full_r.top }, Vector2 { X: full_r.right, Y: full_r.top }, &stops) {
+                rt.FillRectangle(&full_r, &g);
+            }
+            // Subtle architectural facade ribs
+            br.SetColor(&rgba(0, 0, 0, 0.16));
+            for i in 1..12 {
+                let lx = full_r.left + fw * (i as f32 / 12.0);
+                rt.DrawLine(Vector2 { X: lx, Y: full_r.top }, Vector2 { X: lx, Y: full_r.bottom }, br, 1.2 * u, None);
+            }
+        }
+        TaskbarTheme::MacSequoiaFrostLight => {
+            // Official Apple WWDC24 macOS Sequoia iconic blue -> orchid -> peach -> warm gold sunrise rays!
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.00, color: rgba(28, 86, 226, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.36, color: rgba(46, 128, 232, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.58, color: rgba(226, 152, 178, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.80, color: rgba(248, 178, 108, 1.0) },
+                D2D1_GRADIENT_STOP { position: 1.00, color: rgba(244, 156, 86, 1.0) },
+            ];
+            if let Some(g) = create_grad(rt, Vector2 { X: full_r.left, Y: full_r.bottom }, Vector2 { X: full_r.right, Y: full_r.top }, &stops) {
+                rt.FillRectangle(&full_r, &g);
+            }
+            let glow = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: rgba(255, 238, 186, 0.58) },
+                D2D1_GRADIENT_STOP { position: 0.55, color: rgba(255, 198, 134, 0.18) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: rgba(255, 198, 134, 0.0) },
+            ];
+            if let Some(rg) = create_radial_grad(
+                rt,
+                Vector2 { X: full_r.left + fw * 0.56, Y: full_r.top + fh * 0.14 },
+                Vector2 { X: 0.0, Y: 0.0 },
+                fw * 0.45,
+                fh * 0.65,
+                &glow,
+            ) {
+                rt.FillRectangle(&full_r, &rg);
+            }
+        }
+        TaskbarTheme::MacSequoiaFrostDark => {
+            // macOS Sequoia Dark twilight forest: deep midnight teal -> emerald glow -> indigo shadow
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.00, color: rgba(12, 24, 38, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.44, color: rgba(22, 62, 74, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.72, color: rgba(38, 92, 86, 1.0) },
+                D2D1_GRADIENT_STOP { position: 1.00, color: rgba(14, 28, 36, 1.0) },
+            ];
+            if let Some(g) = create_grad(rt, Vector2 { X: full_r.left, Y: full_r.top }, Vector2 { X: full_r.right, Y: full_r.bottom }, &stops) {
+                rt.FillRectangle(&full_r, &g);
+            }
+        }
+        TaskbarTheme::MacTahoeTintedGlass => {
+            // Official Apple WWDC25 Tahoe Adaptive Tinted orchid/rose-violet bloom
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.00, color: rgba(58, 36, 148, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.48, color: rgba(168, 66, 192, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.80, color: rgba(238, 112, 174, 1.0) },
+                D2D1_GRADIENT_STOP { position: 1.00, color: rgba(74, 72, 186, 1.0) },
+            ];
+            if let Some(g) = create_grad(rt, Vector2 { X: full_r.left, Y: full_r.top }, Vector2 { X: full_r.right, Y: full_r.bottom }, &stops) {
+                rt.FillRectangle(&full_r, &g);
+            }
+        }
+        _ => {
+            // Apple visionOS luminous spatial studio backdrop
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.00, color: rgba(102, 128, 158, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.48, color: rgba(164, 176, 194, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.76, color: rgba(218, 206, 194, 1.0) },
+                D2D1_GRADIENT_STOP { position: 1.00, color: rgba(76, 98, 128, 1.0) },
+            ];
+            if let Some(g) = create_grad(rt, Vector2 { X: full_r.left, Y: full_r.top }, Vector2 { X: full_r.right, Y: full_r.bottom }, &stops) {
+                rt.FillRectangle(&full_r, &g);
+            }
+        }
+    }
+
+    if cfg.is_clean_top_bar_active() {
+        draw_clean_top_bar_preview(rt, br, bg_x, bg_y, bg_w, bg_h, u, theme, cfg, pal);
+    }
+
+    // 2. Authentic macOS floating pill dock positioned cleanly above bottom edge
+    //    Sequoia uses sleek ~26% rounded corners; Tahoe uses deep ~40% capsule; VisionOS ~46% stadium!
+    let margin_x = if w < 260.0 { 16.0 } else { 24.0 };
+    let shelf_h = 25.0 * size_k;
+    let shelf_r = D2D_RECT_F {
+        left: (x + margin_x) * u,
+        top: (bg_y + bg_h - shelf_h - 6.0) * u,
+        right: (x + w - margin_x) * u,
+        bottom: (bg_y + bg_h - 6.0) * u,
+    };
+    let mut prev_cfg = cfg.clone();
+    prev_cfg.corner_radius = match theme {
+        TaskbarTheme::MacSequoiaFrostLight | TaskbarTheme::MacSequoiaFrostDark => 7,
+        TaskbarTheme::MacVisionOpticalGlass => 13,
+        _ => 11,
+    };
+
+    draw_dock_shelf_and_art(
+        rt,
+        d2d,
+        br,
+        shelf_r,
+        &prev_cfg,
+        pal,
+        anim_phase,
+        0.0,
+        sweep_n,
+        false,
+        u,
+        true,
+    );
+
+    // 3. Original copyright-safe AutumnDeck geometric app tiles (Launcher Grid, Folder, Globe,
+    //    Terminal, Media Play, Notes) + whisper-thin 1px hairline divider + generic Bin!
+    let cy = (shelf_r.top + shelf_r.bottom) * 0.5;
+    let right_zone = 26.0 * u;
+    let _ = is_sequoia;
+    let apps_l = shelf_r.left + 11.0 * u;
+    let apps_r = shelf_r.right - right_zone - 6.0 * u;
+    let n_icons = 6usize;
+    let step = ((apps_r - apps_l) / n_icons as f32).min(24.0 * size_k * u);
+    let row_cx = (apps_l + apps_r) * 0.5;
+    let sweep = (anim_phase * 0.85).sin() * 1.1;
+
+    // 100% original AutumnDeck neutral app tile palette (no third-party OS icons!)
+    let deck_icons: [((u8, u8, u8), (u8, u8, u8), (u8, u8, u8)); 6] = [
+        ((74, 158, 248), (42, 98, 224), (245, 250, 255)),  // Launcher Grid
+        ((246, 186, 72), (218, 134, 34), (255, 248, 228)), // Files Folder
+        ((46, 204, 196), (22, 138, 152), (240, 255, 252)), // Web Globe
+        ((78, 86, 118), (38, 42, 64), (146, 232, 255)),    // Code Terminal
+        ((252, 108, 92), (216, 56, 74), (255, 250, 250)),  // Media Play
+        ((152, 110, 248), (104, 64, 212), (248, 244, 255)),// Studio Notes
+    ];
+
+    for (idx, &(c_top, c_bot, c_sym)) in deck_icons.iter().enumerate() {
+        let rel = idx as f32 - 2.5;
+        let dist = (rel - sweep * 0.8).abs();
+        let sw_k = if mag_k > 0.01 && dist < 1.85 {
+            let c = (FRAC_PI_2 * (dist / 1.85)).cos();
+            1.0 + 0.38 * mag_k * c * c
+        } else {
+            1.0
+        };
+        let ix = row_cx + rel * step + (rel - sweep * 0.8).clamp(-1.0, 1.0) * 1.2 * mag_k * u;
+        let icy = cy - (sw_k - 1.0) * 6.5 * u;
+        let sz = 14.2 * size_k * u * sw_k;
+        let half = sz * 0.5;
+        let ico_r = D2D_RECT_F {
+            left: ix - half,
+            top: icy - half,
+            right: ix + half,
+            bottom: icy + half,
+        };
+        let irad = sz * 0.24;
+
+        // Soft icon drop shadow on glass
+        br.SetColor(&rgba(0, 0, 0, 0.22));
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: ico_r.left,
+                    top: ico_r.top + 1.0 * u,
+                    right: ico_r.right,
+                    bottom: ico_r.bottom + 1.4 * u,
+                },
+                radiusX: irad,
+                radiusY: irad,
+            },
+            br,
+        );
+
+        // Rounded tile gradient body
+        let i_stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba(c_top.0, c_top.1, c_top.2, 0.98) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba(c_bot.0, c_bot.1, c_bot.2, 0.98) },
+        ];
+        if let Some(ig) = create_grad(
+            rt,
+            Vector2 { X: ix, Y: ico_r.top },
+            Vector2 { X: ix, Y: ico_r.bottom },
+            &i_stops,
+        ) {
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: ico_r,
+                    radiusX: irad,
+                    radiusY: irad,
+                },
+                &ig,
+            );
+        }
+
+        // Original neutral geometric glyph inside tile
+        br.SetColor(&rgba(c_sym.0, c_sym.1, c_sym.2, 0.94));
+        match idx {
+            0 => {
+                // 2x2 Launcher Grid
+                let g = half * 0.14;
+                let s = half * 0.34;
+                for &(dx, dy) in &[(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                    let cx0 = ix + dx * (g + s * 0.5);
+                    let cy0 = icy + dy * (g + s * 0.5);
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: cx0 - s * 0.5,
+                                top: cy0 - s * 0.5,
+                                right: cx0 + s * 0.5,
+                                bottom: cy0 + s * 0.5,
+                            },
+                            radiusX: 0.8 * u,
+                            radiusY: 0.8 * u,
+                        },
+                        br,
+                    );
+                }
+            }
+            1 => {
+                // Generic tabbed folder
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: ix - half * 0.52,
+                            top: icy - half * 0.34,
+                            right: ix - half * 0.04,
+                            bottom: icy - half * 0.12,
+                        },
+                        radiusX: 0.9 * u,
+                        radiusY: 0.9 * u,
+                    },
+                    br,
+                );
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: ix - half * 0.52,
+                            top: icy - half * 0.18,
+                            right: ix + half * 0.52,
+                            bottom: icy + half * 0.40,
+                        },
+                        radiusX: 1.2 * u,
+                        radiusY: 1.2 * u,
+                    },
+                    br,
+                );
+            }
+            2 => {
+                // Minimalist wireframe globe (circle + meridian + equator)
+                let gr = half * 0.52;
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE { point: Vector2 { X: ix, Y: icy }, radiusX: gr, radiusY: gr },
+                    br,
+                    0.95 * u,
+                    None,
+                );
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE { point: Vector2 { X: ix, Y: icy }, radiusX: gr * 0.46, radiusY: gr },
+                    br,
+                    0.75 * u,
+                    None,
+                );
+                rt.DrawLine(
+                    Vector2 { X: ix - gr, Y: icy },
+                    Vector2 { X: ix + gr, Y: icy },
+                    br,
+                    0.75 * u,
+                    None,
+                );
+            }
+            3 => {
+                // Clean Code Terminal `>_`
+                rt.DrawLine(
+                    Vector2 { X: ix - half * 0.44, Y: icy - half * 0.24 },
+                    Vector2 { X: ix - half * 0.12, Y: icy },
+                    br,
+                    1.2 * u,
+                    None,
+                );
+                rt.DrawLine(
+                    Vector2 { X: ix - half * 0.44, Y: icy + half * 0.24 },
+                    Vector2 { X: ix - half * 0.12, Y: icy },
+                    br,
+                    1.2 * u,
+                    None,
+                );
+                rt.DrawLine(
+                    Vector2 { X: ix + half * 0.04, Y: icy + half * 0.24 },
+                    Vector2 { X: ix + half * 0.44, Y: icy + half * 0.24 },
+                    br,
+                    1.2 * u,
+                    None,
+                );
+            }
+            4 => {
+                // Media Play triangle
+                if let Some(fac) = d2d {
+                    if let Ok(geo) = fac.CreatePathGeometry() {
+                        if let Ok(sink) = geo.Open() {
+                            sink.BeginFigure(
+                                Vector2 { X: ix - half * 0.26, Y: icy - half * 0.36 },
+                                D2D1_FIGURE_BEGIN_FILLED,
+                            );
+                            sink.AddLine(Vector2 { X: ix + half * 0.42, Y: icy });
+                            sink.AddLine(Vector2 { X: ix - half * 0.26, Y: icy + half * 0.36 });
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            if sink.Close().is_ok() {
+                                rt.FillGeometry(&geo, br, None);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                // Clean 3-line Notes / Document glyph
+                for &(dy, w_frac) in &[(-0.26, 0.88), (0.0, 0.88), (0.26, 0.56)] {
+                    let y0 = icy + half * dy;
+                    rt.DrawLine(
+                        Vector2 { X: ix - half * 0.44, Y: y0 },
+                        Vector2 { X: ix - half * 0.44 + half * w_frac, Y: y0 },
+                        br,
+                        1.15 * u,
+                        None,
+                    );
+                }
+            }
+        }
+
+        // Top gloss rim on squircle
+        br.SetColor(&rgba(255, 255, 255, 0.34));
+        rt.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: ico_r,
+                radiusX: irad,
+                radiusY: irad,
+            },
+            br,
+            0.7 * u,
+            None,
+        );
+
+        // Authentic 2.5px circular macOS running indicator dot cleanly under active apps
+        if idx == 0 || idx == 1 || idx == 3 {
+            let dot_c = if matches!(
+                theme,
+                TaskbarTheme::MacSequoiaFrostLight | TaskbarTheme::MacTahoeLiquidClear
+            ) {
+                (22u8, 28u8, 38u8)
+            } else {
+                (250, 252, 255)
+            };
+            br.SetColor(&rgba(dot_c.0, dot_c.1, dot_c.2, 0.90));
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: ix, Y: shelf_r.bottom - 2.3 * u },
+                    radiusX: 1.25 * u,
+                    radiusY: 1.25 * u,
+                },
+                br,
+            );
+        }
+    }
+
+    // Hairline divider + miniature macOS Trash bin on the right
+    let div_x = shelf_r.right - right_zone;
+    draw_dock_divider(rt, br, div_x, cy, shelf_r, theme, false, u);
+    let tx = div_x + right_zone * 0.50;
+    let bin_col = if theme == TaskbarTheme::MacSequoiaFrostLight {
+        (56u8, 66u8, 82u8)
+    } else {
+        (232, 240, 252)
+    };
+    br.SetColor(&rgba(bin_col.0, bin_col.1, bin_col.2, 0.34));
+    rt.FillRoundedRectangle(
+        &D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: tx - 4.4 * u,
+                top: cy - 4.2 * u,
+                right: tx + 4.4 * u,
+                bottom: cy + 5.2 * u,
+            },
+            radiusX: 1.8 * u,
+            radiusY: 1.8 * u,
+        },
+        br,
+    );
+    br.SetColor(&rgba(bin_col.0, bin_col.1, bin_col.2, 0.84));
+    rt.DrawRoundedRectangle(
+        &D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: tx - 4.4 * u,
+                top: cy - 4.2 * u,
+                right: tx + 4.4 * u,
+                bottom: cy + 5.2 * u,
+            },
+            radiusX: 1.8 * u,
+            radiusY: 1.8 * u,
+        },
+        br,
+        0.95 * u,
+        None,
+    );
+    rt.DrawLine(
+        Vector2 { X: tx - 5.2 * u, Y: cy - 4.8 * u },
+        Vector2 { X: tx + 5.2 * u, Y: cy - 4.8 * u },
+        br,
+        1.1 * u,
+        None,
+    );
+    pop_shelf_clip(rt, card_clip);
+}
+
 pub unsafe fn draw_dock_preview_card(
     rt: &ID2D1DCRenderTarget,
     d2d: Option<&ID2D1Factory>,
@@ -10043,6 +11337,30 @@ pub unsafe fn draw_dock_preview_card(
     } else {
         (x, w)
     };
+
+    // Dedicated Apple-caliber scenic showcase previews for all 6 macOS Glass Docks
+    if theme.is_mac_glass() {
+        draw_mac_glass_preview_card(
+            rt,
+            d2d,
+            &br,
+            bar_x,
+            y,
+            bar_w,
+            h,
+            x,
+            w,
+            u,
+            theme,
+            cfg,
+            pal,
+            anim_phase,
+            sweep_n,
+            size_k,
+            mag_k,
+        );
+        return;
+    }
 
     // Dedicated high-craft animated previews for Clean & Minimal + Artisan Collector FishEye/Clean docks
     if theme.is_clean_minimal()
@@ -11881,10 +13199,11 @@ pub unsafe fn draw_cached_crescent(
     });
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum CleanTopBarItem {
     StartLogo,
     ActiveApp,
+    GlobalMenu(u8),
     MenuFiles,
     MenuWindows,
     MenuStudio,
@@ -11907,6 +13226,7 @@ pub struct CleanTopBarSlot {
 
 pub struct CleanTopBarRenderInfo<'a> {
     pub fg_app_name: &'a str,
+    pub global_menu_labels: &'a [String],
     pub clock_label: &'a str,
     pub vol_pct: u8,
     pub vol_muted: bool,
@@ -11936,7 +13256,17 @@ pub fn clean_acrylic_tint_abgr_with_alpha(
 ) -> u32 {
     let spec = dock_spec(theme);
     let pack = crate::liquid_backdrop::pack_abgr;
-    let (cr, cg, cb, def_a, max_a): (u8, u8, u8, u8, u8) = if spec.light_mode_paper {
+    let (cr, cg, cb, def_a, max_a): (u8, u8, u8, u8, u8) = if theme.is_mac_glass() {
+        match theme {
+            TaskbarTheme::MacTahoeLiquidClear | TaskbarTheme::MacVisionOpticalGlass => {
+                (244, 248, 255, 1, 14)
+            }
+            TaskbarTheme::MacSequoiaFrostLight => (246, 249, 255, 1, 22),
+            TaskbarTheme::MacTahoeTintedGlass => (44, 68, 126, 1, 24),
+            TaskbarTheme::MacTahoeLiquidDark => (18, 22, 32, 1, 28),
+            _ => (32, 34, 40, 1, 32),
+        }
+    } else if spec.light_mode_paper {
         if theme == TaskbarTheme::AlabasterBrassDock {
             (246, 240, 230, if for_top_bar { 64 } else { 48 }, 228)
         } else {
@@ -11991,10 +13321,10 @@ pub fn clean_acrylic_tint_abgr_for_cfg(
     let spec = dock_spec(cfg.tb_theme);
     let base = clean_acrylic_tint_abgr_with_alpha(cfg.tb_theme, for_top_bar, tint_alpha);
     let base_a = ((base >> 24) & 0xFF) as f32;
-    let (cr, cg, cb) = if for_top_bar && cfg.top_bar_custom_bg_rgb.is_some() {
-        unpack_rgb(cfg.top_bar_custom_bg_rgb.unwrap())
-    } else if !for_top_bar && cfg.w_shelf.custom_bg_rgb.is_some() {
-        unpack_rgb(cfg.w_shelf.custom_bg_rgb.unwrap())
+    let (cr, cg, cb) = if let (true, Some(rgb)) = (for_top_bar, cfg.top_bar_custom_bg_rgb) {
+        unpack_rgb(rgb)
+    } else if let (false, Some(rgb)) = (for_top_bar, cfg.w_shelf.custom_bg_rgb) {
+        unpack_rgb(rgb)
     } else if cfg.tb_match_wallpaper {
         let prof = crate::theme::resolve_wallpaper_profile(cfg);
         let edge = if for_top_bar {
@@ -12057,7 +13387,114 @@ pub fn layout_clean_top_bar_cfg(
     let y0 = bar_r.top + 3.0 * u;
     let y1 = (bar_r.bottom - 3.0 * u).max(y0 + 12.0 * u);
 
-    // Left wing: Start prism logo + Bold Active App Name + compact macOS-style functional menus
+    // Measure right wing first so dynamic Global Menu items never collide with status icons.
+    let mut right_slots = Vec::with_capacity(8);
+    let mut rx = bar_r.right - pad_x;
+    if cfg.top_bar_show_clock && (cfg.w_clock.show_time || cfg.w_clock.show_date) {
+        let clock_txt = if info.clock_label.trim().is_empty() {
+            "12:00".to_string()
+        } else {
+            info.clock_label.trim().to_string()
+        };
+        let clock_w = ((clock_txt.chars().count() as f32) * 7.0 + 18.0).clamp(76.0, 198.0) * u;
+        right_slots.push(CleanTopBarSlot {
+            item: CleanTopBarItem::Clock,
+            rect: D2D_RECT_F {
+                left: rx - clock_w,
+                top: y0,
+                right: rx,
+                bottom: y1,
+            },
+            label: clock_txt,
+        });
+        rx -= clock_w + 3.0 * u;
+    }
+
+    if cfg.top_bar_show_cc {
+        let cc_w = 28.0 * u;
+        right_slots.push(CleanTopBarSlot {
+            item: CleanTopBarItem::ControlCenter,
+            rect: D2D_RECT_F {
+                left: rx - cc_w,
+                top: y0,
+                right: rx,
+                bottom: y1,
+            },
+            label: String::new(),
+        });
+        rx -= cc_w + 2.0 * u;
+    }
+
+    if cfg.top_bar_show_search {
+        let search_w = 26.0 * u;
+        right_slots.push(CleanTopBarSlot {
+            item: CleanTopBarItem::Search,
+            rect: D2D_RECT_F {
+                left: rx - search_w,
+                top: y0,
+                right: rx,
+                bottom: y1,
+            },
+            label: String::new(),
+        });
+        rx -= search_w + 2.0 * u;
+    }
+
+    if cfg.top_bar_show_battery && cfg.w_tray.show_battery {
+        if let Some(pct) = info.bat_pct {
+            let bat_w = 56.0 * u;
+            right_slots.push(CleanTopBarSlot {
+                item: CleanTopBarItem::Battery,
+                rect: D2D_RECT_F {
+                    left: rx - bat_w,
+                    top: y0,
+                    right: rx,
+                    bottom: y1,
+                },
+                label: format!("{}%", pct),
+            });
+            rx -= bat_w + 3.0 * u;
+        }
+    }
+
+    if cfg.top_bar_show_wifi && cfg.w_tray.show_net {
+        let wifi_w = 26.0 * u;
+        right_slots.push(CleanTopBarSlot {
+            item: CleanTopBarItem::Wifi,
+            rect: D2D_RECT_F {
+                left: rx - wifi_w,
+                top: y0,
+                right: rx,
+                bottom: y1,
+            },
+            label: String::new(),
+        });
+        rx -= wifi_w + 2.0 * u;
+    }
+
+    if cfg.top_bar_show_sound && cfg.w_tray.show_audio {
+        let vol_w = 26.0 * u;
+        right_slots.push(CleanTopBarSlot {
+            item: CleanTopBarItem::Volume,
+            rect: D2D_RECT_F {
+                left: rx - vol_w,
+                top: y0,
+                right: rx,
+                bottom: y1,
+            },
+            label: String::new(),
+        });
+        rx -= vol_w + 2.0 * u;
+    }
+
+    let hidden_chev_w = if cfg.top_bar_show_hidden && cfg.w_tray.show_hidden_chevron {
+        26.0 * u
+    } else {
+        0.0
+    };
+    let left_limit_x = (rx - hidden_chev_w - 16.0 * u).max(bar_r.left + 120.0 * u);
+
+    // Left wing: Start prism logo + Bold Active App Name + dynamic Global App Menus (or Desktop menus)
     let mut lx = bar_r.left + pad_x;
     let logo_w = 28.0 * u;
     slots.push(CleanTopBarSlot {
@@ -12095,130 +13532,61 @@ pub fn layout_clean_top_bar_cfg(
         });
         lx += app_w + 2.0 * u;
 
-        let menu_items = [
-            (CleanTopBarItem::MenuFiles, "Files", 42.0),
-            (CleanTopBarItem::MenuWindows, "Windows", 64.0),
-            (CleanTopBarItem::MenuStudio, "Studio", 50.0),
-            (CleanTopBarItem::MenuDock, "Dock", 42.0),
-        ];
-        for (item, lbl, w_dip) in menu_items {
-            let mw = w_dip * u;
-            if lx + mw > (bar_r.left + bar_r.right) * 0.56 {
-                break;
+        if cfg.top_bar_global_menus && !info.global_menu_labels.is_empty() {
+            for (idx, lbl) in info
+                .global_menu_labels
+                .iter()
+                .take(crate::global_menu::MAX_GLOBAL_MENU_ITEMS)
+                .enumerate()
+            {
+                let trimmed = lbl.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let mw = ((trimmed.chars().count() as f32) * 6.9 + 16.0).clamp(34.0, 128.0) * u;
+                if lx + mw > left_limit_x {
+                    break;
+                }
+                slots.push(CleanTopBarSlot {
+                    item: CleanTopBarItem::GlobalMenu(idx as u8),
+                    rect: D2D_RECT_F {
+                        left: lx,
+                        top: y0,
+                        right: lx + mw,
+                        bottom: y1,
+                    },
+                    label: trimmed.to_string(),
+                });
+                lx += mw + 2.0 * u;
             }
-            slots.push(CleanTopBarSlot {
-                item,
-                rect: D2D_RECT_F {
-                    left: lx,
-                    top: y0,
-                    right: lx + mw,
-                    bottom: y1,
-                },
-                label: lbl.to_string(),
-            });
-            lx += mw + 2.0 * u;
-        }
-    }
-
-    // Right wing (laid out right-to-left for exact macOS Menu Bar alignment)
-    let mut rx = bar_r.right - pad_x;
-    if cfg.top_bar_show_clock && (cfg.w_clock.show_time || cfg.w_clock.show_date) {
-        let clock_txt = if info.clock_label.trim().is_empty() {
-            "12:00".to_string()
         } else {
-            info.clock_label.trim().to_string()
-        };
-        let clock_w = ((clock_txt.chars().count() as f32) * 7.0 + 18.0).clamp(76.0, 198.0) * u;
-        slots.push(CleanTopBarSlot {
-            item: CleanTopBarItem::Clock,
-            rect: D2D_RECT_F {
-                left: rx - clock_w,
-                top: y0,
-                right: rx,
-                bottom: y1,
-            },
-            label: clock_txt,
-        });
-        rx -= clock_w + 3.0 * u;
-    }
-
-    if cfg.top_bar_show_cc {
-        let cc_w = 28.0 * u;
-        slots.push(CleanTopBarSlot {
-            item: CleanTopBarItem::ControlCenter,
-            rect: D2D_RECT_F {
-                left: rx - cc_w,
-                top: y0,
-                right: rx,
-                bottom: y1,
-            },
-            label: String::new(),
-        });
-        rx -= cc_w + 2.0 * u;
-    }
-
-    if cfg.top_bar_show_search {
-        let search_w = 26.0 * u;
-        slots.push(CleanTopBarSlot {
-            item: CleanTopBarItem::Search,
-            rect: D2D_RECT_F {
-                left: rx - search_w,
-                top: y0,
-                right: rx,
-                bottom: y1,
-            },
-            label: String::new(),
-        });
-        rx -= search_w + 2.0 * u;
-    }
-
-    if cfg.top_bar_show_battery && cfg.w_tray.show_battery {
-        if let Some(pct) = info.bat_pct {
-            let bat_w = 56.0 * u;
-            slots.push(CleanTopBarSlot {
-                item: CleanTopBarItem::Battery,
-                rect: D2D_RECT_F {
-                    left: rx - bat_w,
-                    top: y0,
-                    right: rx,
-                    bottom: y1,
-                },
-                label: format!("{}%", pct),
-            });
-            rx -= bat_w + 3.0 * u;
+            let menu_items = [
+                (CleanTopBarItem::MenuFiles, "Files", 42.0),
+                (CleanTopBarItem::MenuWindows, "Windows", 64.0),
+                (CleanTopBarItem::MenuStudio, "Studio", 50.0),
+                (CleanTopBarItem::MenuDock, "Dock", 42.0),
+            ];
+            for (item, lbl, w_dip) in menu_items {
+                let mw = w_dip * u;
+                if lx + mw > left_limit_x {
+                    break;
+                }
+                slots.push(CleanTopBarSlot {
+                    item,
+                    rect: D2D_RECT_F {
+                        left: lx,
+                        top: y0,
+                        right: lx + mw,
+                        bottom: y1,
+                    },
+                    label: lbl.to_string(),
+                });
+                lx += mw + 2.0 * u;
+            }
         }
     }
 
-    if cfg.top_bar_show_wifi && cfg.w_tray.show_net {
-        let wifi_w = 26.0 * u;
-        slots.push(CleanTopBarSlot {
-            item: CleanTopBarItem::Wifi,
-            rect: D2D_RECT_F {
-                left: rx - wifi_w,
-                top: y0,
-                right: rx,
-                bottom: y1,
-            },
-            label: String::new(),
-        });
-        rx -= wifi_w + 2.0 * u;
-    }
-
-    if cfg.top_bar_show_sound && cfg.w_tray.show_audio {
-        let vol_w = 26.0 * u;
-        slots.push(CleanTopBarSlot {
-            item: CleanTopBarItem::Volume,
-            rect: D2D_RECT_F {
-                left: rx - vol_w,
-                top: y0,
-                right: rx,
-                bottom: y1,
-            },
-            label: String::new(),
-        });
-        rx -= vol_w + 2.0 * u;
-    }
-
+    slots.extend(right_slots);
     if cfg.top_bar_show_hidden && cfg.w_tray.show_hidden_chevron {
         let chev_w = 24.0 * u;
         if rx - chev_w > lx + 12.0 * u {
@@ -12427,6 +13795,7 @@ pub unsafe fn draw_clean_top_bar(
                 s.item,
                 CleanTopBarItem::StartLogo
                     | CleanTopBarItem::ActiveApp
+                    | CleanTopBarItem::GlobalMenu(_)
                     | CleanTopBarItem::MenuFiles
                     | CleanTopBarItem::MenuWindows
                     | CleanTopBarItem::MenuStudio
@@ -12519,6 +13888,24 @@ pub unsafe fn draw_clean_top_bar(
             if live_hw { 0.56 } else { 0.84 }
         } else if is_matte_card {
             if live_hw { 0.72 } else { 0.88 }
+        } else if theme.is_mac_glass() {
+            match theme {
+                TaskbarTheme::MacTahoeLiquidClear => {
+                    if has_blur { 0.16 } else { 0.24 }
+                }
+                TaskbarTheme::MacTahoeTintedGlass | TaskbarTheme::MacVisionOpticalGlass => {
+                    if has_blur { 0.28 } else { 0.38 }
+                }
+                TaskbarTheme::MacSequoiaFrostLight => {
+                    if has_blur { 0.34 } else { 0.44 }
+                }
+                TaskbarTheme::MacTahoeLiquidDark => {
+                    if has_blur { 0.42 } else { 0.52 }
+                }
+                _ => {
+                    if has_blur { 0.48 } else { 0.58 }
+                }
+            }
         } else if matches!(theme, TaskbarTheme::LiquidGlassClear | TaskbarTheme::BorderlessGhost) {
             if live_hw { 0.09 } else if has_blur { 0.14 } else { 0.34 }
         } else if matches!(theme, TaskbarTheme::Os26LiquidGlassDark | TaskbarTheme::Os26LiquidGlassLight) {
@@ -12715,7 +14102,8 @@ pub unsafe fn draw_clean_top_bar(
                 br.SetColor(&rgba(ink.0, ink.1, ink.2, 0.98));
                 draw_d2d_text(rt, &slot.label, tf_bold, &r, br);
             }
-            CleanTopBarItem::MenuFiles
+            CleanTopBarItem::GlobalMenu(_)
+            | CleanTopBarItem::MenuFiles
             | CleanTopBarItem::MenuWindows
             | CleanTopBarItem::MenuStudio
             | CleanTopBarItem::MenuDock => {
@@ -13064,6 +14452,8 @@ pub enum ControlCenterPage {
     Project,
     Audio,
     Cast,
+    Accessibility,
+    Vpn,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -13087,13 +14477,26 @@ pub enum TopBarPopoverHit {
     ToggleEnergySaver,
     ToggleNearby,
     ToggleCaptions,
+    ToggleDnd,
+    ToggleMicMute,
+    OpenAccessibility,
+    AccessibilityRow(u8),
+    OpenAccessibilitySettings,
+    OpenVpn,
+    VpnRefresh,
+    VpnRowAction(usize),
+    OpenVpnSettings,
     OpenCast,
     CastScanSystem,
     OpenProject,
     ProjectMode(u8),
     OpenDisplaySettings,
     OpenAudioPage,
+    AudioTabDevices,
+    AudioTabMixer,
     AudioOutputRow(usize),
+    AppMuteRow(usize),
+    AppVolTrack(usize),
     BrightnessTrack,
     ToggleMute,
     VolumeTrack,
@@ -13186,7 +14589,7 @@ fn cc_main_canvas_height_dip(vis: QuickSettingsVis) -> f32 {
         add(62.0);
     }
     if vis.actions {
-        add(34.0);
+        add(70.0);
     }
     if vis.media {
         add(64.0);
@@ -13255,7 +14658,7 @@ fn compute_cc_main_geom(panel_r: D2D_RECT_F, vis: QuickSettingsVis, u: f32) -> C
         ]);
     }
 
-    let actions_y = if vis.actions { Some(next_y(34.0 * u)) } else { None };
+    let actions_y = if vis.actions { Some(next_y(70.0 * u)) } else { None };
     let media_y = if vis.media { Some(next_y(64.0 * u)) } else { None };
     let bright_y = if vis.brightness { Some(next_y(56.0 * u)) } else { None };
     let sound_y = if vis.volume { Some(next_y(56.0 * u)) } else { None };
@@ -13357,6 +14760,14 @@ pub struct TopBarPopoverInfo<'a> {
     pub night_on: bool,
     pub near_on: bool,
     pub cap_on: bool,
+    pub dnd_on: bool,
+    pub mic_muted: bool,
+    pub mic_name: &'a str,
+    pub acc_on: bool,
+    pub acc_state: crate::system_media::AccessibilityState,
+    pub vpn_profiles: &'a [crate::system_media::VpnProfileItem],
+    pub app_sessions: &'a [crate::system_media::PerAppAudioSession],
+    pub audio_mixer_tab: bool,
     pub bright_pct: u8,
     pub vol_pct: u8,
     pub vol_muted: bool,
@@ -13382,6 +14793,7 @@ pub struct TopBarPopoverLayout {
     pub hits: Vec<(TopBarPopoverHit, D2D_RECT_F)>,
     pub vol_track_r: D2D_RECT_F,
     pub bright_track_r: D2D_RECT_F,
+    pub app_vol_tracks: Vec<(usize, D2D_RECT_F)>,
 }
 
 /// Returns `(canvas_w_dip, canvas_h_dip, pad_dip)` for a macOS Top Bar / Dock Sub-UI Popover.
@@ -13440,6 +14852,29 @@ pub fn layout_top_bar_popover_page_cfg(
     visible_items: usize,
     u: f32,
 ) -> TopBarPopoverLayout {
+    layout_top_bar_popover_page_ex(
+        kind,
+        cc_page,
+        qs_vis,
+        has_wifi_pass,
+        radio_on,
+        false,
+        visible_items,
+        u,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn layout_top_bar_popover_page_ex(
+    kind: TopBarPopoverKind,
+    cc_page: ControlCenterPage,
+    qs_vis: QuickSettingsVis,
+    has_wifi_pass: bool,
+    radio_on: bool,
+    audio_mixer_tab: bool,
+    visible_items: usize,
+    u: f32,
+) -> TopBarPopoverLayout {
     let (cw, ch, pad) = top_bar_popover_dims_cfg(kind, cc_page, qs_vis);
     let panel_r = D2D_RECT_F {
         left: pad * u,
@@ -13447,9 +14882,10 @@ pub fn layout_top_bar_popover_page_cfg(
         right: (cw - pad) * u,
         bottom: (ch - pad) * u,
     };
-    let mut hits = Vec::with_capacity(24);
+    let mut hits = Vec::with_capacity(28);
     let mut vol_track_r = D2D_RECT_F::default();
     let mut bright_track_r = D2D_RECT_F::default();
+    let mut app_vol_tracks = Vec::new();
     let ix = panel_r.left + 12.0 * u;
     let ir = panel_r.right - 12.0 * u;
     let iw = ir - ix;
@@ -13490,7 +14926,9 @@ pub fn layout_top_bar_popover_page_cfg(
                     hits.push((TopBarPopoverHit::ToggleNearby, tr[3]));
                 }
                 if let Some(qy0) = geom.actions_y {
-                    let qh = 34.0 * u;
+                    let qh = 32.0 * u;
+                    let rgap = 6.0 * u;
+                    let qy1 = qy0 + qh + rgap;
                     let pgap = 7.0 * u;
                     let pw = (iw - pgap * 2.0) / 3.0;
                     hits.push((
@@ -13504,6 +14942,18 @@ pub fn layout_top_bar_popover_page_cfg(
                     hits.push((
                         TopBarPopoverHit::OpenProject,
                         D2D_RECT_F { left: ix + (pw + pgap) * 2.0, top: qy0, right: ir, bottom: qy0 + qh },
+                    ));
+                    hits.push((
+                        TopBarPopoverHit::ToggleDnd,
+                        D2D_RECT_F { left: ix, top: qy1, right: ix + pw, bottom: qy1 + qh },
+                    ));
+                    hits.push((
+                        TopBarPopoverHit::OpenAccessibility,
+                        D2D_RECT_F { left: ix + pw + pgap, top: qy1, right: ix + pw * 2.0 + pgap, bottom: qy1 + qh },
+                    ));
+                    hits.push((
+                        TopBarPopoverHit::OpenVpn,
+                        D2D_RECT_F { left: ix + (pw + pgap) * 2.0, top: qy1, right: ir, bottom: qy1 + qh },
                     ));
                 }
                 if let Some(my0) = geom.media_y {
@@ -13689,16 +15139,62 @@ pub fn layout_top_bar_popover_page_cfg(
                     TopBarPopoverHit::SubPageBack,
                     D2D_RECT_F { left: ix, top: y0, right: ix + 32.0 * u, bottom: y0 + 32.0 * u },
                 ));
+                let seg_w = 74.0 * u;
+                let seg_r = D2D_RECT_F {
+                    left: ir - seg_w * 2.0 - 4.0 * u,
+                    top: y0 + 2.0 * u,
+                    right: ir,
+                    bottom: y0 + 30.0 * u,
+                };
+                hits.push((
+                    TopBarPopoverHit::AudioTabDevices,
+                    D2D_RECT_F { left: seg_r.left, top: seg_r.top, right: seg_r.left + seg_w + 2.0 * u, bottom: seg_r.bottom },
+                ));
+                hits.push((
+                    TopBarPopoverHit::AudioTabMixer,
+                    D2D_RECT_F { left: seg_r.left + seg_w + 2.0 * u, top: seg_r.top, right: seg_r.right, bottom: seg_r.bottom },
+                ));
                 let list_y = y0 + 44.0 * u;
-                let row_h = 47.0 * u;
-                let row_gap = 5.0 * u;
-                let cnt = visible_items.min(5);
-                for i in 0..cnt {
-                    let ry = list_y + (i as f32) * (row_h + row_gap);
+                if audio_mixer_tab {
+                    // Dedicated Microphone Input mute card at top of Mixer
+                    let mic_card_h = 46.0 * u;
                     hits.push((
-                        TopBarPopoverHit::AudioOutputRow(i),
-                        D2D_RECT_F { left: ix, top: ry, right: ir, bottom: ry + row_h },
+                        TopBarPopoverHit::ToggleMicMute,
+                        D2D_RECT_F { left: ix, top: list_y, right: ir, bottom: list_y + mic_card_h },
                     ));
+                    let apps_y = list_y + mic_card_h + 7.0 * u;
+                    let row_h = 56.0 * u;
+                    let row_gap = 6.0 * u;
+                    let cnt = visible_items.min(3);
+                    for i in 0..cnt {
+                        let ry = apps_y + (i as f32) * (row_h + row_gap);
+                        let mute_r = D2D_RECT_F {
+                            left: ix + 8.0 * u,
+                            top: ry + 26.0 * u,
+                            right: ix + 32.0 * u,
+                            bottom: ry + 50.0 * u,
+                        };
+                        let tr_r = D2D_RECT_F {
+                            left: ix + 38.0 * u,
+                            top: ry + 29.0 * u,
+                            right: ir - 12.0 * u,
+                            bottom: ry + 47.0 * u,
+                        };
+                        hits.push((TopBarPopoverHit::AppMuteRow(i), mute_r));
+                        hits.push((TopBarPopoverHit::AppVolTrack(i), tr_r));
+                        app_vol_tracks.push((i, tr_r));
+                    }
+                } else {
+                    let row_h = 47.0 * u;
+                    let row_gap = 5.0 * u;
+                    let cnt = visible_items.min(5);
+                    for i in 0..cnt {
+                        let ry = list_y + (i as f32) * (row_h + row_gap);
+                        hits.push((
+                            TopBarPopoverHit::AudioOutputRow(i),
+                            D2D_RECT_F { left: ix, top: ry, right: ir, bottom: ry + row_h },
+                        ));
+                    }
                 }
                 let foot_y0 = panel_r.bottom - 46.0 * u;
                 let foot_y1 = panel_r.bottom - 12.0 * u;
@@ -13752,6 +15248,59 @@ pub fn layout_top_bar_popover_page_cfg(
                 ));
                 hits.push((
                     TopBarPopoverHit::CastScanSystem,
+                    D2D_RECT_F { left: ix, top: foot_y0, right: ir, bottom: foot_y1 },
+                ));
+            }
+            ControlCenterPage::Accessibility => {
+                let y0 = panel_r.top + 12.0 * u;
+                hits.push((
+                    TopBarPopoverHit::SubPageBack,
+                    D2D_RECT_F { left: ix, top: y0, right: ix + 32.0 * u, bottom: y0 + 32.0 * u },
+                ));
+                let list_y = y0 + 44.0 * u;
+                let row_h = 47.0 * u;
+                let row_gap = 6.0 * u;
+                for i in 0..6u8 {
+                    let ry = list_y + (i as f32) * (row_h + row_gap);
+                    hits.push((
+                        TopBarPopoverHit::AccessibilityRow(i),
+                        D2D_RECT_F { left: ix, top: ry, right: ir, bottom: ry + row_h },
+                    ));
+                }
+                let foot_y0 = panel_r.bottom - 46.0 * u;
+                let foot_y1 = panel_r.bottom - 12.0 * u;
+                hits.push((
+                    TopBarPopoverHit::OpenAccessibilitySettings,
+                    D2D_RECT_F { left: ix, top: foot_y0, right: ir, bottom: foot_y1 },
+                ));
+            }
+            ControlCenterPage::Vpn => {
+                let y0 = panel_r.top + 12.0 * u;
+                hits.push((
+                    TopBarPopoverHit::SubPageBack,
+                    D2D_RECT_F { left: ix, top: y0, right: ix + 32.0 * u, bottom: y0 + 32.0 * u },
+                ));
+                hits.push((
+                    TopBarPopoverHit::VpnRefresh,
+                    D2D_RECT_F { left: ir - 30.0 * u, top: y0 + 2.0 * u, right: ir, bottom: y0 + 30.0 * u },
+                ));
+                let foot_y0 = panel_r.bottom - 46.0 * u;
+                let foot_y1 = panel_r.bottom - 12.0 * u;
+                let list_y = y0 + 44.0 * u;
+                let row_h = 49.0 * u;
+                let row_gap = 5.0 * u;
+                let cnt = visible_items.min(6);
+                for i in 0..cnt {
+                    let ry = list_y + (i as f32) * (row_h + row_gap);
+                    if ry + row_h <= foot_y0 - 4.0 * u {
+                        hits.push((
+                            TopBarPopoverHit::VpnRowAction(i),
+                            D2D_RECT_F { left: ix, top: ry, right: ir, bottom: ry + row_h },
+                        ));
+                    }
+                }
+                hits.push((
+                    TopBarPopoverHit::OpenVpnSettings,
                     D2D_RECT_F { left: ix, top: foot_y0, right: ir, bottom: foot_y1 },
                 ));
             }
@@ -13856,6 +15405,7 @@ pub fn layout_top_bar_popover_page_cfg(
         hits,
         vol_track_r,
         bright_track_r,
+        app_vol_tracks,
     }
 }
 
@@ -14515,55 +16065,60 @@ pub unsafe fn draw_top_bar_popover(
             }
             }
 
-            // Row 2: Compact 3-Pill Secondary Quick Actions Strip (Captions, Cast, Project)
+            // Row 2: 2x3 Secondary Quick Actions Grid (Captions, Cast, Project / Focus DND, Accessibility, VPN)
             if let Some(qy0) = geom.actions_y {
-            let qh = 34.0 * u;
+            let qh = 32.0 * u;
+            let rgap = 6.0 * u;
+            let qy1 = qy0 + qh + rgap;
             let pgap = 7.0 * u;
             let pw = (iw - pgap * 2.0) / 3.0;
+            let any_vpn_conn = info.vpn_profiles.iter().any(|v| v.connected);
+            let vpn_lbl = if any_vpn_conn { "VPN · On" } else { "VPN" };
             let pills = [
-                (TopBarPopoverHit::ToggleCaptions, D2D_RECT_F { left: ix, top: qy0, right: ix + pw, bottom: qy0 + qh }, "Captions", info.cap_on, 0u8),
-                (TopBarPopoverHit::OpenCast, D2D_RECT_F { left: ix + pw + pgap, top: qy0, right: ix + pw * 2.0 + pgap, bottom: qy0 + qh }, "Cast", false, 1u8),
-                (TopBarPopoverHit::OpenProject, D2D_RECT_F { left: ix + (pw + pgap) * 2.0, top: qy0, right: ir, bottom: qy0 + qh }, "Project", false, 2u8),
+                (TopBarPopoverHit::ToggleCaptions, D2D_RECT_F { left: ix, top: qy0, right: ix + pw, bottom: qy0 + qh }, "Captions", info.cap_on, pop_accent, 0u8, false),
+                (TopBarPopoverHit::OpenCast, D2D_RECT_F { left: ix + pw + pgap, top: qy0, right: ix + pw * 2.0 + pgap, bottom: qy0 + qh }, "Cast", false, pop_accent, 1u8, true),
+                (TopBarPopoverHit::OpenProject, D2D_RECT_F { left: ix + (pw + pgap) * 2.0, top: qy0, right: ir, bottom: qy0 + qh }, "Project", false, pop_accent, 2u8, true),
+                (TopBarPopoverHit::ToggleDnd, D2D_RECT_F { left: ix, top: qy1, right: ix + pw, bottom: qy1 + qh }, "Focus DND", info.dnd_on, (148u8, 102u8, 255u8), 3u8, false),
+                (TopBarPopoverHit::OpenAccessibility, D2D_RECT_F { left: ix + pw + pgap, top: qy1, right: ix + pw * 2.0 + pgap, bottom: qy1 + qh }, "Access", info.acc_on, pop_accent, 4u8, true),
+                (TopBarPopoverHit::OpenVpn, D2D_RECT_F { left: ix + (pw + pgap) * 2.0, top: qy1, right: ir, bottom: qy1 + qh }, vpn_lbl, any_vpn_conn, (42u8, 198u8, 126u8), 5u8, true),
             ];
-            for (hit_id, prc, label, active, kind_id) in pills {
+            for (hit_id, prc, label, active, tint_c, kind_id, has_chev) in pills {
                 let hov = info.hovered == Some(hit_id);
                 if active {
                     let rr = D2D1_ROUNDED_RECT { rect: prc, radiusX: 10.0 * u, radiusY: 10.0 * u };
-                    br.SetColor(&rgba(pop_accent.0, pop_accent.1, pop_accent.2, if is_light { 0.18 } else { 0.28 }));
+                    br.SetColor(&rgba(tint_c.0, tint_c.1, tint_c.2, if is_light { if hov { 0.24 } else { 0.17 } } else { if hov { 0.34 } else { 0.25 } }));
                     rt.FillRoundedRectangle(&rr, br);
-                    br.SetColor(&rgba(pop_accent.0, pop_accent.1, pop_accent.2, 0.72));
+                    br.SetColor(&rgba(tint_c.0, tint_c.1, tint_c.2, 0.74));
                     rt.DrawRoundedRectangle(&rr, br, 1.1 * u, None);
                 } else {
                     draw_glass_module(prc, hov, 10.0 * u, None);
                 }
-                let gcx = prc.left + 19.0 * u;
+                let gcx = prc.left + 17.0 * u;
                 let gcy = (prc.top + prc.bottom) * 0.5;
                 br.SetColor(&if active {
-                    rgba(pop_accent.0, pop_accent.1, pop_accent.2, 0.98)
+                    rgba(tint_c.0, tint_c.1, tint_c.2, 0.98)
                 } else {
                     rgba(ink.0, ink.1, ink.2, 0.88)
                 });
                 match kind_id {
                     0 => {
-                        // Live Captions badge
                         rt.DrawRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F { left: gcx - 6.5 * u, top: gcy - 4.8 * u, right: gcx + 6.5 * u, bottom: gcy + 4.8 * u },
+                                rect: D2D_RECT_F { left: gcx - 6.2 * u, top: gcy - 4.6 * u, right: gcx + 6.2 * u, bottom: gcy + 4.6 * u },
                                 radiusX: 2.0 * u,
                                 radiusY: 2.0 * u,
                             },
                             br,
-                            1.25 * u,
+                            1.2 * u,
                             None,
                         );
-                        rt.DrawLine(Vector2 { X: gcx - 3.6 * u, Y: gcy - 1.3 * u }, Vector2 { X: gcx + 0.5 * u, Y: gcy - 1.3 * u }, br, 1.3 * u, None);
-                        rt.DrawLine(Vector2 { X: gcx - 3.6 * u, Y: gcy + 1.6 * u }, Vector2 { X: gcx + 3.6 * u, Y: gcy + 1.6 * u }, br, 1.3 * u, None);
+                        rt.DrawLine(Vector2 { X: gcx - 3.4 * u, Y: gcy - 1.2 * u }, Vector2 { X: gcx + 0.5 * u, Y: gcy - 1.2 * u }, br, 1.25 * u, None);
+                        rt.DrawLine(Vector2 { X: gcx - 3.4 * u, Y: gcy + 1.5 * u }, Vector2 { X: gcx + 3.4 * u, Y: gcy + 1.5 * u }, br, 1.25 * u, None);
                     }
                     1 => {
-                        // Cast screen + waves
                         rt.DrawRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F { left: gcx - 6.2 * u, top: gcy - 4.8 * u, right: gcx + 6.2 * u, bottom: gcy + 4.2 * u },
+                                rect: D2D_RECT_F { left: gcx - 6.0 * u, top: gcy - 4.6 * u, right: gcx + 6.0 * u, bottom: gcy + 4.0 * u },
                                 radiusX: 1.6 * u,
                                 radiusY: 1.6 * u,
                             },
@@ -14571,41 +16126,78 @@ pub unsafe fn draw_top_bar_popover(
                             1.2 * u,
                             None,
                         );
-                        rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: gcx - 4.0 * u, Y: gcy + 2.2 * u }, radiusX: 1.2 * u, radiusY: 1.2 * u }, br);
-                        rt.DrawLine(Vector2 { X: gcx - 2.0 * u, Y: gcy + 4.0 * u }, Vector2 { X: gcx - 4.2 * u, Y: gcy - 0.2 * u }, br, 1.15 * u, None);
+                        rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: gcx - 3.8 * u, Y: gcy + 2.0 * u }, radiusX: 1.15 * u, radiusY: 1.15 * u }, br);
+                        rt.DrawLine(Vector2 { X: gcx - 1.8 * u, Y: gcy + 3.8 * u }, Vector2 { X: gcx - 4.0 * u, Y: gcy - 0.2 * u }, br, 1.15 * u, None);
+                    }
+                    2 => {
+                        rt.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: gcx - 6.2 * u, top: gcy - 4.6 * u, right: gcx + 1.6 * u, bottom: gcy + 2.0 * u },
+                                radiusX: 1.4 * u,
+                                radiusY: 1.4 * u,
+                            },
+                            br,
+                            1.2 * u,
+                            None,
+                        );
+                        rt.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: gcx - 1.5 * u, top: gcy - 1.2 * u, right: gcx + 6.2 * u, bottom: gcy + 4.6 * u },
+                                radiusX: 1.4 * u,
+                                radiusY: 1.4 * u,
+                            },
+                            br,
+                            1.2 * u,
+                            None,
+                        );
+                    }
+                    3 => {
+                        rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: gcx, Y: gcy }, radiusX: 5.2 * u, radiusY: 5.2 * u }, br, 1.25 * u, None);
+                        rt.DrawLine(Vector2 { X: gcx - 2.6 * u, Y: gcy }, Vector2 { X: gcx + 2.6 * u, Y: gcy }, br, 1.55 * u, None);
+                    }
+                    4 => {
+                        rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: gcx, Y: gcy }, radiusX: 5.5 * u, radiusY: 5.5 * u }, br, 1.15 * u, None);
+                        rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: gcx, Y: gcy - 2.3 * u }, radiusX: 1.15 * u, radiusY: 1.15 * u }, br);
+                        rt.DrawLine(Vector2 { X: gcx - 2.8 * u, Y: gcy - 0.4 * u }, Vector2 { X: gcx + 2.8 * u, Y: gcy - 0.4 * u }, br, 1.15 * u, None);
+                        rt.DrawLine(Vector2 { X: gcx, Y: gcy - 0.4 * u }, Vector2 { X: gcx - 1.8 * u, Y: gcy + 3.2 * u }, br, 1.15 * u, None);
+                        rt.DrawLine(Vector2 { X: gcx, Y: gcy - 0.4 * u }, Vector2 { X: gcx + 1.8 * u, Y: gcy + 3.2 * u }, br, 1.15 * u, None);
                     }
                     _ => {
-                        // Project dual displays
-                        rt.DrawRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F { left: gcx - 6.4 * u, top: gcy - 4.8 * u, right: gcx + 1.8 * u, bottom: gcy + 2.2 * u },
-                                radiusX: 1.4 * u,
-                                radiusY: 1.4 * u,
-                            },
-                            br,
-                            1.2 * u,
-                            None,
-                        );
-                        rt.DrawRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F { left: gcx - 1.6 * u, top: gcy - 1.4 * u, right: gcx + 6.4 * u, bottom: gcy + 4.8 * u },
-                                radiusX: 1.4 * u,
-                                radiusY: 1.4 * u,
-                            },
-                            br,
-                            1.2 * u,
-                            None,
-                        );
+                        if let Some(f) = d2d {
+                            if let Ok(geo) = f.CreatePathGeometry() {
+                                if let Ok(sink) = geo.Open() {
+                                    sink.BeginFigure(Vector2 { X: gcx, Y: gcy - 5.4 * u }, D2D1_FIGURE_BEGIN_HOLLOW);
+                                    sink.AddLine(Vector2 { X: gcx + 4.8 * u, Y: gcy - 3.4 * u });
+                                    sink.AddLine(Vector2 { X: gcx + 4.2 * u, Y: gcy + 1.4 * u });
+                                    sink.AddLine(Vector2 { X: gcx, Y: gcy + 5.2 * u });
+                                    sink.AddLine(Vector2 { X: gcx - 4.2 * u, Y: gcy + 1.4 * u });
+                                    sink.AddLine(Vector2 { X: gcx - 4.8 * u, Y: gcy - 3.4 * u });
+                                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                                    let _ = sink.Close();
+                                    rt.DrawGeometry(&geo, br, 1.25 * u, None);
+                                }
+                            }
+                        }
+                        if active {
+                            rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: gcx, Y: gcy }, radiusX: 1.6 * u, radiusY: 1.6 * u }, br);
+                        }
                     }
                 }
+                let text_r = if has_chev { prc.right - 13.0 * u } else { prc.right - 4.0 * u };
                 br.SetColor(&rgba(ink.0, ink.1, ink.2, 0.95));
                 draw_d2d_text(
                     rt,
                     label,
                     if active { tf_bold } else { tf_left },
-                    &D2D_RECT_F { left: prc.left + 32.0 * u, top: prc.top, right: prc.right - 4.0 * u, bottom: prc.bottom },
+                    &D2D_RECT_F { left: prc.left + 29.0 * u, top: prc.top, right: text_r, bottom: prc.bottom },
                     br,
                 );
+                if has_chev {
+                    let chx = prc.right - 8.5 * u;
+                    br.SetColor(&rgba(ink_m.0, ink_m.1, ink_m.2, if hov { 0.90 } else { 0.56 }));
+                    rt.DrawLine(Vector2 { X: chx - 1.8 * u, Y: gcy - 3.0 * u }, Vector2 { X: chx + 1.2 * u, Y: gcy }, br, 1.2 * u, None);
+                    rt.DrawLine(Vector2 { X: chx + 1.2 * u, Y: gcy }, Vector2 { X: chx - 1.8 * u, Y: gcy + 3.0 * u }, br, 1.2 * u, None);
+                }
             }
             }
 
@@ -14860,7 +16452,7 @@ pub unsafe fn draw_top_bar_popover(
             br.SetColor(&rgba(ink.0, ink.1, ink.2, 0.96));
             draw_d2d_text(rt, &short_out, tf_left, &D2D_RECT_F { left: aud_card.left + 31.0 * u, top: aud_card.top + 4.0 * u, right: aud_card.right - 15.0 * u, bottom: ac_cy + 1.0 * u }, br);
             br.SetColor(&rgba(ink_m.0, ink_m.1, ink_m.2, 0.86));
-            draw_d2d_text(rt, "Output Device", tf_left, &D2D_RECT_F { left: aud_card.left + 31.0 * u, top: ac_cy - 1.0 * u, right: aud_card.right - 15.0 * u, bottom: aud_card.bottom - 4.0 * u }, br);
+            draw_d2d_text(rt, "Output & Mixer", tf_left, &D2D_RECT_F { left: aud_card.left + 31.0 * u, top: ac_cy - 1.0 * u, right: aud_card.right - 15.0 * u, bottom: aud_card.bottom - 4.0 * u }, br);
             let achx = aud_card.right - 9.5 * u;
             br.SetColor(&rgba(ink_m.0, ink_m.1, ink_m.2, 0.72));
             rt.DrawLine(Vector2 { X: achx - 2.2 * u, Y: ac_cy - 3.6 * u }, Vector2 { X: achx + 1.4 * u, Y: ac_cy }, br, 1.3 * u, None);
@@ -15160,8 +16752,10 @@ pub unsafe fn draw_top_bar_popover(
                             let fg = if dev.connected { rgba(255, 255, 255, 0.98) } else { rgba(ink.0, ink.1, ink.2, 0.90) };
                             draw_bt_kind_glyph(dev.kind, bcx, bcy, fg);
 
-                            let disp_n = if dev.name.chars().count() > 21 {
-                                dev.name.chars().take(20).collect::<String>() + "…"
+                            let has_bat = dev.battery_pct.is_some();
+                            let max_n = if has_bat { 16 } else { 21 };
+                            let disp_n = if dev.name.chars().count() > max_n {
+                                dev.name.chars().take(max_n - 1).collect::<String>() + "…"
                             } else {
                                 dev.name.clone()
                             };
@@ -15176,10 +16770,29 @@ pub unsafe fn draw_top_bar_popover(
                                     _ => "Paired",
                                 }
                             };
+                            let text_r = if has_bat { ir - 142.0 * u } else { ir - 96.0 * u };
                             br.SetColor(&rgba(ink.0, ink.1, ink.2, 0.98));
-                            draw_d2d_text(rt, &disp_n, tf_left, &D2D_RECT_F { left: ix + 45.0 * u, top: rcard.top + 6.0 * u, right: ir - 96.0 * u, bottom: bcy + 1.0 * u }, br);
+                            draw_d2d_text(rt, &disp_n, tf_left, &D2D_RECT_F { left: ix + 45.0 * u, top: rcard.top + 6.0 * u, right: text_r, bottom: bcy + 1.0 * u }, br);
                             br.SetColor(&if dev.connected { rgba(48, 206, 114, 0.96) } else { rgba(ink_m.0, ink_m.1, ink_m.2, 0.86) });
-                            draw_d2d_text(rt, sub, tf_left, &D2D_RECT_F { left: ix + 45.0 * u, top: bcy - 1.0 * u, right: ir - 96.0 * u, bottom: rcard.bottom - 5.0 * u }, br);
+                            draw_d2d_text(rt, sub, tf_left, &D2D_RECT_F { left: ix + 45.0 * u, top: bcy - 1.0 * u, right: text_r, bottom: rcard.bottom - 5.0 * u }, br);
+
+                            if let Some(bpct) = dev.battery_pct {
+                                let bat_r = D2D_RECT_F { left: ir - 138.0 * u, top: bcy - 10.0 * u, right: ir - 94.0 * u, bottom: bcy + 10.0 * u };
+                                let bc = if bpct <= 15 {
+                                    (246u8, 86u8, 86u8)
+                                } else if bpct <= 30 {
+                                    (245u8, 174u8, 52u8)
+                                } else {
+                                    (48u8, 206u8, 114u8)
+                                };
+                                br.SetColor(&rgba(bc.0, bc.1, bc.2, if is_light { 0.16 } else { 0.22 }));
+                                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bat_r, radiusX: 9.0 * u, radiusY: 9.0 * u }, br);
+                                br.SetColor(&rgba(bc.0, bc.1, bc.2, 0.72));
+                                rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bat_r, radiusX: 9.0 * u, radiusY: 9.0 * u }, br, 0.9 * u, None);
+                                let b_txt = format!("{}%", bpct);
+                                br.SetColor(&if is_light { rgba(bc.0.saturating_sub(36), bc.1.saturating_sub(36), bc.2.saturating_sub(36), 1.0) } else { rgba(bc.0, bc.1, bc.2, 0.98) });
+                                draw_d2d_text(rt, &b_txt, tf_bold, &bat_r, br);
+                            }
 
                             let act_r = D2D_RECT_F { left: ir - 90.0 * u, top: rcard.top + 10.0 * u, right: ir - 8.0 * u, bottom: rcard.bottom - 10.0 * u };
                             let act_rr = D2D1_ROUNDED_RECT { rect: act_r, radiusX: 8.0 * u, radiusY: 8.0 * u };
@@ -15269,14 +16882,215 @@ pub unsafe fn draw_top_bar_popover(
                 }
 
                 ControlCenterPage::Audio => {
-                    draw_subpage_header("Sound Output", None, None);
-                    draw_subpage_footer(TopBarPopoverHit::OpenSoundSettings, "Volume mixer ›");
+                    draw_subpage_header("Sound", None, None);
+                    draw_subpage_footer(
+                        TopBarPopoverHit::OpenSoundSettings,
+                        if info.audio_mixer_tab { "Windows volume mixer ›" } else { "More sound settings ›" },
+                    );
                     let y0 = pr.top + 12.0 * u;
                     let foot_y0 = pr.bottom - 46.0 * u;
+                    let seg_w = 74.0 * u;
+                    let seg_r = D2D_RECT_F {
+                        left: ir - seg_w * 2.0 - 4.0 * u,
+                        top: y0 + 2.0 * u,
+                        right: ir,
+                        bottom: y0 + 30.0 * u,
+                    };
+                    draw_glass_module(seg_r, false, 10.0 * u, None);
+                    let dev_r = D2D_RECT_F { left: seg_r.left + 2.0 * u, top: seg_r.top + 2.0 * u, right: seg_r.left + seg_w, bottom: seg_r.bottom - 2.0 * u };
+                    let mix_r = D2D_RECT_F { left: seg_r.left + seg_w + 2.0 * u, top: seg_r.top + 2.0 * u, right: seg_r.right - 2.0 * u, bottom: seg_r.bottom - 2.0 * u };
+                    for (sr, lbl, active, hit_id) in [
+                        (dev_r, "Devices", !info.audio_mixer_tab, TopBarPopoverHit::AudioTabDevices),
+                        (mix_r, "Mixer", info.audio_mixer_tab, TopBarPopoverHit::AudioTabMixer),
+                    ] {
+                        let hov = info.hovered == Some(hit_id);
+                        if active {
+                            br.SetColor(&rgba(pop_accent.0, pop_accent.1, pop_accent.2, 0.92));
+                            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sr, radiusX: 8.0 * u, radiusY: 8.0 * u }, br);
+                            br.SetColor(&rgba(255, 255, 255, 0.98));
+                        } else {
+                            if hov {
+                                br.SetColor(&card_hov);
+                                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sr, radiusX: 8.0 * u, radiusY: 8.0 * u }, br);
+                            }
+                            br.SetColor(&rgba(ink.0, ink.1, ink.2, 0.86));
+                        }
+                        draw_d2d_text(rt, lbl, if active { tf_bold } else { tf_reg }, &sr, br);
+                    }
+                    if !info.audio_mixer_tab && info.app_sessions.iter().any(|s| s.active_sound) {
+                        br.SetColor(&rgba(48, 206, 114, 0.96));
+                        rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: mix_r.right - 8.5 * u, Y: mix_r.top + 6.5 * u }, radiusX: 2.5 * u, radiusY: 2.5 * u }, br);
+                    }
                     let list_y = y0 + 44.0 * u;
                     let row_h = 47.0 * u;
                     let row_gap = 5.0 * u;
-                    if info.audio_outputs.is_empty() {
+                    if info.audio_mixer_tab {
+                        // Dedicated Microphone Input Card (cleanly separated from Output volume!)
+                        let mic_card_h = 46.0 * u;
+                        let mcard = D2D_RECT_F { left: ix, top: list_y, right: ir, bottom: list_y + mic_card_h };
+                        let m_hov = info.hovered == Some(TopBarPopoverHit::ToggleMicMute);
+                        if info.mic_muted {
+                            let rr = D2D1_ROUNDED_RECT { rect: mcard, radiusX: 11.0 * u, radiusY: 11.0 * u };
+                            br.SetColor(&rgba(246, 86, 88, if is_light { if m_hov { 0.20 } else { 0.13 } } else { if m_hov { 0.28 } else { 0.19 } }));
+                            rt.FillRoundedRectangle(&rr, br);
+                            br.SetColor(&rgba(246, 86, 88, 0.68));
+                            rt.DrawRoundedRectangle(&rr, br, 1.05 * u, None);
+                        } else {
+                            draw_glass_module(mcard, m_hov, 11.0 * u, None);
+                        }
+                        let mcx = ix + 24.0 * u;
+                        let mcy = (mcard.top + mcard.bottom) * 0.5;
+                        br.SetColor(&if info.mic_muted {
+                            rgba(246, 86, 88, 0.94)
+                        } else {
+                            rgba(pop_accent.0, pop_accent.1, pop_accent.2, 0.94)
+                        });
+                        rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: mcx, Y: mcy }, radiusX: 12.0 * u, radiusY: 12.0 * u }, br);
+                        br.SetColor(&rgba(255, 255, 255, 0.98));
+                        rt.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: mcx - 2.4 * u, top: mcy - 5.2 * u, right: mcx + 2.4 * u, bottom: mcy + 1.2 * u },
+                                radiusX: 2.3 * u,
+                                radiusY: 2.3 * u,
+                            },
+                            br,
+                            1.25 * u,
+                            None,
+                        );
+                        rt.DrawLine(Vector2 { X: mcx, Y: mcy + 2.4 * u }, Vector2 { X: mcx, Y: mcy + 5.2 * u }, br, 1.25 * u, None);
+                        rt.DrawLine(Vector2 { X: mcx - 2.8 * u, Y: mcy + 5.2 * u }, Vector2 { X: mcx + 2.8 * u, Y: mcy + 5.2 * u }, br, 1.25 * u, None);
+                        if info.mic_muted {
+                            rt.DrawLine(Vector2 { X: mcx - 5.2 * u, Y: mcy - 5.2 * u }, Vector2 { X: mcx + 5.2 * u, Y: mcy + 5.2 * u }, br, 1.45 * u, None);
+                        }
+                        let mic_title = if info.mic_name.trim().is_empty() { "Microphone" } else { info.mic_name.trim() };
+                        let disp_mic = if mic_title.chars().count() > 24 {
+                            mic_title.chars().take(23).collect::<String>() + "…"
+                        } else {
+                            mic_title.to_string()
+                        };
+                        br.SetColor(&rgba(ink.0, ink.1, ink.2, 0.98));
+                        draw_d2d_text(rt, &disp_mic, tf_left, &D2D_RECT_F { left: ix + 45.0 * u, top: mcard.top + 5.0 * u, right: ir - 62.0 * u, bottom: mcy + 1.0 * u }, br);
+                        br.SetColor(&if info.mic_muted { rgba(246, 94, 96, 0.96) } else { rgba(48, 206, 114, 0.96) });
+                        draw_d2d_text(
+                            rt,
+                            if info.mic_muted { "Input • Muted" } else { "Input • Live" },
+                            tf_left,
+                            &D2D_RECT_F { left: ix + 45.0 * u, top: mcy - 1.0 * u, right: ir - 62.0 * u, bottom: mcard.bottom - 5.0 * u },
+                            br,
+                        );
+                        let sw_r = D2D_RECT_F { left: ir - 52.0 * u, top: mcy - 10.5 * u, right: ir - 10.0 * u, bottom: mcy + 10.5 * u };
+                        let srad = 10.5 * u;
+                        let mic_live = !info.mic_muted;
+                        br.SetColor(&if mic_live {
+                            rgba(48, 206, 114, 0.94)
+                        } else if is_light {
+                            rgba(0, 0, 0, 0.16)
+                        } else {
+                            rgba(255, 255, 255, 0.18)
+                        });
+                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sw_r, radiusX: srad, radiusY: srad }, br);
+                        let kcx = if mic_live { sw_r.right - srad } else { sw_r.left + srad };
+                        br.SetColor(&rgba(255, 255, 255, 0.98));
+                        rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: kcx, Y: mcy }, radiusX: srad - 2.5 * u, radiusY: srad - 2.5 * u }, br);
+
+                        let apps_y = list_y + mic_card_h + 7.0 * u;
+                        if info.app_sessions.is_empty() {
+                            let empty_r = D2D_RECT_F { left: ix, top: apps_y + 10.0 * u, right: ir, bottom: apps_y + 84.0 * u };
+                            draw_glass_module(empty_r, false, 12.0 * u, None);
+                            br.SetColor(&rgba(ink.0, ink.1, ink.2, 0.94));
+                            draw_d2d_text(rt, "No apps playing audio right now", tf_bold, &D2D_RECT_F { left: ix + 12.0 * u, top: empty_r.top + 14.0 * u, right: ir - 12.0 * u, bottom: empty_r.top + 40.0 * u }, br);
+                            br.SetColor(&rgba(ink_m.0, ink_m.1, ink_m.2, 0.86));
+                            draw_d2d_text(rt, "Start audio in any app to control its volume here", tf_reg, &D2D_RECT_F { left: ix + 12.0 * u, top: empty_r.top + 40.0 * u, right: ir - 12.0 * u, bottom: empty_r.bottom - 10.0 * u }, br);
+                        } else {
+                            let mrow_h = 56.0 * u;
+                            let mrow_gap = 6.0 * u;
+                            let start = info.cc_scroll.min(info.app_sessions.len().saturating_sub(1));
+                            for (vi, sess) in info.app_sessions.iter().skip(start).take(3).enumerate() {
+                                let ry = apps_y + (vi as f32) * (mrow_h + mrow_gap);
+                                let rcard = D2D_RECT_F { left: ix, top: ry, right: ir, bottom: ry + mrow_h };
+                                draw_glass_module(
+                                    rcard,
+                                    false,
+                                    11.0 * u,
+                                    if sess.active_sound && !sess.muted {
+                                        Some(rgba(pop_accent.0, pop_accent.1, pop_accent.2, 0.45))
+                                    } else {
+                                        None
+                                    },
+                                );
+                                let name_x = if sess.active_sound { ix + 24.0 * u } else { ix + 12.0 * u };
+                                if sess.active_sound {
+                                    br.SetColor(&rgba(48, 206, 114, 0.96));
+                                    rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: ix + 15.0 * u, Y: ry + 14.0 * u }, radiusX: 3.0 * u, radiusY: 3.0 * u }, br);
+                                }
+                                let disp_n = if sess.name.chars().count() > 26 {
+                                    sess.name.chars().take(25).collect::<String>() + "…"
+                                } else {
+                                    sess.name.clone()
+                                };
+                                br.SetColor(&rgba(ink.0, ink.1, ink.2, 0.96));
+                                draw_d2d_text(rt, &disp_n, tf_left, &D2D_RECT_F { left: name_x, top: ry + 4.0 * u, right: ir - 56.0 * u, bottom: ry + 24.0 * u }, br);
+                                let pct_lbl = if sess.muted { "Muted".to_string() } else { format!("{}%", sess.vol_pct) };
+                                br.SetColor(&if sess.muted { rgba(246, 94, 96, 0.96) } else { rgba(ink_m.0, ink_m.1, ink_m.2, 0.92) });
+                                draw_d2d_text(rt, &pct_lbl, tf_bold, &D2D_RECT_F { left: ir - 54.0 * u, top: ry + 4.0 * u, right: ir - 10.0 * u, bottom: ry + 24.0 * u }, br);
+
+                                let mute_r = D2D_RECT_F { left: ix + 8.0 * u, top: ry + 26.0 * u, right: ix + 32.0 * u, bottom: ry + 50.0 * u };
+                                let mcx = (mute_r.left + mute_r.right) * 0.5;
+                                let mcy = (mute_r.top + mute_r.bottom) * 0.5;
+                                if info.hovered == Some(TopBarPopoverHit::AppMuteRow(vi)) {
+                                    br.SetColor(&card_hov);
+                                    rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: mcx, Y: mcy }, radiusX: 11.0 * u, radiusY: 11.0 * u }, br);
+                                }
+                                br.SetColor(&if sess.muted { rgba(246, 94, 96, 0.96) } else { rgba(ink.0, ink.1, ink.2, 0.90) });
+                                rt.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: D2D_RECT_F { left: mcx - 4.8 * u, top: mcy - 2.2 * u, right: mcx - 1.2 * u, bottom: mcy + 2.2 * u },
+                                        radiusX: 0.7 * u,
+                                        radiusY: 0.7 * u,
+                                    },
+                                    br,
+                                );
+                                rt.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: D2D_RECT_F { left: mcx - 1.6 * u, top: mcy - 4.4 * u, right: mcx + 2.2 * u, bottom: mcy + 4.4 * u },
+                                        radiusX: 1.0 * u,
+                                        radiusY: 1.0 * u,
+                                    },
+                                    br,
+                                );
+                                if sess.muted {
+                                    rt.DrawLine(Vector2 { X: mcx + 3.0 * u, Y: mcy - 2.6 * u }, Vector2 { X: mcx + 6.6 * u, Y: mcy + 2.6 * u }, br, 1.3 * u, None);
+                                    rt.DrawLine(Vector2 { X: mcx + 6.6 * u, Y: mcy - 2.6 * u }, Vector2 { X: mcx + 3.0 * u, Y: mcy + 2.6 * u }, br, 1.3 * u, None);
+                                }
+
+                                let tr = D2D_RECT_F { left: ix + 38.0 * u, top: ry + 29.0 * u, right: ir - 12.0 * u, bottom: ry + 47.0 * u };
+                                let tr_h = tr.bottom - tr.top;
+                                let tr_rad = tr_h * 0.5;
+                                br.SetColor(&if is_light { rgba(0, 0, 0, 0.11) } else { rgba(255, 255, 255, 0.14) });
+                                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: tr_rad, radiusY: tr_rad }, br);
+                                let frac = if sess.muted { 0.0 } else { (sess.vol_pct as f32 / 100.0).clamp(0.0, 1.0) };
+                                let fill_w = (tr_h + (tr.right - tr.left - tr_h) * frac).clamp(tr_h, tr.right - tr.left);
+                                let fr = D2D_RECT_F { left: tr.left, top: tr.top, right: tr.left + fill_w, bottom: tr.bottom };
+                                if let Some(vg) = create_grad(
+                                    rt,
+                                    Vector2 { X: fr.left, Y: fr.top },
+                                    Vector2 { X: fr.right, Y: fr.top },
+                                    &[
+                                        D2D1_GRADIENT_STOP { position: 0.0, color: rgba(pop_accent.0, pop_accent.1, pop_accent.2, 0.85) },
+                                        D2D1_GRADIENT_STOP { position: 1.0, color: if is_light { rgba(255, 255, 255, 0.98) } else { rgba(244, 249, 255, 0.96) } },
+                                    ],
+                                ) {
+                                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: fr, radiusX: tr_rad, radiusY: tr_rad }, &vg);
+                                }
+                                let knob_cx = fr.right - tr_rad;
+                                let knob_cy = (tr.top + tr.bottom) * 0.5;
+                                br.SetColor(&rgba(255, 255, 255, 0.98));
+                                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: knob_cx, Y: knob_cy }, radiusX: tr_rad - 1.4 * u, radiusY: tr_rad - 1.4 * u }, br);
+                                br.SetColor(&rgba(0, 0, 0, 0.16));
+                                rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: knob_cx, Y: knob_cy }, radiusX: tr_rad - 1.4 * u, radiusY: tr_rad - 1.4 * u }, br, 0.85 * u, None);
+                            }
+                        }
+                    } else if info.audio_outputs.is_empty() {
                         let empty_r = D2D_RECT_F { left: ix, top: list_y + 14.0 * u, right: ir, bottom: list_y + 78.0 * u };
                         draw_glass_module(empty_r, false, 12.0 * u, None);
                         br.SetColor(&rgba(ink_m.0, ink_m.1, ink_m.2, 0.90));
@@ -15329,12 +17143,12 @@ pub unsafe fn draw_top_bar_popover(
                             }
                         }
                     }
-                    // Pinned Sound Volume Slider
+                    // Pinned Master Volume Slider
                     let sy0 = foot_y0 - 64.0 * u;
                     let sh = 56.0 * u;
                     draw_glass_module(D2D_RECT_F { left: ix, top: sy0, right: ir, bottom: sy0 + sh }, false, 12.0 * u, None);
                     br.SetColor(&rgba(ink.0, ink.1, ink.2, 0.94));
-                    draw_d2d_text(rt, "Volume", tf_left, &D2D_RECT_F { left: ix + 12.0 * u, top: sy0 + 5.0 * u, right: ix + 120.0 * u, bottom: sy0 + 23.0 * u }, br);
+                    draw_d2d_text(rt, "Master", tf_left, &D2D_RECT_F { left: ix + 12.0 * u, top: sy0 + 5.0 * u, right: ix + 120.0 * u, bottom: sy0 + 23.0 * u }, br);
                     let vol_lbl = if info.vol_muted { "Muted".to_string() } else { format!("{}%", info.vol_pct) };
                     br.SetColor(&if info.vol_muted { rgba(246, 94, 96, 0.96) } else { rgba(ink_m.0, ink_m.1, ink_m.2, 0.92) });
                     draw_d2d_text(rt, &vol_lbl, tf_bold, &D2D_RECT_F { left: ir - 52.0 * u, top: sy0 + 5.0 * u, right: ir - 8.0 * u, bottom: sy0 + 23.0 * u }, br);
@@ -15399,6 +17213,143 @@ pub unsafe fn draw_top_bar_popover(
                     br.SetColor(&rgba(ink_m.0, ink_m.1, ink_m.2, 0.72));
                     rt.DrawLine(Vector2 { X: pchx - 2.2 * u, Y: pcy - 3.6 * u }, Vector2 { X: pchx + 1.4 * u, Y: pcy }, br, 1.3 * u, None);
                     rt.DrawLine(Vector2 { X: pchx + 1.4 * u, Y: pcy }, Vector2 { X: pchx - 2.2 * u, Y: pcy + 3.6 * u }, br, 1.3 * u, None);
+                }
+
+                ControlCenterPage::Accessibility => {
+                    draw_subpage_header("Accessibility", None, None);
+                    draw_subpage_footer(TopBarPopoverHit::OpenAccessibilitySettings, "More Accessibility settings ›");
+                    let y0 = pr.top + 12.0 * u;
+                    let list_y = y0 + 44.0 * u;
+                    let row_h = 47.0 * u;
+                    let row_gap = 6.0 * u;
+                    let st = info.acc_state;
+                    let items = [
+                        (0u8, "Live Captions", "Transcribe spoken audio on screen", st.live_captions),
+                        (1u8, "Magnifier", "Zoom in on parts of your screen", st.magnifier),
+                        (2u8, "Color Filters", "Adjust colors for better visibility", st.color_filters),
+                        (3u8, "Narrator", "Read text & controls aloud", st.narrator),
+                        (4u8, "Mono Audio", "Combine left & right audio channels", st.mono_audio),
+                        (5u8, "Sticky Keys", "Press modifier keys one at a time", st.sticky_keys),
+                    ];
+                    for (idx, title, sub, is_on) in items {
+                        let ry = list_y + (idx as f32) * (row_h + row_gap);
+                        let rcard = D2D_RECT_F { left: ix, top: ry, right: ir, bottom: ry + row_h };
+                        let hov = info.hovered == Some(TopBarPopoverHit::AccessibilityRow(idx));
+                        if is_on {
+                            let rr = D2D1_ROUNDED_RECT { rect: rcard, radiusX: 11.0 * u, radiusY: 11.0 * u };
+                            br.SetColor(&rgba(pop_accent.0, pop_accent.1, pop_accent.2, if is_light { if hov { 0.20 } else { 0.14 } } else { if hov { 0.30 } else { 0.22 } }));
+                            rt.FillRoundedRectangle(&rr, br);
+                            br.SetColor(&rgba(pop_accent.0, pop_accent.1, pop_accent.2, 0.72));
+                            rt.DrawRoundedRectangle(&rr, br, 1.1 * u, None);
+                        } else {
+                            draw_glass_module(rcard, hov, 11.0 * u, None);
+                        }
+                        let bcy = (rcard.top + rcard.bottom) * 0.5;
+                        br.SetColor(&rgba(ink.0, ink.1, ink.2, 0.98));
+                        draw_d2d_text(rt, title, tf_left, &D2D_RECT_F { left: ix + 14.0 * u, top: rcard.top + 5.0 * u, right: ir - 64.0 * u, bottom: bcy + 1.0 * u }, br);
+                        br.SetColor(&rgba(ink_m.0, ink_m.1, ink_m.2, 0.86));
+                        draw_d2d_text(rt, sub, tf_left, &D2D_RECT_F { left: ix + 14.0 * u, top: bcy - 1.0 * u, right: ir - 64.0 * u, bottom: rcard.bottom - 5.0 * u }, br);
+                        let sw_r = D2D_RECT_F { left: ir - 52.0 * u, top: bcy - 11.0 * u, right: ir - 10.0 * u, bottom: bcy + 11.0 * u };
+                        let srad = 11.0 * u;
+                        br.SetColor(&if is_on {
+                            rgba(pop_accent.0, pop_accent.1, pop_accent.2, 0.94)
+                        } else if is_light {
+                            rgba(0, 0, 0, 0.16)
+                        } else {
+                            rgba(255, 255, 255, 0.18)
+                        });
+                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sw_r, radiusX: srad, radiusY: srad }, br);
+                        let kcx = if is_on { sw_r.right - 11.0 * u } else { sw_r.left + 11.0 * u };
+                        br.SetColor(&rgba(255, 255, 255, 0.98));
+                        rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: kcx, Y: bcy }, radiusX: 8.0 * u, radiusY: 8.0 * u }, br);
+                    }
+                }
+
+                ControlCenterPage::Vpn => {
+                    draw_subpage_header("VPN", Some(TopBarPopoverHit::VpnRefresh), None);
+                    draw_subpage_footer(TopBarPopoverHit::OpenVpnSettings, "VPN settings ›");
+                    let y0 = pr.top + 12.0 * u;
+                    let foot_y0 = pr.bottom - 46.0 * u;
+                    let list_y = y0 + 44.0 * u;
+                    if info.vpn_profiles.is_empty() {
+                        let empty_r = D2D_RECT_F { left: ix, top: list_y + 18.0 * u, right: ir, bottom: list_y + 98.0 * u };
+                        draw_glass_module(empty_r, false, 12.0 * u, None);
+                        br.SetColor(&rgba(ink.0, ink.1, ink.2, 0.94));
+                        draw_d2d_text(rt, "No VPN profiles configured", tf_bold, &D2D_RECT_F { left: ix + 14.0 * u, top: empty_r.top + 16.0 * u, right: ir - 14.0 * u, bottom: empty_r.top + 42.0 * u }, br);
+                        br.SetColor(&rgba(ink_m.0, ink_m.1, ink_m.2, 0.86));
+                        draw_d2d_text(rt, "Add a Windows VPN connection in VPN settings below", tf_reg, &D2D_RECT_F { left: ix + 14.0 * u, top: empty_r.top + 42.0 * u, right: ir - 14.0 * u, bottom: empty_r.bottom - 12.0 * u }, br);
+                    } else {
+                        let row_h = 49.0 * u;
+                        let row_gap = 5.0 * u;
+                        let start = info.cc_scroll.min(info.vpn_profiles.len().saturating_sub(1));
+                        for (vi, prof) in info.vpn_profiles.iter().skip(start).take(6).enumerate() {
+                            let ry = list_y + (vi as f32) * (row_h + row_gap);
+                            if ry + row_h > foot_y0 - 4.0 * u {
+                                break;
+                            }
+                            let rcard = D2D_RECT_F { left: ix, top: ry, right: ir, bottom: ry + row_h };
+                            let hov = info.hovered == Some(TopBarPopoverHit::VpnRowAction(vi));
+                            let vc = (42u8, 198u8, 126u8);
+                            if prof.connected {
+                                let rr = D2D1_ROUNDED_RECT { rect: rcard, radiusX: 11.0 * u, radiusY: 11.0 * u };
+                                br.SetColor(&rgba(vc.0, vc.1, vc.2, if is_light { if hov { 0.20 } else { 0.14 } } else { if hov { 0.30 } else { 0.22 } }));
+                                rt.FillRoundedRectangle(&rr, br);
+                                br.SetColor(&rgba(vc.0, vc.1, vc.2, 0.72));
+                                rt.DrawRoundedRectangle(&rr, br, 1.1 * u, None);
+                            } else {
+                                draw_glass_module(rcard, hov, 11.0 * u, None);
+                            }
+                            let bcx = ix + 24.0 * u;
+                            let bcy = (rcard.top + rcard.bottom) * 0.5;
+                            br.SetColor(&if prof.connected {
+                                rgba(vc.0, vc.1, vc.2, 0.96)
+                            } else {
+                                rgba(128, 136, 148, if is_light { 0.18 } else { 0.26 })
+                            });
+                            rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: bcx, Y: bcy }, radiusX: 12.5 * u, radiusY: 12.5 * u }, br);
+                            br.SetColor(&if prof.connected { rgba(255, 255, 255, 0.98) } else { rgba(ink.0, ink.1, ink.2, 0.90) });
+                            if let Some(f) = d2d {
+                                if let Ok(geo) = f.CreatePathGeometry() {
+                                    if let Ok(sink) = geo.Open() {
+                                        sink.BeginFigure(Vector2 { X: bcx, Y: bcy - 5.4 * u }, D2D1_FIGURE_BEGIN_HOLLOW);
+                                        sink.AddLine(Vector2 { X: bcx + 4.8 * u, Y: bcy - 3.4 * u });
+                                        sink.AddLine(Vector2 { X: bcx + 4.2 * u, Y: bcy + 1.4 * u });
+                                        sink.AddLine(Vector2 { X: bcx, Y: bcy + 5.2 * u });
+                                        sink.AddLine(Vector2 { X: bcx - 4.2 * u, Y: bcy + 1.4 * u });
+                                        sink.AddLine(Vector2 { X: bcx - 4.8 * u, Y: bcy - 3.4 * u });
+                                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                                        let _ = sink.Close();
+                                        rt.DrawGeometry(&geo, br, 1.3 * u, None);
+                                    }
+                                }
+                            }
+                            let disp_n = if prof.name.chars().count() > 21 {
+                                prof.name.chars().take(20).collect::<String>() + "…"
+                            } else {
+                                prof.name.clone()
+                            };
+                            br.SetColor(&rgba(ink.0, ink.1, ink.2, 0.98));
+                            draw_d2d_text(rt, &disp_n, tf_left, &D2D_RECT_F { left: ix + 45.0 * u, top: rcard.top + 6.0 * u, right: ir - 96.0 * u, bottom: bcy + 1.0 * u }, br);
+                            br.SetColor(&if prof.connected { rgba(vc.0, vc.1, vc.2, 0.96) } else { rgba(ink_m.0, ink_m.1, ink_m.2, 0.86) });
+                            draw_d2d_text(rt, if prof.connected { "Connected • Protected" } else { "Windows VPN" }, tf_left, &D2D_RECT_F { left: ix + 45.0 * u, top: bcy - 1.0 * u, right: ir - 96.0 * u, bottom: rcard.bottom - 5.0 * u }, br);
+
+                            let act_r = D2D_RECT_F { left: ir - 90.0 * u, top: rcard.top + 10.0 * u, right: ir - 8.0 * u, bottom: rcard.bottom - 10.0 * u };
+                            let act_rr = D2D1_ROUNDED_RECT { rect: act_r, radiusX: 8.0 * u, radiusY: 8.0 * u };
+                            if prof.connected {
+                                br.SetColor(&if hov { card_hov } else { card_bg });
+                                rt.FillRoundedRectangle(&act_rr, br);
+                                br.SetColor(&card_rim);
+                                rt.DrawRoundedRectangle(&act_rr, br, 0.9 * u, None);
+                                br.SetColor(&rgba(ink.0, ink.1, ink.2, 0.95));
+                                draw_d2d_text(rt, "Disconnect", tf_reg, &act_r, br);
+                            } else {
+                                br.SetColor(&rgba(pop_accent.0, pop_accent.1, pop_accent.2, if hov { 1.0 } else { 0.88 }));
+                                rt.FillRoundedRectangle(&act_rr, br);
+                                br.SetColor(&rgba(255, 255, 255, 0.98));
+                                draw_d2d_text(rt, "Connect", tf_bold, &act_r, br);
+                            }
+                        }
+                    }
                 }
             }
         }

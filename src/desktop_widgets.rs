@@ -35,7 +35,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_RANGE,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{
@@ -80,9 +81,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, EnumWindows, FindWindowExW,
-    FindWindowW, GetCursorPos, GetTopWindow, GetWindow, GetWindowLongPtrW, IsIconic, IsWindow,
-    IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow, WindowFromPoint,
+    FindWindowW, GetClassNameW, GetCursorPos, GetTopWindow, GetWindow, GetWindowLongPtrW, IsIconic,
+    IsWindow, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow, WindowFromPoint,
     GWLP_HWNDPARENT,
     GWLP_USERDATA, GWL_EXSTYLE, GW_HWNDNEXT, GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST, IDC_ARROW,
     IDC_HAND, IDC_SIZEALL, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
@@ -97,7 +98,7 @@ use crate::config::{
     ClockElemTransform, ClockStyle, MacDockHideMode, TaskbarMode, TaskbarVizStyle,
 };
 use crate::dcomp_surface::DCompSwapSurface;
-use crate::system_media::{CcAction, CcSnapshot, MediaSnapshot, SystemMediaEngine};
+use crate::system_media::{CcAction, CcSnapshot, MediaSnapshot, MediaTimeline, SystemMediaEngine};
 use crate::taskbar_styler::{paint_widget_elemental_fx, VizSnapshot};
 use crate::theme::{
     resolve_apps_icon_tint, resolve_apps_palette, resolve_clock_palette, resolve_palette_for,
@@ -174,7 +175,7 @@ struct SendFontColl(IDWriteFontCollection);
 unsafe impl Send for SendFontColl {}
 unsafe impl Sync for SendFontColl {}
 
-static MEM_FONT_LOADER: OnceLock<SendFontLoader> = OnceLock::new();
+static MEM_FONT_LOADER: OnceLock<Option<SendFontLoader>> = OnceLock::new();
 static CACHED_CUSTOM_FONTS: OnceLock<Option<SendFontColl>> = OnceLock::new();
 static CACHED_SYS_FONTS: OnceLock<Option<SendFontColl>> = OnceLock::new();
 
@@ -232,21 +233,21 @@ pub unsafe fn build_custom_font_collection(dw: &IDWriteFactory) -> Option<IDWrit
             // Always register embedded fonts in-memory so Morganite / Tuesday Night / SF Pro
             // render instantaneously on cold boot even if @Resources is absent or offline.
             let loader = MEM_FONT_LOADER.get_or_init(|| {
-                let l = f5
-                    .CreateInMemoryFontFileLoader()
-                    .expect("CreateInMemoryFontFileLoader failed");
+                let l = f5.CreateInMemoryFontFileLoader().ok()?;
                 let _ = f5.RegisterFontFileLoader(&l);
-                SendFontLoader(l)
+                Some(SendFontLoader(l))
             });
-            for bytes in EMBED_FONTS {
-                if let Ok(ff) = loader.0.CreateInMemoryFontFileReference(
-                    dw,
-                    bytes.as_ptr() as *const c_void,
-                    bytes.len() as u32,
-                    None,
-                ) {
-                    if builder1.AddFontFile(&ff).is_ok() {
-                        added += 1;
+            if let Some(loader) = loader.as_ref() {
+                for bytes in EMBED_FONTS {
+                    if let Ok(ff) = loader.0.CreateInMemoryFontFileReference(
+                        dw,
+                        bytes.as_ptr() as *const c_void,
+                        bytes.len() as u32,
+                        None,
+                    ) {
+                        if builder1.AddFontFile(&ff).is_ok() {
+                            added += 1;
+                        }
                     }
                 }
             }
@@ -278,6 +279,7 @@ struct CachedTfEntry {
     weight: i32,
     align: i32,
     para_align: i32,
+    single_line: bool,
     tf: IDWriteTextFormat,
 }
 
@@ -325,6 +327,7 @@ unsafe fn tf_cache_hash(
     weight: i32,
     align: i32,
     para_align: i32,
+    single_line: bool,
 ) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
     h = fnv1a_u64(h, &dw_ptr.to_le_bytes());
@@ -333,6 +336,7 @@ unsafe fn tf_cache_hash(
     h = fnv1a_u64(h, &weight.to_le_bytes());
     h = fnv1a_u64(h, &align.to_le_bytes());
     h = fnv1a_u64(h, &para_align.to_le_bytes());
+    h = fnv1a_u64(h, &[if single_line { 1 } else { 0 }]);
     h = fnv1a_u64(h, preferred.as_bytes());
     h = fnv1a_u64(h, &[0xff]);
     for &fam in families {
@@ -354,6 +358,7 @@ unsafe fn tf_entry_matches(
     weight: i32,
     align: i32,
     para_align: i32,
+    single_line: bool,
 ) -> bool {
     if e.dw_ptr != dw_ptr
         || e.custom_ptr != custom_ptr
@@ -361,6 +366,7 @@ unsafe fn tf_entry_matches(
         || e.weight != weight
         || e.align != align
         || e.para_align != para_align
+        || e.single_line != single_line
         || e.preferred != preferred
         || e.families.len() != families.len()
     {
@@ -452,6 +458,7 @@ unsafe fn get_or_build_cached_tf(
     weight: DWRITE_FONT_WEIGHT,
     align: DWRITE_TEXT_ALIGNMENT,
     para_align: DWRITE_PARAGRAPH_ALIGNMENT,
+    single_line: bool,
 ) -> Option<IDWriteTextFormat> {
     let eff_sz = size_px.max(4.0);
     let size_tenths = (eff_sz * 10.0).round() as u32;
@@ -468,10 +475,11 @@ unsafe fn get_or_build_cached_tf(
         weight.0,
         align.0,
         para_align.0,
+        single_line,
     );
 
     if let Some(hit) = TF_CACHE.with(|cell| {
-        let map = cell.borrow();
+        let map = cell.try_borrow().ok()?;
         if let Some(entry) = map.get(&hash) {
             if tf_entry_matches(
                 entry,
@@ -483,9 +491,13 @@ unsafe fn get_or_build_cached_tf(
                 weight.0,
                 align.0,
                 para_align.0,
+                single_line,
             ) {
-                // Restore default wrapping in case a previous caller set NO_WRAP.
-                let _ = entry.tf.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                let _ = entry.tf.SetWordWrapping(if single_line {
+                    DWRITE_WORD_WRAPPING_NO_WRAP
+                } else {
+                    DWRITE_WORD_WRAPPING_WRAP
+                });
                 return Some(entry.tf.clone());
             }
         }
@@ -540,13 +552,26 @@ unsafe fn get_or_build_cached_tf(
     }
 
     if let Some(ref tf) = created {
+        if single_line {
+            let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let trim = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            if let Ok(sign) = dw.CreateEllipsisTrimmingSign(tf) {
+                let _ = tf.SetTrimming(&trim, &sign);
+            }
+        }
         let fam_vecs: Vec<Vec<u16>> = families
             .iter()
             .map(|&f| pcwstr_wide_units(f).to_vec())
             .collect();
         TF_CACHE.with(|cell| {
-            let mut map = cell.borrow_mut();
-            if map.len() >= 192 {
+            let Ok(mut map) = cell.try_borrow_mut() else {
+                return;
+            };
+            if map.len() >= 256 {
                 map.clear();
             }
             map.insert(
@@ -560,6 +585,7 @@ unsafe fn get_or_build_cached_tf(
                     weight: weight.0,
                     align: align.0,
                     para_align: para_align.0,
+                    single_line,
                     tf: tf.clone(),
                 },
             );
@@ -577,7 +603,7 @@ pub unsafe fn make_resolved_tf(
     align: DWRITE_TEXT_ALIGNMENT,
     para_align: DWRITE_PARAGRAPH_ALIGNMENT,
 ) -> Option<IDWriteTextFormat> {
-    get_or_build_cached_tf(dw, custom, "", families, size_px, weight, align, para_align)
+    get_or_build_cached_tf(dw, custom, "", families, size_px, weight, align, para_align, false)
 }
 
 pub unsafe fn make_resolved_tf_named(
@@ -590,7 +616,22 @@ pub unsafe fn make_resolved_tf_named(
     align: DWRITE_TEXT_ALIGNMENT,
     para_align: DWRITE_PARAGRAPH_ALIGNMENT,
 ) -> Option<IDWriteTextFormat> {
-    get_or_build_cached_tf(dw, custom, preferred, fallbacks, size_px, weight, align, para_align)
+    get_or_build_cached_tf(dw, custom, preferred, fallbacks, size_px, weight, align, para_align, false)
+}
+
+/// Builds a cached single-line DirectWrite text format with `NO_WRAP` and character
+/// ellipsis trimming (`...`) so long titles/labels never wrap into vertically clipped lines.
+pub unsafe fn make_resolved_tf_single_line(
+    dw: &IDWriteFactory,
+    custom: Option<&IDWriteFontCollection>,
+    preferred: &str,
+    fallbacks: &[PCWSTR],
+    size_px: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    align: DWRITE_TEXT_ALIGNMENT,
+    para_align: DWRITE_PARAGRAPH_ALIGNMENT,
+) -> Option<IDWriteTextFormat> {
+    get_or_build_cached_tf(dw, custom, preferred, fallbacks, size_px, weight, align, para_align, true)
 }
 
 thread_local! {
@@ -646,14 +687,19 @@ pub unsafe fn draw_shadowed_text(
     shadow_off: f32,
     clip: bool,
 ) {
-    let wide = to_wide(text);
+    let tr_text = crate::i18n::tr(text);
+    let wide = to_wide(&tr_text);
     let len = wide.len().saturating_sub(1);
-    let opts = if clip {
+    let active_tr = current_active_elem_tr();
+    let allow_clip = clip
+        && active_tr
+            .map(|tr| tr.font_scale_pct <= 100 && tr.scale_pct <= 100 && tr.rot_deg == 0)
+            .unwrap_or(true);
+    let opts = if allow_clip {
         D2D1_DRAW_TEXT_OPTIONS_CLIP
     } else {
         D2D1_DRAW_TEXT_OPTIONS_NONE
     };
-    let active_tr = current_active_elem_tr();
     if let Some(tr) = active_tr {
         if tr.shadow_blur > 0 {
             let blur_r = (tr.shadow_blur as f32 * 0.45).clamp(0.8, 11.0);
@@ -851,7 +897,7 @@ unsafe fn pwstr_to_string_free(p: PWSTR) -> String {
         return String::new();
     }
     let mut len = 0usize;
-    while *p.0.add(len) != 0 {
+    while len < 4096 && *p.0.add(len) != 0 {
         len += 1;
     }
     let s = String::from_utf16_lossy(std::slice::from_raw_parts(p.0, len));
@@ -952,36 +998,369 @@ pub fn enumerate_installed_apps() -> Vec<InstalledAppInfo> {
     }
 }
 
-/// Launches either a regular file/URI shortcut or a `shell:AppsFolder\<AUMID>` modern app cleanly.
+#[derive(Debug, Clone)]
+enum AppLaunchJob {
+    Open(String),
+    RunAsAdmin(String),
+    OpenFileLocation(String),
+}
+
+const APP_LAUNCH_WORKERS: usize = 3;
+
+fn app_launch_worker_tx() -> &'static std::sync::mpsc::SyncSender<AppLaunchJob> {
+    static TX: OnceLock<std::sync::mpsc::SyncSender<AppLaunchJob>> = OnceLock::new();
+    TX.get_or_init(|| {
+        use windows::Win32::System::Com::COINIT_DISABLE_OLE1DDE;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<AppLaunchJob>(24);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        for worker_idx in 0..APP_LAUNCH_WORKERS {
+            let rx_clone = Arc::clone(&shared_rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("autumn-app-launcher-{worker_idx}"))
+                .spawn(move || unsafe {
+                    let com_ok = CoInitializeEx(
+                        None,
+                        COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+                    )
+                    .is_ok();
+                    loop {
+                        let next_job = match rx_clone.lock() {
+                            Ok(guard) => guard.recv().ok(),
+                            Err(poisoned) => poisoned.into_inner().recv().ok(),
+                        };
+                        let Some(job) = next_job else {
+                            break;
+                        };
+                        let _ = crate::diagnostics::guard_ffi(
+                            "app_launch_worker",
+                            || (),
+                            || match job {
+                                AppLaunchJob::Open(ref path) => execute_app_open_sta(path),
+                                AppLaunchJob::RunAsAdmin(ref path) => execute_app_runas_sta(path),
+                                AppLaunchJob::OpenFileLocation(ref path) => {
+                                    execute_open_file_location_sta(path)
+                                }
+                            },
+                        );
+                    }
+                    if com_ok {
+                        CoUninitialize();
+                    }
+                });
+        }
+        tx
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedLnkTarget {
+    modified_ns: u128,
+    file_len: u64,
+    resolved: Option<(String, Option<String>)>,
+}
+
+fn lnk_target_cache() -> &'static Mutex<HashMap<String, CachedLnkTarget>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedLnkTarget>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lnk_file_stamp(lnk_path: &str) -> Option<(u128, u64)> {
+    let meta = std::fs::symlink_metadata(lnk_path).ok()?;
+    // Reject real symlinks/junctions while still allowing OneDrive Files-On-Demand
+    // cloud placeholders (whose file_type().is_symlink() is false).
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((modified_ns, meta.len()))
+}
+
+/// Safe fast-path eligibility check for local `.lnk` shortcuts (e.g. Velopack / Electron / normal
+/// installed desktop shortcuts), backed by an in-memory timestamp cache so repeat clicks skip
+/// `IShellLinkW` COM and disk parsing. Returns `Some((target_exe, work_dir))` ONLY when launching
+/// the resolved target preserves exact shortcut semantics (no custom args, `SW_SHOWNORMAL`, no
+/// custom hotkey, no elevation/RunAs flag, no symlink/reparse redirect, no WindowsApps/AUMID
+/// redirect, no Zone.Identifier mark-of-the-web, and existing local files).
+fn resolve_verified_direct_lnk_target(lnk_path: &str) -> Option<(String, Option<String>)> {
+    if !lnk_path.to_ascii_lowercase().ends_with(".lnk") {
+        return None;
+    }
+    if lnk_path.starts_with(r"\\") {
+        return None;
+    }
+    let (modified_ns, file_len) = lnk_file_stamp(lnk_path)?;
+    let cache_key = lnk_path.to_ascii_lowercase();
+    if let Ok(guard) = lnk_target_cache().lock() {
+        if let Some(entry) = guard.get(&cache_key) {
+            if entry.modified_ns == modified_ns && entry.file_len == file_len {
+                match &entry.resolved {
+                    Some((target, wd)) if Path::new(target).is_file() => {
+                        return Some((target.clone(), wd.clone()));
+                    }
+                    None => return None,
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
+    let resolved = resolve_verified_direct_lnk_target_uncached(lnk_path);
+    if let Ok(mut guard) = lnk_target_cache().lock() {
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(
+            cache_key,
+            CachedLnkTarget {
+                modified_ns,
+                file_len,
+                resolved: resolved.clone(),
+            },
+        );
+    }
+    resolved
+}
+
+fn resolve_verified_direct_lnk_target_uncached(lnk_path: &str) -> Option<(String, Option<String>)> {
+    use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
+    use windows::Win32::System::Com::{IPersistFile, STGM_READ};
+    use windows::Win32::UI::Shell::{IShellLinkDataList, IShellLinkW, ShellLink, SLGP_RAWPATH};
+
+    // Never bypass Mark-of-the-Web SmartScreen checks on downloaded shortcuts.
+    if Path::new(&format!("{}:Zone.Identifier", lnk_path)).exists() {
+        return None;
+    }
+
+    unsafe {
+        let link: IShellLinkW =
+            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let pf: IPersistFile = link.cast().ok()?;
+        let wpath = to_wide(lnk_path);
+        pf.Load(PCWSTR(wpath.as_ptr()), STGM_READ).ok()?;
+
+        // Check ShellLinkDataList flags: bail out if RunAsUser (0x2000), Darwin/MSI advertise (0x1000),
+        // or ShimLayer/RunWithShimLayer (0x20000) is set so shell policy/elevation is never bypassed.
+        if let Ok(dl) = link.cast::<IShellLinkDataList>() {
+            if let Ok(flags) = dl.GetFlags() {
+                const SLDF_HAS_DARWINID: u32 = 0x0000_1000;
+                const SLDF_RUNAS_USER: u32 = 0x0000_2000;
+                const SLDF_RUN_WITH_SHIMLAYER: u32 = 0x0002_0000;
+                const SLDF_ALLOW_LINK_TO_LINK: u32 = 0x0010_0000;
+                if (flags
+                    & (SLDF_HAS_DARWINID
+                        | SLDF_RUNAS_USER
+                        | SLDF_RUN_WITH_SHIMLAYER
+                        | SLDF_ALLOW_LINK_TO_LINK))
+                    != 0
+                {
+                    return None;
+                }
+            }
+        }
+
+        // Preserve non-default launch window states (e.g. Minimized / Maximized) and custom hotkeys.
+        if let Ok(show_cmd) = link.GetShowCmd() {
+            if show_cmd != SW_SHOWNORMAL {
+                return None;
+            }
+        }
+        if let Ok(hotkey) = link.GetHotkey() {
+            if hotkey != 0 {
+                return None;
+            }
+        }
+
+        // Only direct-launch plain zero-argument shortcuts; shortcuts with args keep standard shell launch.
+        let mut args_buf = [0u16; 260];
+        if link.GetArguments(&mut args_buf).is_ok() {
+            let end = args_buf.iter().position(|&c| c == 0).unwrap_or(args_buf.len());
+            if !String::from_utf16_lossy(&args_buf[..end]).trim().is_empty() {
+                return None;
+            }
+        }
+
+        let mut target_buf = [0u16; 520];
+        let mut fd = WIN32_FIND_DATAW::default();
+        link.GetPath(&mut target_buf, &mut fd, SLGP_RAWPATH.0 as u32)
+            .ok()?;
+        let t_end = target_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(target_buf.len());
+        let target = String::from_utf16_lossy(&target_buf[..t_end])
+            .trim()
+            .to_string();
+        if target.is_empty() || target.starts_with(r"\\") || target.contains('%') {
+            return None;
+        }
+        let target_low = target.to_ascii_lowercase();
+        if !target_low.ends_with(".exe") || target_low.contains("\\windowsapps\\") {
+            return None;
+        }
+        let target_meta = std::fs::symlink_metadata(&target).ok()?;
+        if target_meta.file_type().is_symlink() || !target_meta.is_file() {
+            return None;
+        }
+        if Path::new(&format!("{}:Zone.Identifier", target)).exists() {
+            return None;
+        }
+
+        let mut wd_buf = [0u16; 520];
+        let work_dir = if link.GetWorkingDirectory(&mut wd_buf).is_ok() {
+            let w_end = wd_buf.iter().position(|&c| c == 0).unwrap_or(wd_buf.len());
+            let wd = String::from_utf16_lossy(&wd_buf[..w_end])
+                .trim()
+                .to_string();
+            if wd.is_empty() {
+                None
+            } else if wd.contains('%') || wd.starts_with(r"\\") || !Path::new(&wd).is_dir() {
+                return None;
+            } else {
+                Some(wd)
+            }
+        } else {
+            None
+        };
+
+        Some((target, work_dir))
+    }
+}
+
+unsafe fn shell_execute_ex_sta(
+    verb: PCWSTR,
+    file: PCWSTR,
+    params: PCWSTR,
+    dir: PCWSTR,
+    extra_mask: u32,
+) -> bool {
+    use windows::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_UNICODE, SHELLEXECUTEINFOW,
+    };
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_UNICODE | extra_mask,
+        lpVerb: verb,
+        lpFile: file,
+        lpParameters: params,
+        lpDirectory: dir,
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    ShellExecuteExW(&mut sei).is_ok()
+}
+
+unsafe fn execute_app_open_sta(trimmed: &str) {
+    use windows::Win32::UI::Shell::SEE_MASK_FLAG_NO_UI;
+    let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+        windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+    );
+    if trimmed.to_ascii_lowercase().starts_with("shell:") {
+        let arg = to_wide(trimmed);
+        let _ = shell_execute_ex_sta(
+            w!("open"),
+            w!("explorer.exe"),
+            PCWSTR(arg.as_ptr()),
+            PCWSTR::null(),
+            0,
+        );
+        return;
+    }
+    if let Some((target_exe, work_dir)) = resolve_verified_direct_lnk_target(trimmed) {
+        let f = to_wide(&target_exe);
+        let d_wide = work_dir.as_deref().map(to_wide);
+        let d_ptr = d_wide
+            .as_ref()
+            .map(|w| PCWSTR(w.as_ptr()))
+            .unwrap_or(PCWSTR::null());
+        if shell_execute_ex_sta(
+            w!("open"),
+            PCWSTR(f.as_ptr()),
+            PCWSTR::null(),
+            d_ptr,
+            SEE_MASK_FLAG_NO_UI,
+        ) {
+            return;
+        }
+        // If user cancelled a UAC elevation prompt (ERROR_CANCELLED = 1223), do not prompt twice!
+        if windows::Win32::Foundation::GetLastError().0 == 1223 {
+            return;
+        }
+    }
+    let p = to_wide(trimmed);
+    if !shell_execute_ex_sta(
+        w!("open"),
+        PCWSTR(p.as_ptr()),
+        PCWSTR::null(),
+        PCWSTR::null(),
+        0,
+    ) {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(p.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+unsafe fn execute_app_runas_sta(trimmed: &str) {
+    let f = to_wide(trimmed);
+    let _ = shell_execute_ex_sta(
+        w!("runas"),
+        PCWSTR(f.as_ptr()),
+        PCWSTR::null(),
+        PCWSTR::null(),
+        0,
+    );
+}
+
+unsafe fn execute_open_file_location_sta(trimmed: &str) {
+    let args = to_wide(&format!("/select,\"{}\"", trimmed));
+    let _ = shell_execute_ex_sta(
+        w!("open"),
+        w!("explorer.exe"),
+        PCWSTR(args.as_ptr()),
+        PCWSTR::null(),
+        0,
+    );
+}
+
+/// Launches either a regular file/URI shortcut or a `shell:AppsFolder\<AUMID>` modern app cleanly
+/// on a bounded STA background worker so dock and widget UI threads NEVER freeze during launch.
 pub fn launch_app_path(app_path: &str) {
     let portable = crate::config::resolve_portable_app_path(app_path);
     let trimmed = portable.trim();
     if trimmed.is_empty() {
         return;
     }
-    unsafe {
-        if trimmed.to_ascii_lowercase().starts_with("shell:") {
-            let arg = to_wide(trimmed);
-            let _ = ShellExecuteW(
-                None,
-                w!("open"),
-                w!("explorer.exe"),
-                PCWSTR(arg.as_ptr()),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-        } else {
-            let p = to_wide(trimmed);
-            let _ = ShellExecuteW(
-                None,
-                w!("open"),
-                PCWSTR(p.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-        }
+    let _ = app_launch_worker_tx().try_send(AppLaunchJob::Open(trimmed.to_string()));
+}
+
+/// Launches an app elevated (`runas`) off the UI thread so UAC prompts never stall the dock.
+pub fn launch_app_as_admin(app_path: &str) {
+    let portable = crate::config::resolve_portable_app_path(app_path);
+    let trimmed = portable.trim();
+    if trimmed.is_empty() {
+        return;
     }
+    let _ = app_launch_worker_tx().try_send(AppLaunchJob::RunAsAdmin(trimmed.to_string()));
+}
+
+/// Opens Windows Explorer selecting `app_path` off the UI thread.
+pub fn open_app_file_location(app_path: &str) {
+    let portable = crate::config::resolve_portable_app_path(app_path);
+    let trimmed = portable.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let _ = app_launch_worker_tx().try_send(AppLaunchJob::OpenFileLocation(trimmed.to_string()));
 }
 
 pub(crate) fn apply_duotone_tint_pbgra(buf: &mut [u8], tint: ((u8, u8, u8), (u8, u8, u8))) {
@@ -1855,6 +2234,7 @@ impl WidgetFgCacheSlot {
             let crt_rt: &ID2D1RenderTarget = crt;
             crate::realistic_pbr::evict_rt(crt_rt);
             crate::horology_pbr::evict_rt(crt_rt);
+            crate::kinetic_widgets::evict_kinetic_rt(crt_rt);
             crate::taskbar_styler::evict_styler_rt(crt_rt);
             crate::dock_themes::evict_luxury_hud_rt(crt_rt);
         }
@@ -2082,21 +2462,80 @@ impl WidgetFgBmpCache {
     }
 }
 
-/// Computes the extra bounding margin required by Pen Canvas per-element offsets/scales.
-pub fn elem_transforms_pad(transforms: &[ClockElemTransform], s: f32) -> f32 {
+/// Returns `true` when any visible element transform moves, scales, enlarges font, or rotates
+/// content so it may legitimately extend beyond the widget's nominal card bounds.
+pub fn has_elem_overflow(transforms: &[ClockElemTransform]) -> bool {
+    transforms.iter().any(|tr| {
+        tr.visible
+            && (tr.dx != 0
+                || tr.dy != 0
+                || tr.scale_pct > 100
+                || tr.font_scale_pct > 100
+                || tr.rot_deg != 0)
+    })
+}
+
+/// Size-aware extra bounding margin required by Edit Canvas per-element offsets, scales,
+/// font scales, rotations, and outer glow/shadow blur.
+pub fn widget_transform_margin(
+    w: f32,
+    h: f32,
+    transforms: &[ClockElemTransform],
+    s: f32,
+) -> f32 {
     let mut max_off = 0.0f32;
+    let max_dim = w.max(h);
     for tr in transforms {
         if tr.visible {
             let off = (tr.dx.abs().max(tr.dy.abs()) as f32) * s;
-            let scale_extra = ((tr.scale_pct as f32 / 100.0) - 1.0).max(0.0) * 48.0 * s;
-            max_off = max_off.max(off + scale_extra);
+            let scale_extra =
+                ((tr.scale_pct as f32 / 100.0) - 1.0).max(0.0) * (max_dim * 0.55).max(88.0 * s);
+            let font_extra =
+                ((tr.font_scale_pct as f32 / 100.0) - 1.0).max(0.0) * (w * 0.45).max(96.0 * s);
+            let rot_extra = if tr.rot_deg != 0 {
+                let rad = (tr.rot_deg as f32).abs().to_radians();
+                rad.sin() * max_dim * 0.42
+            } else {
+                0.0
+            };
+            let blur_extra = (tr.shadow_blur as f32 * 0.65).min(18.0) * s;
+            max_off = max_off.max(off + scale_extra + font_extra + rot_extra + blur_extra);
         }
     }
     max_off
 }
 
+/// Computes the extra bounding margin required by Pen Canvas per-element offsets/scales.
+#[allow(dead_code)]
+pub fn elem_transforms_pad(transforms: &[ClockElemTransform], s: f32) -> f32 {
+    widget_transform_margin(240.0 * s, 140.0 * s, transforms, s)
+}
+
+/// Computes safe offscreen foreground bitmap cache padding for a clock widget, or `None` when
+/// transforms/overflow exceed cache-friendly bounds (caller should render directly without slicing).
+fn clock_cache_pad(cfg: &AppConfig, dt_w: f32, dt_h: f32, s: f32) -> Option<f32> {
+    let elem_pad = widget_transform_margin(dt_w, dt_h, &cfg.dt_elem_transforms, s);
+    if elem_pad > 72.0 * s {
+        return None;
+    }
+    let has_custom_font = !cfg.dt_font_day.is_empty()
+        || !cfg.dt_font_script.is_empty()
+        || !cfg.dt_font_clock.is_empty()
+        || !cfg.dt_font_sub.is_empty()
+        || cfg.dt_elem_fonts.iter().any(|f| !f.is_empty());
+    let text_extra = if !cfg.dt_show_plate {
+        72.0 * s
+    } else if has_custom_font || cfg.dt_letter_spacing > 0 || cfg.dt_show_seconds {
+        40.0 * s
+    } else {
+        24.0 * s
+    };
+    Some((24.0 * s + text_extra + elem_pad).min(140.0 * s))
+}
+
 /// Builds a tight axis-aligned clip rectangle around a widget (respecting Pen Canvas element
-/// offsets) so GPU rasterization and glows never span across the full-monitor overlay surface.
+/// offsets, scale, font-scale, rotation, and glow) so GPU rasterization never slices overflowing
+/// glyphs while still avoiding full-monitor clears.
 pub fn widget_clip_rect_with_transforms(
     x: f32,
     y: f32,
@@ -2110,15 +2549,34 @@ pub fn widget_clip_rect_with_transforms(
     let mut y0 = y - base_pad;
     let mut x1 = x + w + base_pad;
     let mut y1 = y + h + base_pad;
+    let max_dim = w.max(h);
     for tr in transforms {
-        if tr.visible && (tr.dx != 0 || tr.dy != 0 || tr.scale_pct != 100) {
+        if tr.visible
+            && (tr.dx != 0
+                || tr.dy != 0
+                || tr.scale_pct != 100
+                || tr.font_scale_pct != 100
+                || tr.rot_deg != 0
+                || tr.shadow_blur > 0)
+        {
             let tx = tr.dx as f32 * s;
             let ty = tr.dy as f32 * s;
-            let epad = base_pad * (tr.scale_pct as f32 / 100.0).max(1.0);
-            x0 = x0.min(x + tx - epad);
-            y0 = y0.min(y + ty - epad);
-            x1 = x1.max(x + w + tx + epad);
-            y1 = y1.max(y + h + ty + epad);
+            let sc = (tr.scale_pct as f32 / 100.0).max(1.0);
+            let fsc = (tr.font_scale_pct as f32 / 100.0).max(1.0);
+            let grow_w = (sc - 1.0) * (w * 0.55) + (fsc - 1.0) * (w * 0.55).max(96.0 * s);
+            let grow_h = (sc - 1.0) * (h * 0.55) + (fsc - 1.0) * (h * 0.45).max(48.0 * s);
+            let rot_grow = if tr.rot_deg != 0 {
+                (tr.rot_deg as f32).abs().to_radians().sin() * max_dim * 0.42
+            } else {
+                0.0
+            };
+            let blur_grow = (tr.shadow_blur as f32 * 0.65).min(18.0) * s;
+            let epad_x = base_pad * sc + grow_w + rot_grow + blur_grow;
+            let epad_y = base_pad * sc + grow_h + rot_grow + blur_grow;
+            x0 = x0.min(x + tx - epad_x);
+            y0 = y0.min(y + ty - epad_y);
+            x1 = x1.max(x + w + tx + epad_x);
+            y1 = y1.max(y + h + ty + epad_y);
         }
     }
     D2D_RECT_F {
@@ -2133,18 +2591,25 @@ fn widget_viz_has_active_motion(
     fx_viz: Option<&VizSnapshot>,
     live_material_anim: bool,
 ) -> bool {
+    if live_material_anim {
+        return true;
+    }
     fx_viz
         .map(|v| {
             v.hover_mix > 0.004
                 || v.hover_active
                 || v.ripples.iter().any(|r| r.active)
-                || (live_material_anim && v.phase > 0.0001)
         })
         .unwrap_or(false)
 }
 
 pub fn dt_logical_size(cfg: &AppConfig) -> (f32, f32) {
     match cfg.dt_style {
+        ClockStyle::MostBasic
+        | ClockStyle::BasicBold
+        | ClockStyle::BasicMono
+        | ClockStyle::BasicCard => (412.0, 118.0),
+        ClockStyle::BasicCompact => (308.0, 96.0),
         ClockStyle::Island => (372.0, 74.0),
         ClockStyle::SplitStack => (300.0, 168.0),
         ClockStyle::BauhausGeo => (356.0, 148.0),
@@ -2168,9 +2633,34 @@ pub fn dt_logical_size(cfg: &AppConfig) -> (f32, f32) {
         ClockStyle::CarbonSteelClock => (378.0, 148.0),
         ClockStyle::GoldenHourClock => (376.0, 144.0),
         ClockStyle::AlpineMistClock => (376.0, 140.0),
+        s if s.kinetic_variant().is_some() => {
+            if let Some(kv) = s.kinetic_variant() {
+                kv.logical_size_for_seconds(cfg.dt_show_seconds)
+            } else {
+                (372.0, 136.0)
+            }
+        }
+        s if s.flagship_spec().is_some() => {
+            if let Some((variant, ft)) = s.flagship_spec() {
+                crate::flagship_widgets::flagship_clock_logical_size(ft, variant)
+            } else {
+                (372.0, 136.0)
+            }
+        }
+        s if s.dot_matrix_spec().is_some() => (198.0, 198.0),
         s if s.horology_theme().is_some() => (386.0, 156.0),
         _ => (372.0, 136.0),
     }
+}
+
+#[inline]
+fn abbr3(s: &str) -> String {
+    s.chars().take(3).collect()
+}
+
+#[inline]
+fn abbr3_upper(s: &str) -> String {
+    s.chars().take(3).collect::<String>().to_uppercase()
 }
 
 #[inline]
@@ -3054,7 +3544,9 @@ unsafe fn clock_fg_key(
     let style_draws_seconds = cfg.dt_show_seconds
         || cfg.dt_show_orb
         || matches!(cfg.dt_style, ClockStyle::ChronoDial | ClockStyle::OrbitalEclipse)
-        || cfg.dt_style.horology_theme().is_some();
+        || cfg.dt_style.horology_theme().is_some()
+        || cfg.dt_style.dot_matrix_spec().is_some()
+        || cfg.dt_style.flagship_spec().is_some();
     let sec_val = if include_seconds && style_draws_seconds {
         now.second
     } else {
@@ -3130,6 +3622,137 @@ unsafe fn draw_datetime_widget_inner(
         *boxes = [ClockElemBox::default(); 8];
     }
     if cfg.is_datetime_all_elements_off() {
+        return;
+    }
+    if let Some(kv) = cfg.dt_style.kinetic_variant() {
+        crate::kinetic_widgets::draw_kinetic_clock(
+            rt, dw, custom_fonts, x, y, s, cfg, kv, out_boxes, fx_viz,
+        );
+        return;
+    }
+    if let Some((variant, ft)) = cfg.dt_style.flagship_spec() {
+        let (lw, lh) = dt_logical_size(cfg);
+        let dt_w = lw * s;
+        let dt_h = lh * s;
+        let anim_active = cfg.widgets_live_material
+            || fx_viz
+                .map(|v| {
+                    v.hover_mix > 0.004
+                        || v.hover_active
+                        || v.ripples.iter().any(|r| r.active)
+                })
+                .unwrap_or(false);
+        if out_boxes.is_none() && !anim_active {
+            if let Some((slot, _sec_pair, cache_gen)) = fg_cache {
+                let pal = resolve_clock_palette(cfg);
+                let script_rgb = if !cfg.dt_match_wallpaper && cfg.dt_use_custom_color {
+                    crate::theme::u32_to_rgb(cfg.dt_script_rgb)
+                } else {
+                    pal.accent
+                };
+                let now = chrono_local();
+                let rad_k = (cfg.dt_corner_radius as f32).min(lh * 0.5) * s;
+                let key = clock_fg_key(
+                    s,
+                    dt_w,
+                    dt_h,
+                    rad_k,
+                    cfg,
+                    &pal,
+                    script_rgb,
+                    is_hovered,
+                    &now,
+                    custom_fonts.is_some(),
+                    true,
+                );
+                if let Some(cpad) = clock_cache_pad(cfg, dt_w, dt_h, s) {
+                    slot.draw_cached(rt, cache_gen, key, x, y, dt_w, dt_h, cpad, |fg_rt| {
+                        crate::flagship_widgets::draw_flagship_clock(
+                            fg_rt, dw, custom_fonts, x, y, s, cfg, ft, variant, None, fx_viz,
+                        );
+                    });
+                    return;
+                }
+            }
+        }
+        crate::flagship_widgets::draw_flagship_clock(
+            rt, dw, custom_fonts, x, y, s, cfg, ft, variant, out_boxes, fx_viz,
+        );
+        return;
+    }
+    if let Some((variant, fin)) = cfg.dt_style.dot_matrix_spec() {
+        let (lw, lh) = dt_logical_size(cfg);
+        let dt_w = lw * s;
+        let dt_h = lh * s;
+        let d2d: Option<ID2D1Factory> = rt.GetFactory().ok();
+        let anim_active = cfg.widgets_live_material
+            || fx_viz
+                .map(|v| {
+                    v.hover_mix > 0.004
+                        || v.hover_active
+                        || v.ripples.iter().any(|r| r.active)
+                })
+                .unwrap_or(false);
+        if out_boxes.is_none() && !anim_active {
+            if let Some((slot, _sec_pair, cache_gen)) = fg_cache {
+                let pal = resolve_clock_palette(cfg);
+                let script_rgb = if !cfg.dt_match_wallpaper && cfg.dt_use_custom_color {
+                    crate::theme::u32_to_rgb(cfg.dt_script_rgb)
+                } else {
+                    pal.accent
+                };
+                let now = chrono_local();
+                let rad_k = (cfg.dt_corner_radius as f32).min(lh * 0.5) * s;
+                let key = clock_fg_key(
+                    s,
+                    dt_w,
+                    dt_h,
+                    rad_k,
+                    cfg,
+                    &pal,
+                    script_rgb,
+                    is_hovered,
+                    &now,
+                    custom_fonts.is_some(),
+                    true,
+                );
+                if let Some(cpad) = clock_cache_pad(cfg, dt_w, dt_h, s) {
+                    slot.draw_cached(rt, cache_gen, key, x, y, dt_w, dt_h, cpad, |fg_rt| {
+                        crate::dot_matrix_widgets::draw_dot_matrix_clock(
+                            fg_rt,
+                            dw,
+                            d2d.as_ref(),
+                            custom_fonts,
+                            x,
+                            y,
+                            s,
+                            cfg,
+                            variant,
+                            fin,
+                            is_hovered,
+                            fx_viz,
+                            None,
+                        );
+                    });
+                    return;
+                }
+            }
+        }
+        crate::dot_matrix_widgets::draw_dot_matrix_clock(
+            rt,
+            dw,
+            d2d.as_ref(),
+            custom_fonts,
+            x,
+            y,
+            s,
+            cfg,
+            variant,
+            fin,
+            is_hovered,
+            fx_viz,
+            out_boxes,
+        );
         return;
     }
     let (lw, lh) = dt_logical_size(cfg);
@@ -3394,9 +4017,10 @@ unsafe fn draw_datetime_widget_inner(
             return;
         }
         let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        let wide = to_wide(text);
+        let tr_text = crate::i18n::tr(text);
+    let wide = to_wide(&tr_text);
         let len = (wide.len().saturating_sub(1)) as u32;
-        if let Ok(layout) = dw.CreateTextLayout(&wide[..wide.len() - 1], tf, max_w, max_h) {
+        if let Ok(layout) = dw.CreateTextLayout(&wide[..wide.len().saturating_sub(1)], tf, max_w, max_h) {
             if bold_first_two && len >= 2 {
                 let _ = layout.SetFontWeight(
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -3411,6 +4035,26 @@ unsafe fn draw_datetime_widget_inner(
                         0.0,
                         DWRITE_TEXT_RANGE { startPosition: 0, length: len },
                     );
+                }
+            }
+            let user_enlarged = active_dt_elem
+                .get()
+                .map(|id| cfg.dt_elem_transforms[id.idx()].font_scale_pct > 100)
+                .unwrap_or(false);
+            if cfg.dt_show_plate && !user_enlarged && len > 0 && max_w > 16.0 {
+                let mut tm = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+                if layout.GetMetrics(&mut tm).is_ok() {
+                    let used_w = tm.widthIncludingTrailingWhitespace.max(tm.width);
+                    if used_w > max_w * 1.02 {
+                        let fit = (max_w / used_w).clamp(0.62, 1.0);
+                        let cur_sz = tf.GetFontSize();
+                        if cur_sz > 6.0 {
+                            let _ = layout.SetFontSize(
+                                (cur_sz * fit).max(7.0),
+                                DWRITE_TEXT_RANGE { startPosition: 0, length: len },
+                            );
+                        }
+                    }
                 }
             }
             let eff_br = active_dt_elem
@@ -3627,6 +4271,205 @@ unsafe fn draw_datetime_widget_inner(
                         &mut out_boxes,
                     );
                     draw_text_spaced(&footer_str, tf, x + 156.0 * s, sub_y, 200.0 * s, 30.0 * s, br, sh_date.as_ref(), 1.0 * s, false);
+                    end_elem_xf(rt, xf);
+                }
+            }
+        }
+
+        ClockStyle::MostBasic
+        | ClockStyle::BasicCompact
+        | ClockStyle::BasicBold
+        | ClockStyle::BasicMono
+        | ClockStyle::BasicCard => {
+            let is_compact = cfg.dt_style == ClockStyle::BasicCompact;
+            let is_bold = cfg.dt_style == ClockStyle::BasicBold;
+            let is_mono = cfg.dt_style == ClockStyle::BasicMono;
+
+            // Pure typography time string (e.g. "7:18:25 PM" or "19:18:25"), zero badge/orb chrome.
+            let ampm_suffix = if !cfg.widgets_24h && cfg.dt_show_ampm {
+                format!(" {}", ampm_str)
+            } else {
+                String::new()
+            };
+            let time_line = if cfg.widgets_24h || is_mono {
+                if cfg.dt_show_seconds {
+                    format!("{:02}:{:02}:{:02}{}", hour_num, now.minute, now.second, ampm_suffix)
+                } else {
+                    format!("{:02}:{:02}{}", hour_num, now.minute, ampm_suffix)
+                }
+            } else if cfg.dt_show_seconds {
+                format!("{}:{:02}:{:02}{}", hour_num, now.minute, now.second, ampm_suffix)
+            } else {
+                format!("{}:{:02}{}", hour_num, now.minute, ampm_suffix)
+            };
+
+            let time_pts = if is_compact {
+                34.0
+            } else if is_mono {
+                33.0
+            } else if is_bold {
+                38.0
+            } else {
+                37.0
+            };
+            let time_weight = if is_bold {
+                DWRITE_FONT_WEIGHT_BOLD
+            } else if is_compact || is_mono {
+                DWRITE_FONT_WEIGHT_SEMI_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_REGULAR
+            };
+            let fallback_time_fonts: &[PCWSTR] = if is_mono {
+                &[w!("Cascadia Mono"), w!("Consolas"), w!("Segoe UI")]
+            } else {
+                &[w!("Segoe UI"), w!("SF Pro Display")]
+            };
+            let tf_clock = make_resolved_tf_named(
+                dw,
+                custom_fonts,
+                &font_clock,
+                fallback_time_fonts,
+                time_pts * PT_TO_PX * s,
+                time_weight,
+                dwrite_align,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+            let pad_x = x + 16.0 * s;
+            let inner_w = (dt_w - 32.0 * s).max(80.0 * s);
+            let time_y = y + if is_compact { 10.0 } else { 14.0 } * s;
+            let time_h = if is_compact { 46.0 } else { 58.0 } * s;
+
+            if cfg.dt_show_clock {
+                if let (Some(tf), Some(br)) = (&tf_clock, &br_cream) {
+                    let xf = begin_elem_xf(
+                        rt,
+                        ClockElemId::Clock,
+                        (pad_x, time_y, pad_x + inner_w, time_y + time_h),
+                        s,
+                        cfg,
+                        &mut out_boxes,
+                    );
+                    draw_text_spaced(
+                        &time_line,
+                        tf,
+                        pad_x,
+                        time_y,
+                        inner_w,
+                        time_h,
+                        br,
+                        sh_date.as_ref(),
+                        if is_mono { 0.8 * s } else { 0.4 * s },
+                        true,
+                    );
+                    end_elem_xf(rt, xf);
+                }
+            }
+
+            let month_num = match now.month_name {
+                "January" => 1,
+                "February" => 2,
+                "March" => 3,
+                "April" => 4,
+                "May" => 5,
+                "June" => 6,
+                "July" => 7,
+                "August" => 8,
+                "September" => 9,
+                "October" => 10,
+                "November" => 11,
+                _ => 12,
+            };
+            let wday_num: u16 = match now.weekday_name {
+                "Sunday" => 0,
+                "Monday" => 1,
+                "Tuesday" => 2,
+                "Wednesday" => 3,
+                "Thursday" => 4,
+                "Friday" => 5,
+                _ => 6,
+            };
+            let loc_wk = crate::i18n::tr_weekday(wday_num);
+            let loc_wk_short = crate::i18n::tr_weekday_short(wday_num);
+            let loc_mo = crate::i18n::tr_month(month_num);
+            let loc_mo_short = crate::i18n::tr_month_short(month_num);
+            let date_line = if is_compact {
+                match (cfg.dt_show_weekday, cfg.dt_show_date) {
+                    (true, true) => format!("{}, {} {}", loc_wk_short, loc_mo_short, now.day),
+                    (true, false) => loc_wk.to_string(),
+                    (false, true) => format!("{} {} {}", now.day, loc_mo_short, now.year),
+                    (false, false) => String::new(),
+                }
+            } else if is_mono {
+                match (cfg.dt_show_weekday, cfg.dt_show_date) {
+                    (true, true) => {
+                        format!("{:04}-{:02}-{:02}  ·  {}", now.year, month_num, now.day, loc_wk)
+                    }
+                    (true, false) => loc_wk.to_string(),
+                    (false, true) => format!("{:04}-{:02}-{:02}", now.year, month_num, now.day),
+                    (false, false) => String::new(),
+                }
+            } else {
+                // Exact clean format: "Sunday, 13 December 2026" (localized)
+                match (cfg.dt_show_weekday, cfg.dt_show_date) {
+                    (true, true) => {
+                        format!("{}, {} {} {}", loc_wk, now.day, loc_mo, now.year)
+                    }
+                    (true, false) => loc_wk.to_string(),
+                    (false, true) => format!("{} {} {}", now.day, loc_mo, now.year),
+                    (false, false) => String::new(),
+                }
+            };
+
+            if !date_line.is_empty() {
+                let sub_pts = if is_compact { 12.0 } else if is_mono { 12.5 } else { 13.5 };
+                let sub_weight = if is_bold {
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD
+                } else {
+                    DWRITE_FONT_WEIGHT_REGULAR
+                };
+                let tf_sub = make_resolved_tf_named(
+                    dw,
+                    custom_fonts,
+                    &font_sub,
+                    &[w!("Segoe UI"), w!("SF Pro Display")],
+                    sub_pts * PT_TO_PX * s,
+                    sub_weight,
+                    dwrite_align,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                );
+                let sub_y = y + if is_compact { 58.0 } else { 74.0 } * s;
+                let sub_h = 28.0 * s;
+                let date_br = if cfg.dt_use_custom_color && !cfg.dt_match_wallpaper {
+                    br_script.as_ref().or(br_sand.as_ref())
+                } else {
+                    br_sand.as_ref()
+                };
+                if let (Some(tf), Some(br)) = (&tf_sub, date_br) {
+                    let elem_id = if cfg.dt_show_date {
+                        ClockElemId::Date
+                    } else {
+                        ClockElemId::Weekday
+                    };
+                    let xf = begin_elem_xf(
+                        rt,
+                        elem_id,
+                        (pad_x, sub_y, pad_x + inner_w, sub_y + sub_h),
+                        s,
+                        cfg,
+                        &mut out_boxes,
+                    );
+                    draw_text_spaced(
+                        &date_line,
+                        tf,
+                        pad_x,
+                        sub_y,
+                        inner_w,
+                        sub_h,
+                        br,
+                        sh_date.as_ref(),
+                        0.3 * s,
+                        false,
+                    );
                     end_elem_xf(rt, xf);
                 }
             }
@@ -4065,7 +4908,7 @@ unsafe fn draw_datetime_widget_inner(
                 end_elem_xf(rt, xf);
             }
             if cfg.dt_show_weekday {
-                let wk_short = &now.weekday_name[..now.weekday_name.len().min(3)].to_ascii_uppercase();
+                let wk_short = abbr3_upper(now.weekday_name);
                 let tf_wk = make_resolved_tf_named(
                     dw,
                     custom_fonts,
@@ -4085,7 +4928,7 @@ unsafe fn draw_datetime_widget_inner(
                         cfg,
                         &mut out_boxes,
                     );
-                    let lbl = if font_script == cfg.dt_style.default_fonts().1 { wk_short } else { now.weekday_name };
+                    let lbl = if font_script == cfg.dt_style.default_fonts().1 { wk_short.as_str() } else { now.weekday_name };
                     draw_shadowed_text(rt, lbl, tf, D2D_RECT_F { left: x + 22.0 * s, top: y + 66.0 * s, right: x + 114.0 * s, bottom: y + 90.0 * s }, br, None, 0.0, false);
                     end_elem_xf(rt, xf);
                 }
@@ -4543,7 +5386,7 @@ unsafe fn draw_datetime_widget_inner(
             }
 
             let right_sub = match (cfg.dt_show_date, cfg.dt_show_seconds) {
-                (true, true) => format!("{:02} {}  •  {}", now.day, &now.month_name[..3], sec_str),
+                (true, true) => format!("{:02} {}  •  {}", now.day, abbr3(now.month_name), sec_str),
                 (true, false) => format!("{:02} {}", now.day, now.month_name),
                 (false, true) => sec_str.clone(),
                 _ => String::new(),
@@ -4829,7 +5672,7 @@ unsafe fn draw_datetime_widget_inner(
                         cfg,
                         &mut out_boxes,
                     );
-                    let dstr = format!("{:02} {}", now.day, &now.month_name[..3].to_ascii_uppercase());
+                    let dstr = format!("{:02} {}", now.day, abbr3_upper(now.month_name));
                     draw_text_spaced(&dstr, tf, x + 206.0 * s, y + 102.0 * s, dt_w - 226.0 * s, 20.0 * s, br, sh_date.as_ref(), 1.0 * s, false);
                     end_elem_xf(rt, xf);
                 }
@@ -4925,7 +5768,7 @@ unsafe fn draw_datetime_widget_inner(
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 );
                 if let (Some(tf), Some(br)) = (&tf_m, &br_accent) {
-                    draw_shadowed_text(rt, &now.month_name[..3].to_ascii_uppercase(), tf, D2D_RECT_F { left: d_cx - 34.0 * s, top: d_cy + 12.0 * s, right: d_cx + 34.0 * s, bottom: d_cy + 30.0 * s }, br, None, 0.0, true);
+                    draw_shadowed_text(rt, &abbr3_upper(now.month_name), tf, D2D_RECT_F { left: d_cx - 34.0 * s, top: d_cy + 12.0 * s, right: d_cx + 34.0 * s, bottom: d_cy + 30.0 * s }, br, None, 0.0, true);
                 }
                 end_elem_xf(rt, xf);
             }
@@ -5130,7 +5973,7 @@ unsafe fn draw_datetime_widget_inner(
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 );
                 if let (Some(tf), Ok(c_br)) = (&tf_mon, rt.CreateSolidColorBrush(&rgba_u8(255, 224, 212, 0.96), None)) {
-                    draw_shadowed_text(rt, &now.month_name[..3].to_ascii_uppercase(), tf, D2D_RECT_F { left: stamp_rect.left, top: stamp_rect.top + 47.0 * s, right: stamp_rect.right, bottom: stamp_rect.top + 64.0 * s }, &c_br, None, 0.0, true);
+                    draw_shadowed_text(rt, &abbr3_upper(now.month_name), tf, D2D_RECT_F { left: stamp_rect.left, top: stamp_rect.top + 47.0 * s, right: stamp_rect.right, bottom: stamp_rect.top + 64.0 * s }, &c_br, None, 0.0, true);
                     draw_shadowed_text(rt, &format!("{}", now.year), tf, D2D_RECT_F { left: stamp_rect.left, top: stamp_rect.top + 64.0 * s, right: stamp_rect.right, bottom: stamp_rect.bottom - 7.0 * s }, &c_br, None, 0.0, false);
                 }
                 end_elem_xf(rt, xf);
@@ -5387,7 +6230,7 @@ unsafe fn draw_datetime_widget_inner(
                         cfg,
                         &mut out_boxes,
                     );
-                    let c_txt = format!("{}  {}", now.month_name[..3].to_ascii_uppercase(), now.year);
+                    let c_txt = format!("{}  {}", abbr3_upper(now.month_name), now.year);
                     draw_text_spaced(&c_txt, tf, x + 114.0 * s, y + 13.0 * s, 140.0 * s, 18.0 * s, br, sh_date.as_ref(), 0.8 * s, false);
                     end_elem_xf(rt, xf);
                 }
@@ -5603,7 +6446,7 @@ unsafe fn draw_datetime_widget_inner(
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 );
                 if let (Some(tf), Some(br)) = (&tf_m, &br_accent) {
-                    draw_shadowed_text(rt, &now.month_name[..3].to_ascii_uppercase(), tf, D2D_RECT_F { left: m_cx - 30.0 * s, top: m_cy + 10.0 * s, right: m_cx + 30.0 * s, bottom: m_cy + 27.0 * s }, br, None, 0.0, true);
+                    draw_shadowed_text(rt, &abbr3_upper(now.month_name), tf, D2D_RECT_F { left: m_cx - 30.0 * s, top: m_cy + 10.0 * s, right: m_cx + 30.0 * s, bottom: m_cy + 27.0 * s }, br, None, 0.0, true);
                 }
                 end_elem_xf(rt, xf);
             }
@@ -5769,7 +6612,7 @@ unsafe fn draw_datetime_widget_inner(
 
             // Sapphire top label
             let top_lbl = match (cfg.dt_show_weekday, cfg.dt_show_date) {
-                (true, true) => format!("{}  •  {:02} {}", &now.weekday_name[..3].to_ascii_uppercase(), now.day, &now.month_name[..3].to_ascii_uppercase()),
+                (true, true) => format!("{}  •  {:02} {}", abbr3_upper(now.weekday_name), now.day, abbr3_upper(now.month_name)),
                 (true, false) => now.weekday_name.to_ascii_uppercase(),
                 (false, true) => format!("{:02} {}", now.day, now.month_name.to_ascii_uppercase()),
                 _ => String::new(),
@@ -6253,7 +7096,7 @@ unsafe fn draw_datetime_widget_inner(
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 );
                 if let (Some(tf), Some(br)) = (&tf_rm, &br_sand) {
-                    draw_shadowed_text(rt, &format!("{} {}", &now.month_name[..3].to_ascii_uppercase(), now.year), tf, D2D_RECT_F { left: x + 256.0 * s, top: y + 80.0 * s, right: x + 348.0 * s, bottom: y + 102.0 * s }, br, None, 0.0, false);
+                    draw_shadowed_text(rt, &format!("{} {}", abbr3_upper(now.month_name), now.year), tf, D2D_RECT_F { left: x + 256.0 * s, top: y + 80.0 * s, right: x + 348.0 * s, bottom: y + 102.0 * s }, br, None, 0.0, false);
                 }
                 end_elem_xf(rt, xf);
             }
@@ -6739,7 +7582,7 @@ unsafe fn draw_datetime_widget_inner(
                     cfg,
                     &mut out_boxes,
                 );
-                let cal_str = format!("{:02} {}", now.day, &now.month_name[..3].to_ascii_uppercase());
+                let cal_str = format!("{:02} {}", now.day, abbr3_upper(now.month_name));
                 draw_flap_card(D2D_RECT_F { left: x + 258.0 * s, top: y + 10.0 * s, right: x + dt_w - 6.0 * s, bottom: y + 64.0 * s }, 9.0 * s, &cal_str, None, 16.0, false, None);
                 end_elem_xf(rt, xf);
             }
@@ -6757,7 +7600,7 @@ unsafe fn draw_datetime_widget_inner(
                 let (bot_txt, bot_flip, sec_pair_arg) = if cfg.dt_show_seconds {
                     (sec_str.clone(), sec_flip, Some((now.second, (now.second + 59) % 60)))
                 } else {
-                    (now.weekday_name[..3].to_ascii_uppercase(), None, None)
+                    (abbr3_upper(now.weekday_name), None, None)
                 };
                 draw_flap_card(D2D_RECT_F { left: x + 258.0 * s, top: y + 72.0 * s, right: x + dt_w - 6.0 * s, bottom: y + 120.0 * s }, 9.0 * s, &bot_txt, bot_flip, 15.0, true, sec_pair_arg);
                 end_elem_xf(rt, xf);
@@ -6935,8 +7778,8 @@ unsafe fn draw_datetime_widget_inner(
 
             // Plinth Nameplate Date & AM/PM tag
             let plate_txt = match (cfg.dt_show_weekday, cfg.dt_show_date, !cfg.widgets_24h && cfg.dt_show_ampm) {
-                (true, true, true) => format!("{}  •  {:02} {} {}  •  {}", &now.weekday_name[..3].to_ascii_uppercase(), now.day, now.month_name, now.year, ampm_str),
-                (true, true, false) => format!("{}  •  {:02} {} {}", &now.weekday_name[..3].to_ascii_uppercase(), now.day, now.month_name, now.year),
+                (true, true, true) => format!("{}  •  {:02} {} {}  •  {}", abbr3_upper(now.weekday_name), now.day, now.month_name, now.year, ampm_str),
+                (true, true, false) => format!("{}  •  {:02} {} {}", abbr3_upper(now.weekday_name), now.day, now.month_name, now.year),
                 (false, true, _) => format!("{:02} {} {}", now.day, now.month_name, now.year),
                 (true, false, _) => now.weekday_name.to_ascii_uppercase(),
                 _ => String::new(),
@@ -7080,7 +7923,7 @@ unsafe fn draw_datetime_widget_inner(
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 );
                 if let (Some(tf), Some(br)) = (&tf_w, &br_accent) {
-                    draw_shadowed_text(rt, &now.weekday_name[..3].to_ascii_uppercase(), tf, wb.rect, br, None, 0.0, true);
+                    draw_shadowed_text(rt, &abbr3_upper(now.weekday_name), tf, wb.rect, br, None, 0.0, true);
                 }
                 end_elem_xf(rt, xf);
             }
@@ -7104,7 +7947,7 @@ unsafe fn draw_datetime_widget_inner(
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 );
                 if let (Some(tf), Some(br)) = (&tf_d, &br_sand) {
-                    let dt_t = format!("{:02} {} {}", now.day, &now.month_name[..3].to_ascii_uppercase(), now.year);
+                    let dt_t = format!("{:02} {} {}", now.day, abbr3_upper(now.month_name), now.year);
                     draw_shadowed_text(rt, &dt_t, tf, D2D_RECT_F { left: lcd.left + 66.0 * s, top: lcd.top + 6.0 * s, right: lcd.left + 220.0 * s, bottom: lcd.top + 24.0 * s }, br, None, 0.0, false);
                 }
                 end_elem_xf(rt, xf);
@@ -7421,9 +8264,9 @@ unsafe fn draw_datetime_widget_inner(
             }
 
             let footer = match (cfg.dt_show_weekday, cfg.dt_show_date, cfg.dt_show_seconds) {
-                (true, true, true) => format!("{}  //  {:02} {}  •  {}", &now.weekday_name[..3].to_ascii_uppercase(), now.day, &now.month_name[..3].to_ascii_uppercase(), sec_str),
-                (true, true, false) => format!("{}  //  {:02} {} {}", &now.weekday_name[..3].to_ascii_uppercase(), now.day, &now.month_name[..3].to_ascii_uppercase(), now.year),
-                (false, true, _) => format!("{:02} {} {}", now.day, &now.month_name[..3].to_ascii_uppercase(), now.year),
+                (true, true, true) => format!("{}  //  {:02} {}  •  {}", abbr3_upper(now.weekday_name), now.day, abbr3_upper(now.month_name), sec_str),
+                (true, true, false) => format!("{}  //  {:02} {} {}", abbr3_upper(now.weekday_name), now.day, abbr3_upper(now.month_name), now.year),
+                (false, true, _) => format!("{:02} {} {}", now.day, abbr3_upper(now.month_name), now.year),
                 (true, false, _) => now.weekday_name.to_ascii_uppercase(),
                 _ => sec_str.clone(),
             };
@@ -8213,7 +9056,7 @@ unsafe fn draw_datetime_widget_inner(
                     draw_shadowed_text(rt, &day_num_str, &tf_n, D2D_RECT_F { left: cx_m - 30.0 * s, top: cy_m - 22.0 * s, right: cx_m + 30.0 * s, bottom: cy_m + 14.0 * s }, br, None, 0.0, true);
                 }
                 if let (Some(tf_m), Some(br)) = (make_resolved_tf_named(dw, custom_fonts, &font_sub, &[w!("Georgia")], 8.5 * PT_TO_PX * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER), &br_gold) {
-                    draw_shadowed_text(rt, &now.month_name[..3.min(now.month_name.len())].to_ascii_uppercase(), &tf_m, D2D_RECT_F { left: cx_m - 30.0 * s, top: cy_m + 10.0 * s, right: cx_m + 30.0 * s, bottom: cy_m + 26.0 * s }, br, None, 0.0, true);
+                    draw_shadowed_text(rt, &abbr3_upper(now.month_name), &tf_m, D2D_RECT_F { left: cx_m - 30.0 * s, top: cy_m + 10.0 * s, right: cx_m + 30.0 * s, bottom: cy_m + 26.0 * s }, br, None, 0.0, true);
                 }
                 end_elem_xf(rt, xf);
             }
@@ -8634,7 +9477,7 @@ unsafe fn draw_datetime_widget_inner(
         | ClockStyle::HoroForgedCarbon
         | ClockStyle::HoroWalnutRegulator
         | ClockStyle::HoroSapphireObsidian => {
-            let ht = cfg.dt_style.horology_theme().unwrap();
+            let Some(ht) = cfg.dt_style.horology_theme() else { return; };
             let custom_acc = if cfg.dt_use_custom_color || cfg.dt_match_wallpaper {
                 Some(crate::theme::rgb_to_u32(pal.accent))
             } else {
@@ -9379,6 +10222,42 @@ unsafe fn draw_datetime_widget_inner(
                 );
             }
         }
+        ClockStyle::DotAnalogObsidian
+        | ClockStyle::DotAnalogChalk
+        | ClockStyle::DotAnalogGlass
+        | ClockStyle::DotStackedObsidian
+        | ClockStyle::DotStackedChalk
+        | ClockStyle::DotStackedGlass
+        | ClockStyle::DotCircleObsidian
+        | ClockStyle::DotCircleChalk
+        | ClockStyle::DotCircleGlass
+        | ClockStyle::ExpressiveFlowerWallpaper
+        | ClockStyle::ExpressiveFlowerSageClay
+        | ClockStyle::ExpressiveFlowerDeepDark
+        | ClockStyle::ExpressivePillWallpaper
+        | ClockStyle::ExpressivePillSageClay
+        | ClockStyle::ExpressivePillDeepDark
+        | ClockStyle::GlassAnalogClear
+        | ClockStyle::GlassAnalogSmoked
+        | ClockStyle::GlassAnalogWallpaper
+        | ClockStyle::GlassDigitalClear
+        | ClockStyle::GlassDigitalSmoked
+        | ClockStyle::GlassDigitalWallpaper
+        | ClockStyle::OverdropBorderlessClock
+        | ClockStyle::OverdropAmoledClock
+        | ClockStyle::OverdropPaperClock
+        | ClockStyle::BentoDarkClock
+        | ClockStyle::BentoLightClock
+        | ClockStyle::BentoSlateClock
+        | ClockStyle::ConsoleAluminumClock
+        | ClockStyle::ConsoleGraphiteClock
+        | ClockStyle::ConsoleOliveClock
+        | ClockStyle::LcdOliveClock
+        | ClockStyle::LcdIceClock
+        | ClockStyle::LcdAmberClock
+        | ClockStyle::KineticSplitFlap
+        | ClockStyle::KineticLiquidOrb
+        | ClockStyle::KineticNixieGlow => {}
     }
     };
 
@@ -9389,7 +10268,7 @@ unsafe fn draw_datetime_widget_inner(
             if cfg.dt_style == ClockStyle::FlipMech && cfg.dt_show_seconds {
                 if clock_now.second == 0 && ms < 0.60 {
                     draw_body(rt, None, FlipMechPass::All, Some((sec_pair, cache_gen)));
-                } else {
+                } else if let Some(cpad) = clock_cache_pad(cfg, dt_w, dt_h, s) {
                     let static_key = clock_fg_key(
                         s,
                         dt_w,
@@ -9403,10 +10282,12 @@ unsafe fn draw_datetime_widget_inner(
                         custom_fonts.is_some(),
                         false,
                     );
-                    slot.draw_cached(rt, cache_gen, static_key, x, y, dt_w, dt_h, 14.0 * s, |fg_rt| {
+                    slot.draw_cached(rt, cache_gen, static_key, x, y, dt_w, dt_h, cpad, |fg_rt| {
                         draw_body(fg_rt, None, FlipMechPass::StaticOnly, None);
                     });
                     draw_body(rt, None, FlipMechPass::SecondsOnly, Some((sec_pair, cache_gen)));
+                } else {
+                    draw_body(rt, None, FlipMechPass::All, None);
                 }
             } else {
                 let flip_anim = cfg.dt_style == ClockStyle::FlipMech && (clock_now.second == 0 && ms < 0.60);
@@ -9441,22 +10322,26 @@ unsafe fn draw_datetime_widget_inner(
                                 | ClockStyle::AlpineMistClock
                         ));
                 if !flip_anim && !pbr_anim {
-                    let key = clock_fg_key(
-                        s,
-                        dt_w,
-                        dt_h,
-                        rad,
-                        cfg,
-                        &pal,
-                        script_rgb,
-                        is_hovered,
-                        &clock_now,
-                        custom_fonts.is_some(),
-                        true,
-                    );
-                    slot.draw_cached(rt, cache_gen, key, x, y, dt_w, dt_h, 14.0 * s, |fg_rt| {
-                        draw_body(fg_rt, None, FlipMechPass::All, None);
-                    });
+                    if let Some(cpad) = clock_cache_pad(cfg, dt_w, dt_h, s) {
+                        let key = clock_fg_key(
+                            s,
+                            dt_w,
+                            dt_h,
+                            rad,
+                            cfg,
+                            &pal,
+                            script_rgb,
+                            is_hovered,
+                            &clock_now,
+                            custom_fonts.is_some(),
+                            true,
+                        );
+                        slot.draw_cached(rt, cache_gen, key, x, y, dt_w, dt_h, cpad, |fg_rt| {
+                            draw_body(fg_rt, None, FlipMechPass::All, None);
+                        });
+                    } else {
+                        draw_body(rt, None, FlipMechPass::All, None);
+                    }
                 } else {
                     draw_body(rt, None, FlipMechPass::All, None);
                 }
@@ -9618,15 +10503,14 @@ pub unsafe fn draw_apps_widget_with_viz_cached(
         return;
     }
     let live_mat = cfg.widgets_live_material
-        && crate::config::apps_style_horology(cfg.apps_tile_shape)
-            .map(|ht| ht.has_idle_motion())
-            .unwrap_or(false);
-    let max_elem_pad = elem_transforms_pad(&cfg.apps_elem_transforms, s);
-    if widget_viz_has_active_motion(fx_viz, live_mat) || max_elem_pad > 64.0 * s {
+        && crate::config::apps_style_has_idle_motion(cfg.apps_tile_shape);
+    let (_, total_w, total_h) = apps_layout_offsets(tiles.len(), cfg.apps_cols.max(1) as usize);
+    let max_elem_pad = widget_transform_margin(total_w * s, total_h * s, &cfg.apps_elem_transforms, s)
+        + ((cfg.apps_font_scale_pct as f32 / 100.0) - 1.0).max(0.0) * 40.0 * s;
+    if widget_viz_has_active_motion(fx_viz, live_mat) || max_elem_pad > 72.0 * s {
         draw_apps_widget_with_viz(rt, dw, custom_fonts, base_x, base_y, s, cfg, tiles, fx_viz);
         return;
     }
-    let (_, total_w, total_h) = apps_layout_offsets(tiles.len(), cfg.apps_cols.max(1) as usize);
     let mut min_x = base_x - 12.0 * s;
     let mut min_y = base_y - 10.0 * s;
     let mut max_x = base_x + (total_w + 12.0) * s;
@@ -9648,7 +10532,7 @@ pub unsafe fn draw_apps_widget_with_viz_cached(
     }
     let pal = resolve_apps_palette(cfg);
     let key = apps_fg_key(s, cfg, &pal, tiles, custom_fonts.is_some());
-    let pad = (18.0 * s + max_elem_pad).min(80.0 * s);
+    let pad = (28.0 * s + max_elem_pad).min(128.0 * s);
     fg_cache.draw_cached(rt, cache_gen, key, min_x, min_y, bw, bh, pad, |fg_rt| {
         draw_apps_widget_with_viz(fg_rt, dw, custom_fonts, base_x, base_y, s, cfg, tiles, fx_viz);
     });
@@ -9671,6 +10555,24 @@ pub unsafe fn draw_apps_widget_with_boxes(
         *boxes = [ClockElemBox::default(); 5];
     }
     if cfg.is_apps_all_elements_off() {
+        return;
+    }
+    if let Some(kv) = crate::config::apps_style_kinetic(cfg.apps_tile_shape) {
+        crate::kinetic_widgets::draw_kinetic_apps(
+            rt, dw, custom_fonts, base_x, base_y, s, cfg, kv, tiles, out_boxes,
+        );
+        return;
+    }
+    if let Some(ft) = crate::config::apps_style_flagship(cfg.apps_tile_shape) {
+        crate::flagship_widgets::draw_flagship_apps(
+            rt, dw, custom_fonts, base_x, base_y, s, cfg, ft, tiles, out_boxes,
+        );
+        return;
+    }
+    if let Some(fin) = crate::config::apps_style_dot_matrix(cfg.apps_tile_shape) {
+        crate::dot_matrix_widgets::draw_dot_matrix_apps(
+            rt, dw, custom_fonts, base_x, base_y, s, cfg, fin, tiles, out_boxes,
+        );
         return;
     }
     let tr_tiles = cfg.apps_elem_transforms[0];
@@ -10017,8 +10919,9 @@ pub unsafe fn draw_apps_widget_with_boxes(
                 };
                 if let Ok(bg_br) = rt.CreateSolidColorBrush(&bg_color, None) {
                     if let Some(ref pts) = poly_pts {
-                        let fb: ID2D1Brush = bg_br.cast().unwrap();
-                        draw_clock_poly(rt, d2d.as_ref(), pts, Some(&fb), None, 0.0, true);
+                        if let Ok(fb) = bg_br.cast::<ID2D1Brush>() {
+                            draw_clock_poly(rt, d2d.as_ref(), pts, Some(&fb), None, 0.0, true);
+                        }
                     } else {
                         rt.FillRoundedRectangle(&tile_rr, &bg_br);
                     }
@@ -10047,8 +10950,9 @@ pub unsafe fn draw_apps_widget_with_boxes(
             let rim_c = elem_col_rgba(tr_this.border_rgb.or(tr_this.color_rgb), rim_a, pal.accent_col(rim_a));
             if let Ok(rim_br) = rt.CreateSolidColorBrush(&rim_c, None) {
                 if let Some(ref pts) = poly_pts {
-                    let sb: ID2D1Brush = rim_br.cast().unwrap();
-                    draw_clock_poly(rt, d2d.as_ref(), pts, None, Some(&sb), 1.3 * s, true);
+                    if let Ok(sb) = rim_br.cast::<ID2D1Brush>() {
+                        draw_clock_poly(rt, d2d.as_ref(), pts, None, Some(&sb), 1.3 * s, true);
+                    }
                 } else {
                     rt.DrawRoundedRectangle(&tile_rr, &rim_br, 1.3 * s, None);
                 }
@@ -10179,7 +11083,13 @@ pub unsafe fn draw_apps_widget_with_boxes(
 }
 
 pub fn vitals_logical_height(cfg: &AppConfig) -> f32 {
-    if crate::config::vitals_style_horology(cfg.vitals_style).is_some() {
+    if let Some(kv) = crate::config::vitals_style_kinetic(cfg.vitals_style) {
+        kv.logical_size(cfg.vitals_show_buttons).1
+    } else if let Some(ft) = crate::config::vitals_style_flagship(cfg.vitals_style) {
+        crate::flagship_widgets::flagship_vitals_logical_size(ft, cfg.vitals_show_buttons).1
+    } else if crate::config::vitals_style_dot_matrix(cfg.vitals_style).is_some() {
+        148.0
+    } else if crate::config::vitals_style_horology(cfg.vitals_style).is_some() {
         78.0
     } else if cfg.vitals_style == 4 {
         64.0
@@ -10254,6 +11164,15 @@ fn ring_pill_layout(cfg: &AppConfig) -> ([RingPillBay; 4], usize, f32) {
 
 /// Computes dynamic width of the Vitals card (in unscaled 1280px units) based on active meters/buttons.
 pub fn vitals_logical_width(cfg: &AppConfig) -> f32 {
+    if let Some(kv) = crate::config::vitals_style_kinetic(cfg.vitals_style) {
+        return kv.logical_size(cfg.vitals_show_buttons).0;
+    }
+    if let Some(ft) = crate::config::vitals_style_flagship(cfg.vitals_style) {
+        return crate::flagship_widgets::flagship_vitals_logical_size(ft, cfg.vitals_show_buttons).0;
+    }
+    if crate::config::vitals_style_dot_matrix(cfg.vitals_style).is_some() {
+        return if cfg.vitals_show_buttons { 356.0 } else { 288.0 };
+    }
     if crate::config::vitals_uses_quad_telemetry(cfg.vitals_style) {
         let (_, _, end_x) = ring_pill_layout(cfg);
         return if cfg.vitals_show_buttons {
@@ -10393,11 +11312,11 @@ pub unsafe fn draw_vitals_widget_with_telemetry_and_viz_cached(
         return;
     }
     let live_mat = cfg.widgets_live_material
-        && crate::config::vitals_style_horology(cfg.vitals_style)
-            .map(|ht| ht.has_idle_motion())
-            .unwrap_or(false);
-    let max_elem_pad = elem_transforms_pad(&cfg.vitals_elem_transforms, s);
-    if widget_viz_has_active_motion(fx_viz, live_mat) || max_elem_pad > 64.0 * s {
+        && crate::config::vitals_style_has_idle_motion(cfg.vitals_style);
+    let (lw, lh) = vitals_logical_size(cfg);
+    let max_elem_pad = widget_transform_margin(lw * s, lh * s, &cfg.vitals_elem_transforms, s)
+        + ((cfg.vitals_font_scale_pct as f32 / 100.0) - 1.0).max(0.0) * 40.0 * s;
+    if widget_viz_has_active_motion(fx_viz, live_mat) || max_elem_pad > 72.0 * s {
         draw_vitals_widget_with_telemetry_and_viz(
             rt, dw, d2d, custom_fonts, x, y, s, cfg, cpu_pct, gpu_pct, ram_pct, temp_c, bat_pct,
             hover, fx_viz,
@@ -10405,7 +11324,6 @@ pub unsafe fn draw_vitals_widget_with_telemetry_and_viz_cached(
         return;
     }
     let pal = resolve_palette_for(cfg, cfg.vitals_match_wallpaper);
-    let (lw, lh) = vitals_logical_size(cfg);
     let key = vitals_fg_key(
         s,
         cfg,
@@ -10418,7 +11336,7 @@ pub unsafe fn draw_vitals_widget_with_telemetry_and_viz_cached(
         hover,
         custom_fonts.is_some(),
     );
-    let pad = (18.0 * s + max_elem_pad).min(80.0 * s);
+    let pad = (28.0 * s + max_elem_pad).min(128.0 * s);
     fg_cache.draw_cached(rt, cache_gen, key, x, y, lw * s, lh * s, pad, |fg_rt| {
         draw_vitals_widget_with_telemetry_and_viz(
             fg_rt, dw, d2d, custom_fonts, x, y, s, cfg, cpu_pct, gpu_pct, ram_pct, temp_c,
@@ -10450,6 +11368,25 @@ pub unsafe fn draw_vitals_widget_with_telemetry_and_boxes(
         *boxes = [ClockElemBox::default(); 6];
     }
     if cfg.is_vitals_all_elements_off() {
+        return;
+    }
+    if let Some(kv) = crate::config::vitals_style_kinetic(cfg.vitals_style) {
+        crate::kinetic_widgets::draw_kinetic_vitals(
+            rt, dw, custom_fonts, x, y, s, cfg, kv, cpu_pct, gpu_pct, ram_pct, temp_c, hover, out_boxes, fx_viz,
+        );
+        return;
+    }
+    if let Some(ft) = crate::config::vitals_style_flagship(cfg.vitals_style) {
+        crate::flagship_widgets::draw_flagship_vitals(
+            rt, dw, custom_fonts, x, y, s, cfg, ft, cpu_pct, ram_pct, hover, out_boxes, fx_viz,
+        );
+        return;
+    }
+    if let Some(fin) = crate::config::vitals_style_dot_matrix(cfg.vitals_style) {
+        crate::dot_matrix_widgets::draw_dot_matrix_vitals(
+            rt, dw, d2d, custom_fonts, x, y, s, cfg, fin, cpu_pct, ram_pct, hover, fx_viz,
+            out_boxes,
+        );
         return;
     }
     if let Some(ht) = crate::config::vitals_style_horology(cfg.vitals_style) {
@@ -10914,14 +11851,17 @@ pub unsafe fn draw_vitals_widget_with_telemetry_and_boxes(
                 factory.CreatePathGeometry(),
             ) {
                 if let Ok(sink) = path.Open() {
-                    let simp: ID2D1SimplifiedGeometrySink = sink.cast().unwrap();
-                    let og: ID2D1Geometry = outer.cast().unwrap();
-                    let ig: ID2D1Geometry = inner.cast().unwrap();
-                    if og.CombineWithGeometry(&ig, D2D1_COMBINE_MODE_EXCLUDE, None, 0.1, &simp).is_ok()
-                        && sink.Close().is_ok()
-                    {
-                        rt.FillGeometry(&path, gold_br, None);
-                        drew_geo_moon = true;
+                    if let (Ok(simp), Ok(og), Ok(ig)) = (
+                        sink.cast::<ID2D1SimplifiedGeometrySink>(),
+                        outer.cast::<ID2D1Geometry>(),
+                        inner.cast::<ID2D1Geometry>(),
+                    ) {
+                        if og.CombineWithGeometry(&ig, D2D1_COMBINE_MODE_EXCLUDE, None, 0.1, &simp).is_ok()
+                            && sink.Close().is_ok()
+                        {
+                            rt.FillGeometry(&path, gold_br, None);
+                            drew_geo_moon = true;
+                        }
                     }
                 }
             }
@@ -12212,6 +13152,8 @@ struct DibBuffer {
     mem_dc: HDC,
     bitmap: HBITMAP,
     old_obj: HGDIOBJ,
+    #[cfg(test)]
+    bits: *mut u8,
     w: i32,
     h: i32,
 }
@@ -12222,6 +13164,8 @@ impl DibBuffer {
             mem_dc: HDC::default(),
             bitmap: HBITMAP::default(),
             old_obj: HGDIOBJ::default(),
+            #[cfg(test)]
+            bits: std::ptr::null_mut(),
             w: 0,
             h: 0,
         }
@@ -12261,6 +13205,10 @@ impl DibBuffer {
             self.mem_dc = dc;
             self.bitmap = bmp;
             self.old_obj = old;
+            #[cfg(test)]
+            {
+                self.bits = bits as *mut u8;
+            }
             self.w = w;
             self.h = h;
             true
@@ -12280,6 +13228,10 @@ impl DibBuffer {
             if !self.bitmap.0.is_null() {
                 let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
                 self.bitmap = HBITMAP::default();
+            }
+            #[cfg(test)]
+            {
+                self.bits = std::ptr::null_mut();
             }
             self.w = 0;
             self.h = 0;
@@ -12324,6 +13276,8 @@ pub enum WidgetHitZone {
     ExtBtn(ExtWidgetId, u8),
     CustomSkin(crate::config::RainmeterSkinId),
     CustomSkinMediaBtn(crate::config::RainmeterSkinId, u8),
+    UserSkin(usize),
+    UserSkinMediaBtn(usize, u8, crate::declarative_skin::MediaAction),
     CtxButton(usize),
     CtxBg,
 }
@@ -12338,6 +13292,7 @@ enum DragWidgetKind {
     ControlCenter,
     Ext(ExtWidgetId),
     CustomSkin(crate::config::RainmeterSkinId),
+    UserSkin(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -12365,6 +13320,8 @@ pub enum CtxAction {
     OpenStudioCustom(crate::config::RainmeterSkinId),
     CenterCustomSkin(crate::config::RainmeterSkinId),
     HideCustomSkin(crate::config::RainmeterSkinId),
+    CenterUserSkin(usize),
+    HideUserSkin(usize),
     Dismiss,
 }
 
@@ -12831,8 +13788,10 @@ impl SecondaryWidgetMirror {
         if let Some(ref rt) = self.dc_rt {
             crate::realistic_pbr::evict_rt(rt);
             crate::horology_pbr::evict_rt(rt);
+            crate::kinetic_widgets::evict_kinetic_rt(rt);
             crate::taskbar_styler::evict_styler_rt(rt);
             crate::dock_themes::evict_luxury_hud_rt(rt);
+            crate::declarative_skin::evict_user_skin_rt(rt);
         }
         self.dc_rt = None;
         self.d2d_factory = None;
@@ -12850,6 +13809,7 @@ impl SecondaryWidgetMirror {
 
 pub struct DesktopWidgets {
     hwnd: HWND,
+    input_proxy_hwnd: HWND,
     sec_mirrors: Vec<SecondaryWidgetMirror>,
     desktop_host: HWND,
     cmd_hwnd: HWND,
@@ -12871,6 +13831,8 @@ pub struct DesktopWidgets {
     fg_bmp_cache: WidgetFgBmpCache,
     media_engine: SystemMediaEngine,
     dock_cc_active: bool,
+    notch_cc_active: bool,
+    notch_telemetry_active: bool,
 
     hover_zone: WidgetHitZone,
     u: f32,
@@ -12936,6 +13898,8 @@ pub struct DesktopWidgets {
     viz_dirty: bool,
     tracking_leave: bool,
     covered_by_maximized: bool,
+    primary_covered_by_maximized: bool,
+    sec_covered_rects: Vec<(RECT, bool)>,
     covered_since: Option<Instant>,
     covered_trimmed: bool,
 }
@@ -12953,6 +13917,17 @@ fn flip_mech_anim_active(cfg: &AppConfig) -> bool {
     }
     // Start waking cleanly right before minute rollover (59.50s) and stay active through the 0.60s leaf fold.
     (sec == 59 && ms >= 0.50) || (sec == 0 && ms < 0.64)
+}
+
+pub fn any_kinetic_widget_enabled(cfg: &AppConfig) -> bool {
+    cfg.widgets_enabled
+        && cfg.widgets_live_material
+        && ((cfg.show_datetime && cfg.dt_style.kinetic_variant().is_some())
+            || (cfg.show_music && cfg.music_style.kinetic_variant().is_some())
+            || (cfg.show_vitals && crate::config::vitals_style_kinetic(cfg.vitals_style).is_some())
+            || (cfg.show_cc && crate::config::cc_style_kinetic(cfg.cc_tile_style).is_some())
+            || (cfg.show_apps && crate::config::apps_style_kinetic(cfg.apps_tile_shape).is_some())
+            || cfg.ext_widgets.iter().any(|w| w.enabled && w.theme.kinetic_variant().is_some()))
 }
 
 fn has_ambient_live_hover_fx(cfg: &AppConfig) -> bool {
@@ -12986,8 +13961,12 @@ pub fn widgets_want_viz_tick(
     }
     let ambient = cfg.widgets_live_material
         && (has_ambient_live_hover_fx(cfg)
+            || any_kinetic_widget_enabled(cfg)
             || (cfg.show_datetime && cfg.dt_style.has_idle_motion())
+            || (cfg.show_apps && crate::config::apps_style_has_idle_motion(cfg.apps_tile_shape))
+            || (cfg.show_vitals && crate::config::vitals_style_has_idle_motion(cfg.vitals_style))
             || (cfg.show_music && cfg.music_style.has_idle_motion())
+            || (cfg.show_cc && crate::config::cc_style_has_idle_motion(cfg.cc_tile_style))
             || cfg.ext_widgets.iter().any(|w| w.enabled && w.theme.has_idle_motion()));
     if ambient {
         return true;
@@ -13154,6 +14133,7 @@ impl DesktopWidgets {
 
         let mut instance = Self {
             hwnd,
+            input_proxy_hwnd: HWND::default(),
             sec_mirrors: Vec::new(),
             desktop_host,
             cmd_hwnd,
@@ -13174,6 +14154,8 @@ impl DesktopWidgets {
             fg_bmp_cache: WidgetFgBmpCache::default(),
             media_engine,
             dock_cc_active: false,
+            notch_cc_active: false,
+            notch_telemetry_active: false,
             hover_zone: WidgetHitZone::None,
             u: init_vp.u,
             viewport: init_vp,
@@ -13224,7 +14206,7 @@ impl DesktopWidgets {
             last_clock_sec: u32::MAX,
             last_drawn_telemetry: (-1, -1, -1, -1, -1),
             ext_state: ExtRuntimeState::new(),
-            widget_sims: Box::new(std::array::from_fn(|_| VizSnapshot::default())),
+            widget_sims: crate::taskbar_styler::alloc_viz_box(),
             last_fx_tick: Instant::now(),
             custom_skin_phase: 0.0,
             last_render_at: Instant::now(),
@@ -13234,6 +14216,8 @@ impl DesktopWidgets {
             viz_dirty: false,
             tracking_leave: false,
             covered_by_maximized: false,
+            primary_covered_by_maximized: false,
+            sec_covered_rects: Vec::new(),
             covered_since: None,
             covered_trimmed: false,
         };
@@ -13347,34 +14331,149 @@ impl DesktopWidgets {
     }
 
     #[inline]
+    fn widget_user_skin_pos(&self, idx: usize, lw: f32, lh: f32) -> (f32, f32) {
+        if let Some((DragWidgetKind::UserSkin(did), px, py)) = self.drag_live_px {
+            if did == idx {
+                return (px, py);
+            }
+        }
+        let Some(sc) = self.cfg.user_skins.get(idx) else {
+            return (0.0, 0.0);
+        };
+        self.viewport.project_pos_clamped(
+            sc.pos.0,
+            sc.pos.1,
+            lw,
+            lh,
+            sc.scale_pct.clamp(60, 180) as u8,
+        )
+    }
+
+    #[inline]
+    fn primary_show_datetime(&self) -> bool {
+        if !self.cfg.show_datetime {
+            return false;
+        }
+        // Double-clock collision guard on Monitor 1 only: pause duplicate floating DateTime
+        // while Primary Spatial Photo 3D Depth Clock is active without suppressing Monitor 2!
+        let pri_spatial_clock = self.cfg.wallpaper_enabled
+            && self.cfg.wallpaper_theme == crate::config::LiveWallpaperTheme::SpatialPhotoStudio
+            && self.cfg.spatial_photo_clock;
+        !pri_spatial_clock
+    }
+
+    /// Builds a union config whose visibility flags are true whenever a widget/skin is active
+    /// on EITHER Monitor 1 OR Secondary Monitors, so background telemetry/media/weather/clock
+    /// workers tick cleanly even for Secondary-only widgets!
+    fn combined_active_widgets_cfg(&self) -> AppConfig {
+        let mut out = self.cfg.clone();
+        let pri_hidden = self.cfg.primary_widgets_off && self.cfg.widgets_monitor_idx <= 1;
+        if pri_hidden {
+            out.show_datetime = false;
+            out.show_apps = false;
+            out.show_vitals = false;
+            out.show_music = false;
+            out.show_cc = false;
+            for i in 0..EXT_WIDGET_COUNT {
+                out.ext_widgets[i].enabled = false;
+            }
+            for i in 0..crate::config::RainmeterSkinId::COUNT {
+                out.custom_skins[i].enabled = false;
+            }
+            for us in &mut out.user_skins {
+                us.enabled = false;
+            }
+        } else {
+            out.show_datetime = self.primary_show_datetime();
+        }
+        if let Some(sec) = self.cfg.effective_secondary_widgets_cfg() {
+            if sec.widgets_enabled {
+                out.widgets_enabled = true;
+                out.show_datetime |= sec.show_datetime;
+                out.show_apps |= sec.show_apps;
+                out.show_vitals |= sec.show_vitals;
+                out.show_music |= sec.show_music;
+                out.show_cc |= sec.show_cc;
+                for i in 0..EXT_WIDGET_COUNT {
+                    out.ext_widgets[i].enabled |= sec.ext_widgets[i].enabled;
+                }
+            }
+            for i in 0..crate::config::RainmeterSkinId::COUNT {
+                out.custom_skins[i].enabled |= sec.custom_skins[i].enabled;
+            }
+        }
+        out
+    }
+
+    #[inline]
     fn any_audio_custom_skin_enabled(&self) -> bool {
+        let comb = self.combined_active_widgets_cfg();
         crate::config::RainmeterSkinId::ALL
             .iter()
-            .any(|&id| id.is_audio_reactive() && self.cfg.custom_skins[id.idx()].enabled)
+            .any(|&id| id.is_audio_reactive() && comb.custom_skins[id.idx()].enabled)
+            || comb.user_skins.iter().any(|us| {
+                us.enabled
+                    && crate::declarative_skin::load_or_get_parsed_skin_with_options(
+                        &us.id,
+                        &us.custom_options,
+                    )
+                        .map(|p| p.uses_audio)
+                        .unwrap_or(false)
+            })
     }
 
     #[inline]
     fn any_continuous_custom_skin_enabled(&self) -> bool {
-        self.cfg.any_continuous_custom_skin_enabled()
+        let comb = self.combined_active_widgets_cfg();
+        comb.any_continuous_custom_skin_enabled()
+            || comb.user_skins.iter().any(|us| {
+                us.enabled
+                    && crate::declarative_skin::load_or_get_parsed_skin_with_options(
+                        &us.id,
+                        &us.custom_options,
+                    )
+                        .map(|p| p.has_continuous_motion)
+                        .unwrap_or(false)
+            })
     }
 
     #[inline]
     fn any_mechanical_horology_skin_enabled(&self) -> bool {
-        self.cfg.any_mechanical_horology_skin_enabled()
+        self.combined_active_widgets_cfg().any_mechanical_horology_skin_enabled()
     }
 
     #[inline]
     fn any_music_custom_skin_enabled(&self) -> bool {
+        let comb = self.combined_active_widgets_cfg();
         crate::config::RainmeterSkinId::ALL
             .iter()
-            .any(|&id| id.uses_media() && self.cfg.custom_skins[id.idx()].enabled)
+            .any(|&id| id.uses_media() && comb.custom_skins[id.idx()].enabled)
+            || comb.user_skins.iter().any(|us| {
+                us.enabled
+                    && crate::declarative_skin::load_or_get_parsed_skin_with_options(
+                        &us.id,
+                        &us.custom_options,
+                    )
+                        .map(|p| p.uses_media)
+                        .unwrap_or(false)
+            })
     }
 
     #[inline]
     fn any_cover_custom_skin_enabled(&self) -> bool {
+        let comb = self.combined_active_widgets_cfg();
         crate::config::RainmeterSkinId::ALL
             .iter()
-            .any(|&id| id.uses_cover_art() && self.cfg.custom_skins[id.idx()].enabled)
+            .any(|&id| id.uses_cover_art() && comb.custom_skins[id.idx()].enabled)
+            || comb.user_skins.iter().any(|us| {
+                us.enabled
+                    && crate::declarative_skin::load_or_get_parsed_skin_with_options(
+                        &us.id,
+                        &us.custom_options,
+                    )
+                        .map(|p| p.uses_cover)
+                        .unwrap_or(false)
+            })
     }
 
     #[inline]
@@ -13414,15 +14513,47 @@ impl DesktopWidgets {
                     sc.scale_pct.clamp(60, 180) as u8,
                 )
             }
+            DragWidgetKind::UserSkin(idx) => {
+                if let Some(sc) = self.cfg.user_skins.get(idx) {
+                    let (lw, lh) = crate::declarative_skin::load_or_get_parsed_skin_with_options(
+                        &sc.id,
+                        &sc.custom_options,
+                    )
+                        .map(|p| (p.width, p.height))
+                        .unwrap_or((300.0, 140.0));
+                    (
+                        self.widget_user_skin_pos(idx, lw, lh),
+                        lw,
+                        lh,
+                        sc.scale_pct.clamp(60, 180) as u8,
+                    )
+                } else {
+                    ((0.0, 0.0), 200.0, 100.0, 100)
+                }
+            }
         }
     }
 
     fn telemetry_needed(&self) -> bool {
-        (self.cfg.widgets_enabled
-            && (self.cfg.show_vitals || self.cfg.ext_widgets[ExtWidgetId::Gpu.idx()].enabled))
+        if self.notch_telemetry_active {
+            return true;
+        }
+        let comb = self.combined_active_widgets_cfg();
+        (comb.widgets_enabled
+            && (comb.show_vitals
+                || comb.ext_widgets[ExtWidgetId::Gpu.idx()].enabled))
             || crate::config::RainmeterSkinId::ALL
                 .iter()
-                .any(|&id| id.uses_system_telemetry() && self.cfg.custom_skins[id.idx()].enabled)
+                .any(|&id| id.uses_system_telemetry() && comb.custom_skins[id.idx()].enabled)
+            || comb.user_skins.iter().any(|us| {
+                us.enabled
+                    && crate::declarative_skin::load_or_get_parsed_skin_with_options(
+                        &us.id,
+                        &us.custom_options,
+                    )
+                        .map(|p| p.uses_telemetry)
+                        .unwrap_or(false)
+            })
     }
 
     fn ensure_pdh_started(&mut self) {
@@ -13510,6 +14641,57 @@ impl DesktopWidgets {
         }
     }
 
+    /// Returns `(primary_target_rect, secondary_mirror_rects)` for every monitor currently showing
+    /// widgets (Mirror M1 OR Independent per-monitor widgets). Maximizing or resizing on Primary
+    /// never freezes widgets on Monitor 2/3+!
+    pub fn active_monitor_rects(&self) -> (RECT, Vec<RECT>) {
+        let pri = self.target_mon_rect();
+        let sec = if self.cfg.effective_secondary_widgets_cfg().is_some() {
+            enumerate_widget_monitors()
+                .into_iter()
+                .filter(|m| !m.is_primary && m.rc_monitor != pri)
+                .map(|m| m.rc_monitor)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (pri, sec)
+    }
+
+    /// Per-monitor cover update (Issue #21): pauses widget ticking ONLY when EVERY monitor
+    /// displaying widgets is covered. If Primary Monitor 1 is maximized while Monitor 2/3 is
+    /// visible, Monitor 1 skips redundant repaints while Monitor 2/3 widgets keep animating!
+    pub fn set_covered_per_monitor(&mut self, primary_covered: bool, sec_covered: &[(RECT, bool)]) {
+        let prev_primary = self.primary_covered_by_maximized;
+        let prev_sec = self.sec_covered_rects.clone();
+        let eff_primary_cov = primary_covered || !self.cfg.has_any_primary_widgets();
+        self.primary_covered_by_maximized = eff_primary_cov;
+        self.sec_covered_rects.clear();
+        self.sec_covered_rects.extend_from_slice(sec_covered);
+        let any_sec_uncovered = sec_covered.iter().any(|&(rc, cur_cov)| {
+            !cur_cov
+                && prev_sec
+                    .iter()
+                    .find(|&&(prc, _)| prc == rc)
+                    .map(|&(_, was_cov)| was_cov)
+                    .unwrap_or(false)
+        });
+        let all_covered = compute_all_widget_monitors_covered(eff_primary_cov, sec_covered);
+        let prev_all_covered = self.covered_by_maximized;
+        self.set_covered_by_maximized(all_covered);
+        if !all_covered
+            && !prev_all_covered
+            && ((prev_primary && !eff_primary_cov) || any_sec_uncovered)
+            && self.visible
+            && !self.hwnd.0.is_null()
+        {
+            self.last_fx_tick = Instant::now();
+            self.viz_dirty = true;
+            self.render();
+            self.ensure_above_desktop();
+        }
+    }
+
     pub fn telemetry(&self) -> (f32, f32, f32) {
         (self.cpu_pct, self.ram_pct, self.bat_pct)
     }
@@ -13522,8 +14704,24 @@ impl DesktopWidgets {
         self.media_engine.media_snapshot()
     }
 
+    pub fn media_timeline(&self) -> MediaTimeline {
+        self.media_engine.media_timeline()
+    }
+
+    pub fn app_audio_sessions(&self) -> Vec<crate::system_media::PerAppAudioSession> {
+        self.media_engine.app_audio_sessions()
+    }
+
     pub fn cc_snapshot(&self) -> CcSnapshot {
         self.media_engine.cc_snapshot()
+    }
+
+    pub fn live_volume_fast(&self) -> Option<(u8, bool, u32)> {
+        self.media_engine.live_volume_fast()
+    }
+
+    pub fn live_brightness_fast(&self) -> Option<(u8, u32)> {
+        self.media_engine.live_brightness_fast()
     }
 
     pub fn bands(&self) -> [f32; 12] {
@@ -13543,18 +14741,20 @@ impl DesktopWidgets {
     }
 
     pub fn wants_wasapi_loopback(&self) -> bool {
+        let comb = self.combined_active_widgets_cfg();
         self.visible
             && !self.covered_by_maximized
-            && ((self.cfg.widgets_enabled
-                && self.cfg.show_music
-                && self.cfg.music_show_viz
-                && self.cfg.music_style != crate::config::MusicStyle::CassetteDeck)
+            && ((comb.widgets_enabled
+                && comb.show_music
+                && comb.music_show_viz
+                && comb.music_style != crate::config::MusicStyle::CassetteDeck)
                 || self.any_audio_custom_skin_enabled())
     }
 
     pub fn is_ring_pill_interpolating(&self) -> bool {
-        self.cfg.show_vitals
-            && crate::config::vitals_uses_quad_telemetry(self.cfg.vitals_style)
+        let comb = self.combined_active_widgets_cfg();
+        comb.show_vitals
+            && crate::config::vitals_uses_quad_telemetry(comb.vitals_style)
             && ((self.hud_smooth[0] - self.cpu_pct).abs() > 0.12
                 || (self.hud_smooth[1] - self.gpu_pct).abs() > 0.12
                 || (self.hud_smooth[2] - self.ram_pct).abs() > 0.12
@@ -13562,9 +14762,10 @@ impl DesktopWidgets {
     }
 
     pub fn is_island_bands_decaying(&self) -> bool {
-        self.cfg.show_music
-            && self.cfg.music_style == crate::config::MusicStyle::DynamicIslandCapsule
-            && self.cfg.music_show_viz
+        let comb = self.combined_active_widgets_cfg();
+        comb.show_music
+            && comb.music_style == crate::config::MusicStyle::DynamicIslandCapsule
+            && comb.music_show_viz
             && self.island_bands.iter().any(|&v| v > 0.004)
     }
 
@@ -13575,7 +14776,12 @@ impl DesktopWidgets {
         if !self.visible || self.covered_by_maximized {
             return false;
         }
-        if self.cfg.widgets_enabled && self.is_ring_pill_interpolating() {
+        let comb = self.combined_active_widgets_cfg();
+        if comb.widgets_enabled
+            && (self.is_ring_pill_interpolating()
+                || self.ext_state.has_fast_animation(&comb)
+                || crate::kinetic_widgets::has_active_kinetic_cc_anim())
+        {
             return true;
         }
         if self.cfg.anim_fps <= 24 {
@@ -13587,25 +14793,29 @@ impl DesktopWidgets {
         if custom_audio_fast || self.any_mechanical_horology_skin_enabled() {
             return true;
         }
-        if !self.cfg.widgets_enabled {
+        if !comb.widgets_enabled {
             return false;
         }
         self.is_island_bands_decaying()
-            || (self.cfg.show_music
-                && self.cfg.music_style == crate::config::MusicStyle::DynamicIslandCapsule
-                && self.cfg.music_show_viz
+            || (comb.show_music
+                && comb.music_style == crate::config::MusicStyle::DynamicIslandCapsule
+                && comb.music_show_viz
                 && self.media_engine.is_audio_active())
     }
 
     pub fn wants_audio_viz_tick(&self) -> bool {
+        let comb = self.combined_active_widgets_cfg();
         !self.covered_by_maximized
             && self.visible
             && (self.is_ring_pill_interpolating()
                 || self.is_island_bands_decaying()
                 || self.any_continuous_custom_skin_enabled()
-                || (self.cfg.widgets_enabled
-                    && self.cfg.show_music
-                    && self.cfg.music_show_viz
+                || (comb.widgets_enabled
+                    && (self.ext_state.has_fast_animation(&comb)
+                        || crate::kinetic_widgets::has_active_kinetic_cc_anim()))
+                || (comb.widgets_enabled
+                    && comb.show_music
+                    && comb.music_show_viz
                     && self.media_engine.is_audio_active())
                 || (self.any_audio_custom_skin_enabled()
                     && (self.media_engine.is_audio_active()
@@ -13640,9 +14850,10 @@ impl DesktopWidgets {
             self.viz_dirty = true;
             return;
         }
-        let audio_sw_on = self.cfg.widgets_enabled
-            && self.cfg.ext_widgets[ExtWidgetId::AudioSwitcher.idx()].enabled;
-        if ((self.cfg.widgets_enabled && (self.cfg.show_music || self.cfg.show_cc))
+        let comb = self.combined_active_widgets_cfg();
+        let audio_sw_on = comb.widgets_enabled
+            && comb.ext_widgets[ExtWidgetId::AudioSwitcher.idx()].enabled;
+        if ((comb.widgets_enabled && (comb.show_music || comb.show_cc))
             || audio_sw_on
             || self.any_music_custom_skin_enabled()
             || self.any_audio_custom_skin_enabled())
@@ -13660,20 +14871,66 @@ impl DesktopWidgets {
         }
     }
 
+    pub fn is_covered_by_maximized(&self) -> bool {
+        self.covered_by_maximized
+    }
+
     pub fn is_covered_trimmed(&self) -> bool {
         self.covered_by_maximized && self.covered_trimmed
     }
 
     #[inline]
     fn effective_cc_active(&self) -> bool {
-        self.dock_cc_active || (!self.covered_by_maximized && self.cfg.widgets_enabled && self.cfg.show_cc)
+        let comb = self.combined_active_widgets_cfg();
+        self.dock_cc_active
+            || self.notch_cc_active
+            || (!self.covered_by_maximized && comb.widgets_enabled && comb.show_cc)
     }
 
     #[inline]
     fn effective_audio_outputs_active(&self) -> bool {
+        let comb = self.combined_active_widgets_cfg();
         self.dock_cc_active
-            || (self.cfg.widgets_enabled
-                && self.cfg.ext_widgets[ExtWidgetId::AudioSwitcher.idx()].enabled)
+            || self.notch_cc_active
+            || (comb.widgets_enabled
+                && comb.ext_widgets[ExtWidgetId::AudioSwitcher.idx()].enabled)
+    }
+
+    pub fn set_notch_active(&mut self, cc_active: bool, telemetry_active: bool) {
+        let mut cc_changed = false;
+        if self.notch_cc_active != cc_active {
+            self.notch_cc_active = cc_active;
+            cc_changed = true;
+        }
+        if self.notch_telemetry_active != telemetry_active {
+            self.notch_telemetry_active = telemetry_active;
+            if telemetry_active {
+                self.ensure_pdh_started();
+            }
+        }
+        if cc_changed {
+            self.media_engine.set_cc_active(self.effective_cc_active());
+            self.media_engine
+                .set_audio_outputs_active(self.effective_audio_outputs_active());
+        }
+    }
+
+    pub fn poll_telemetry_for_notch(&mut self, cfg: &AppConfig, want_net: bool) {
+        if self.notch_telemetry_active {
+            self.ensure_pdh_started();
+            let tel_due = self
+                .last_telemetry_at
+                .map(|t| t.elapsed() >= Duration::from_millis(900))
+                .unwrap_or(true);
+            if tel_due {
+                self.query_telemetry();
+            }
+        }
+        if !self.visible || self.covered_by_maximized {
+            self.ext_state.tick_notch_essentials(cfg, want_net);
+        } else if want_net {
+            self.ext_state.tick_notch_essentials(cfg, true);
+        }
     }
 
     pub fn set_dock_cc_active(&mut self, active: bool) {
@@ -13760,11 +15017,12 @@ impl DesktopWidgets {
         if !self.visible || (self.covered_by_maximized && self.drag_widget.is_none() && self.cc_drag.is_none()) {
             return false;
         }
+        let comb = self.combined_active_widgets_cfg();
         let pbr_hover_recent = self.hover_zone != WidgetHitZone::None
             && self.last_hover_move.elapsed() <= Duration::from_millis(160);
-        flip_mech_anim_active(&self.cfg)
+        flip_mech_anim_active(&comb)
             || widgets_want_viz_tick(
-                &self.cfg,
+                &comb,
                 &self.widget_sims,
                 pbr_hover_recent,
                 self.viz_dirty,
@@ -13775,20 +15033,22 @@ impl DesktopWidgets {
     /// audio spectrum, or Split-Flap fold); returns false when idle on static materials or when
     /// only gentle idle ambient drift (`ambient_idle_only`) is running.
     pub fn wants_fast_30fps(&self) -> bool {
+        let comb = self.combined_active_widgets_cfg();
         let interactive_input = self.drag_widget.is_some()
             || self.cc_drag.is_some()
             || self.hover_zone != WidgetHitZone::None
             || self.wants_fast_60fps()
             || self.any_continuous_custom_skin_enabled()
-            || (self.cfg.widgets_enabled
-                && self.cfg.show_music
-                && self.cfg.music_show_viz
+            || (comb.widgets_enabled
+                && comb.show_music
+                && comb.music_show_viz
                 && self.media_engine.is_audio_active())
             || (self.any_audio_custom_skin_enabled()
                 && (self.media_engine.is_audio_active()
                     || self.media_engine.media_snapshot().is_playing))
             || self.viz_dirty
-            || (self.cfg.widgets_enabled && flip_mech_anim_active(&self.cfg));
+            || any_kinetic_widget_enabled(&comb)
+            || (comb.widgets_enabled && flip_mech_anim_active(&comb));
         compute_widgets_fast_30fps(
             self.visible,
             self.covered_by_maximized,
@@ -13811,14 +15071,16 @@ impl DesktopWidgets {
         if !self.visible || self.covered_by_maximized {
             return false;
         }
+        let comb = self.combined_active_widgets_cfg();
         if self.drag_widget.is_some()
             || self.cc_drag.is_some()
             || self.hover_zone != WidgetHitZone::None
             || self.viz_dirty
             || self.wants_fast_60fps()
             || self.any_continuous_custom_skin_enabled()
-            || (self.cfg.show_music && self.cfg.music_show_viz && self.media_engine.is_audio_active())
-            || flip_mech_anim_active(&self.cfg)
+            || (comb.show_music && comb.music_show_viz && self.media_engine.is_audio_active())
+            || any_kinetic_widget_enabled(&comb)
+            || flip_mech_anim_active(&comb)
         {
             return false;
         }
@@ -13899,6 +15161,13 @@ impl DesktopWidgets {
                 );
                 changed || (live_mat && mat.has_ambient_idle_motion())
             };
+            let step_idle_phase = |sim: &mut VizSnapshot| -> bool {
+                if !sim.phase.is_finite() {
+                    sim.phase = 0.0;
+                }
+                sim.phase = (sim.phase + dt * 1.45) % (std::f32::consts::TAU * 64.0);
+                true
+            };
 
             if self.cfg.show_datetime {
                 let s = u * (self.cfg.dt_scale_pct as f32 / 100.0);
@@ -13922,54 +15191,64 @@ impl DesktopWidgets {
                         lw * s,
                         lh * s,
                     );
+                } else if live_mat && self.cfg.dt_style.has_idle_motion() {
+                    any_visual_change |= step_idle_phase(&mut self.widget_sims[0]);
                 }
                 if flip_mech_anim_active(&self.cfg) {
                     any_visual_change = true;
                 }
             }
-            if self.cfg.show_apps && self.cfg.apps_hover_fx.is_ambient_live() {
-                let s = u * (self.cfg.apps_scale_pct as f32 / 100.0);
-                let (bx, by) = self.widget_apps_pos();
-                let show_add = self.cfg.apps_show_add_tile && self.cfg.apps.len() < 12;
-                let total_tiles = self.cfg.apps.len() + usize::from(show_add);
-                if total_tiles > 0 {
-                    let (offsets, _, _) = apps_layout_offsets(total_tiles, self.cfg.apps_cols.max(1) as usize);
-                    let mut l = f32::MAX;
-                    let mut t = f32::MAX;
-                    let mut r = f32::MIN;
-                    let mut b = f32::MIN;
-                    for (i, app) in self.cfg.apps.iter().enumerate() {
-                        let ax = bx + (offsets[i].0 + app.offset_x as f32) * s;
-                        let ay = by + (offsets[i].1 + app.offset_y as f32) * s;
-                        l = l.min(ax);
-                        t = t.min(ay);
-                        r = r.max(ax + 64.0 * s);
-                        b = b.max(ay + 94.0 * s);
+            if self.cfg.show_apps {
+                if self.cfg.apps_hover_fx.is_ambient_live() {
+                    let s = u * (self.cfg.apps_scale_pct as f32 / 100.0);
+                    let (bx, by) = self.widget_apps_pos();
+                    let show_add = self.cfg.apps_show_add_tile && self.cfg.apps.len() < 12;
+                    let total_tiles = self.cfg.apps.len() + usize::from(show_add);
+                    if total_tiles > 0 {
+                        let (offsets, _, _) = apps_layout_offsets(total_tiles, self.cfg.apps_cols.max(1) as usize);
+                        let mut l = f32::MAX;
+                        let mut t = f32::MAX;
+                        let mut r = f32::MIN;
+                        let mut b = f32::MIN;
+                        for (i, app) in self.cfg.apps.iter().enumerate() {
+                            let ax = bx + (offsets[i].0 + app.offset_x as f32) * s;
+                            let ay = by + (offsets[i].1 + app.offset_y as f32) * s;
+                            l = l.min(ax);
+                            t = t.min(ay);
+                            r = r.max(ax + 64.0 * s);
+                            b = b.max(ay + 94.0 * s);
+                        }
+                        if show_add {
+                            let idx = self.cfg.apps.len();
+                            let ax = bx + offsets[idx].0 * s;
+                            let ay = by + offsets[idx].1 * s;
+                            l = l.min(ax);
+                            t = t.min(ay);
+                            r = r.max(ax + 64.0 * s);
+                            b = b.max(ay + 94.0 * s);
+                        }
+                        any_visual_change |= step_rect(&mut self.widget_sims[1], self.cfg.apps_hover_fx, l, t, r - l, b - t);
                     }
-                    if show_add {
-                        let idx = self.cfg.apps.len();
-                        let ax = bx + offsets[idx].0 * s;
-                        let ay = by + offsets[idx].1 * s;
-                        l = l.min(ax);
-                        t = t.min(ay);
-                        r = r.max(ax + 64.0 * s);
-                        b = b.max(ay + 94.0 * s);
-                    }
-                    any_visual_change |= step_rect(&mut self.widget_sims[1], self.cfg.apps_hover_fx, l, t, r - l, b - t);
+                } else if live_mat && crate::config::apps_style_has_idle_motion(self.cfg.apps_tile_shape) {
+                    any_visual_change |= step_idle_phase(&mut self.widget_sims[1]);
                 }
             }
-            if self.cfg.show_vitals && self.cfg.vitals_hover_fx.is_ambient_live() {
-                let s = u * (self.cfg.vitals_scale_pct as f32 / 100.0);
-                let (vw, vh) = vitals_logical_size(&self.cfg);
-                let (vx, vy) = self.widget_vitals_pos();
-                any_visual_change |= step_rect(
-                    &mut self.widget_sims[2],
-                    self.cfg.vitals_hover_fx,
-                    vx,
-                    vy,
-                    vw * s,
-                    vh * s,
-                );
+            if self.cfg.show_vitals {
+                if self.cfg.vitals_hover_fx.is_ambient_live() {
+                    let s = u * (self.cfg.vitals_scale_pct as f32 / 100.0);
+                    let (vw, vh) = vitals_logical_size(&self.cfg);
+                    let (vx, vy) = self.widget_vitals_pos();
+                    any_visual_change |= step_rect(
+                        &mut self.widget_sims[2],
+                        self.cfg.vitals_hover_fx,
+                        vx,
+                        vy,
+                        vw * s,
+                        vh * s,
+                    );
+                } else if live_mat && crate::config::vitals_style_has_idle_motion(self.cfg.vitals_style) {
+                    any_visual_change |= step_idle_phase(&mut self.widget_sims[2]);
+                }
             }
             if self.cfg.show_music {
                 let s = u * (self.cfg.music_scale_pct as f32 / 100.0);
@@ -13993,19 +15272,25 @@ impl DesktopWidgets {
                         lw * s,
                         lh * s,
                     );
+                } else if live_mat && self.cfg.music_style.has_idle_motion() {
+                    any_visual_change |= step_idle_phase(&mut self.widget_sims[3]);
                 }
             }
-            if self.cfg.show_cc && self.cfg.cc_hover_fx.is_ambient_live() {
-                let s = u * (self.cfg.cc_scale_pct as f32 / 100.0);
-                let (cx, cy) = self.widget_cc_pos();
-                any_visual_change |= step_rect(
-                    &mut self.widget_sims[4],
-                    self.cfg.cc_hover_fx,
-                    cx,
-                    cy,
-                    388.0 * s,
-                    298.0 * s,
-                );
+            if self.cfg.show_cc {
+                if self.cfg.cc_hover_fx.is_ambient_live() {
+                    let s = u * (self.cfg.cc_scale_pct as f32 / 100.0);
+                    let (cx, cy) = self.widget_cc_pos();
+                    any_visual_change |= step_rect(
+                        &mut self.widget_sims[4],
+                        self.cfg.cc_hover_fx,
+                        cx,
+                        cy,
+                        388.0 * s,
+                        298.0 * s,
+                    );
+                } else if live_mat && crate::config::cc_style_has_idle_motion(self.cfg.cc_tile_style) {
+                    any_visual_change |= step_idle_phase(&mut self.widget_sims[4]);
+                }
             }
             for id in ExtWidgetId::ALL {
                 let (ew_enabled, ew_scale_pct, ew_hover_fx, ew_theme, lw, lh) = {
@@ -14035,7 +15320,7 @@ impl DesktopWidgets {
                             lh * s,
                         );
                     } else if live_mat && ew_theme.has_idle_motion() {
-                        any_visual_change = true;
+                        any_visual_change |= step_idle_phase(&mut self.widget_sims[5 + id.idx()]);
                     }
                 }
             }
@@ -14043,6 +15328,11 @@ impl DesktopWidgets {
 
         let dt60 = self.last_anim60_tick.elapsed().as_secs_f32().clamp(0.004, 0.065);
         self.last_anim60_tick = Instant::now();
+
+        let comb_fast = self.combined_active_widgets_cfg();
+        if comb_fast.widgets_enabled && self.ext_state.tick_fast_animations(&comb_fast) {
+            any_visual_change = true;
+        }
 
         if self.cfg.show_vitals && crate::config::vitals_uses_quad_telemetry(self.cfg.vitals_style) {
             let targets = [self.cpu_pct, self.gpu_pct, self.ram_pct, self.temp_c];
@@ -14237,6 +15527,12 @@ impl DesktopWidgets {
                 ("Hide".to_string(), CtxAction::HideCustomSkin(id), 54.0, false, true),
                 ("×".to_string(), CtxAction::Dismiss, 28.0, false, false),
             ],
+            WidgetHitZone::UserSkin(idx) | WidgetHitZone::UserSkinMediaBtn(idx, _, _) => vec![
+                ("Center".to_string(), CtxAction::CenterUserSkin(idx), 68.0, true, false),
+                (lock_lbl.to_string(), CtxAction::ToggleLock, 84.0, false, false),
+                ("Hide".to_string(), CtxAction::HideUserSkin(idx), 54.0, false, true),
+                ("×".to_string(), CtxAction::Dismiss, 28.0, false, false),
+            ],
             _ => vec![
                 (lock_lbl.to_string(), CtxAction::ToggleLock, 88.0, true, false),
                 ("+ Add App".to_string(), CtxAction::AddApp, 92.0, false, false),
@@ -14372,6 +15668,29 @@ impl DesktopWidgets {
                 self.render();
                 self.notify_sync(0);
             }
+            CtxAction::CenterUserSkin(idx) => {
+                if let Some(sc) = self.cfg.user_skins.get_mut(idx) {
+                    let lw = crate::declarative_skin::load_or_get_parsed_skin_with_options(
+                        &sc.id,
+                        &sc.custom_options,
+                    )
+                        .map(|p| p.width)
+                        .unwrap_or(300.0);
+                    let sf = (sc.scale_pct.clamp(60, 180) as f32) / 100.0;
+                    let cx = ((ViewportLayout::DESIGN_W - lw * sf) * 0.5).round() as i32;
+                    sc.pos.0 = cx.clamp(0, 1180);
+                    self.render();
+                    self.notify_sync(0);
+                }
+            }
+            CtxAction::HideUserSkin(idx) => {
+                if let Some(sc) = self.cfg.user_skins.get_mut(idx) {
+                    sc.enabled = false;
+                    self.visible = self.cfg.widgets_enabled || self.cfg.any_custom_skin_enabled();
+                    self.render();
+                    self.notify_sync(0);
+                }
+            }
             CtxAction::Dismiss => {}
         }
     }
@@ -14384,6 +15703,21 @@ impl DesktopWidgets {
         self.rebind_desktop_host();
     }
 
+    unsafe fn is_autumn_wallpaper_hwnd(hwnd: HWND) -> bool {
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut cls = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut cls);
+        if len <= 0 {
+            return false;
+        }
+        let s = String::from_utf16_lossy(&cls[..len as usize]);
+        s == "AutumnVideoWallpaperWnd"
+            || s == "AutumnVideoWallpaperSurface"
+            || s == "AutumnVideoWallpaper"
+    }
+
     pub fn rebind_desktop_host(&mut self) {
         if self.hwnd.0.is_null() {
             return;
@@ -14393,13 +15727,82 @@ impl DesktopWidgets {
             if !host.0.is_null() {
                 self.desktop_host = host;
                 let _ = SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, host.0 as isize);
+                for mir in &self.sec_mirrors {
+                    if !mir.hwnd.0.is_null() && IsWindow(Some(mir.hwnd)).as_bool() {
+                        let _ = SetWindowLongPtrW(mir.hwnd, GWLP_HWNDPARENT, host.0 as isize);
+                    }
+                }
             }
         }
         self.ensure_above_desktop();
     }
 
-    /// Ensures AutumnDesktopWidgetsWnd is positioned directly above Progman/WorkerW (survives Win+D!)
-    /// while staying below normal app windows when apps are on top.
+    /// Computes the exact Z-order anchor sitting directly ABOVE Progman/WorkerW and ALL
+    /// AutumnDeck live wallpaper windows (across primary & HDMI secondary monitors), and
+    /// directly BELOW all visible non-topmost app windows.
+    unsafe fn compute_desktop_widget_z_anchor(&self) -> (HWND, bool) {
+        let settings_hwnd = FindWindowW(w!("AutumnSettingsWnd"), PCWSTR::null()).unwrap_or_default();
+        let mut seen_self = false;
+        let mut seen_desktop = false;
+        let mut vis_app_below_self = false;
+        let mut last_vis_non_topmost_above_desktop = HWND::default();
+        let mut cur = GetTopWindow(None).unwrap_or_default();
+        for _ in 0..400 {
+            if cur.0.is_null() {
+                break;
+            }
+            if cur == self.hwnd {
+                seen_self = true;
+            } else if cur == self.desktop_host
+                || (IsWindowVisible(cur).as_bool() && Self::is_autumn_wallpaper_hwnd(cur))
+            {
+                seen_desktop = true;
+                break;
+            } else {
+                let is_sec_mirror = self.sec_mirrors.iter().any(|m| m.hwnd == cur);
+                if !is_sec_mirror {
+                    let ex = GetWindowLongPtrW(cur, GWL_EXSTYLE);
+                    let is_topmost = (ex & (WS_EX_TOPMOST.0 as isize)) != 0;
+                    if !is_topmost && (IsWindowVisible(cur).as_bool() || cur == settings_hwnd) {
+                        last_vis_non_topmost_above_desktop = cur;
+                        if seen_self {
+                            vis_app_below_self = true;
+                        }
+                    }
+                }
+            }
+            cur = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
+        }
+
+        let mut insert_after = last_vis_non_topmost_above_desktop;
+        if insert_after.0.is_null() && !self.desktop_host.0.is_null() {
+            let mut prev = GetWindow(self.desktop_host, GW_HWNDPREV).unwrap_or_default();
+            while !prev.0.is_null()
+                && (prev == self.hwnd
+                    || self.sec_mirrors.iter().any(|m| m.hwnd == prev)
+                    || Self::is_autumn_wallpaper_hwnd(prev)
+                    || (GetWindowLongPtrW(prev, GWL_EXSTYLE) & (WS_EX_TOPMOST.0 as isize)) != 0)
+            {
+                prev = GetWindow(prev, GW_HWNDPREV).unwrap_or_default();
+            }
+            insert_after = prev;
+        }
+        let anchor = if insert_after.0.is_null() {
+            if !settings_hwnd.0.is_null() && IsWindowVisible(settings_hwnd).as_bool() {
+                settings_hwnd
+            } else {
+                HWND_NOTOPMOST
+            }
+        } else {
+            insert_after
+        };
+        let needs_self_move = !seen_self || !seen_desktop || vis_app_below_self;
+        (anchor, needs_self_move)
+    }
+
+    /// Ensures AutumnDesktopWidgetsWnd AND all Secondary HDMI widget mirrors are positioned
+    /// directly above Progman/WorkerW & all Live Wallpapers (survives Win+D!) while staying
+    /// below normal app windows when apps are on top.
     pub fn ensure_above_desktop(&mut self) {
         if self.hwnd.0.is_null() || !self.visible {
             return;
@@ -14408,10 +15811,15 @@ impl DesktopWidgets {
             if IsIconic(self.hwnd).as_bool() {
                 let _ = ShowWindow(self.hwnd, SW_RESTORE);
             }
-            if self.desktop_host.0.is_null() {
+            if self.desktop_host.0.is_null() || !IsWindow(Some(self.desktop_host)).as_bool() {
                 self.desktop_host = find_desktop_host_hwnd();
                 if !self.desktop_host.0.is_null() {
                     let _ = SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, self.desktop_host.0 as isize);
+                    for mir in &self.sec_mirrors {
+                        if !mir.hwnd.0.is_null() && IsWindow(Some(mir.hwnd)).as_bool() {
+                            let _ = SetWindowLongPtrW(mir.hwnd, GWLP_HWNDPARENT, self.desktop_host.0 as isize);
+                        }
+                    }
                 }
             }
             if self.desktop_host.0.is_null() {
@@ -14427,66 +15835,9 @@ impl DesktopWidgets {
                 return;
             }
 
-            // Walk top-down to verify self.hwnd sits BELOW all visible non-topmost app windows
-            // (including AutumnSettingsWnd Studio) and directly ABOVE desktop_host.
-            let settings_hwnd = FindWindowW(w!("AutumnSettingsWnd"), PCWSTR::null()).unwrap_or_default();
-            let video_hwnd = FindWindowW(w!("AutumnVideoWallpaper"), PCWSTR::null()).unwrap_or_default();
-            let mut seen_self = false;
-            let mut seen_desktop = false;
-            let mut vis_app_below_self = false;
-            let mut last_vis_non_topmost_above_desktop = HWND::default();
-            let mut cur = GetTopWindow(None).unwrap_or_default();
-            for _ in 0..400 {
-                if cur.0.is_null() {
-                    break;
-                }
-                if cur == self.hwnd {
-                    seen_self = true;
-                } else if cur == self.desktop_host
-                    || (!video_hwnd.0.is_null()
-                        && IsWindowVisible(video_hwnd).as_bool()
-                        && cur == video_hwnd)
-                {
-                    seen_desktop = true;
-                    break;
-                } else {
-                    let is_sec_mirror = self.sec_mirrors.iter().any(|m| m.hwnd == cur);
-                    if !is_sec_mirror {
-                        let ex = GetWindowLongPtrW(cur, GWL_EXSTYLE);
-                        let is_topmost = (ex & (WS_EX_TOPMOST.0 as isize)) != 0;
-                        if !is_topmost && (IsWindowVisible(cur).as_bool() || cur == settings_hwnd) {
-                            last_vis_non_topmost_above_desktop = cur;
-                            if seen_self {
-                                vis_app_below_self = true;
-                            }
-                        }
-                    }
-                }
-                cur = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
-            }
-
-            if !seen_self || !seen_desktop || vis_app_below_self {
-                let mut insert_after = last_vis_non_topmost_above_desktop;
-                if insert_after.0.is_null() {
-                    let mut prev = GetWindow(self.desktop_host, GW_HWNDPREV).unwrap_or_default();
-                    while !prev.0.is_null()
-                        && (prev == self.hwnd
-                            || self.sec_mirrors.iter().any(|m| m.hwnd == prev)
-                            || (GetWindowLongPtrW(prev, GWL_EXSTYLE) & (WS_EX_TOPMOST.0 as isize)) != 0)
-                    {
-                        prev = GetWindow(prev, GW_HWNDPREV).unwrap_or_default();
-                    }
-                    insert_after = prev;
-                }
-                let anchor = if insert_after.0.is_null() {
-                    if !settings_hwnd.0.is_null() && IsWindowVisible(settings_hwnd).as_bool() {
-                        settings_hwnd
-                    } else {
-                        HWND_NOTOPMOST
-                    }
-                } else {
-                    insert_after
-                };
+            let (anchor, needs_self_move) = self.compute_desktop_widget_z_anchor();
+            let self_is_vis = IsWindowVisible(self.hwnd).as_bool();
+            if self_is_vis && needs_self_move {
                 let _ = SetWindowPos(
                     self.hwnd,
                     Some(anchor),
@@ -14497,11 +15848,14 @@ impl DesktopWidgets {
                     SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
                 );
             }
+            // Anchor every Secondary HDMI mirror directly below `self.hwnd` when Primary is visible,
+            // or directly at `anchor` when Primary widgets are hidden/off — NEVER behind a wallpaper!
+            let mir_anchor = if self_is_vis { self.hwnd } else { anchor };
             for mir in &self.sec_mirrors {
-                if mir.visible && !mir.hwnd.0.is_null() {
+                if mir.visible && !mir.hwnd.0.is_null() && IsWindow(Some(mir.hwnd)).as_bool() {
                     let _ = SetWindowPos(
                         mir.hwnd,
-                        Some(self.hwnd),
+                        Some(mir_anchor),
                         0,
                         0,
                         0,
@@ -14521,6 +15875,7 @@ impl DesktopWidgets {
         if let Some(ref dcomp) = self.dcomp {
             crate::realistic_pbr::evict_rt(dcomp.render_target());
             crate::horology_pbr::evict_rt(dcomp.render_target());
+            crate::kinetic_widgets::evict_kinetic_rt(dcomp.render_target());
             crate::taskbar_styler::evict_styler_rt(dcomp.render_target());
             crate::dock_themes::evict_luxury_hud_rt(dcomp.render_target());
         }
@@ -14528,6 +15883,7 @@ impl DesktopWidgets {
         if let Some(ref rt) = self.dc_rt {
             crate::realistic_pbr::evict_rt(rt);
             crate::horology_pbr::evict_rt(rt);
+            crate::kinetic_widgets::evict_kinetic_rt(rt);
             crate::taskbar_styler::evict_styler_rt(rt);
             crate::dock_themes::evict_luxury_hud_rt(rt);
         }
@@ -14548,6 +15904,11 @@ impl DesktopWidgets {
                 self.pdh_cpu_counter = 0;
             }
             GLOBAL_WIDGETS_PTR = std::ptr::null_mut();
+            if !self.input_proxy_hwnd.0.is_null() {
+                let _ = SetWindowLongPtrW(self.input_proxy_hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.input_proxy_hwnd);
+                self.input_proxy_hwnd = HWND::default();
+            }
             if !self.hwnd.0.is_null() {
                 let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(self.hwnd);
@@ -14585,8 +15946,10 @@ impl DesktopWidgets {
         if let Some(ref mut dcomp) = self.dcomp {
             crate::realistic_pbr::evict_rt(dcomp.render_target());
             crate::horology_pbr::evict_rt(dcomp.render_target());
+            crate::kinetic_widgets::evict_kinetic_rt(dcomp.render_target());
             crate::taskbar_styler::evict_styler_rt(dcomp.render_target());
             crate::dock_themes::evict_luxury_hud_rt(dcomp.render_target());
+            crate::declarative_skin::evict_user_skin_rt(dcomp.render_target());
             dcomp.release_buffers();
         }
         // Drop the full D3D11/DComp device (~95 MB + ~25 driver threads) when widgets are
@@ -14599,8 +15962,10 @@ impl DesktopWidgets {
         if let Some(ref rt) = self.dc_rt {
             crate::realistic_pbr::evict_rt(rt);
             crate::horology_pbr::evict_rt(rt);
+            crate::kinetic_widgets::evict_kinetic_rt(rt);
             crate::taskbar_styler::evict_styler_rt(rt);
             crate::dock_themes::evict_luxury_hud_rt(rt);
+            crate::declarative_skin::evict_user_skin_rt(rt);
         }
         self.dc_rt = None;
     }
@@ -14704,6 +16069,15 @@ impl DesktopWidgets {
                 self.cfg.custom_skins[id.idx()].pos.0,
                 self.cfg.custom_skins[id.idx()].pos.1,
             ),
+            DragWidgetKind::UserSkin(idx) => {
+                let p = self
+                    .cfg
+                    .user_skins
+                    .get(idx)
+                    .map(|s| s.pos)
+                    .unwrap_or((420, 210));
+                (dk, p.0, p.1)
+            }
         });
         self.cfg = cfg.clone();
         if let Some((dk, sx, sy)) = saved_drag_pos {
@@ -14741,6 +16115,11 @@ impl DesktopWidgets {
                 DragWidgetKind::CustomSkin(id) => {
                     self.cfg.custom_skins[id.idx()].pos = (sx, sy);
                 }
+                DragWidgetKind::UserSkin(idx) => {
+                    if let Some(sc) = self.cfg.user_skins.get_mut(idx) {
+                        sc.pos = (sx, sy);
+                    }
+                }
             }
         }
     }
@@ -14750,26 +16129,57 @@ impl DesktopWidgets {
         self.replace_cfg_preserving_active_drag(cfg);
     }
 
+    pub fn invalidate_fg_cache(&mut self) {
+        self.fg_bmp_cache.clear();
+        for m in &mut self.sec_mirrors {
+            m.fg_bmp_cache.clear();
+        }
+    }
+
     pub fn apply_config(&mut self, cfg: &AppConfig) {
+        let ext_changed_vis = (0..EXT_WIDGET_COUNT)
+            .any(|i| self.cfg.ext_widgets[i].enabled != cfg.ext_widgets[i].enabled);
+        let skins_changed_vis = (0..crate::config::RainmeterSkinId::COUNT)
+            .any(|i| self.cfg.custom_skins[i].enabled != cfg.custom_skins[i].enabled)
+            || self.cfg.user_skins != cfg.user_skins;
         let mon_changed = self.cfg.widgets_monitor_idx != cfg.widgets_monitor_idx
-            || self.cfg.secondary_display_enabled != cfg.secondary_display_enabled;
+            || self.cfg.secondary_display_enabled != cfg.secondary_display_enabled
+            || self.cfg.secondary_widgets_mode != cfg.secondary_widgets_mode
+            || self.cfg.secondary_show_datetime != cfg.secondary_show_datetime
+            || self.cfg.secondary_show_apps != cfg.secondary_show_apps
+            || self.cfg.secondary_show_vitals != cfg.secondary_show_vitals
+            || self.cfg.secondary_show_music != cfg.secondary_show_music
+            || self.cfg.secondary_show_cc != cfg.secondary_show_cc
+            || self.cfg.secondary_ext_enabled != cfg.secondary_ext_enabled
+            || self.cfg.secondary_custom_skins_enabled != cfg.secondary_custom_skins_enabled
+            || self.cfg.primary_widgets_off != cfg.primary_widgets_off
+            || ext_changed_vis
+            || skins_changed_vis;
+        let cfg_changed = self.cfg != *cfg;
         self.replace_cfg_preserving_active_drag(cfg);
-        self.visible = cfg.widgets_enabled || cfg.any_custom_skin_enabled();
+        self.visible = cfg.widgets_enabled
+            || cfg.any_custom_skin_enabled()
+            || cfg.any_secondary_custom_skin_enabled();
         if mon_changed {
             self.dcomp_win_rect = None;
             self.fg_bmp_cache.clear();
-            if !cfg.secondary_display_enabled {
+            if self.cfg.effective_secondary_widgets_cfg().is_none() {
                 self.destroy_secondary_mirrors();
             } else {
                 for m in &mut self.sec_mirrors {
                     m.fg_bmp_cache.clear();
                 }
             }
+        } else if cfg_changed {
+            for m in &mut self.sec_mirrors {
+                m.fg_bmp_cache.clear();
+            }
         }
         self.media_engine.set_cc_active(self.effective_cc_active());
         self.media_engine
             .set_audio_outputs_active(self.effective_audio_outputs_active());
         self.media_engine.set_anim_fps(cfg.anim_fps);
+        let comb_active = self.combined_active_widgets_cfg();
         if self.telemetry_needed() && !self.covered_by_maximized {
             self.ensure_pdh_started();
             let tel_due = self
@@ -14779,16 +16189,20 @@ impl DesktopWidgets {
             if tel_due {
                 self.query_telemetry();
             }
-        } else if !self.cfg.widgets_enabled
-            || !self.cfg.show_vitals
-            || !crate::config::vitals_uses_quad_telemetry(self.cfg.vitals_style)
+        } else if !comb_active.widgets_enabled
+            || !comb_active.show_vitals
+            || !crate::config::vitals_uses_quad_telemetry(comb_active.vitals_style)
         {
             self.dxgi_cached_adapter = None;
         }
         if self.visible {
             self.render();
-            if self.compute_tight_bounds().is_some() {
+            if self.compute_tight_bounds().is_some()
+                && !(self.cfg.primary_widgets_off && self.cfg.widgets_monitor_idx <= 1)
+            {
                 self.set_visible(true);
+            } else if self.sec_mirrors.iter().any(|m| m.visible) {
+                self.ensure_above_desktop();
             }
         } else {
             self.set_visible(false);
@@ -14854,7 +16268,8 @@ impl DesktopWidgets {
         } else {
             self.dxgi_cached_adapter = None;
         }
-        let ext_changed = self.ext_state.tick(&self.cfg, self.cpu_pct);
+        let comb_tick = self.combined_active_widgets_cfg();
+        let ext_changed = self.ext_state.tick(&comb_tick, self.cpu_pct);
         let sec = chrono_local().second;
         let cur_tel = (
             self.cpu_pct.round() as i32,
@@ -14864,12 +16279,12 @@ impl DesktopWidgets {
             self.bat_pct.round() as i32,
         );
         if sec != self.last_clock_sec || cur_tel != self.last_drawn_telemetry || ext_changed {
-            if self.cfg.widgets_live_material
-                && self.cfg.show_datetime
-                && self.cfg.dt_style == ClockStyle::FlipMech
-                && (self.cfg.dt_show_seconds || sec == 59 || sec == 0)
+            if comb_tick.widgets_live_material
+                && comb_tick.show_datetime
+                && comb_tick.dt_style == ClockStyle::FlipMech
+                && (comb_tick.dt_show_seconds || sec == 59 || sec == 0)
             {
-                if flip_mech_anim_active(&self.cfg) {
+                if flip_mech_anim_active(&comb_tick) {
                     self.viz_dirty = true;
                 }
                 self.notify_viz_wake();
@@ -14960,8 +16375,9 @@ impl DesktopWidgets {
 
         // GPU utilization for Telemetry Ring-Pill HUD & Horology Chronograph Vitals:
         // Poll ONLY cached single IDXGIAdapter3::QueryVideoMemoryInfo (~every 1.2s) — never PDH wildcards.
-        if self.cfg.show_vitals
-            && crate::config::vitals_uses_quad_telemetry(self.cfg.vitals_style)
+        let comb_gpu = self.combined_active_widgets_cfg();
+        if comb_gpu.show_vitals
+            && crate::config::vitals_uses_quad_telemetry(comb_gpu.vitals_style)
             && !self.covered_by_maximized
             && self.visible
         {
@@ -15035,19 +16451,13 @@ impl DesktopWidgets {
         };
 
         if self.cfg.widgets_enabled {
-        if self.cfg.show_datetime {
+        if self.primary_show_datetime() {
             let s = u * (self.cfg.dt_scale_pct as f32 / 100.0);
             let (dx, dy) = self.widget_dt_pos();
             let (lw, lh) = dt_logical_size(&self.cfg);
-            include_rect(dx, dy, dx + lw * s, dy + lh * s, 52.0 * s);
-            for tr in &self.cfg.dt_elem_transforms {
-                if !tr.is_default() {
-                    let tx = tr.dx as f32 * s;
-                    let ty = tr.dy as f32 * s;
-                    let epad = 56.0 * s * (tr.scale_pct as f32 / 100.0).max(1.0);
-                    include_rect(dx + tx, dy + ty, dx + lw * s + tx, dy + lh * s + ty, epad);
-                }
-            }
+            let dt_pad = if !self.cfg.dt_show_plate { 128.0 * s } else { 76.0 * s };
+            let rc = widget_clip_rect_with_transforms(dx, dy, lw * s, lh * s, dt_pad, &self.cfg.dt_elem_transforms, s);
+            include_rect(rc.left, rc.top, rc.right, rc.bottom, 0.0);
         }
 
         if self.cfg.show_apps {
@@ -15057,13 +16467,10 @@ impl DesktopWidgets {
             let total_tiles = self.cfg.apps.len() + usize::from(show_add);
             if total_tiles > 0 {
                 let (offsets, total_w, total_h) = apps_layout_offsets(total_tiles, self.cfg.apps_cols.max(1) as usize);
-                include_rect(
-                    bx - 12.0 * s,
-                    by - 10.0 * s,
-                    bx + (total_w + 12.0) * s,
-                    by + (total_h + 10.0) * s,
-                    24.0 * s,
-                );
+                let mut ax0 = bx - 12.0 * s;
+                let mut ay0 = by - 10.0 * s;
+                let mut ax1 = bx + (total_w + 12.0) * s;
+                let mut ay1 = by + (total_h + 10.0) * s;
                 for (i, &(rx, ry)) in offsets.iter().enumerate() {
                     let (ox, oy) = if i < self.cfg.apps.len() {
                         (self.cfg.apps[i].offset_x as f32, self.cfg.apps[i].offset_y as f32)
@@ -15072,8 +16479,13 @@ impl DesktopWidgets {
                     };
                     let ax = bx + (rx + ox) * s;
                     let ay = by + (ry + oy) * s;
-                    include_rect(ax, ay, ax + 64.0 * s, ay + 94.0 * s, 22.0 * s);
+                    ax0 = ax0.min(ax);
+                    ay0 = ay0.min(ay);
+                    ax1 = ax1.max(ax + 64.0 * s);
+                    ay1 = ay1.max(ay + 94.0 * s);
                 }
+                let rc = widget_clip_rect_with_transforms(ax0, ay0, (ax1 - ax0).max(2.0), (ay1 - ay0).max(2.0), 56.0 * s, &self.cfg.apps_elem_transforms, s);
+                include_rect(rc.left, rc.top, rc.right, rc.bottom, 0.0);
             }
         }
 
@@ -15081,20 +16493,25 @@ impl DesktopWidgets {
             let s = u * (self.cfg.vitals_scale_pct as f32 / 100.0);
             let (vx, vy) = self.widget_vitals_pos();
             let (vw, vh) = vitals_logical_size(&self.cfg);
-            include_rect(vx, vy, vx + vw * s, vy + vh * s, 28.0 * s);
+            let vpad = if !self.cfg.vitals_show_plate { 96.0 * s } else { 56.0 * s };
+            let rc = widget_clip_rect_with_transforms(vx, vy, vw * s, vh * s, vpad, &self.cfg.vitals_elem_transforms, s);
+            include_rect(rc.left, rc.top, rc.right, rc.bottom, 0.0);
         }
 
         if self.cfg.show_cc {
             let s = u * (self.cfg.cc_scale_pct as f32 / 100.0);
             let (cx, cy) = self.widget_cc_pos();
-            include_rect(cx, cy, cx + 388.0 * s, cy + 298.0 * s, 32.0 * s);
+            let rc = widget_clip_rect_with_transforms(cx, cy, 388.0 * s, 298.0 * s, 56.0 * s, &self.cfg.cc_elem_transforms, s);
+            include_rect(rc.left, rc.top, rc.right, rc.bottom, 0.0);
         }
 
         if self.cfg.show_music {
             let s = u * (self.cfg.music_scale_pct as f32 / 100.0);
             let (mx, my) = self.widget_music_pos();
             let (mlw, mlh) = music_logical_size(&self.cfg);
-            include_rect(mx, my, mx + mlw * s, my + mlh * s, 48.0 * s);
+            let mpad = if !self.cfg.music_show_plate { 96.0 * s } else { 64.0 * s };
+            let rc = widget_clip_rect_with_transforms(mx, my, mlw * s, mlh * s, mpad, &self.cfg.music_elem_transforms, s);
+            include_rect(rc.left, rc.top, rc.right, rc.bottom, 0.0);
         }
 
         for id in ExtWidgetId::ALL {
@@ -15103,7 +16520,9 @@ impl DesktopWidgets {
                 let s = (u * (wcfg.scale_pct as f32 / 100.0)).max(0.25);
                 let (wx, wy) = self.widget_ext_pos(id);
                 let (lw, lh) = wcfg.logical_size(id);
-                include_rect(wx, wy, wx + lw * s, wy + lh * s, 36.0 * s);
+                let epad = if !wcfg.show_plate { 96.0 * s } else { 60.0 * s };
+                let rc = widget_clip_rect_with_transforms(wx, wy, lw * s, lh * s, epad, &wcfg.elem_transforms, s);
+                include_rect(rc.left, rc.top, rc.right, rc.bottom, 0.0);
             }
         }
         } // end if self.cfg.widgets_enabled
@@ -15114,7 +16533,21 @@ impl DesktopWidgets {
                 let s = (u * (sc.scale_pct.clamp(60, 180) as f32 / 100.0)).max(0.25);
                 let (sx, sy) = self.widget_custom_skin_pos(id);
                 let (lw, lh) = id.logical_size();
-                include_rect(sx, sy, sx + lw * s, sy + lh * s, 28.0 * s);
+                include_rect(sx, sy, sx + lw * s, sy + lh * s, 96.0 * s);
+            }
+        }
+        for (idx, sc) in self.cfg.user_skins.iter().enumerate() {
+            if sc.enabled {
+                if let Some(parsed) =
+                    crate::declarative_skin::load_or_get_parsed_skin_with_options(
+                        &sc.id,
+                        &sc.custom_options,
+                    )
+                {
+                    let s = (u * (sc.scale_pct.clamp(60, 180) as f32 / 100.0)).max(0.25);
+                    let (sx, sy) = self.widget_user_skin_pos(idx, parsed.width, parsed.height);
+                    include_rect(sx, sy, sx + parsed.width * s, sy + parsed.height * s, 96.0 * s);
+                }
             }
         }
 
@@ -15154,12 +16587,20 @@ impl DesktopWidgets {
             self.destroy_secondary_mirrors();
             return;
         }
-        // Primary widgets always anchor on Primary display; when Secondary Display is enabled,
-        // `render_secondary_mirrors` mirrors all active widgets cleanly onto every 2nd display.
-        let (mon, work) = resolve_widget_monitor_rects(0);
+        // Anchor interactive widgets on the user's selected display (`0` = Primary Auto,
+        // `1..=8` = specific 1-based display from Visual Display Map). When set to `0` and
+        // Secondary Display is enabled, `render_secondary_mirrors` mirrors onto other screens.
+        let (mon, work) = resolve_widget_monitor_rects(self.cfg.widgets_monitor_idx);
         self.refresh_viewport(mon, work);
 
-        let Some((bx, by, bw, bh)) = self.compute_tight_bounds() else {
+        let primary_hidden = self.cfg.primary_widgets_off && self.cfg.widgets_monitor_idx <= 1;
+        let primary_bounds = if primary_hidden {
+            None
+        } else {
+            self.compute_tight_bounds()
+        };
+        let has_secondary = self.cfg.effective_secondary_widgets_cfg().is_some();
+        if primary_bounds.is_none() && !has_secondary {
             unsafe {
                 let _ = SetWindowPos(
                     self.hwnd,
@@ -15174,7 +16615,104 @@ impl DesktopWidgets {
             self.destroy_secondary_mirrors();
             self.release_render_surfaces();
             return;
+        }
+
+        let media_snap = self.media_engine.media_snapshot();
+        let cc_snap = self.media_engine.cc_snapshot();
+        let raw_bands = self.media_engine.bands();
+        let bands = if self.cfg.music_style == crate::config::MusicStyle::DynamicIslandCapsule
+            && (self.is_island_bands_decaying() || self.island_bands.iter().any(|&v| v > 0.001))
+        {
+            self.island_bands
+        } else {
+            raw_bands
         };
+        self.last_rendered_bands = bands;
+        self.last_render_at = Instant::now();
+        crate::kinetic_widgets::set_kinetic_pressed_zone(if self.drag_moved {
+            WidgetHitZone::None
+        } else {
+            self.lbtn_down_zone
+        });
+        self.viz_dirty = false;
+        self.last_clock_sec = chrono_local().second;
+        self.last_drawn_telemetry = (
+            self.cpu_pct.round() as i32,
+            self.gpu_pct.round() as i32,
+            self.ram_pct.round() as i32,
+            self.temp_c.round() as i32,
+            self.bat_pct.round() as i32,
+        );
+
+        let now_inst = Instant::now();
+        let bright_t_override = match self.bright_drag {
+            Some((t, at))
+                if self.cc_drag == Some(CcDragMode::BrightSlider)
+                    || now_inst.duration_since(at) < Duration::from_millis(450) =>
+            {
+                Some(t)
+            }
+            _ => {
+                self.bright_drag = None;
+                None
+            }
+        };
+        let vol_t_override = match self.vol_drag {
+            Some((t, muted, at))
+                if matches!(
+                    self.cc_drag,
+                    Some(CcDragMode::VolSlider | CcDragMode::AudioSwitcherVolSlider)
+                ) || now_inst.duration_since(at) < Duration::from_millis(450) =>
+            {
+                Some((t, muted))
+            }
+            _ => {
+                self.vol_drag = None;
+                None
+            }
+        };
+
+        // Per-monitor Widgets: if Monitor 1 has widgets turned OFF (or empty) while Monitor 2+
+        // has Independent widgets active, hide Monitor 1's window cleanly and render Monitor 2+!
+        let Some((bx, by, bw, bh)) = primary_bounds else {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_HIDEWINDOW,
+                );
+            }
+            self.release_render_surfaces();
+            self.render_secondary_mirrors(
+                &media_snap,
+                &bands,
+                &cc_snap,
+                bright_t_override,
+                vol_t_override,
+            );
+            return;
+        };
+
+        // Issue #21: If Primary monitor is covered by a maximized window while secondary monitor
+        // mirrors remain uncovered, skip redundant primary GPU rendering and still keep all
+        // uncovered secondary-monitor widget mirrors animating smoothly!
+        if self.primary_covered_by_maximized
+            && self.drag_widget.is_none()
+            && self.cc_drag.is_none()
+        {
+            self.render_secondary_mirrors(
+                &media_snap,
+                &bands,
+                &cc_snap,
+                bright_t_override,
+                vol_t_override,
+            );
+            return;
+        }
 
         self.ensure_dcomp_if_lazy();
         let use_dcomp = self.dcomp.is_some();
@@ -15228,56 +16766,6 @@ impl DesktopWidgets {
             (&**gdi_rt).clone()
         };
         let dc_rt: &ID2D1RenderTarget = &rt_owned;
-
-        let media_snap = self.media_engine.media_snapshot();
-        let cc_snap = self.media_engine.cc_snapshot();
-        let raw_bands = self.media_engine.bands();
-        let bands = if self.cfg.music_style == crate::config::MusicStyle::DynamicIslandCapsule
-            && (self.is_island_bands_decaying() || self.island_bands.iter().any(|&v| v > 0.001))
-        {
-            self.island_bands
-        } else {
-            raw_bands
-        };
-        self.last_rendered_bands = bands;
-        self.last_render_at = Instant::now();
-        self.viz_dirty = false;
-        self.last_clock_sec = chrono_local().second;
-        self.last_drawn_telemetry = (
-            self.cpu_pct.round() as i32,
-            self.gpu_pct.round() as i32,
-            self.ram_pct.round() as i32,
-            self.temp_c.round() as i32,
-            self.bat_pct.round() as i32,
-        );
-
-        let now_inst = Instant::now();
-        let bright_t_override = match self.bright_drag {
-            Some((t, at))
-                if self.cc_drag == Some(CcDragMode::BrightSlider)
-                    || now_inst.duration_since(at) < Duration::from_millis(450) =>
-            {
-                Some(t)
-            }
-            _ => {
-                self.bright_drag = None;
-                None
-            }
-        };
-        let vol_t_override = match self.vol_drag {
-            Some((t, muted, at))
-                if matches!(
-                    self.cc_drag,
-                    Some(CcDragMode::VolSlider | CcDragMode::AudioSwitcherVolSlider)
-                ) || now_inst.duration_since(at) < Duration::from_millis(450) =>
-            {
-                Some((t, muted))
-            }
-            _ => {
-                self.vol_drag = None;
-                None
-            }
-        };
         let mut ext_cc_snap = cc_snap.clone();
         if let Some((t, muted)) = vol_t_override {
             ext_cc_snap.vol_pct = (t * 100.0).round().clamp(0.0, 100.0) as u8;
@@ -15285,7 +16773,7 @@ impl DesktopWidgets {
         }
         self.audio_output_count = ext_cc_snap.audio_outputs.len();
 
-        let dt_pos = if self.cfg.show_datetime { self.widget_dt_pos() } else { (0.0, 0.0) };
+        let dt_pos = if self.primary_show_datetime() { self.widget_dt_pos() } else { (0.0, 0.0) };
         let apps_pos = if self.cfg.show_apps { self.widget_apps_pos() } else { (0.0, 0.0) };
         let vitals_pos = if self.cfg.show_vitals { self.widget_vitals_pos() } else { (0.0, 0.0) };
         let cc_pos = if self.cfg.show_cc { self.widget_cc_pos() } else { (0.0, 0.0) };
@@ -15308,9 +16796,27 @@ impl DesktopWidgets {
                     (0.0, 0.0)
                 }
             });
+        let user_skin_draw_list: Vec<(usize, (f32, f32), crate::declarative_skin::ParsedSkin)> =
+            self.cfg
+                .user_skins
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, sc)| {
+                    if !sc.enabled {
+                        return None;
+                    }
+                    let parsed = crate::declarative_skin::load_or_get_parsed_skin_with_options(
+                        &sc.id,
+                        &sc.custom_options,
+                    )?;
+                    let pos = self.widget_user_skin_pos(idx, parsed.width, parsed.height);
+                    Some((idx, pos, parsed))
+                })
+                .collect();
         let (weather_city, weather_temp_c, weather_cond) = self.ext_state.local_weather_summary();
         let need_cover = (self.cfg.widgets_enabled && self.cfg.show_music)
             || self.any_cover_custom_skin_enabled();
+        let primary_show_dt = self.primary_show_datetime();
 
         unsafe {
             if self.cfg.widgets_enabled {
@@ -15346,16 +16852,17 @@ impl DesktopWidgets {
             let u = self.u;
             if let Some(ref dw) = self.dwrite_factory {
                 if self.cfg.widgets_enabled {
-                if self.cfg.show_datetime {
+                if primary_show_dt {
                     let s = u * (self.cfg.dt_scale_pct as f32 / 100.0);
                     let (dx, dy) = dt_pos;
                     let (lw, lh) = dt_logical_size(&self.cfg);
+                    let dt_pad = if !self.cfg.dt_show_plate { 128.0 * s } else { 76.0 * s };
                     let clip = widget_clip_rect_with_transforms(
                         dx,
                         dy,
                         lw * s,
                         lh * s,
-                        56.0 * s,
+                        dt_pad,
                         &self.cfg.dt_elem_transforms,
                         s,
                     );
@@ -15425,7 +16932,7 @@ impl DesktopWidgets {
                             ay0,
                             (ax1 - ax0).max(2.0),
                             (ay1 - ay0).max(2.0),
-                            28.0 * s,
+                            56.0 * s,
                             &self.cfg.apps_elem_transforms,
                             s,
                         );
@@ -15452,12 +16959,13 @@ impl DesktopWidgets {
                     let s = u * (self.cfg.vitals_scale_pct as f32 / 100.0);
                     let (vx, vy) = vitals_pos;
                     let (vlw, vlh) = vitals_logical_size(&self.cfg);
+                    let vpad = if !self.cfg.vitals_show_plate { 96.0 * s } else { 56.0 * s };
                     let clip = widget_clip_rect_with_transforms(
                         vx,
                         vy,
                         vlw * s,
                         vlh * s,
-                        32.0 * s,
+                        vpad,
                         &self.cfg.vitals_elem_transforms,
                         s,
                     );
@@ -15498,7 +17006,7 @@ impl DesktopWidgets {
                         cy,
                         388.0 * s,
                         298.0 * s,
-                        32.0 * s,
+                        56.0 * s,
                         &self.cfg.cc_elem_transforms,
                         s,
                     );
@@ -15529,12 +17037,13 @@ impl DesktopWidgets {
                     let s = u * (self.cfg.music_scale_pct as f32 / 100.0);
                     let (mx, my) = music_pos;
                     let (mlw, mlh) = music_logical_size(&self.cfg);
+                    let mpad = if !self.cfg.music_show_plate { 96.0 * s } else { 64.0 * s };
                     let clip = widget_clip_rect_with_transforms(
                         mx,
                         my,
                         mlw * s,
                         mlh * s,
-                        48.0 * s,
+                        mpad,
                         &self.cfg.music_elem_transforms,
                         s,
                     );
@@ -15566,12 +17075,13 @@ impl DesktopWidgets {
                         let s = u * (wcfg.scale_pct as f32 / 100.0);
                         let (wx, wy) = ext_pos[id.idx()];
                         let (lw, lh) = wcfg.logical_size(id);
+                        let epad = if !wcfg.show_plate { 96.0 * s } else { 60.0 * s };
                         let clip = widget_clip_rect_with_transforms(
                             wx,
                             wy,
                             lw * s,
                             lh * s,
-                            36.0 * s,
+                            epad,
                             &wcfg.elem_transforms,
                             s,
                         );
@@ -15672,6 +17182,92 @@ impl DesktopWidgets {
                     }
                 }
 
+                // Online-downloaded and imported `.rmskin`/`.ini` Declarative User Skins
+                for (idx, (sx, sy), parsed) in &user_skin_draw_list {
+                    let idx = *idx;
+                    let sx = *sx;
+                    let sy = *sy;
+                    let Some(sc) = self.cfg.user_skins.get(idx) else {
+                        continue;
+                    };
+                    let s = (u * (sc.scale_pct.clamp(60, 180) as f32 / 100.0)).max(0.25);
+                    let hover_btn = match self.hover_zone {
+                        WidgetHitZone::UserSkinMediaBtn(hi, midx, _) if hi == idx => Some(midx),
+                        _ => None,
+                    };
+                    let is_hovered = matches!(
+                        self.hover_zone,
+                        WidgetHitZone::UserSkin(hi) | WidgetHitZone::UserSkinMediaBtn(hi, _, _)
+                            if hi == idx
+                    );
+                    let is_dragging_this =
+                        self.drag_moved && self.drag_widget == Some(DragWidgetKind::UserSkin(idx));
+                    let live = crate::rainmeter_skins::RainmeterLiveData {
+                        use_24h,
+                        media: &media_snap,
+                        bands: &bands,
+                        cover_bmp,
+                        cpu_pct: self.cpu_pct,
+                        ram_pct: self.ram_pct,
+                        bat_pct: self.bat_pct,
+                        weather_city: &weather_city,
+                        weather_temp_c,
+                        weather_cond,
+                        anim_phase: self.custom_skin_phase,
+                        hover_btn,
+                        is_hovered,
+                        is_preview: false,
+                    };
+                    // In GDI WS_EX_LAYERED fallback, transparent (alpha=0) pixels pass clicks through;
+                    // paint a 1/255 hit-plate behind borderless user skins so they remain draggable.
+                    if !use_dcomp {
+                        let hr = D2D_RECT_F {
+                            left: sx,
+                            top: sy,
+                            right: sx + parsed.width * s,
+                            bottom: sy + parsed.height * s,
+                        };
+                        if let Ok(hb) = dc_rt.CreateSolidColorBrush(&rgba_u8(0, 0, 0, 0.004), None) {
+                            dc_rt.FillRectangle(&hr, &hb);
+                        }
+                    }
+                    crate::declarative_skin::draw_declarative_skin(
+                        dc_rt,
+                        dw,
+                        self.custom_fonts.as_ref(),
+                        parsed,
+                        sc,
+                        sx,
+                        sy,
+                        s,
+                        &live,
+                    );
+                    if is_dragging_this {
+                        let gr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: sx - 4.0 * s,
+                                top: sy - 4.0 * s,
+                                right: sx + parsed.width * s + 4.0 * s,
+                                bottom: sy + parsed.height * s + 4.0 * s,
+                            },
+                            radiusX: 10.0 * s,
+                            radiusY: 10.0 * s,
+                        };
+                        let acc = sc.accent_rgb.unwrap_or(parsed.default_accent_rgb);
+                        let (ar, ag, ab) = (
+                            ((acc >> 16) & 0xFF) as u8,
+                            ((acc >> 8) & 0xFF) as u8,
+                            (acc & 0xFF) as u8,
+                        );
+                        if let Ok(fill_br) = dc_rt.CreateSolidColorBrush(&rgba_u8(ar, ag, ab, 0.08), None) {
+                            dc_rt.FillRoundedRectangle(&gr, &fill_br);
+                        }
+                        if let Ok(rim_br) = dc_rt.CreateSolidColorBrush(&rgba_u8(ar, ag, ab, 0.72), None) {
+                            dc_rt.DrawRoundedRectangle(&gr, &rim_br, 1.35 * u, None);
+                        }
+                    }
+                }
+
                 if let Some(ref bar) = self.context_bar {
                     Self::draw_context_bar(dc_rt, dw, self.custom_fonts.as_ref(), bar, self.hover_zone, u);
                 }
@@ -15702,8 +17298,10 @@ impl DesktopWidgets {
                     if let Some(ref dc) = self.dcomp {
                         crate::realistic_pbr::evict_rt(dc.render_target());
                         crate::horology_pbr::evict_rt(dc.render_target());
+                        crate::kinetic_widgets::evict_kinetic_rt(dc.render_target());
                         crate::taskbar_styler::evict_styler_rt(dc.render_target());
                         crate::dock_themes::evict_luxury_hud_rt(dc.render_target());
+                        crate::declarative_skin::evict_user_skin_rt(dc.render_target());
                     }
                     self.dcomp = None;
                     self.dcomp_win_rect = None;
@@ -15783,9 +17381,15 @@ impl DesktopWidgets {
         if self.drag_widget.is_none() || !self.drag_moved {
             self.render_secondary_mirrors(&media_snap, &bands, &ext_cc_snap, bright_t_override, vol_t_override);
         }
+        crate::kinetic_widgets::set_kinetic_pressed_zone(WidgetHitZone::None);
     }
 
-    fn compute_tight_bounds_for_vp(&self, vp: &ViewportLayout, mon_w: i32, mon_h: i32) -> Option<(i32, i32, i32, i32)> {
+    fn compute_tight_bounds_for_vp_cfg(
+        vp: &ViewportLayout,
+        mon_w: i32,
+        mon_h: i32,
+        cfg: &AppConfig,
+    ) -> Option<(i32, i32, i32, i32)> {
         let u = vp.u;
         let mut any = false;
         let mut min_x = f32::MAX;
@@ -15799,24 +17403,24 @@ impl DesktopWidgets {
             max_x = max_x.max(x1 + pad);
             max_y = max_y.max(y1 + pad);
         };
-        if self.cfg.widgets_enabled {
-        if self.cfg.show_datetime {
-            let s = u * (self.cfg.dt_scale_pct as f32 / 100.0);
-            let (lw, lh) = dt_logical_size(&self.cfg);
-            let (dx, dy) = vp.project_pos_clamped(self.cfg.dt_x, self.cfg.dt_y, lw, lh, self.cfg.dt_scale_pct);
+        if cfg.widgets_enabled {
+        if cfg.show_datetime {
+            let s = u * (cfg.dt_scale_pct as f32 / 100.0);
+            let (lw, lh) = dt_logical_size(cfg);
+            let (dx, dy) = vp.project_pos_clamped(cfg.dt_x, cfg.dt_y, lw, lh, cfg.dt_scale_pct);
             include_rect(dx, dy, dx + lw * s, dy + lh * s, 56.0 * s);
         }
-        if self.cfg.show_apps {
-            let s = u * (self.cfg.apps_scale_pct as f32 / 100.0);
-            let show_add = self.cfg.apps_show_add_tile && self.cfg.apps.len() < 12;
-            let total_tiles = self.cfg.apps.len() + usize::from(show_add);
+        if cfg.show_apps {
+            let s = u * (cfg.apps_scale_pct as f32 / 100.0);
+            let show_add = cfg.apps_show_add_tile && cfg.apps.len() < 12;
+            let total_tiles = cfg.apps.len() + usize::from(show_add);
             if total_tiles > 0 {
-                let (offsets, total_w, total_h) = apps_layout_offsets(total_tiles, self.cfg.apps_cols.max(1) as usize);
-                let (bx, by) = vp.project_pos_clamped(self.cfg.apps_x, self.cfg.apps_y, total_w, total_h, self.cfg.apps_scale_pct);
+                let (offsets, total_w, total_h) = apps_layout_offsets(total_tiles, cfg.apps_cols.max(1) as usize);
+                let (bx, by) = vp.project_pos_clamped(cfg.apps_x, cfg.apps_y, total_w, total_h, cfg.apps_scale_pct);
                 include_rect(bx - 12.0 * s, by - 10.0 * s, bx + (total_w + 12.0) * s, by + (total_h + 10.0) * s, 28.0 * s);
                 for (i, &(rx, ry)) in offsets.iter().enumerate() {
-                    let (ox, oy) = if i < self.cfg.apps.len() {
-                        (self.cfg.apps[i].offset_x as f32, self.cfg.apps[i].offset_y as f32)
+                    let (ox, oy) = if i < cfg.apps.len() {
+                        (cfg.apps[i].offset_x as f32, cfg.apps[i].offset_y as f32)
                     } else {
                         (0.0, 0.0)
                     };
@@ -15826,25 +17430,25 @@ impl DesktopWidgets {
                 }
             }
         }
-        if self.cfg.show_vitals {
-            let s = u * (self.cfg.vitals_scale_pct as f32 / 100.0);
-            let (vw, vh) = vitals_logical_size(&self.cfg);
-            let (vx, vy) = vp.project_pos_clamped(self.cfg.vitals_x, self.cfg.vitals_y, vw, vh, self.cfg.vitals_scale_pct);
+        if cfg.show_vitals {
+            let s = u * (cfg.vitals_scale_pct as f32 / 100.0);
+            let (vw, vh) = vitals_logical_size(cfg);
+            let (vx, vy) = vp.project_pos_clamped(cfg.vitals_x, cfg.vitals_y, vw, vh, cfg.vitals_scale_pct);
             include_rect(vx, vy, vx + vw * s, vy + vh * s, 28.0 * s);
         }
-        if self.cfg.show_cc {
-            let s = u * (self.cfg.cc_scale_pct as f32 / 100.0);
-            let (cx, cy) = vp.project_pos_clamped(self.cfg.cc_x, self.cfg.cc_y, 388.0, 298.0, self.cfg.cc_scale_pct);
+        if cfg.show_cc {
+            let s = u * (cfg.cc_scale_pct as f32 / 100.0);
+            let (cx, cy) = vp.project_pos_clamped(cfg.cc_x, cfg.cc_y, 388.0, 298.0, cfg.cc_scale_pct);
             include_rect(cx, cy, cx + 388.0 * s, cy + 298.0 * s, 32.0 * s);
         }
-        if self.cfg.show_music {
-            let s = u * (self.cfg.music_scale_pct as f32 / 100.0);
-            let (mlw, mlh) = music_logical_size(&self.cfg);
-            let (mx, my) = vp.project_pos_clamped(self.cfg.music_x, self.cfg.music_y, mlw, mlh, self.cfg.music_scale_pct);
+        if cfg.show_music {
+            let s = u * (cfg.music_scale_pct as f32 / 100.0);
+            let (mlw, mlh) = music_logical_size(cfg);
+            let (mx, my) = vp.project_pos_clamped(cfg.music_x, cfg.music_y, mlw, mlh, cfg.music_scale_pct);
             include_rect(mx, my, mx + mlw * s, my + mlh * s, 48.0 * s);
         }
         for id in ExtWidgetId::ALL {
-            let wcfg = &self.cfg.ext_widgets[id.idx()];
+            let wcfg = &cfg.ext_widgets[id.idx()];
             if wcfg.enabled {
                 let s = (u * (wcfg.scale_pct as f32 / 100.0)).max(0.25);
                 let (lw, lh) = wcfg.logical_size(id);
@@ -15852,9 +17456,9 @@ impl DesktopWidgets {
                 include_rect(wx, wy, wx + lw * s, wy + lh * s, 36.0 * s);
             }
         }
-        } // end if self.cfg.widgets_enabled
+        } // end if cfg.widgets_enabled
         for id in crate::config::RainmeterSkinId::ALL {
-            let sc = &self.cfg.custom_skins[id.idx()];
+            let sc = &cfg.custom_skins[id.idx()];
             if sc.enabled {
                 let s = (u * (sc.scale_pct.clamp(60, 180) as f32 / 100.0)).max(0.25);
                 let (lw, lh) = id.logical_size();
@@ -15886,13 +17490,19 @@ impl DesktopWidgets {
         bright_t_override: Option<f32>,
         vol_t_override: Option<(f32, bool)>,
     ) {
-        if !self.visible || !self.cfg.secondary_display_enabled {
+        let sec_cfg = if self.visible {
+            self.cfg.effective_secondary_widgets_cfg()
+        } else {
+            None
+        };
+        let Some(sec_cfg) = sec_cfg else {
             self.destroy_secondary_mirrors();
             return;
-        }
+        };
+        let primary_host_mon = self.target_mon_rect();
         let sec_mons: Vec<WidgetMonitorInfo> = enumerate_widget_monitors()
             .into_iter()
-            .filter(|m| !m.is_primary)
+            .filter(|m| !m.is_primary && m.rc_monitor != primary_host_mon)
             .collect();
         if sec_mons.is_empty() {
             self.destroy_secondary_mirrors();
@@ -15929,21 +17539,33 @@ impl DesktopWidgets {
             return;
         };
         let (v_cpu, v_gpu, v_ram, v_temp) =
-            if crate::config::vitals_uses_quad_telemetry(self.cfg.vitals_style) {
+            if crate::config::vitals_uses_quad_telemetry(sec_cfg.vitals_style) {
                 (self.hud_smooth[0], self.hud_smooth[1], self.hud_smooth[2], self.hud_smooth[3])
             } else {
                 (self.cpu_pct, self.gpu_pct, self.ram_pct, self.temp_c)
             };
 
         let mut mirrors = std::mem::take(&mut self.sec_mirrors);
+        let mut any_newly_shown = false;
         for mir in &mut mirrors {
             if mir.hwnd.0.is_null() {
                 continue;
             }
+            let mir_covered = self
+                .sec_covered_rects
+                .iter()
+                .find(|&&(rc, _)| rc == mir.mon_rect)
+                .map(|&(_, c)| c)
+                .unwrap_or(false);
+            // Only skip redundant repaints while already shown and covered; ALWAYS render & seat
+            // brand-new or newly-enabled HDMI mirrors so widgets appear immediately!
+            if mir_covered && mir.visible {
+                continue;
+            }
             let mon_w = (mir.mon_rect.right - mir.mon_rect.left).max(320);
             let mon_h = (mir.mon_rect.bottom - mir.mon_rect.top).max(240);
-            let vp = ViewportLayout::compute(mir.mon_rect, mir.work_rect, &self.cfg);
-            let Some((bx, by, bw, bh)) = self.compute_tight_bounds_for_vp(&vp, mon_w, mon_h) else {
+            let vp = ViewportLayout::compute(mir.mon_rect, mir.work_rect, &sec_cfg);
+            let Some((bx, by, bw, bh)) = Self::compute_tight_bounds_for_vp_cfg(&vp, mon_w, mon_h, &sec_cfg) else {
                 if mir.visible {
                     unsafe {
                         let _ = ShowWindow(mir.hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
@@ -15968,17 +17590,19 @@ impl DesktopWidgets {
             let dc_rt: &ID2D1RenderTarget = gdi_rt;
             let u = vp.u;
 
-            let need_sec_cover = (self.cfg.widgets_enabled && self.cfg.show_music)
-                || self.any_cover_custom_skin_enabled();
+            let need_sec_cover = (sec_cfg.widgets_enabled && sec_cfg.show_music)
+                || crate::config::RainmeterSkinId::ALL
+                    .iter()
+                    .any(|&id| id.uses_cover_art() && sec_cfg.custom_skins[id.idx()].enabled);
             let (sec_w_city, sec_w_temp, sec_w_cond) = self.ext_state.local_weather_summary();
-            let sec_use_24h = self.cfg.w_clock.use_24h.unwrap_or(self.cfg.widgets_24h);
+            let sec_use_24h = sec_cfg.w_clock.use_24h.unwrap_or(sec_cfg.widgets_24h);
             unsafe {
-                if self.cfg.widgets_enabled {
+                if sec_cfg.widgets_enabled && sec_cfg.show_apps {
                     mir.icon_cache.sync_apps(
-                        &self.cfg.apps,
+                        &sec_cfg.apps,
                         self.wic_factory.as_ref(),
                         dc_rt,
-                        resolve_apps_icon_tint(&self.cfg),
+                        resolve_apps_icon_tint(&sec_cfg),
                     );
                 }
                 let cover_bmp = if need_sec_cover {
@@ -15994,12 +17618,13 @@ impl DesktopWidgets {
                     dc_rt.GetFactory().ok().or_else(|| mir.d2d_factory.clone());
                 let d2d_ref = active_d2d.as_ref();
 
-                if self.cfg.widgets_enabled {
-                if self.cfg.show_datetime {
-                    let s = u * (self.cfg.dt_scale_pct as f32 / 100.0);
-                    let (lw, lh) = dt_logical_size(&self.cfg);
-                    let (dx, dy) = vp.project_pos_clamped(self.cfg.dt_x, self.cfg.dt_y, lw, lh, self.cfg.dt_scale_pct);
-                    let clip = widget_clip_rect_with_transforms(dx, dy, lw * s, lh * s, 56.0 * s, &self.cfg.dt_elem_transforms, s);
+                if sec_cfg.widgets_enabled {
+                if sec_cfg.show_datetime {
+                    let s = u * (sec_cfg.dt_scale_pct as f32 / 100.0);
+                    let (lw, lh) = dt_logical_size(&sec_cfg);
+                    let (dx, dy) = vp.project_pos_clamped(sec_cfg.dt_x, sec_cfg.dt_y, lw, lh, sec_cfg.dt_scale_pct);
+                    let dt_pad = if !sec_cfg.dt_show_plate { 128.0 * s } else { 76.0 * s };
+                    let clip = widget_clip_rect_with_transforms(dx, dy, lw * s, lh * s, dt_pad, &sec_cfg.dt_elem_transforms, s);
                     dc_rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                     let fg_gen = mir.fg_bmp_cache.cache_gen;
                     draw_datetime_widget_full_cached(
@@ -16009,7 +17634,7 @@ impl DesktopWidgets {
                         dx,
                         dy,
                         s,
-                        &self.cfg,
+                        &sec_cfg,
                         false,
                         Some(&self.widget_sims[0]),
                         &mut mir.fg_bmp_cache.clock,
@@ -16019,15 +17644,14 @@ impl DesktopWidgets {
                     dc_rt.PopAxisAlignedClip();
                 }
 
-                if self.cfg.show_apps {
-                    let s = u * (self.cfg.apps_scale_pct as f32 / 100.0);
-                    let show_add = self.cfg.apps_show_add_tile && self.cfg.apps.len() < 12;
-                    let total_tiles = self.cfg.apps.len() + usize::from(show_add);
+                if sec_cfg.show_apps {
+                    let s = u * (sec_cfg.apps_scale_pct as f32 / 100.0);
+                    let show_add = sec_cfg.apps_show_add_tile && sec_cfg.apps.len() < 12;
+                    let total_tiles = sec_cfg.apps.len() + usize::from(show_add);
                     if total_tiles > 0 {
-                        let (offsets, total_w, total_h) = apps_layout_offsets(total_tiles, self.cfg.apps_cols.max(1) as usize);
-                        let (ax, ay) = vp.project_pos_clamped(self.cfg.apps_x, self.cfg.apps_y, total_w, total_h, self.cfg.apps_scale_pct);
-                        let mut items: Vec<AppTileDrawItem<'_>> = self
-                            .cfg
+                        let (offsets, total_w, total_h) = apps_layout_offsets(total_tiles, sec_cfg.apps_cols.max(1) as usize);
+                        let (ax, ay) = vp.project_pos_clamped(sec_cfg.apps_x, sec_cfg.apps_y, total_w, total_h, sec_cfg.apps_scale_pct);
+                        let mut items: Vec<AppTileDrawItem<'_>> = sec_cfg
                             .apps
                             .iter()
                             .enumerate()
@@ -16041,7 +17665,7 @@ impl DesktopWidgets {
                             })
                             .collect();
                         if show_add {
-                            let add_idx = self.cfg.apps.len();
+                            let add_idx = sec_cfg.apps.len();
                             items.push(AppTileDrawItem {
                                 label: "Add",
                                 bmp: None,
@@ -16061,7 +17685,7 @@ impl DesktopWidgets {
                             ax1 = ax1.max(ax + (it.rel_x + 64.0) * s);
                             ay1 = ay1.max(ay + (it.rel_y + 94.0) * s);
                         }
-                        let clip = widget_clip_rect_with_transforms(ax0, ay0, (ax1 - ax0).max(2.0), (ay1 - ay0).max(2.0), 28.0 * s, &self.cfg.apps_elem_transforms, s);
+                        let clip = widget_clip_rect_with_transforms(ax0, ay0, (ax1 - ax0).max(2.0), (ay1 - ay0).max(2.0), 56.0 * s, &sec_cfg.apps_elem_transforms, s);
                         dc_rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                         let fg_gen = mir.fg_bmp_cache.cache_gen;
                         draw_apps_widget_with_viz_cached(
@@ -16071,7 +17695,7 @@ impl DesktopWidgets {
                             ax,
                             ay,
                             s,
-                            &self.cfg,
+                            &sec_cfg,
                             &items,
                             Some(&self.widget_sims[1]),
                             &mut mir.fg_bmp_cache.apps,
@@ -16081,11 +17705,12 @@ impl DesktopWidgets {
                     }
                 }
 
-                if self.cfg.show_vitals {
-                    let s = u * (self.cfg.vitals_scale_pct as f32 / 100.0);
-                    let (vlw, vlh) = vitals_logical_size(&self.cfg);
-                    let (vx, vy) = vp.project_pos_clamped(self.cfg.vitals_x, self.cfg.vitals_y, vlw, vlh, self.cfg.vitals_scale_pct);
-                    let clip = widget_clip_rect_with_transforms(vx, vy, vlw * s, vlh * s, 32.0 * s, &self.cfg.vitals_elem_transforms, s);
+                if sec_cfg.show_vitals {
+                    let s = u * (sec_cfg.vitals_scale_pct as f32 / 100.0);
+                    let (vlw, vlh) = vitals_logical_size(&sec_cfg);
+                    let (vx, vy) = vp.project_pos_clamped(sec_cfg.vitals_x, sec_cfg.vitals_y, vlw, vlh, sec_cfg.vitals_scale_pct);
+                    let vpad = if !sec_cfg.vitals_show_plate { 96.0 * s } else { 56.0 * s };
+                    let clip = widget_clip_rect_with_transforms(vx, vy, vlw * s, vlh * s, vpad, &sec_cfg.vitals_elem_transforms, s);
                     dc_rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                     let fg_gen = mir.fg_bmp_cache.cache_gen;
                     draw_vitals_widget_with_telemetry_and_viz_cached(
@@ -16096,7 +17721,7 @@ impl DesktopWidgets {
                         vx,
                         vy,
                         s,
-                        &self.cfg,
+                        &sec_cfg,
                         v_cpu,
                         v_gpu,
                         v_ram,
@@ -16110,10 +17735,10 @@ impl DesktopWidgets {
                     dc_rt.PopAxisAlignedClip();
                 }
 
-                if self.cfg.show_cc {
-                    let s = u * (self.cfg.cc_scale_pct as f32 / 100.0);
-                    let (cx, cy) = vp.project_pos_clamped(self.cfg.cc_x, self.cfg.cc_y, 388.0, 298.0, self.cfg.cc_scale_pct);
-                    let clip = widget_clip_rect_with_transforms(cx, cy, 388.0 * s, 298.0 * s, 32.0 * s, &self.cfg.cc_elem_transforms, s);
+                if sec_cfg.show_cc {
+                    let s = u * (sec_cfg.cc_scale_pct as f32 / 100.0);
+                    let (cx, cy) = vp.project_pos_clamped(sec_cfg.cc_x, sec_cfg.cc_y, 388.0, 298.0, sec_cfg.cc_scale_pct);
+                    let clip = widget_clip_rect_with_transforms(cx, cy, 388.0 * s, 298.0 * s, 56.0 * s, &sec_cfg.cc_elem_transforms, s);
                     dc_rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                     let fg_gen = mir.fg_bmp_cache.cache_gen;
                     draw_control_center_widget_live_with_viz_cached(
@@ -16124,7 +17749,7 @@ impl DesktopWidgets {
                         cx,
                         cy,
                         s,
-                        &self.cfg,
+                        &sec_cfg,
                         ext_cc_snap,
                         self.cc_scroll_y,
                         WidgetHitZone::None,
@@ -16137,11 +17762,12 @@ impl DesktopWidgets {
                     dc_rt.PopAxisAlignedClip();
                 }
 
-                if self.cfg.show_music {
-                    let s = u * (self.cfg.music_scale_pct as f32 / 100.0);
-                    let (mlw, mlh) = music_logical_size(&self.cfg);
-                    let (mx, my) = vp.project_pos_clamped(self.cfg.music_x, self.cfg.music_y, mlw, mlh, self.cfg.music_scale_pct);
-                    let clip = widget_clip_rect_with_transforms(mx, my, mlw * s, mlh * s, 48.0 * s, &self.cfg.music_elem_transforms, s);
+                if sec_cfg.show_music {
+                    let s = u * (sec_cfg.music_scale_pct as f32 / 100.0);
+                    let (mlw, mlh) = music_logical_size(&sec_cfg);
+                    let (mx, my) = vp.project_pos_clamped(sec_cfg.music_x, sec_cfg.music_y, mlw, mlh, sec_cfg.music_scale_pct);
+                    let mpad = if !sec_cfg.music_show_plate { 96.0 * s } else { 64.0 * s };
+                    let clip = widget_clip_rect_with_transforms(mx, my, mlw * s, mlh * s, mpad, &sec_cfg.music_elem_transforms, s);
                     dc_rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                     let fg_gen = mir.fg_bmp_cache.cache_gen;
                     draw_music_widget_with_viz_cached(
@@ -16152,7 +17778,7 @@ impl DesktopWidgets {
                         mx,
                         my,
                         s,
-                        &self.cfg,
+                        &sec_cfg,
                         media_snap,
                         bands,
                         cover_bmp,
@@ -16165,12 +17791,13 @@ impl DesktopWidgets {
                 }
 
                 for id in ExtWidgetId::ALL {
-                    let wcfg = &self.cfg.ext_widgets[id.idx()];
+                    let wcfg = &sec_cfg.ext_widgets[id.idx()];
                     if wcfg.enabled {
                         let s = u * (wcfg.scale_pct as f32 / 100.0);
                         let (lw, lh) = wcfg.logical_size(id);
                         let (wx, wy) = vp.project_pos_clamped(wcfg.x, wcfg.y, lw, lh, wcfg.scale_pct);
-                        let clip = widget_clip_rect_with_transforms(wx, wy, lw * s, lh * s, 36.0 * s, &wcfg.elem_transforms, s);
+                        let epad = if !wcfg.show_plate { 96.0 * s } else { 60.0 * s };
+                        let clip = widget_clip_rect_with_transforms(wx, wy, lw * s, lh * s, epad, &wcfg.elem_transforms, s);
                         dc_rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                         let fg_gen = mir.fg_bmp_cache.cache_gen;
                         draw_ext_widget_with_viz_cached(
@@ -16182,7 +17809,7 @@ impl DesktopWidgets {
                             wy,
                             s,
                             id,
-                            &self.cfg,
+                            &sec_cfg,
                             &self.ext_state,
                             ext_cc_snap,
                             WidgetHitZone::None,
@@ -16193,10 +17820,10 @@ impl DesktopWidgets {
                         dc_rt.PopAxisAlignedClip();
                     }
                 }
-                } // end if self.cfg.widgets_enabled
+                } // end if sec_cfg.widgets_enabled
 
                 for id in crate::config::RainmeterSkinId::ALL {
-                    let sc = &self.cfg.custom_skins[id.idx()];
+                    let sc = &sec_cfg.custom_skins[id.idx()];
                     if sc.enabled {
                         let s = (u * (sc.scale_pct.clamp(60, 180) as f32 / 100.0)).max(0.25);
                         let (lw, lh) = id.logical_size();
@@ -16261,7 +17888,12 @@ impl DesktopWidgets {
                     ULW_ALPHA,
                 );
                 if !mir.visible {
-                    let insert_after = if !self.hwnd.0.is_null() { self.hwnd } else { HWND_BOTTOM };
+                    let (z_anchor, _) = self.compute_desktop_widget_z_anchor();
+                    let insert_after = if !self.hwnd.0.is_null() && IsWindowVisible(self.hwnd).as_bool() {
+                        self.hwnd
+                    } else {
+                        z_anchor
+                    };
                     let _ = SetWindowPos(
                         mir.hwnd,
                         Some(insert_after),
@@ -16272,10 +17904,14 @@ impl DesktopWidgets {
                         SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
                     );
                     mir.visible = true;
+                    any_newly_shown = true;
                 }
             }
         }
         self.sec_mirrors = mirrors;
+        if any_newly_shown {
+            self.ensure_above_desktop();
+        }
     }
 
     unsafe fn draw_context_bar(
@@ -16365,7 +18001,7 @@ impl DesktopWidgets {
             };
             if let (Some(tf), Some(tb)) = (&tf_btn, txt_br) {
                 let wide = to_wide(&btn.label);
-                rt.DrawText(&wide[..wide.len() - 1], tf, &rr.rect, tb, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                rt.DrawText(&wide[..wide.len().saturating_sub(1)], tf, &rr.rect, tb, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
             }
         }
     }
@@ -16383,6 +18019,31 @@ impl DesktopWidgets {
             }
             if x >= bar.x * u && x <= (bar.x + bar.w) * u && y >= bar.y * u && y <= (bar.y + bar.h) * u {
                 return WidgetHitZone::CtxBg;
+            }
+        }
+
+        // Declarative Online / Imported User Skins (highest hit priority when enabled)
+        for (idx, sc) in self.cfg.user_skins.iter().enumerate().rev() {
+            if sc.enabled {
+                if let Some(parsed) =
+                    crate::declarative_skin::load_or_get_parsed_skin_with_options(
+                        &sc.id,
+                        &sc.custom_options,
+                    )
+                {
+                    let s = (u * (sc.scale_pct.clamp(60, 180) as f32 / 100.0)).max(0.25);
+                    let (sx, sy) = self.widget_user_skin_pos(idx, parsed.width, parsed.height);
+                    if x >= sx && x <= sx + parsed.width * s && y >= sy && y <= sy + parsed.height * s {
+                        let lx = (x - sx) / s;
+                        let ly = (y - sy) / s;
+                        if let Some((midx, act)) =
+                            crate::declarative_skin::hit_declarative_skin_interactive(&parsed, lx, ly)
+                        {
+                            return WidgetHitZone::UserSkinMediaBtn(idx, midx, act);
+                        }
+                        return WidgetHitZone::UserSkin(idx);
+                    }
+                }
             }
         }
 
@@ -16435,7 +18096,31 @@ impl DesktopWidgets {
             if x >= cx && x <= cx + 388.0 * s && y >= cy && y <= cy + 298.0 * s {
                 let lx = (x - cx) / s;
                 let ly = (y - cy) / s;
-                if (356.0..=382.0).contains(&lx) {
+                let is_kinetic_cc = crate::config::cc_style_kinetic(self.cfg.cc_tile_style).is_some();
+                if is_kinetic_cc {
+                    // Exact 1:1 alignment with draw_kinetic_cc's 6 non-scrolling switches & sliders!
+                    let col_xs = [16.0f32, 138.0, 260.0];
+                    let row_ys = [14.0f32, 102.0];
+                    for idx in 0..6usize {
+                        let rx = col_xs[idx % 3];
+                        let ry = row_ys[idx / 3];
+                        if lx >= rx && lx <= rx + 112.0 && ly >= ry && ly <= ry + 82.0 {
+                            return WidgetHitZone::CcTile(idx, false);
+                        }
+                    }
+                    if (50.0..=332.0).contains(&lx) && (204.0..=240.0).contains(&ly) {
+                        return WidgetHitZone::CcBrightSlider;
+                    }
+                    if (20.0..=48.0).contains(&lx) && (246.0..=282.0).contains(&ly) {
+                        return WidgetHitZone::CcMuteBtn;
+                    }
+                    if (50.0..=332.0).contains(&lx) && (246.0..=282.0).contains(&ly) {
+                        return WidgetHitZone::CcVolSlider;
+                    }
+                    return WidgetHitZone::CcBar;
+                }
+                let has_cc_scroll = self.cfg.cc_show_scrollbar;
+                if has_cc_scroll && (356.0..=382.0).contains(&lx) {
                     if (46.0..=72.0).contains(&ly) {
                         return WidgetHitZone::CcScrollUp;
                     }
@@ -16471,7 +18156,7 @@ impl DesktopWidgets {
             }
         }
 
-        if self.cfg.show_datetime {
+        if self.primary_show_datetime() {
             let s = u * (self.cfg.dt_scale_pct as f32 / 100.0);
             let (dx, dy) = self.widget_dt_pos();
             let (lw, lh) = dt_logical_size(&self.cfg);
@@ -16536,6 +18221,74 @@ impl DesktopWidgets {
             let vw = vw_log * s;
             let vh = vh_log * s;
             if x >= vx && x <= vx + vw && y >= vy && y <= vy + vh {
+                if let Some(kv) = crate::config::vitals_style_kinetic(self.cfg.vitals_style) {
+                    use crate::kinetic_widgets::KineticVitalsVariant;
+                    match kv {
+                        KineticVitalsVariant::LiquidTank => {
+                            if self.cfg.vitals_show_buttons {
+                                let bx = vx + vw * 0.858;
+                                let r_btn = 18.0 * s;
+                                if (x - bx).hypot(y - (vy + vh * 0.365)) <= r_btn {
+                                    return WidgetHitZone::VitalsShutdown;
+                                }
+                                if (x - bx).hypot(y - (vy + vh * 0.655)) <= r_btn {
+                                    return WidgetHitZone::VitalsSleep;
+                                }
+                            }
+                            if self.cfg.vitals_show_cpu && x < vx + vw * 0.42 {
+                                return WidgetHitZone::VitalsCpu;
+                            }
+                            if self.cfg.vitals_show_ram && x < vx + vw * 0.75 {
+                                return WidgetHitZone::VitalsRam;
+                            }
+                        }
+                        KineticVitalsVariant::Tachometer => {
+                            if y >= vy + vh * 0.76 && self.cfg.vitals_show_bars {
+                                return WidgetHitZone::VitalsGpu;
+                            }
+                            if self.cfg.vitals_show_cpu && x < vx + vw * 0.50 {
+                                return WidgetHitZone::VitalsCpu;
+                            }
+                            if self.cfg.vitals_show_ram {
+                                return WidgetHitZone::VitalsRam;
+                            }
+                        }
+                        KineticVitalsVariant::Oscilloscope => {
+                            if self.cfg.vitals_show_cpu && x < vx + vw * 0.64 {
+                                return WidgetHitZone::VitalsCpu;
+                            }
+                            if self.cfg.vitals_show_cpu && x < vx + vw * 0.80 {
+                                return WidgetHitZone::VitalsCpu;
+                            }
+                            if self.cfg.vitals_show_ram {
+                                return WidgetHitZone::VitalsRam;
+                            }
+                        }
+                    }
+                    return WidgetHitZone::VitalsBar;
+                }
+                if crate::config::vitals_style_dot_matrix(self.cfg.vitals_style).is_some()
+                    || crate::config::vitals_style_flagship(self.cfg.vitals_style).is_some()
+                {
+                    if self.cfg.vitals_show_buttons {
+                        let bx = vx + (vw_log - 38.0) * s;
+                        let cy = vy + (vh_log * 0.5) * s;
+                        let r_btn = 16.0 * s;
+                        if (x - bx).hypot(y - (cy - 22.0 * s)) <= r_btn {
+                            return WidgetHitZone::VitalsSleep;
+                        }
+                        if (x - bx).hypot(y - (cy + 22.0 * s)) <= r_btn {
+                            return WidgetHitZone::VitalsShutdown;
+                        }
+                    }
+                    if self.cfg.vitals_show_cpu && x < vx + 144.0 * s {
+                        return WidgetHitZone::VitalsCpu;
+                    }
+                    if self.cfg.vitals_show_ram && x < vx + 288.0 * s {
+                        return WidgetHitZone::VitalsRam;
+                    }
+                    return WidgetHitZone::VitalsBar;
+                }
                 if crate::config::vitals_uses_quad_telemetry(self.cfg.vitals_style) {
                     let (bays, count, end_x) = ring_pill_layout(&self.cfg);
                     for bay in bays.iter().take(count) {
@@ -16677,6 +18430,73 @@ impl DesktopWidgets {
                 _ => self.send_media_action(CcAction::MediaNext),
             }
             WidgetHitZone::CustomSkin(_) => {}
+            WidgetHitZone::UserSkinMediaBtn(_idx, _midx, act) => {
+                use crate::declarative_skin::MediaAction as MA;
+                match act {
+                    MA::Prev => self.send_media_action(CcAction::MediaPrev),
+                    MA::PlayPause => self.send_media_action(CcAction::MediaPlayPause),
+                    MA::Next => self.send_media_action(CcAction::MediaNext),
+                    MA::OpenMyComputer => unsafe {
+                        let p = to_wide("shell:MyComputerFolder");
+                        let _ = ShellExecuteW(None, w!("open"), w!("explorer.exe"), PCWSTR(p.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL);
+                    },
+                    MA::OpenRecycleBin => unsafe {
+                        let p = to_wide("shell:RecycleBinFolder");
+                        let _ = ShellExecuteW(None, w!("open"), w!("explorer.exe"), PCWSTR(p.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL);
+                    },
+                    MA::OpenSettings => unsafe {
+                        let _ = ShellExecuteW(None, w!("open"), w!("ms-settings:"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                    },
+                    MA::OpenMusic => unsafe {
+                        let p = to_wide("shell:My Music");
+                        let _ = ShellExecuteW(None, w!("open"), w!("explorer.exe"), PCWSTR(p.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL);
+                    },
+                    MA::OpenDocuments => unsafe {
+                        let p = to_wide("shell:Personal");
+                        let _ = ShellExecuteW(None, w!("open"), w!("explorer.exe"), PCWSTR(p.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL);
+                    },
+                    MA::OpenDownloads => unsafe {
+                        let p = to_wide("shell:Downloads");
+                        let _ = ShellExecuteW(None, w!("open"), w!("explorer.exe"), PCWSTR(p.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL);
+                    },
+                    MA::OpenBrowserChrome => unsafe {
+                        let res = ShellExecuteW(None, w!("open"), w!("chrome.exe"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                        if (res.0 as isize) <= 32 {
+                            let _ = ShellExecuteW(None, w!("open"), w!("https://www.google.com"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                        }
+                    },
+                    MA::OpenBrowserDefault => unsafe {
+                        let _ = ShellExecuteW(None, w!("open"), w!("https://www.google.com"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                    },
+                    MA::OpenWhatsApp => unsafe {
+                        let res = ShellExecuteW(None, w!("open"), w!("whatsapp:"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                        if (res.0 as isize) <= 32 {
+                            let _ = ShellExecuteW(None, w!("open"), w!("https://web.whatsapp.com"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                        }
+                    },
+                    MA::SystemSleep => unsafe {
+                        let p = to_wide(r"powrprof.dll,SetSuspendState 0,1,0");
+                        let _ = ShellExecuteW(None, w!("open"), w!("rundll32.exe"), PCWSTR(p.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL);
+                    },
+                    MA::SystemShutdown => unsafe {
+                        let p = to_wide(r"-s -t 00");
+                        let _ = ShellExecuteW(None, w!("open"), w!("shutdown.exe"), PCWSTR(p.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL);
+                    },
+                    MA::SystemLock => unsafe {
+                        let p = to_wide("user32.dll,LockWorkStation");
+                        let _ = ShellExecuteW(None, w!("open"), w!("rundll32.exe"), PCWSTR(p.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL);
+                    },
+                    MA::SkinBangs => {
+                        if let Some(sc) = self.cfg.user_skins.get(_idx) {
+                            if crate::declarative_skin::execute_skin_meter_bangs(&sc.id, _midx) {
+                                self.render();
+                            }
+                        }
+                    }
+                    MA::HoverOnly => {}
+                }
+            }
+            WidgetHitZone::UserSkin(_) => {}
             WidgetHitZone::CcScrollUp => {
                 self.cc_scroll_y = (self.cc_scroll_y - 48.0).clamp(0.0, CC_MAX_SCROLL);
                 self.render();
@@ -16693,34 +18513,64 @@ impl DesktopWidgets {
                 self.send_media_action(CcAction::ToggleMute);
             }
             WidgetHitZone::CcTile(idx, right_half) => {
-                let act = match idx {
-                    0 => {
-                        if right_half {
-                            Some(CcAction::OpenWifiList)
-                        } else {
-                            Some(CcAction::ToggleWifi)
-                        }
+                let is_kinetic_cc = crate::config::cc_style_kinetic(self.cfg.cc_tile_style).is_some();
+                let snap = self.media_engine.cc_snapshot();
+                let act = if is_kinetic_cc {
+                    let cur_on = crate::kinetic_widgets::kinetic_cc_switch_anim_state(idx)
+                        .map(|(v, _)| v)
+                        .unwrap_or(match idx {
+                            0 => snap.wifi_on,
+                            1 => snap.bt_on,
+                            2 => snap.air_on,
+                            3 => snap.night_on,
+                            4 => snap.saver_on,
+                            5 => snap.hot_on,
+                            _ => false,
+                        });
+                    crate::kinetic_widgets::trigger_kinetic_cc_switch_anim(idx, !cur_on);
+                    self.notify_viz_wake();
+                    match idx {
+                        0 => Some(CcAction::ToggleWifi),
+                        1 => Some(CcAction::ToggleBt),
+                        2 => Some(CcAction::ToggleAirplane),
+                        3 => Some(CcAction::ToggleNightLight),
+                        4 => Some(CcAction::ToggleEnergySaver),
+                        5 => Some(CcAction::ToggleHotspot),
+                        _ => None,
                     }
-                    1 => {
-                        if right_half {
-                            Some(CcAction::OpenBtList)
-                        } else {
-                            Some(CcAction::ToggleBt)
+                } else {
+                    match idx {
+                        0 => {
+                            if right_half {
+                                Some(CcAction::OpenWifiList)
+                            } else {
+                                Some(CcAction::ToggleWifi)
+                            }
                         }
+                        1 => {
+                            if right_half {
+                                Some(CcAction::OpenBtList)
+                            } else {
+                                Some(CcAction::ToggleBt)
+                            }
+                        }
+                        2 => Some(CcAction::ToggleAirplane),
+                        3 => Some(CcAction::OpenAccessibility),
+                        4 => Some(CcAction::ToggleEnergySaver),
+                        5 => Some(CcAction::ToggleCaptions),
+                        6 => Some(CcAction::ToggleNightLight),
+                        7 => Some(CcAction::ToggleHotspot),
+                        8 => Some(CcAction::ToggleNearby),
+                        9 => Some(CcAction::OpenCast),
+                        10 => Some(CcAction::OpenProject),
+                        _ => None,
                     }
-                    2 => Some(CcAction::ToggleAirplane),
-                    3 => Some(CcAction::OpenAccessibility),
-                    4 => Some(CcAction::ToggleEnergySaver),
-                    5 => Some(CcAction::ToggleCaptions),
-                    6 => Some(CcAction::ToggleNightLight),
-                    7 => Some(CcAction::ToggleHotspot),
-                    8 => Some(CcAction::ToggleNearby),
-                    9 => Some(CcAction::OpenCast),
-                    10 => Some(CcAction::OpenProject),
-                    _ => None,
                 };
                 if let Some(a) = act {
                     self.send_media_action(a);
+                }
+                if is_kinetic_cc {
+                    self.render();
                 }
             }
             WidgetHitZone::ExtBtn(ExtWidgetId::AudioSwitcher, btn)
@@ -16729,10 +18579,49 @@ impl DesktopWidgets {
                 self.handle_audio_switcher_click(btn);
             }
             WidgetHitZone::ExtBtn(ExtWidgetId::AudioSwitcher, 7) => {}
+            WidgetHitZone::ExtBtn(ExtWidgetId::WorldClock, btn @ 10..=13) => {
+                // Open sleek Country & City glass picker right at cursor so user can choose any country in 1 click!
+                let slot = (btn - 10) as usize;
+                let cur_city = self.cfg.world_clock_cities[slot].clone();
+                let items = crate::widgets_extra::build_world_clock_country_menu(slot, &cur_city);
+                let mut pt = POINT::default();
+                let mon_rect = RECT {
+                    left: self.mon_left,
+                    top: self.mon_top,
+                    right: self.mon_left + self.screen_w,
+                    bottom: self.mon_top + self.screen_h,
+                };
+                let chosen = unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                    let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+                        .map(HINSTANCE::from)
+                        .unwrap_or_default();
+                    let theme = crate::mac_dock::compute_dock_glass_menu_theme(&self.cfg);
+                    crate::glass_menu::track_glass_popup_menu(
+                        hinst,
+                        self.hwnd,
+                        items,
+                        pt,
+                        crate::config::MacDockEdge::Top,
+                        mon_rect,
+                        theme,
+                    )
+                };
+                if chosen >= 100 {
+                    if let Some(city) = crate::widgets_extra::WORLD_CLOCK_CITIES.get(chosen - 100) {
+                        self.cfg.world_clock_cities[slot] = city.name.to_string();
+                        self.render();
+                        self.notify_sync(0);
+                    }
+                }
+            }
             WidgetHitZone::ExtBtn(id, btn) => {
                 let changed = self.ext_state.handle_desktop_click(id, btn, &mut self.cfg);
                 self.sync_keyboard_focus_style();
                 if changed {
+                    if self.ext_state.has_fast_animation(&self.combined_active_widgets_cfg()) {
+                        self.notify_viz_wake();
+                    }
                     self.render();
                     self.notify_sync(0);
                 }
@@ -16741,21 +18630,90 @@ impl DesktopWidgets {
         }
     }
 
-    fn sync_keyboard_focus_style(&self) {
+    fn sync_keyboard_focus_style(&mut self) {
         if self.hwnd.0.is_null() {
             return;
         }
         unsafe {
-            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
             let want_focus = self.ext_state.search_focused || self.ext_state.note_focused;
-            let noact = WS_EX_NOACTIVATE.0 as isize;
             if want_focus {
-                if (ex & noact) != 0 {
-                    let _ = SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !noact);
+                // Use an unowned transparent top-level WS_POPUP input-proxy window so Windows
+                // NEVER blocks keyboard focus due to cross-process Progman/WorkerW ownership or
+                // WS_EX_NOACTIVATE, and desktop widgets NEVER pop above other windows in Z-order!
+                if self.input_proxy_hwnd.0.is_null() {
+                    let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+                        .map(HINSTANCE::from)
+                        .unwrap_or_default();
+                    let cls = w!("AutumnDesktopInputProxy");
+                    let wc = WNDCLASSEXW {
+                        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                        lpfnWndProc: Some(input_proxy_wnd_proc),
+                        hInstance: hinst,
+                        lpszClassName: cls,
+                        ..Default::default()
+                    };
+                    let _ = RegisterClassExW(&wc);
+                    if let Ok(p_hwnd) = CreateWindowExW(
+                        WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+                        cls,
+                        w!("Autumn Input Proxy"),
+                        WS_POPUP,
+                        self.mon_left,
+                        self.mon_top,
+                        1,
+                        1,
+                        None,
+                        None,
+                        Some(hinst),
+                        None,
+                    ) {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::SetLayeredWindowAttributes(
+                            p_hwnd,
+                            windows::Win32::Foundation::COLORREF(0),
+                            0,
+                            windows::Win32::UI::WindowsAndMessaging::LWA_ALPHA,
+                        );
+                        self.input_proxy_hwnd = p_hwnd;
+                    }
                 }
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(self.hwnd);
-            } else if (ex & noact) == 0 {
-                let _ = SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | noact);
+                if !self.input_proxy_hwnd.0.is_null() {
+                    let _ = SetWindowLongPtrW(
+                        self.input_proxy_hwnd,
+                        GWLP_USERDATA,
+                        self as *mut DesktopWidgets as isize,
+                    );
+                    let _ = ShowWindow(
+                        self.input_proxy_hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
+                    );
+                    let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+                    let my_tid = windows::Win32::System::Threading::GetCurrentThreadId();
+                    let fg_tid = if !fg.0.is_null() {
+                        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(fg, None)
+                    } else {
+                        0
+                    };
+                    let attached = fg_tid != 0 && fg_tid != my_tid && {
+                        windows::Win32::System::Threading::AttachThreadInput(fg_tid, my_tid, true)
+                            .as_bool()
+                    };
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(
+                        self.input_proxy_hwnd,
+                    );
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(
+                        self.input_proxy_hwnd,
+                    ));
+                    if attached {
+                        let _ = windows::Win32::System::Threading::AttachThreadInput(
+                            fg_tid, my_tid, false,
+                        );
+                    }
+                }
+            } else if !self.input_proxy_hwnd.0.is_null() {
+                let _ = ShowWindow(
+                    self.input_proxy_hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                );
             }
         }
     }
@@ -16887,7 +18845,7 @@ impl DesktopWidgets {
                 }
             }
             CcDragMode::ScrollThumb => {
-                let target = (((ly - 97.0) / 46.0).clamp(0.0, 1.0) * CC_MAX_SCROLL).round();
+                let target = (((ly - 72.0) / 96.0).clamp(0.0, 1.0) * CC_MAX_SCROLL).round();
                 if (self.cc_scroll_y - target).abs() >= 0.5 {
                     self.cc_scroll_y = target;
                     self.render();
@@ -16964,6 +18922,10 @@ impl DesktopWidgets {
     }
 
     fn wheel_step_cc_scroll(&mut self, delta: i32) {
+        if crate::config::cc_style_kinetic(self.cfg.cc_tile_style).is_some() {
+            self.cc_scroll_y = 0.0;
+            return;
+        }
         let notches = self.accumulate_wheel_notches(2, delta);
         if notches == 0 {
             return;
@@ -17010,12 +18972,203 @@ pub fn chrono_local() -> LocalTimeInfo {
     }
 }
 
+unsafe extern "system" fn input_proxy_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    crate::diagnostics::guard_ffi(
+        "input_proxy_wnd_proc",
+        || DefWindowProcW(hwnd, msg, wparam, lparam),
+        || {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DesktopWidgets;
+            let dw = if !ptr.is_null() {
+                &mut *ptr
+            } else if !GLOBAL_WIDGETS_PTR.is_null() {
+                &mut *GLOBAL_WIDGETS_PTR
+            } else {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            };
+            match msg {
+                0x0008 => {
+                    // WM_KILLFOCUS: blur inline SearchBar / Notes when clicking another app
+                    if dw.ext_state.search_focused || dw.ext_state.note_focused {
+                        dw.ext_state.search_focused = false;
+                        dw.ext_state.note_focused = false;
+                        dw.ext_state.editing_note_row = None;
+                        let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+                        dw.render();
+                    }
+                    LRESULT(0)
+                }
+                0x0100 => {
+                    // WM_KEYDOWN
+                    let vk = wparam.0 as u32;
+                    let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
+                    if ctrl && vk == b'V' as u32 {
+                        if let Some(clip) = crate::widgets_extra::read_clipboard_text_pub() {
+                            let clean: String = clip
+                                .chars()
+                                .filter(|c| !c.is_control())
+                                .take(64)
+                                .collect();
+                            if !clean.is_empty() {
+                                if dw.ext_state.search_focused {
+                                    for ch in clean.chars() {
+                                        if dw.ext_state.search_query.chars().count() < 64 {
+                                            dw.ext_state.search_query.push(ch);
+                                        }
+                                    }
+                                    dw.render();
+                                } else if dw.ext_state.note_focused {
+                                    for ch in clean.chars() {
+                                        if dw.ext_state.note_draft.chars().count() < 52 {
+                                            dw.ext_state.note_draft.push(ch);
+                                        }
+                                    }
+                                    dw.render();
+                                }
+                            }
+                        }
+                        return LRESULT(0);
+                    }
+                    if dw.ext_state.search_focused {
+                        if vk == 0x0D {
+                            dw.ext_state.execute_search(&dw.cfg);
+                            dw.sync_keyboard_focus_style();
+                            dw.render();
+                        } else if vk == 0x1B {
+                            dw.ext_state.search_focused = false;
+                            dw.sync_keyboard_focus_style();
+                            dw.render();
+                        }
+                        return LRESULT(0);
+                    } else if dw.ext_state.note_focused {
+                        if vk == 0x0D {
+                            let t = dw.ext_state.note_draft.trim().to_string();
+                            if !t.is_empty() {
+                                if let Some(row) = dw.ext_state.editing_note_row {
+                                    if let Some(slot) = dw.cfg.notes_items.get_mut(row) {
+                                        slot.1 = t;
+                                    }
+                                } else {
+                                    dw.cfg.notes_items.insert(0, (false, t));
+                                    dw.cfg.notes_items.truncate(8);
+                                }
+                                dw.ext_state.note_draft.clear();
+                                dw.notify_sync(0);
+                            }
+                            dw.ext_state.editing_note_row = None;
+                            dw.ext_state.note_focused = false;
+                            dw.sync_keyboard_focus_style();
+                            dw.render();
+                        } else if vk == 0x1B {
+                            dw.ext_state.editing_note_row = None;
+                            dw.ext_state.note_focused = false;
+                            dw.sync_keyboard_focus_style();
+                            dw.render();
+                        }
+                        return LRESULT(0);
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                0x0102 => {
+                    // WM_CHAR
+                    let code = wparam.0 as u32;
+                    if dw.ext_state.search_focused {
+                        if code == 8 {
+                            dw.ext_state.search_query.pop();
+                            dw.render();
+                        } else if code >= 32 && code != 127 {
+                            if let Some(ch) = char::from_u32(code) {
+                                if dw.ext_state.search_query.chars().count() < 64 {
+                                    dw.ext_state.search_query.push(ch);
+                                    dw.render();
+                                }
+                            }
+                        }
+                        return LRESULT(0);
+                    } else if dw.ext_state.note_focused {
+                        if code == 8 {
+                            dw.ext_state.note_draft.pop();
+                            dw.render();
+                        } else if code >= 32 && code != 127 {
+                            if let Some(ch) = char::from_u32(code) {
+                                if dw.ext_state.note_draft.chars().count() < 52 {
+                                    dw.ext_state.note_draft.push(ch);
+                                    dw.render();
+                                }
+                            }
+                        }
+                        return LRESULT(0);
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        },
+    )
+}
+
 unsafe extern "system" fn widgets_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    crate::diagnostics::guard_ffi(
+        "widgets_wnd_proc",
+        || DefWindowProcW(hwnd, msg, wparam, lparam),
+        || widgets_wnd_proc_inner(hwnd, msg, wparam, lparam),
+    )
+}
+
+unsafe fn widgets_wnd_proc_inner(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // Guard against synchronous Win32 re-entrancy when SecondaryWidgetMirror windows
+    // (which share the AutumnDesktopWidgetsWnd class) are created/destroyed or repositioned
+    // while `&mut DesktopWidgets` is already live on the stack.
+    const WM_CREATE_MSG: u32 = 0x0001;
+    const WM_DESTROY_MSG: u32 = 0x0002;
+    const WM_SHOWWINDOW_MSG: u32 = 0x0018;
+    const WM_WINDOWPOSCHANGING_MSG: u32 = 0x0046;
+    const WM_WINDOWPOSCHANGED_MSG: u32 = 0x0047;
+    const WM_NCCREATE_MSG: u32 = 0x0081;
+    const WM_NCDESTROY_MSG: u32 = 0x0082;
+    const WM_NCCALCSIZE_MSG: u32 = 0x0083;
+    if matches!(
+        msg,
+        WM_CREATE_MSG
+            | WM_DESTROY_MSG
+            | WM_SHOWWINDOW_MSG
+            | WM_WINDOWPOSCHANGING_MSG
+            | WM_WINDOWPOSCHANGED_MSG
+            | WM_NCCREATE_MSG
+            | WM_NCDESTROY_MSG
+            | WM_NCCALCSIZE_MSG
+    ) {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    thread_local! {
+        static IN_WIDGETS_WNDPROC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if IN_WIDGETS_WNDPROC.with(|c| c.get()) {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    struct WidgetsWndProcGuard;
+    impl Drop for WidgetsWndProcGuard {
+        fn drop(&mut self) {
+            IN_WIDGETS_WNDPROC.with(|c| c.set(false));
+        }
+    }
+    IN_WIDGETS_WNDPROC.with(|c| c.set(true));
+    let _reentrancy_guard = WidgetsWndProcGuard;
+
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DesktopWidgets;
     let dw = if !ptr.is_null() {
         &mut *ptr
@@ -17026,7 +19179,36 @@ unsafe extern "system" fn widgets_wnd_proc(
     };
 
     match msg {
-        0x0021 => LRESULT(3), // WM_MOUSEACTIVATE -> MA_NOACTIVATE (prevents Z-order pop above active apps/Studio)
+        0x0021 => {
+            // WM_MOUSEACTIVATE: allow activation ONLY when clicking an inline typing widget
+            // (SearchBar input or Sticky Notes edit/+Add) so desktop clicks stay MA_NOACTIVATE.
+            if dw.ext_state.search_focused || dw.ext_state.note_focused {
+                return LRESULT(1);
+            }
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_ok() {
+                let z = dw.hit_test(pt);
+                if matches!(
+                    z,
+                    WidgetHitZone::ExtBtn(ExtWidgetId::SearchBar, 0)
+                        | WidgetHitZone::ExtBtn(ExtWidgetId::Notes, 4 | 10..=13)
+                ) {
+                    return LRESULT(1); // MA_ACTIVATE so WM_KEYDOWN/WM_CHAR route straight here
+                }
+            }
+            LRESULT(3) // MA_NOACTIVATE (prevents Z-order pop above active apps/Studio)
+        }
+        0x0008 => {
+            // WM_KILLFOCUS: cleanly blur SearchBar / Notes when user clicks another app
+            if dw.ext_state.search_focused || dw.ext_state.note_focused {
+                dw.ext_state.search_focused = false;
+                dw.ext_state.note_focused = false;
+                dw.ext_state.editing_note_row = None;
+                dw.sync_keyboard_focus_style();
+                dw.render();
+            }
+            LRESULT(0)
+        }
         WM_SYSCOMMAND => {
             if (wparam.0 & 0xFFF0) == SC_MINIMIZE_CMD {
                 return LRESULT(0);
@@ -17078,6 +19260,8 @@ unsafe extern "system" fn widgets_wnd_proc(
                         | WidgetHitZone::CcBar
                         | WidgetHitZone::ExtCard(_)
                         | WidgetHitZone::CustomSkin(_)
+                        | WidgetHitZone::UserSkin(_)
+                        | WidgetHitZone::UserSkinMediaBtn(_, _, crate::declarative_skin::MediaAction::HoverOnly)
                 )
             {
                 LoadCursorW(None, IDC_SIZEALL).unwrap_or_default()
@@ -17238,6 +19422,12 @@ unsafe extern "system" fn widgets_wnd_proc(
                         let sc = &dw.cfg.custom_skins[id.idx()];
                         Some((DragWidgetKind::CustomSkin(id), sc.pos))
                     }
+                    WidgetHitZone::UserSkin(idx) | WidgetHitZone::UserSkinMediaBtn(idx, _, _) => {
+                        dw.cfg
+                            .user_skins
+                            .get(idx)
+                            .map(|sc| (DragWidgetKind::UserSkin(idx), sc.pos))
+                    }
                     WidgetHitZone::None
                     | WidgetHitZone::CcScrollTrack
                     | WidgetHitZone::CcBrightSlider
@@ -17256,6 +19446,20 @@ unsafe extern "system" fn widgets_wnd_proc(
                     dw.last_drag_render_at = None;
                     SetCapture(hwnd);
                 }
+            }
+            // Immediate physical press-down feedback on clickable widget buttons (Pomodoro, Music, Weather, RecycleBin, etc.)
+            if matches!(
+                zone,
+                WidgetHitZone::ExtBtn(_, _)
+                    | WidgetHitZone::MusicPrev
+                    | WidgetHitZone::MusicPlayPause
+                    | WidgetHitZone::MusicNext
+                    | WidgetHitZone::CcTile(_, _)
+                    | WidgetHitZone::CcMuteBtn
+                    | WidgetHitZone::VitalsSleep
+                    | WidgetHitZone::VitalsShutdown
+            ) {
+                dw.render();
             }
             LRESULT(0)
         }
@@ -17366,6 +19570,11 @@ unsafe extern "system" fn widgets_wnd_proc(
                         DragWidgetKind::CustomSkin(id) => {
                             dw.cfg.custom_skins[id.idx()].pos = (nx, ny);
                         }
+                        DragWidgetKind::UserSkin(idx) => {
+                            if let Some(sc) = dw.cfg.user_skins.get_mut(idx) {
+                                sc.pos = (nx, ny);
+                            }
+                        }
                     }
                     let now = Instant::now();
                     let render_due = dw
@@ -17383,9 +19592,20 @@ unsafe extern "system" fn widgets_wnd_proc(
             let zone = dw.hit_test(pt);
             dw.last_hover_move = Instant::now();
             if zone != dw.hover_zone {
+                let was_user_skin = matches!(
+                    dw.hover_zone,
+                    WidgetHitZone::UserSkin(_) | WidgetHitZone::UserSkinMediaBtn(_, _, _)
+                );
+                let is_user_skin = matches!(
+                    zone,
+                    WidgetHitZone::UserSkin(_) | WidgetHitZone::UserSkinMediaBtn(_, _, _)
+                );
                 dw.hover_zone = zone;
                 dw.viz_dirty = true;
                 dw.notify_viz_wake();
+                if was_user_skin || is_user_skin {
+                    dw.render();
+                }
             } else if dw.cfg.widgets_hover_react && zone != WidgetHitZone::None {
                 dw.notify_viz_wake();
             }
@@ -17405,14 +19625,32 @@ unsafe extern "system" fn widgets_wnd_proc(
         0x02A3 => {
             dw.tracking_leave = false;
             if dw.hover_zone != WidgetHitZone::None && dw.drag_widget.is_none() && dw.cc_drag.is_none() {
+                let was_user_skin = matches!(
+                    dw.hover_zone,
+                    WidgetHitZone::UserSkin(_) | WidgetHitZone::UserSkinMediaBtn(_, _, _)
+                );
                 dw.hover_zone = WidgetHitZone::None;
                 dw.viz_dirty = true;
                 dw.notify_viz_wake();
+                if was_user_skin {
+                    dw.render();
+                }
             }
             LRESULT(0)
         }
         0x0215 => {
             let was_moved = dw.drag_moved;
+            let was_btn = matches!(
+                dw.lbtn_down_zone,
+                WidgetHitZone::ExtBtn(_, _)
+                    | WidgetHitZone::MusicPrev
+                    | WidgetHitZone::MusicPlayPause
+                    | WidgetHitZone::MusicNext
+                    | WidgetHitZone::CcTile(_, _)
+                    | WidgetHitZone::CcMuteBtn
+                    | WidgetHitZone::VitalsSleep
+                    | WidgetHitZone::VitalsShutdown
+            );
             dw.cc_drag = None;
             dw.drag_widget = None;
             dw.drag_live_px = None;
@@ -17422,6 +19660,8 @@ unsafe extern "system" fn widgets_wnd_proc(
             if was_moved {
                 dw.render();
                 dw.notify_sync(0);
+            } else if was_btn {
+                dw.render();
             }
             LRESULT(0)
         }
@@ -17464,6 +19704,19 @@ unsafe extern "system" fn widgets_wnd_proc(
             let zone = dw.hit_test(pt);
             if zone == down_zone || matches!(zone, WidgetHitZone::CtxButton(_)) {
                 dw.handle_click(zone);
+            } else if matches!(
+                down_zone,
+                WidgetHitZone::ExtBtn(_, _)
+                    | WidgetHitZone::MusicPrev
+                    | WidgetHitZone::MusicPlayPause
+                    | WidgetHitZone::MusicNext
+                    | WidgetHitZone::CcTile(_, _)
+                    | WidgetHitZone::CcMuteBtn
+                    | WidgetHitZone::VitalsSleep
+                    | WidgetHitZone::VitalsShutdown
+            ) {
+                // Pointer released outside pressed button: spring keycap visually back up!
+                dw.render();
             }
             LRESULT(0)
         }
@@ -17502,7 +19755,16 @@ unsafe extern "system" fn widgets_wnd_proc(
             let zone = dw.hit_test(pt);
             if let WidgetHitZone::CcTile(idx, _) = zone {
                 dw.close_context_bar();
-                dw.send_media_action(CcAction::OpenTileSettings(idx));
+                let settings_idx = if crate::config::cc_style_kinetic(dw.cfg.cc_tile_style).is_some() {
+                    match idx {
+                        3 => 6, // Night Light settings
+                        5 => 7, // Mobile Hotspot settings
+                        other => other,
+                    }
+                } else {
+                    idx
+                };
+                dw.send_media_action(CcAction::OpenTileSettings(settings_idx));
                 dw.render();
             } else if zone != WidgetHitZone::None {
                 dw.open_context_bar(pt, zone);
@@ -17601,6 +19863,11 @@ impl Drop for DesktopWidgets {
     fn drop(&mut self) {
         self.cleanup();
     }
+}
+
+#[inline]
+fn compute_all_widget_monitors_covered(primary_covered: bool, sec_covered: &[(RECT, bool)]) -> bool {
+    primary_covered && (sec_covered.is_empty() || sec_covered.iter().all(|&(_, c)| c))
 }
 
 #[cfg(test)]
@@ -18232,6 +20499,29 @@ mod fg_cache_tests {
     }
 
     #[test]
+    fn widget_clip_and_cache_expand_for_font_scale_rotation_and_frameless_clocks() {
+        let mut trs = [ClockElemTransform::default(); 8];
+        let base = widget_clip_rect_with_transforms(100.0, 200.0, 360.0, 120.0, 32.0, &trs, 1.0);
+        // Enlarging font_scale_pct in Edit Canvas must expand BOTH left & right clip bounds
+        trs[2].font_scale_pct = 180;
+        let font_grown = widget_clip_rect_with_transforms(100.0, 200.0, 360.0, 120.0, 32.0, &trs, 1.0);
+        assert!(font_grown.left < base.left - 80.0, "font_scale_pct must expand left clip");
+        assert!(font_grown.right > base.right + 80.0, "font_scale_pct must expand right clip");
+        assert!(has_elem_overflow(&trs));
+
+        // Large scale_pct + rotation must expand clip & force direct (uncached) draw to prevent slicing
+        let mut cfg = AppConfig::default();
+        cfg.dt_show_plate = false;
+        assert!(clock_cache_pad(&cfg, 412.0, 118.0, 1.0).unwrap_or(0.0) >= 90.0);
+        cfg.dt_elem_transforms[2].font_scale_pct = 200;
+        cfg.dt_elem_transforms[2].dx = -90;
+        assert!(
+            clock_cache_pad(&cfg, 412.0, 118.0, 1.0).is_none(),
+            "Large Edit Canvas transform must bypass fixed offscreen cache to prevent clipping"
+        );
+    }
+
+    #[test]
     fn widget_fg_cache_covers_apps_vitals_cc_and_dirty_clip_bounds() {
         // 1. Dirty-region clip helper keeps tight bounds and expands cleanly for Pen Canvas offsets
         let mut trs = [ClockElemTransform::default(); 6];
@@ -18418,5 +20708,308 @@ mod fg_cache_tests {
 
         evict_tf_cache();
         crate::dock_themes::clear_luxury_hud_caches();
+    }
+
+    #[test]
+    fn issue21_multimonitor_widget_cover_keeps_secondary_alive_when_primary_maximized() {
+        let m2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        let m3 = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+
+        // 3-monitor setup: Primary maximized while Monitors 2 & 3 are uncovered -> widgets MUST STAY ACTIVE!
+        assert!(
+            !compute_all_widget_monitors_covered(true, &[(m2, false), (m3, false)]),
+            "Issue #21: Maximized window on Primary must NOT stop widgets on uncovered Monitors 2 & 3!"
+        );
+
+        // Primary + Monitor 2 maximized, Monitor 3 still uncovered -> widgets MUST STILL STAY ACTIVE!
+        assert!(!compute_all_widget_monitors_covered(true, &[(m2, true), (m3, false)]));
+
+        // All 3 monitors covered -> widgets pause cleanly to save GPU
+        assert!(compute_all_widget_monitors_covered(true, &[(m2, true), (m3, true)]));
+
+        // Unmaximize Monitor 2 -> immediately resumes!
+        assert!(!compute_all_widget_monitors_covered(true, &[(m2, false), (m3, true)]));
+
+        // Secondary covered, Primary uncovered -> widgets stay active!
+        assert!(!compute_all_widget_monitors_covered(false, &[(m2, true), (m3, true)]));
+
+        // Single-monitor setup (empty sec_covered): maximizing Primary pauses cleanly
+        assert!(compute_all_widget_monitors_covered(true, &[]));
+        assert!(!compute_all_widget_monitors_covered(false, &[]));
+    }
+
+    #[test]
+    fn app_launcher_direct_lnk_validator_rejects_unsafe_paths() {
+        assert!(resolve_verified_direct_lnk_target("").is_none());
+        assert!(resolve_verified_direct_lnk_target("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App").is_none());
+        assert!(resolve_verified_direct_lnk_target(r"\\server\share\app.lnk").is_none());
+        assert!(resolve_verified_direct_lnk_target(r"C:\nonexistent_autumndeck_path_12345.lnk").is_none());
+        assert!(resolve_verified_direct_lnk_target(r"C:\Windows\notepad.exe").is_none());
+    }
+
+    #[test]
+    fn secondary_hdmi_all_19_widgets_and_custom_skin_render_on_dc_rt() {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let d2d: ID2D1Factory = unsafe {
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+                .expect("create D2D factory for HDMI mirror test")
+        };
+        let dw: IDWriteFactory = unsafe {
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                .expect("create DWrite factory for HDMI mirror test")
+        };
+        let gdi_rt = create_widgets_dc_rt(&d2d).expect("create ID2D1DCRenderTarget for HDMI mirror");
+        let dc_rt: &ID2D1RenderTarget = &gdi_rt;
+        let mut backbuf = DibBuffer::new();
+        let hdmi_mon = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        let hdmi_work = RECT { left: 1920, top: 0, right: 3840, bottom: 1040 };
+        let media = MediaSnapshot::default();
+        let bands = [0.4f32; 12];
+        let cc_snap = CcSnapshot::default();
+        let ext_state = ExtRuntimeState::new();
+        let sims: [VizSnapshot; 5 + EXT_WIDGET_COUNT] = std::array::from_fn(|_| VizSnapshot::default());
+
+        let count_visible_pixels = |buf: &DibBuffer| -> usize {
+            if buf.bits.is_null() || buf.w <= 0 || buf.h <= 0 {
+                return 0;
+            }
+            let total = (buf.w as usize) * (buf.h as usize);
+            let slice = unsafe { std::slice::from_raw_parts(buf.bits, total * 4) };
+            slice.chunks_exact(4).filter(|px| px[3] > 10).count()
+        };
+
+        let make_base_hdmi_cfg = || -> AppConfig {
+            let mut c = AppConfig::default();
+            c.widgets_enabled = true;
+            c.primary_widgets_off = true;
+            c.secondary_display_enabled = true;
+            c.secondary_widgets_mode = 1;
+            c.secondary_wallpaper_theme = crate::config::LiveWallpaperTheme::SpatialPhotoStudio;
+            c.spatial_photo_clock = true;
+            c.show_datetime = false;
+            c.show_apps = false;
+            c.show_vitals = false;
+            c.show_music = false;
+            c.show_cc = false;
+            c.secondary_show_datetime = false;
+            c.secondary_show_apps = false;
+            c.secondary_show_vitals = false;
+            c.secondary_show_music = false;
+            c.secondary_show_cc = false;
+            for w in &mut c.ext_widgets {
+                w.enabled = false;
+            }
+            c.secondary_ext_enabled = [false; EXT_WIDGET_COUNT];
+            for s in &mut c.custom_skins {
+                s.enabled = false;
+            }
+            c.secondary_custom_skins_enabled = [false; crate::config::RainmeterSkinId::COUNT];
+            c
+        };
+
+        // Helper: renders one secondary HDMI configuration through the exact SecondaryWidgetMirror path
+        let mut render_and_count = |label: &str, cfg: &AppConfig| -> usize {
+            let sec_cfg = cfg
+                .effective_secondary_widgets_cfg()
+                .unwrap_or_else(|| panic!("HDMI mirror cfg unexpectedly None for {}", label));
+            let vp = ViewportLayout::compute(hdmi_mon, hdmi_work, &sec_cfg);
+            let (bx, by, bw, bh) =
+                DesktopWidgets::compute_tight_bounds_for_vp_cfg(&vp, 1920, 1080, &sec_cfg)
+                    .unwrap_or_else(|| panic!("tight bounds unexpectedly None for {}", label));
+            assert!(backbuf.ensure_size(bw, bh), "backbuf alloc failed for {}", label);
+            let bind_rc = RECT { left: 0, top: 0, right: bw, bottom: bh };
+            unsafe {
+                gdi_rt
+                    .BindDC(backbuf.mem_dc, &bind_rc)
+                    .unwrap_or_else(|e| panic!("BindDC failed for {}: {:?}", label, e));
+                dc_rt.BeginDraw();
+                dc_rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                dc_rt.SetTransform(&Matrix3x2::translation(-(bx as f32), -(by as f32)));
+                let u = vp.u;
+                let mut cache = WidgetFgBmpCache::default();
+                let fg_gen = cache.cache_gen;
+                if sec_cfg.widgets_enabled {
+                    if sec_cfg.show_datetime {
+                        let s = u * (sec_cfg.dt_scale_pct as f32 / 100.0);
+                        let (lw, lh) = dt_logical_size(&sec_cfg);
+                        let (dx, dy) = vp.project_pos_clamped(sec_cfg.dt_x, sec_cfg.dt_y, lw, lh, sec_cfg.dt_scale_pct);
+                        draw_datetime_widget_full_cached(
+                            dc_rt, &dw, None, dx, dy, s, &sec_cfg, false, Some(&sims[0]),
+                            &mut cache.clock, &mut cache.clock_sec, fg_gen,
+                        );
+                    }
+                    if sec_cfg.show_apps {
+                        let s = u * (sec_cfg.apps_scale_pct as f32 / 100.0);
+                        let show_add = sec_cfg.apps_show_add_tile && sec_cfg.apps.len() < 12;
+                        let total_tiles = sec_cfg.apps.len() + usize::from(show_add);
+                        let (offsets, total_w, total_h) = apps_layout_offsets(total_tiles.max(1), sec_cfg.apps_cols.max(1) as usize);
+                        let (ax, ay) = vp.project_pos_clamped(sec_cfg.apps_x, sec_cfg.apps_y, total_w, total_h, sec_cfg.apps_scale_pct);
+                        let items: Vec<AppTileDrawItem<'_>> = sec_cfg.apps.iter().enumerate().map(|(i, a)| AppTileDrawItem {
+                            label: &a.name, bmp: None, rel_x: offsets[i].0, rel_y: offsets[i].1, hovered: false, is_add_tile: false,
+                        }).collect();
+                        draw_apps_widget_with_viz_cached(
+                            dc_rt, &dw, None, ax, ay, s, &sec_cfg, &items, Some(&sims[1]), &mut cache.apps, fg_gen,
+                        );
+                    }
+                    if sec_cfg.show_vitals {
+                        let s = u * (sec_cfg.vitals_scale_pct as f32 / 100.0);
+                        let (vlw, vlh) = vitals_logical_size(&sec_cfg);
+                        let (vx, vy) = vp.project_pos_clamped(sec_cfg.vitals_x, sec_cfg.vitals_y, vlw, vlh, sec_cfg.vitals_scale_pct);
+                        draw_vitals_widget_with_telemetry_and_viz_cached(
+                            dc_rt, &dw, Some(&d2d), None, vx, vy, s, &sec_cfg, 34.0, 22.0, 58.0, 61.0, 88.0,
+                            WidgetHitZone::None, Some(&sims[2]), &mut cache.vitals, fg_gen,
+                        );
+                    }
+                    if sec_cfg.show_cc {
+                        let s = u * (sec_cfg.cc_scale_pct as f32 / 100.0);
+                        let (cx, cy) = vp.project_pos_clamped(sec_cfg.cc_x, sec_cfg.cc_y, 388.0, 298.0, sec_cfg.cc_scale_pct);
+                        draw_control_center_widget_live_with_viz_cached(
+                            dc_rt, &dw, Some(&d2d), None, cx, cy, s, &sec_cfg, &cc_snap, 0.0,
+                            WidgetHitZone::None, None, None, Some(&sims[4]), &mut cache.cc, fg_gen,
+                        );
+                    }
+                    if sec_cfg.show_music {
+                        let s = u * (sec_cfg.music_scale_pct as f32 / 100.0);
+                        let (mlw, mlh) = music_logical_size(&sec_cfg);
+                        let (mx, my) = vp.project_pos_clamped(sec_cfg.music_x, sec_cfg.music_y, mlw, mlh, sec_cfg.music_scale_pct);
+                        draw_music_widget_with_viz_cached(
+                            dc_rt, &dw, Some(&d2d), None, mx, my, s, &sec_cfg, &media, &bands, None,
+                            WidgetHitZone::None, Some(&sims[3]), &mut cache.music, fg_gen,
+                        );
+                    }
+                    for id in ExtWidgetId::ALL {
+                        let wcfg = &sec_cfg.ext_widgets[id.idx()];
+                        if wcfg.enabled {
+                            let s = u * (wcfg.scale_pct as f32 / 100.0);
+                            let (lw, lh) = wcfg.logical_size(id);
+                            let (wx, wy) = vp.project_pos_clamped(wcfg.x, wcfg.y, lw, lh, wcfg.scale_pct);
+                            draw_ext_widget_with_viz_cached(
+                                dc_rt, &dw, Some(&d2d), None, wx, wy, s, id, &sec_cfg, &ext_state, &cc_snap,
+                                WidgetHitZone::None, Some(&sims[5 + id.idx()]), &mut cache.ext[id.idx()], fg_gen,
+                            );
+                        }
+                    }
+                }
+                for id in crate::config::RainmeterSkinId::ALL {
+                    let sc = &sec_cfg.custom_skins[id.idx()];
+                    if sc.enabled {
+                        let s = (u * (sc.scale_pct.clamp(60, 180) as f32 / 100.0)).max(0.25);
+                        let (lw, lh) = id.logical_size();
+                        let (sx, sy) = vp.project_pos_clamped(sc.pos.0, sc.pos.1, lw, lh, sc.scale_pct.clamp(60, 180) as u8);
+                        let live = crate::rainmeter_skins::RainmeterLiveData {
+                            use_24h: false, media: &media, bands: &bands, cover_bmp: None,
+                            cpu_pct: 34.0, ram_pct: 58.0, bat_pct: 88.0,
+                            weather_city: "Bengaluru", weather_temp_c: 26.0, weather_cond: "Clear",
+                            anim_phase: 0.5, hover_btn: None, is_hovered: false, is_preview: false,
+                        };
+                        crate::rainmeter_skins::draw_rainmeter_skin(dc_rt, &dw, None, id, sc, sx, sy, s, &live);
+                    }
+                }
+                dc_rt.SetTransform(&Matrix3x2::identity());
+                dc_rt.EndDraw(None, None).unwrap_or_else(|e| panic!("EndDraw failed for {}: {:?}", label, e));
+                cache.clear();
+            }
+            count_visible_pixels(&backbuf)
+        };
+
+        // 1. All 5 Core widgets independently on HDMI Monitor 2
+        let mut c = make_base_hdmi_cfg();
+        c.secondary_show_datetime = true;
+        assert!(render_and_count("Core:DateTime", &c) > 200, "Core Clock must paint visible pixels on HDMI");
+
+        let mut c = make_base_hdmi_cfg();
+        c.secondary_show_apps = true;
+        c.apps_tile_shape = 4; // Verify Horology apps dock as in user's config.ini!
+        c.apps.push(crate::config::AppShortcut {
+            name: "7-Zip".to_string(),
+            path: r"C:\Windows\notepad.exe".to_string(),
+            offset_x: 0,
+            offset_y: 0,
+        });
+        assert!(render_and_count("Core:Apps(Horology)", &c) > 200, "Core Apps must paint visible pixels on HDMI");
+
+        let mut c = make_base_hdmi_cfg();
+        c.secondary_show_vitals = true;
+        assert!(render_and_count("Core:Vitals", &c) > 200, "Core Vitals must paint visible pixels on HDMI");
+
+        let mut c = make_base_hdmi_cfg();
+        c.secondary_show_music = true;
+        assert!(render_and_count("Core:Music", &c) > 200, "Core Music must paint visible pixels on HDMI");
+
+        let mut c = make_base_hdmi_cfg();
+        c.secondary_show_cc = true;
+        assert!(render_and_count("Core:ControlCenter", &c) > 200, "Core ControlCenter must paint visible pixels on HDMI");
+
+        // 2. Every single one of the 14 Extended widgets independently on HDMI Monitor 2
+        for id in ExtWidgetId::ALL {
+            let mut c = make_base_hdmi_cfg();
+            c.secondary_ext_enabled[id.idx()] = true;
+            let px = render_and_count(id.title(), &c);
+            assert!(
+                px > 200,
+                "Extended widget '{}' must paint >200 visible pixels on HDMI mirror, got {}",
+                id.title(),
+                px
+            );
+        }
+
+        // 3. Custom Frameless Skin independently on HDMI Monitor 2 (even with widgets_enabled=false)
+        let mut c = make_base_hdmi_cfg();
+        c.widgets_enabled = false;
+        c.secondary_custom_skins_enabled[crate::config::RainmeterSkinId::MondClock.idx()] = true;
+        assert!(
+            render_and_count("CustomSkin:MondClock", &c) > 100,
+            "Custom skin must paint visible pixels on HDMI mirror even with widgets_enabled=false"
+        );
+
+        crate::realistic_pbr::evict_rt(dc_rt);
+        crate::horology_pbr::evict_rt(dc_rt);
+        crate::kinetic_widgets::evict_kinetic_rt(dc_rt);
+        crate::taskbar_styler::evict_styler_rt(dc_rt);
+        crate::dock_themes::evict_luxury_hud_rt(dc_rt);
+        backbuf.release();
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn lnk_target_cache_rejects_unc_and_non_lnk_and_caches_file_stamp() {
+        // UNC paths and non-.lnk files must never hit fast-path direct launch.
+        assert!(resolve_verified_direct_lnk_target(r"\\server\share\app.lnk").is_none());
+        assert!(resolve_verified_direct_lnk_target(r"C:\Windows\notepad.exe").is_none());
+
+        // Temporary invalid .lnk file populates the negative cache entry cleanly and re-reads
+        // without error when modified.
+        let tmp = std::env::temp_dir().join(format!(
+            "autumn_lnk_cache_test_{}.lnk",
+            std::process::id()
+        ));
+        let _ = std::fs::write(&tmp, b"not-a-valid-lnk");
+        let tmp_str = tmp.to_string_lossy().to_string();
+        assert!(resolve_verified_direct_lnk_target(&tmp_str).is_none());
+        let key = tmp_str.to_ascii_lowercase();
+        let cached_stamp = {
+            let guard = lnk_target_cache().lock().unwrap();
+            let entry = guard
+                .get(&key)
+                .expect("invalid .lnk lookup should cache negative result");
+            assert!(entry.resolved.is_none());
+            (entry.modified_ns, entry.file_len)
+        };
+        assert_eq!(cached_stamp.1, b"not-a-valid-lnk".len() as u64);
+
+        // Changing file length invalidates the cached stamp cleanly.
+        let _ = std::fs::write(&tmp, b"not-a-valid-lnk-modified");
+        assert!(resolve_verified_direct_lnk_target(&tmp_str).is_none());
+        {
+            let guard = lnk_target_cache().lock().unwrap();
+            let entry = guard.get(&key).unwrap();
+            assert_eq!(entry.file_len, b"not-a-valid-lnk-modified".len() as u64);
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
 }

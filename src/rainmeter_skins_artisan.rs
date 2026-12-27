@@ -17,9 +17,9 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1Brush, ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
     ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE,
-    D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_COMBINE_MODE_EXCLUDE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteFontCollection, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_LIGHT,
@@ -713,6 +713,489 @@ unsafe fn draw_smooth_curtain(
     }
 }
 
+/// Computes the continuous 24-hour celestial wheel fraction (`0.0..1.0`) and clockwise Sun angle
+/// (in screen radians where `-PI/2` = 12-o'clock top zenith, `PI` = 9-o'clock dawn rising,
+/// `0` = 3-o'clock sunset setting, `+PI/2` = 6-o'clock midnight nadir while Moon sits at zenith).
+pub(crate) fn tourbillon_day_night_angles(hour: u32, minute: u32, second: u32) -> (f32, f32) {
+    let total_secs = ((hour % 24) * 3600 + (minute % 60) * 60 + (second % 60)) as f32;
+    let day_frac = (total_secs / 86_400.0).rem_euclid(1.0);
+    let sun_ang = (day_frac - 0.75) * TAU;
+    (day_frac, sun_ang)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn draw_tourbillon_day_night_subdial(
+    rt: &ID2D1RenderTarget,
+    mcx: f32,
+    mcy: f32,
+    mr: f32,
+    s: f32,
+    accent_rgb: u32,
+    alpha: f32,
+    day_frac: f32,
+    round_stroke: Option<&ID2D1StrokeStyle>,
+) {
+    let sun_ang = (day_frac.rem_euclid(1.0) - 0.75) * TAU;
+    let sun_dx = sun_ang.cos();
+    let sun_dy = sun_ang.sin();
+    // Tangent along the dawn/dusk horizon seam (perpendicular to the Sun->Moon axis)
+    let hor_dx = -sun_dy;
+    let hor_dy = sun_dx;
+
+    // 1. Cast shadow + 3D stepped rose-gold sub-bezel housing
+    if let Some(msh) = solid(rt, rgba_u8(4, 6, 12, alpha * 0.62)) {
+        rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: Vector2 { X: mcx + 1.2 * s, Y: mcy + 2.8 * s },
+                radiusX: mr + 5.0 * s,
+                radiusY: mr + 5.0 * s,
+            },
+            &msh,
+        );
+    }
+    if let Some(mb_g) = create_linear_grad(
+        rt,
+        (mcx - mr - 4.0 * s, mcy - mr - 4.0 * s),
+        (mcx + mr + 4.0 * s, mcy + mr + 4.0 * s),
+        &[
+            D2D1_GRADIENT_STOP { position: 0.0, color: lerp_rgb(accent_rgb, 0xFFF3DE, 0.62, alpha) },
+            D2D1_GRADIENT_STOP { position: 0.42, color: col_rgb(accent_rgb, alpha) },
+            D2D1_GRADIENT_STOP { position: 0.78, color: lerp_rgb(accent_rgb, 0x4A2E1E, 0.62, alpha) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: lerp_rgb(accent_rgb, 0xF5DCC0, 0.42, alpha) },
+        ],
+    ) {
+        rt.FillEllipse(
+            &D2D1_ELLIPSE { point: Vector2 { X: mcx, Y: mcy }, radiusX: mr + 4.2 * s, radiusY: mr + 4.2 * s },
+            &mb_g,
+        );
+    }
+    if let Some(m_in_sh) = solid(rt, rgba_u8(26, 16, 12, alpha * 0.85)) {
+        rt.FillEllipse(
+            &D2D1_ELLIPSE { point: Vector2 { X: mcx, Y: mcy }, radiusX: mr + 0.8 * s, radiusY: mr + 0.8 * s },
+            &m_in_sh,
+        );
+    }
+
+    // 2. Push one razor-sharp circular clip mask for the entire rotating 24-hour celestial disc
+    let disc_r = mr - 0.5 * s;
+    let mut pushed_disc = false;
+    if let Ok(factory) = rt.GetFactory() {
+        if let Ok(m_clip) = factory.CreateEllipseGeometry(&D2D1_ELLIPSE {
+            point: Vector2 { X: mcx, Y: mcy },
+            radiusX: disc_r,
+            radiusY: disc_r,
+        }) {
+            if let Ok(mlay) = rt.CreateLayer(None) {
+                let mp = D2D1_LAYER_PARAMETERS {
+                    contentBounds: D2D_RECT_F {
+                        left: mcx - mr - 2.0 * s,
+                        top: mcy - mr - 2.0 * s,
+                        right: mcx + mr + 2.0 * s,
+                        bottom: mcy + mr + 2.0 * s,
+                    },
+                    geometricMask: std::mem::ManuallyDrop::new(Some(m_clip.into())),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: 1.0,
+                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                };
+                rt.PushLayer(&mp, &mlay);
+                pushed_disc = true;
+                let mut mp_drop = mp;
+                std::mem::ManuallyDrop::drop(&mut mp_drop.geometricMask);
+                std::mem::ManuallyDrop::drop(&mut mp_drop.opacityBrush);
+            }
+        }
+    }
+
+    // 2a. Smooth Solar-Altitude Grand Feu Enamel Sky Dome (Zero jarring hard stripe seams!)
+    //     `sun_alt` runs smoothly from -1.0 (00:00 Midnight) -> 0.0 (06:00 Dawn / 18:00 Sunset) -> +1.0 (12:00 Noon):
+    //     - Night (20:00..04:30): 100% pure deep starry midnight lapis navy (ZERO daytime blue or orange leaks!)
+    //     - Dawn / Sunset (~05:30-07:00 & 17:00-18:30): luminous indigo-to-apricot twilight + directional horizon glow
+    //     - Daytime (~08:00-16:30): 100% pure crisp azure sky as the golden Sun glides smoothly across the dome!
+    let sun_alt = (-sun_dy).clamp(-1.0, 1.0);
+    let smoothstep_f = |e0: f32, e1: f32, x: f32| -> f32 {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let day_t = smoothstep_f(-0.18, 0.34, sun_alt);
+    let twi_t = (1.0 - (sun_alt / 0.36).abs()).clamp(0.0, 1.0);
+    let twi_t = twi_t * twi_t * (3.0 - 2.0 * twi_t);
+    let mix_u8 = |a: (f32, f32, f32), b: (f32, f32, f32), t: f32| -> (f32, f32, f32) {
+        (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t)
+    };
+    let to_col = |c: (f32, f32, f32)| {
+        rgba_u8(
+            c.0.round().clamp(0.0, 255.0) as u8,
+            c.1.round().clamp(0.0, 255.0) as u8,
+            c.2.round().clamp(0.0, 255.0) as u8,
+            alpha,
+        )
+    };
+    let sky_top = mix_u8(
+        mix_u8((7.0, 15.0, 44.0), (46.0, 134.0, 226.0), day_t),
+        (28.0, 44.0, 110.0),
+        twi_t * 0.72,
+    );
+    let sky_mid = mix_u8(
+        mix_u8((18.0, 40.0, 96.0), (104.0, 188.0, 248.0), day_t),
+        (98.0, 110.0, 168.0),
+        twi_t * 0.76,
+    );
+    let sky_hor = mix_u8(
+        mix_u8((28.0, 54.0, 118.0), (178.0, 226.0, 255.0), day_t),
+        (248.0, 174.0, 102.0),
+        twi_t * 0.92,
+    );
+    if let Some(sky_grad) = create_linear_grad(
+        rt,
+        (mcx, mcy - disc_r),
+        (mcx, mcy + 6.0 * s),
+        &[
+            D2D1_GRADIENT_STOP { position: 0.00, color: to_col(sky_top) },
+            D2D1_GRADIENT_STOP { position: 0.56, color: to_col(sky_mid) },
+            D2D1_GRADIENT_STOP { position: 1.00, color: to_col(sky_hor) },
+        ],
+    ) {
+        rt.FillEllipse(
+            &D2D1_ELLIPSE { point: Vector2 { X: mcx, Y: mcy }, radiusX: disc_r + 0.5 * s, radiusY: disc_r + 0.5 * s },
+            &sky_grad,
+        );
+    }
+
+    // Directional golden sunrise/sunset horizon glow concentrated on the side where the sun rises or sets!
+    if twi_t > 0.02 {
+        let glow_cx = mcx + sun_dx * disc_r * 0.72;
+        let glow_cy = mcy + 2.0 * s;
+        if let Some(twi_glow) = create_radial_grad(
+            rt,
+            (glow_cx, glow_cy),
+            (0.0, 0.0),
+            disc_r * 0.95,
+            disc_r * 0.72,
+            &[
+                D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(255, 212, 132, alpha * twi_t * 0.62) },
+                D2D1_GRADIENT_STOP { position: 0.52, color: rgba_u8(244, 148, 92, alpha * twi_t * 0.28) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(120, 74, 140, 0.0) },
+            ],
+        ) {
+            rt.FillEllipse(
+                &D2D1_ELLIPSE { point: Vector2 { X: mcx, Y: mcy }, radiusX: disc_r + 0.5 * s, radiusY: disc_r + 0.5 * s },
+                &twi_glow,
+            );
+        }
+    }
+
+    // Helper mapping wheel-local `(along_sun, along_horizon)` into screen coordinates
+    let wheel_pt = |u_sun: f32, v_hor: f32| -> (f32, f32) {
+        (
+            mcx + sun_dx * u_sun + hor_dx * v_hor,
+            mcy + sun_dy * u_sun + hor_dy * v_hor,
+        )
+    };
+
+    // 2b. DAY HEMISPHERE — Wispy sunlit cirrus clouds + Radiant 18K Golden Sun with 12 rays
+    // Orbit sits cleanly at 0.54*mr so the sleeping body stays 100% hidden below the sculpted horizon plate!
+    let orbit_r = mr * 0.54;
+    let cloud_vis = smoothstep_f(-0.14, 0.22, sun_alt);
+    if cloud_vis > 0.02 {
+        if let Some(day_cloud) = solid(rt, rgba_u8(255, 252, 245, alpha * 0.28 * cloud_vis)) {
+            for &(du, dv, cr) in &[
+                (mr * 0.30, -mr * 0.44, 6.8 * s),
+                (mr * 0.38, -mr * 0.34, 5.0 * s),
+                (mr * 0.28, mr * 0.45, 6.4 * s),
+                (mr * 0.36, mr * 0.35, 4.8 * s),
+            ] {
+                let (cx_w, cy_w) = wheel_pt(du, dv);
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE { point: Vector2 { X: cx_w, Y: cy_w }, radiusX: cr, radiusY: cr * 0.72 },
+                    &day_cloud,
+                );
+            }
+        }
+    }
+
+    let (sun_x, sun_y) = wheel_pt(orbit_r, 0.0);
+    if let Some(corona) = create_radial_grad(
+        rt,
+        (sun_x, sun_y),
+        (0.0, 0.0),
+        16.0 * s,
+        16.0 * s,
+        &[
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(255, 246, 188, alpha * 0.82) },
+            D2D1_GRADIENT_STOP { position: 0.52, color: rgba_u8(255, 206, 104, alpha * 0.34) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(255, 186, 80, 0.0) },
+        ],
+    ) {
+        rt.FillEllipse(
+            &D2D1_ELLIPSE { point: Vector2 { X: sun_x, Y: sun_y }, radiusX: 16.0 * s, radiusY: 16.0 * s },
+            &corona,
+        );
+    }
+    if let Some(ray_br) = solid(rt, lerp_rgb(accent_rgb, 0xFFE690, 0.78, alpha * 0.94)) {
+        for i in 0..12u32 {
+            let ra = sun_ang + (i as f32) * (TAU / 12.0);
+            let r_in = 7.2 * s;
+            let r_out = if i % 2 == 0 { 12.6 * s } else { 10.6 * s };
+            let rw = if i % 2 == 0 { 1.45 * s } else { 1.0 * s };
+            rt.DrawLine(
+                Vector2 { X: sun_x + ra.cos() * r_in, Y: sun_y + ra.sin() * r_in },
+                Vector2 { X: sun_x + ra.cos() * r_out, Y: sun_y + ra.sin() * r_out },
+                &ray_br,
+                rw,
+                round_stroke,
+            );
+        }
+    }
+    if let Some(sun_g) = create_radial_grad(
+        rt,
+        (sun_x, sun_y),
+        (-2.0 * s, -2.2 * s),
+        8.0 * s,
+        8.0 * s,
+        &[
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(255, 253, 224, alpha) },
+            D2D1_GRADIENT_STOP { position: 0.48, color: lerp_rgb(accent_rgb, 0xFFD452, 0.80, alpha) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(192, 118, 28, alpha) },
+        ],
+    ) {
+        rt.FillEllipse(
+            &D2D1_ELLIPSE { point: Vector2 { X: sun_x, Y: sun_y }, radiusX: 7.8 * s, radiusY: 7.8 * s },
+            &sun_g,
+        );
+    }
+    if let Some(sun_rim) = solid(rt, rgba_u8(255, 248, 210, alpha * 0.72)) {
+        rt.DrawEllipse(
+            &D2D1_ELLIPSE { point: Vector2 { X: sun_x, Y: sun_y }, radiusX: 5.8 * s, radiusY: 5.8 * s },
+            &sun_rim,
+            0.7 * s,
+            None,
+        );
+    }
+
+    // 2c. NIGHT HEMISPHERE — Rotating golden constellation + true geometry-excluded 18K Crescent Moon
+    let star_vis = smoothstep_f(0.24, -0.14, sun_alt);
+    if star_vis > 0.02 {
+        if let Some(star_br) = solid(rt, rgba_u8(255, 238, 178, alpha * 0.94 * star_vis)) {
+            for &(nu, nv, sr) in &[
+                (-mr * 0.28, -mr * 0.56, 1.30 * s),
+                (-mr * 0.46, -mr * 0.40, 1.50 * s),
+                (-mr * 0.68, -mr * 0.24, 1.15 * s),
+                (-mr * 0.22, -mr * 0.14, 1.20 * s),
+                (-mr * 0.30, mr * 0.24, 1.40 * s),
+                (-mr * 0.50, mr * 0.44, 1.30 * s),
+                (-mr * 0.72, mr * 0.22, 1.10 * s),
+                (-mr * 0.20, mr * 0.56, 1.15 * s),
+                (-mr * 0.80, -mr * 0.04, 1.05 * s),
+            ] {
+                let (sx, sy) = wheel_pt(nu, nv);
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE { point: Vector2 { X: sx, Y: sy }, radiusX: sr, radiusY: sr },
+                    &star_br,
+                );
+            }
+        }
+    }
+
+    let (moon_x, moon_y) = wheel_pt(-orbit_r, 0.0);
+    if let Some(m_glow) = create_radial_grad(
+        rt,
+        (moon_x, moon_y),
+        (0.0, 0.0),
+        14.0 * s,
+        14.0 * s,
+        &[
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(255, 238, 172, alpha * 0.36) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(160, 195, 255, 0.0) },
+        ],
+    ) {
+        rt.FillEllipse(
+            &D2D1_ELLIPSE { point: Vector2 { X: moon_x, Y: moon_y }, radiusX: 14.0 * s, radiusY: 14.0 * s },
+            &m_glow,
+        );
+    }
+    let moon_r = 8.8 * s;
+    let cut_dx = hor_dx * 4.2 * s + sun_dx * 2.1 * s;
+    let cut_dy = hor_dy * 4.2 * s + sun_dy * 2.1 * s;
+    let mut drew_true_crescent = false;
+    if let Ok(factory) = rt.GetFactory() {
+        if let (Ok(outer_geo), Ok(inner_geo), Ok(cresc_path)) = (
+            factory.CreateEllipseGeometry(&D2D1_ELLIPSE {
+                point: Vector2 { X: moon_x, Y: moon_y },
+                radiusX: moon_r,
+                radiusY: moon_r,
+            }),
+            factory.CreateEllipseGeometry(&D2D1_ELLIPSE {
+                point: Vector2 { X: moon_x + cut_dx, Y: moon_y + cut_dy },
+                radiusX: moon_r * 0.84,
+                radiusY: moon_r * 0.84,
+            }),
+            factory.CreatePathGeometry(),
+        ) {
+            if let Ok(sink) = cresc_path.Open() {
+                if outer_geo
+                    .CombineWithGeometry(&inner_geo, D2D1_COMBINE_MODE_EXCLUDE, None, 0.25, &sink)
+                    .is_ok()
+                    && sink.Close().is_ok()
+                {
+                    if let Some(cm_g) = create_linear_grad(
+                        rt,
+                        (moon_x - moon_r, moon_y - moon_r),
+                        (moon_x + moon_r, moon_y + moon_r),
+                        &[
+                            D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(255, 248, 200, alpha) },
+                            D2D1_GRADIENT_STOP { position: 0.6, color: lerp_rgb(accent_rgb, 0xF0C45A, 0.78, alpha) },
+                            D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(152, 102, 34, alpha) },
+                        ],
+                    ) {
+                        rt.FillGeometry(&cresc_path, &cm_g, None);
+                        drew_true_crescent = true;
+                    }
+                }
+            }
+        }
+    }
+    if !drew_true_crescent {
+        if let Some(cm_g) = create_linear_grad(
+            rt,
+            (moon_x - moon_r, moon_y - moon_r),
+            (moon_x + moon_r, moon_y + moon_r),
+            &[
+                D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(255, 246, 194, alpha) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: lerp_rgb(accent_rgb, 0xCC9436, 0.72, alpha) },
+            ],
+        ) {
+            rt.FillEllipse(
+                &D2D1_ELLIPSE { point: Vector2 { X: moon_x, Y: moon_y }, radiusX: moon_r, radiusY: moon_r },
+                &cm_g,
+            );
+        }
+    }
+
+    // 2d. True Haute-Horlogerie Semicircular Lower Horizon Mask (Patek / Jaeger-LeCoultre Rendez-Vous style):
+    //     Opaque scalloped horizon bridge across the lower ~48% so the upper ~150° sky dome shows
+    //     100% pure starry night from ~20:00-04:30 (ZERO blue daytime sky / sun peeking out at 10:47 PM!),
+    //     100% pure azure daylight from ~08:00-16:30, and smooth rising/setting handoff at Dawn & Sunset!
+    if let (Some(hor_fill), Some(hor_rim)) = (
+        create_linear_grad(
+            rt,
+            (mcx, mcy - 4.0 * s),
+            (mcx, mcy + mr),
+            &[
+                D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(26, 28, 42, alpha) },
+                D2D1_GRADIENT_STOP { position: 0.45, color: rgba_u8(15, 17, 26, alpha) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(9, 10, 16, alpha) },
+            ],
+        ),
+        solid(rt, lerp_rgb(accent_rgb, 0xF5D998, 0.68, alpha * 0.86)),
+    ) {
+        let lobes: [(f32, f32, f32); 3] = [
+            (mcx - 22.0 * s, mcy + 16.5 * s, 21.5 * s),
+            (mcx + 22.0 * s, mcy + 16.5 * s, 21.5 * s),
+            (mcx, mcy + 22.0 * s, 20.5 * s),
+        ];
+        // Draw outer rose-gold filigree rim FIRST, then fill all 3 lobes cleanly so ONLY the
+        // outer scalloped triple-cloud silhouette gleams in rose gold (zero interior crossings!).
+        for &(clx, cly, clr) in &lobes {
+            rt.DrawEllipse(
+                &D2D1_ELLIPSE { point: Vector2 { X: clx, Y: cly }, radiusX: clr, radiusY: clr },
+                &hor_rim,
+                1.85 * s,
+                None,
+            );
+        }
+        rt.FillRectangle(
+            &D2D_RECT_F {
+                left: mcx - disc_r,
+                top: mcy + 11.0 * s,
+                right: mcx + disc_r,
+                bottom: mcy + disc_r + 2.0 * s,
+            },
+            &hor_fill,
+        );
+        for &(clx, cly, clr) in &lobes {
+            rt.FillEllipse(
+                &D2D1_ELLIPSE { point: Vector2 { X: clx, Y: cly }, radiusX: clr, radiusY: clr },
+                &hor_fill,
+            );
+        }
+        // Subtle Breguet concentric guilloché filigree arcs & golden center medallion pip on lower horizon plate
+        if let Some(guil) = solid(rt, lerp_rgb(accent_rgb, 0xE8C88A, 0.55, alpha * 0.22)) {
+            for r_arc in [10.0 * s, 15.5 * s, 21.0 * s] {
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: mcx, Y: mcy + mr + 2.0 * s },
+                        radiusX: r_arc,
+                        radiusY: r_arc,
+                    },
+                    &guil,
+                    0.75 * s,
+                    None,
+                );
+            }
+        }
+        if let Some(pip_br) = solid(rt, lerp_rgb(accent_rgb, 0xFFE6A8, 0.72, alpha * 0.65)) {
+            rt.FillEllipse(
+                &D2D1_ELLIPSE { point: Vector2 { X: mcx, Y: mcy + 18.5 * s }, radiusX: 1.8 * s, radiusY: 1.8 * s },
+                &pip_br,
+            );
+            rt.FillEllipse(
+                &D2D1_ELLIPSE { point: Vector2 { X: mcx - 9.0 * s, Y: mcy + 21.5 * s }, radiusX: 1.1 * s, radiusY: 1.1 * s },
+                &pip_br,
+            );
+            rt.FillEllipse(
+                &D2D1_ELLIPSE { point: Vector2 { X: mcx + 9.0 * s, Y: mcy + 21.5 * s }, radiusX: 1.1 * s, radiusY: 1.1 * s },
+                &pip_br,
+            );
+        }
+    }
+
+    // 2e. Recessed sapphire dome specular highlight & subtle inner vignette
+    if let Some(glaze) = create_radial_grad(
+        rt,
+        (mcx - 8.0 * s, mcy - 13.0 * s),
+        (0.0, 0.0),
+        disc_r * 0.92,
+        disc_r * 0.72,
+        &[
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(255, 255, 255, alpha * 0.22) },
+            D2D1_GRADIENT_STOP { position: 0.55, color: rgba_u8(255, 255, 255, alpha * 0.04) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(255, 255, 255, 0.0) },
+        ],
+    ) {
+        rt.FillEllipse(
+            &D2D1_ELLIPSE { point: Vector2 { X: mcx, Y: mcy }, radiusX: disc_r, radiusY: disc_r },
+            &glaze,
+        );
+    }
+
+    if pushed_disc {
+        rt.PopLayer();
+    }
+
+    // 3. Crisp outer golden specular ring + tiny 12-o'clock zenith pointer pip
+    if let Some(mrim) = solid(rt, lerp_rgb(accent_rgb, 0xFFF2D4, 0.55, alpha * 0.80)) {
+        rt.DrawEllipse(
+            &D2D1_ELLIPSE { point: Vector2 { X: mcx, Y: mcy }, radiusX: mr + 3.6 * s, radiusY: mr + 3.6 * s },
+            &mrim,
+            1.1 * s,
+            None,
+        );
+        // Zenith marker pip at 12-o'clock of the Day/Night sub-bezel
+        fill_polygon(
+            rt,
+            &[
+                Vector2 { X: mcx, Y: mcy - mr + 2.8 * s },
+                Vector2 { X: mcx - 3.0 * s, Y: mcy - mr - 2.6 * s },
+                Vector2 { X: mcx + 3.0 * s, Y: mcy - mr - 2.6 * s },
+            ],
+            &mrim,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn draw_artisan_skin(
     rt: &ID2D1RenderTarget,
@@ -993,158 +1476,30 @@ pub(super) unsafe fn draw_artisan_skin(
                 draw_3d_blued_screw(rt, bx, by, 4.6 * s, sang, alpha, s);
             }
 
-            // Layer E — 6-o'clock Haute Horlogerie Stepped Rose-Gold Lapis Moonphase Sub-Dial
+            // Layer E — 6-o'clock Haute Horlogerie 24-Hour Rotating Day & Night Celestial Sub-Dial
+            // Rotates smoothly 360° per 24 hours (Sun arcs across azure day sky 06:00->18:00;
+            // Crescent Moon & golden constellation glide across starry lapis night 18:00->06:00).
             let mcx = cx;
             let mcy = cy + 53.0 * s;
             let mr = 36.5 * s;
-            // Cast shadow beneath moonphase bezel
-            if let Some(msh) = solid(rt, rgba_u8(4, 6, 12, alpha * 0.62)) {
-                rt.FillEllipse(
-                    &D2D1_ELLIPSE { point: Vector2 { X: mcx + 1.2 * s, Y: mcy + 2.8 * s }, radiusX: mr + 5.0 * s, radiusY: mr + 5.0 * s },
-                    &msh,
-                );
-            }
-            // Stepped 3D rose-gold sub-bezel frame
-            if let Some(mb_g) = create_linear_grad(
-                rt,
-                (mcx - mr - 4.0 * s, mcy - mr - 4.0 * s),
-                (mcx + mr + 4.0 * s, mcy + mr + 4.0 * s),
-                &[
-                    D2D1_GRADIENT_STOP { position: 0.0, color: lerp_rgb(cfg.accent_rgb, 0xFFF3DE, 0.62, alpha) },
-                    D2D1_GRADIENT_STOP { position: 0.42, color: col_rgb(cfg.accent_rgb, alpha) },
-                    D2D1_GRADIENT_STOP { position: 0.78, color: lerp_rgb(cfg.accent_rgb, 0x4A2E1E, 0.62, alpha) },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: lerp_rgb(cfg.accent_rgb, 0xF5DCC0, 0.42, alpha) },
-                ],
-            ) {
-                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: mcx, Y: mcy }, radiusX: mr + 4.2 * s, radiusY: mr + 4.2 * s }, &mb_g);
-            }
-            if let Some(m_in_sh) = solid(rt, rgba_u8(26, 16, 12, alpha * 0.85)) {
-                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: mcx, Y: mcy }, radiusX: mr + 0.8 * s, radiusY: mr + 0.8 * s }, &m_in_sh);
-            }
-            // Velvety deep lapis-lazuli starry enamel disc
-            if let Some(mp_bg) = create_radial_grad(
-                rt,
-                (mcx, mcy),
-                (-6.0 * s, -8.0 * s),
-                mr,
-                mr,
-                &[
-                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(42, 82, 162, alpha) },
-                    D2D1_GRADIENT_STOP { position: 0.68, color: rgba_u8(20, 42, 96, alpha) },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(10, 20, 50, alpha) },
-                ],
-            ) {
-                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: mcx, Y: mcy }, radiusX: mr - 0.5 * s, radiusY: mr - 0.5 * s }, &mp_bg);
-            }
-            // 3D golden full moon (upper-left) + sculpted golden crescent moon (lower) + twinkling stars
-            let lunar_rot = if live.is_preview {
-                0.0
+            let day_frac = if live.is_preview {
+                // Iconic sunrise split (~06:36) showcasing golden Sun rising into azure morning sky
+                // on the left while starry night sky & Crescent Moon set gently on the right!
+                0.275
             } else {
-                let m_num = match t.month_name {
-                    "January" => 1,
-                    "February" => 2,
-                    "March" => 3,
-                    "April" => 4,
-                    "May" => 5,
-                    "June" => 6,
-                    "July" => 7,
-                    "August" => 8,
-                    "September" => 9,
-                    "October" => 10,
-                    "November" => 11,
-                    _ => 12,
-                };
-                (crate::horology_pbr::lunar_phase_0_to_1(t.year, m_num, t.day) - 0.5) * 0.45
+                tourbillon_day_night_angles(t.hour, t.minute, t.second).0
             };
-            let fm_x = mcx - 9.5 * s + lunar_rot * 8.0 * s;
-            let fm_y = mcy - 13.0 * s;
-            if let Some(fm_g) = create_radial_grad(
+            draw_tourbillon_day_night_subdial(
                 rt,
-                (fm_x, fm_y),
-                (-3.0 * s, -3.5 * s),
-                9.5 * s,
-                9.5 * s,
-                &[
-                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(255, 248, 204, alpha) },
-                    D2D1_GRADIENT_STOP { position: 0.52, color: lerp_rgb(cfg.accent_rgb, 0xF2C65E, 0.75, alpha) },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: rgba_u8(138, 92, 32, alpha) },
-                ],
-            ) {
-                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: fm_x, Y: fm_y }, radiusX: 9.0 * s, radiusY: 9.0 * s }, &fm_g);
-            }
-            // Sculpted golden crescent moon (lower center-right)
-            let cm_x = mcx + 4.5 * s;
-            let cm_y = mcy + 13.5 * s;
-            if let Some(cm_g) = create_linear_grad(
-                rt,
-                (cm_x - 10.0 * s, cm_y - 10.0 * s),
-                (cm_x + 10.0 * s, cm_y + 10.0 * s),
-                &[
-                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba_u8(255, 244, 188, alpha) },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: lerp_rgb(cfg.accent_rgb, 0xCC9436, 0.72, alpha) },
-                ],
-            ) {
-                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cm_x, Y: cm_y }, radiusX: 10.6 * s, radiusY: 10.6 * s }, &cm_g);
-            }
-            if let Some(cut) = solid(rt, rgba_u8(15, 31, 74, alpha)) {
-                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cm_x + 4.6 * s, Y: cm_y - 2.6 * s }, radiusX: 9.0 * s, radiusY: 9.0 * s }, &cut);
-            }
-            // Sculpted subtle midnight-lapis cloud contour tucked low on left & right sides
-            // (never obscuring the golden full moon or golden crescent moon!)
-            if let Some(cloud_bg) = solid(rt, rgba_u8(14, 30, 72, alpha * 0.86)) {
-                if let Some(cloud_rim) = solid(rt, lerp_rgb(cfg.accent_rgb, 0xF5D998, 0.65, alpha * 0.55)) {
-                    for &(clx, cly, clr) in &[
-                        (mcx - 28.5 * s, mcy + 21.0 * s, 14.5 * s),
-                        (mcx + 29.5 * s, mcy + 22.0 * s, 14.0 * s),
-                    ] {
-                        if let Ok(factory) = rt.GetFactory() {
-                            if let Ok(m_clip) = factory.CreateEllipseGeometry(&D2D1_ELLIPSE {
-                                point: Vector2 { X: mcx, Y: mcy },
-                                radiusX: mr - 0.6 * s,
-                                radiusY: mr - 0.6 * s,
-                            }) {
-                                if let Ok(mlay) = rt.CreateLayer(None) {
-                                    let mp = D2D1_LAYER_PARAMETERS {
-                                        contentBounds: D2D_RECT_F { left: mcx - mr, top: mcy - mr, right: mcx + mr, bottom: mcy + mr },
-                                        geometricMask: std::mem::ManuallyDrop::new(Some(m_clip.into())),
-                                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                                        maskTransform: Matrix3x2::identity(),
-                                        opacity: 1.0,
-                                        opacityBrush: std::mem::ManuallyDrop::new(None),
-                                        layerOptions: D2D1_LAYER_OPTIONS_NONE,
-                                    };
-                                    rt.PushLayer(&mp, &mlay);
-                                    rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: clx, Y: cly }, radiusX: clr, radiusY: clr }, &cloud_bg);
-                                    rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: clx, Y: cly }, radiusX: clr, radiusY: clr }, &cloud_rim, 0.85 * s, None);
-                                    rt.PopLayer();
-                                    let mut mp_drop = mp;
-                                    std::mem::ManuallyDrop::drop(&mut mp_drop.geometricMask);
-                                    std::mem::ManuallyDrop::drop(&mut mp_drop.opacityBrush);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            // Crisp twinkling gold stars & 4-point sparkles
-            if let Some(star_br) = solid(rt, rgba_u8(255, 236, 174, alpha * 0.95)) {
-                for &(sx, sy, sr) in &[
-                    (mcx + 13.0 * s, mcy - 13.0 * s, 1.5 * s),
-                    (mcx + 21.0 * s, mcy - 4.0 * s, 1.2 * s),
-                    (mcx - 20.0 * s, mcy - 3.0 * s, 1.3 * s),
-                    (mcx + 2.0 * s, mcy - 3.0 * s, 1.4 * s),
-                    (mcx - 10.0 * s, mcy + 4.0 * s, 1.1 * s),
-                    (mcx + 12.0 * s, mcy + 5.0 * s, 1.0 * s),
-                    (mcx - 2.0 * s, mcy - 22.0 * s, 1.2 * s),
-                    (mcx - 16.0 * s, mcy + 18.0 * s, 1.0 * s),
-                ] {
-                    rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: sx, Y: sy }, radiusX: sr, radiusY: sr }, &star_br);
-                }
-            }
-            // Crisp golden specular ring around moonphase aperture
-            if let Some(mrim) = solid(rt, lerp_rgb(cfg.accent_rgb, 0xFFF2D4, 0.55, alpha * 0.78)) {
-                rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: mcx, Y: mcy }, radiusX: mr + 3.6 * s, radiusY: mr + 3.6 * s }, &mrim, 1.1 * s, None);
-            }
+                mcx,
+                mcy,
+                mr,
+                s,
+                cfg.accent_rgb,
+                alpha,
+                day_frac,
+                round_stroke.as_ref(),
+            );
 
             if pushed_cavity_layer {
                 rt.PopLayer();
@@ -2292,8 +2647,8 @@ pub(super) unsafe fn draw_artisan_skin(
                     false,
                 );
             }
-            let short_d = &t.weekday_name[..t.weekday_name.len().min(3)].to_uppercase();
-            let short_m = &t.month_name[..t.month_name.len().min(3)].to_uppercase();
+            let short_d: String = t.weekday_name.chars().take(3).collect::<String>().to_uppercase();
+            let short_m: String = t.month_name.chars().take(3).collect::<String>().to_uppercase();
             if let Some(tf_dt) = make_resolved_tf(
                 dw,
                 custom_fonts,

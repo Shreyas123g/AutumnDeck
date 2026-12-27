@@ -43,7 +43,8 @@ use crate::widgets_extra::{
     audio_switcher_layout, days_in_month_pub, first_weekday_of_month_pub, format_speed_pub,
     format_utc_offset, month_name_to_num_pub, month_num_to_name_pub, pomodoro_button_layout,
     quote_for_category, resolve_world_clock_slots, search_engine_name, ExtFontStyle,
-    ExtRuntimeState, ExtWidgetConfig, ExtWidgetId,
+    ExtRuntimeState, ExtWidgetConfig,
+    ExtWidgetId,
 };
 
 const PT_TO_PX: f32 = 96.0 / 72.0;
@@ -58,7 +59,8 @@ unsafe fn draw_txt(
     if txt.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
         return;
     }
-    let wide: Vec<u16> = txt.encode_utf16().collect();
+    let tr_txt = crate::i18n::tr(txt);
+    let wide: Vec<u16> = tr_txt.encode_utf16().collect();
     rt.DrawText(
         &wide,
         tf,
@@ -115,7 +117,7 @@ pub fn resolve_ext_horology_palette(
     } else {
         None
     };
-    let ct = if wcfg.use_custom_color {
+    let ct = if wcfg.use_custom_color && !wcfg.match_wallpaper {
         Some(wcfg.text_rgb)
     } else {
         None
@@ -130,6 +132,18 @@ pub fn resolve_ext_horology_palette(
         }
     });
     let mut hpal = wcfg.horology.resolve(ht, ca, ct, cb);
+    if wcfg.match_wallpaper && tr_card.border_rgb.is_none() && wcfg.horology.bezel_rgb.is_none() {
+        let wp_acc = crate::theme::rgb_to_u32(pal.accent_light);
+        let (br, bg, bb) = ((hpal.bezel_rgb >> 16) & 0xFF, (hpal.bezel_rgb >> 8) & 0xFF, hpal.bezel_rgb & 0xFF);
+        let (wr, wg, wb) = ((wp_acc >> 16) & 0xFF, (wp_acc >> 8) & 0xFF, wp_acc & 0xFF);
+        let r = (br as f32 + (wr as f32 - br as f32) * 0.28).round().clamp(0.0, 255.0) as u32;
+        let g = (bg as f32 + (wg as f32 - bg as f32) * 0.28).round().clamp(0.0, 255.0) as u32;
+        let b = (bb as f32 + (wb as f32 - bb as f32) * 0.28).round().clamp(0.0, 255.0) as u32;
+        let tinted_bez = (r << 16) | (g << 8) | b;
+        hpal.bezel_rgb = tinted_bez;
+        hpal.bezel_hi_rgb = lighten_rgb(tinted_bez, 0.36);
+        hpal.bezel_lo_rgb = darken_rgb(tinted_bez, 0.45);
+    }
     if let Some(bc) = tr_card.border_rgb {
         hpal.bezel_rgb = bc;
         hpal.bezel_hi_rgb = lighten_rgb(bc, 0.36);
@@ -507,7 +521,7 @@ pub unsafe fn draw_ext_horology_widget(
                 q_left = x + 114.0 * s;
             }
 
-            if wcfg.is_slot_visible(1) {
+            if wcfg.is_slot_visible(1) || !state.search_query.is_empty() || state.search_focused {
                 let q_rc = D2D_RECT_F { left: q_left, top: cy_top, right: q_right.max(q_left + 40.0 * s), bottom: cy_bot };
                 let mut slice_opt = out_boxes.as_deref_mut().map(|b| &mut b[..]);
                 let g = begin_elem_xf_slot(rt, 1, wcfg.elem_transforms[1], (q_rc.left, q_rc.top, q_rc.right, q_rc.bottom), s, &mut slice_opt);
@@ -829,12 +843,20 @@ pub unsafe fn draw_ext_horology_widget(
         // 7. STICKY NOTES & TO-DO — ATELIER HOROLOGY FOLIO CLIP-PAD
         // =====================================================================
         ExtWidgetId::Notes => {
+            let done_cnt = cfg.notes_items.iter().filter(|(d, _)| *d).count();
+            let total_cnt = cfg.notes_items.len();
             if wcfg.is_slot_visible(0) {
                 let mut slice_opt = out_boxes.as_deref_mut().map(|b| &mut b[..]);
                 let g = begin_elem_xf_slot(rt, 0, wcfg.elem_transforms[0], (x0, y_cur, x1, y_cur + 17.0 * s), s, &mut slice_opt);
-                draw_txt(rt, &truncate_str(&cfg.notes_title, 18), &tf_hdr, D2D_RECT_F { left: x0, top: y_cur, right: x1 - 100.0 * s, bottom: y_cur + 17.0 * s }, &br_hdr);
+                let title_base = if cfg.notes_title.trim().is_empty() { "NOTES" } else { cfg.notes_title.trim() };
+                let hdr_s = if wcfg.feats[2] && wcfg.show_footer {
+                    format!("{} ({}/{})", truncate_str(title_base, 11), done_cnt, total_cnt)
+                } else {
+                    truncate_str(title_base, 18)
+                };
+                draw_txt(rt, &hdr_s, &tf_hdr, D2D_RECT_F { left: x0, top: y_cur, right: x1 - 100.0 * s, bottom: y_cur + 17.0 * s }, &br_hdr);
                 if wcfg.feats[3] {
-                    draw_crown_pill(x + (lw - 106.0) * s, y_cur, x + (lw - 58.0) * s, y_cur + 17.0 * s, "+ Add", state.note_focused, is_btn_hov(4));
+                    draw_crown_pill(x + (lw - 106.0) * s, y_cur, x + (lw - 58.0) * s, y_cur + 17.0 * s, if state.note_focused { "Save" } else { "+ Add" }, state.note_focused, is_btn_hov(4));
                     draw_crown_pill(x + (lw - 54.0) * s, y_cur, x1, y_cur + 17.0 * s, "Clear", false, is_btn_hov(5));
                 }
                 end_elem_xf_slot(rt, g);
@@ -846,38 +868,62 @@ pub unsafe fn draw_ext_horology_widget(
                 let mut slice_opt = out_boxes.as_deref_mut().map(|b| &mut b[..]);
                 let g = begin_elem_xf_slot(rt, 1, wcfg.elem_transforms[1], (folio_rc.left, folio_rc.top, folio_rc.right, folio_rc.bottom), s, &mut slice_opt);
                 draw_horology_aperture(rt, folio_rc, 7.0 * s, s, &hpal, false);
-                for (i, (done, txt)) in cfg.notes_items.iter().take(4).enumerate() {
-                    let ry = y + (38.0 + i as f32 * 30.0) * s;
+                let mut row_off = 0usize;
+                if state.note_focused && state.editing_note_row.is_none() {
+                    let irc = D2D_RECT_F { left: x0 + 6.0 * s, top: y + 39.0 * s, right: x1 - 6.0 * s, bottom: y + 63.0 * s };
+                    rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: irc, radiusX: 5.0 * s, radiusY: 5.0 * s }, &br_lume, 1.2 * s, None);
+                    let draft_s = if state.note_draft.is_empty() {
+                        "Type note & press Enter...|".to_string()
+                    } else {
+                        format!("{}|", state.note_draft)
+                    };
+                    draw_txt(rt, &draft_s, &tf_body, D2D_RECT_F { left: irc.left + 6.0 * s, top: irc.top, right: irc.right - 4.0 * s, bottom: irc.bottom }, &br_txt);
+                    row_off = 1;
+                }
+                let show_cb = wcfg.feats[0] && wcfg.mode_idx != 1;
+                for (i, (done, txt)) in cfg.notes_items.iter().take(4 - row_off).enumerate() {
+                    let ry = y + (38.0 + (i + row_off) as f32 * 30.0) * s;
                     let rh = 27.0 * s;
                     if ry + rh > y + h - 4.0 * s {
                         break;
                     }
-                    // Jewel bullet checkbox
-                    let bx = x0 + 13.0 * s;
-                    let by = ry + rh * 0.5;
-                    if let Ok(jb) = rt.CreateSolidColorBrush(&rgb_u32(if *done { hpal.lume_rgb } else { hpal.bezel_rgb }, 0.90), None) {
-                        if *done {
-                            rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: bx, Y: by }, radiusX: 4.5 * s, radiusY: 4.5 * s }, &jb);
-                        } else {
-                            rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: bx, Y: by }, radiusX: 4.5 * s, radiusY: 4.5 * s }, &jb, 1.2 * s, None);
+                    let txt_left = if show_cb {
+                        let bx = x0 + 13.0 * s;
+                        let by = ry + rh * 0.5;
+                        if wcfg.mode_idx == 3 {
+                            draw_txt(rt, &format!("{}", i + 1), &tf_micro, D2D_RECT_F { left: x0 + 5.0 * s, top: ry, right: x0 + 22.0 * s, bottom: ry + rh }, if *done { &br_sub } else { &br_lume });
+                        } else if let Ok(jb) = rt.CreateSolidColorBrush(&rgb_u32(if *done || is_btn_hov(i as u8) { hpal.lume_rgb } else { hpal.bezel_rgb }, 0.90), None) {
+                            if *done {
+                                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: bx, Y: by }, radiusX: 4.5 * s, radiusY: 4.5 * s }, &jb);
+                            } else {
+                                rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: bx, Y: by }, radiusX: 4.5 * s, radiusY: 4.5 * s }, &jb, 1.2 * s, None);
+                            }
                         }
-                    }
-                    let line_txt = if state.editing_note_row == Some(i) {
+                        x0 + 24.0 * s
+                    } else {
+                        x0 + 8.0 * s
+                    };
+                    let is_edit = state.note_focused && state.editing_note_row == Some(i);
+                    let line_txt = if is_edit {
                         format!("{}|", state.note_draft)
                     } else {
-                        truncate_str(txt, 26)
+                        truncate_str(txt, 24)
                     };
+                    let txt_r = x1 - 24.0 * s;
                     draw_txt(
                         rt,
                         &line_txt,
                         &tf_body,
-                        D2D_RECT_F { left: x0 + 24.0 * s, top: ry, right: x1 - 24.0 * s, bottom: ry + rh },
-                        if *done { &br_sub } else { &br_txt },
+                        D2D_RECT_F { left: txt_left, top: ry, right: txt_r, bottom: ry + rh },
+                        if is_edit { &br_lume } else if *done { &br_sub } else { &br_txt },
                     );
-                    if is_btn_hov(i as u8) || is_btn_hov(10 + i as u8) {
-                        draw_txt(rt, "✎", &tf_micro, D2D_RECT_F { left: x1 - 22.0 * s, top: ry, right: x1 - 4.0 * s, bottom: ry + rh }, &br_hdr);
+                    if *done && wcfg.feats[1] {
+                        let mid_y = ry + rh * 0.52;
+                        let sr = (txt_left + line_txt.len() as f32 * 5.2 * s).min(txt_r);
+                        rt.FillRectangle(&D2D_RECT_F { left: txt_left, top: mid_y, right: sr, bottom: mid_y + 1.0 * s }, &br_sub);
                     }
-                    if i < 3 {
+                    draw_txt(rt, "✎", &tf_micro, D2D_RECT_F { left: x1 - 22.0 * s, top: ry, right: x1 - 4.0 * s, bottom: ry + rh }, if is_btn_hov(10 + i as u8) { &br_lume } else { &br_sub });
+                    if i + row_off < 3 {
                         rt.DrawLine(
                             Vector2 { X: x0 + 8.0 * s, Y: ry + rh + 1.5 * s },
                             Vector2 { X: x1 - 8.0 * s, Y: ry + rh + 1.5 * s },
@@ -1102,16 +1148,27 @@ pub unsafe fn draw_ext_horology_widget(
                 for i in 0..3 {
                     let ry = y + (32.0 + i as f32 * 24.0) * s;
                     let rc = D2D_RECT_F { left: x0, top: ry, right: x1, bottom: ry + 21.0 * s };
-                    let flashed = state.clip_copied_flash.map(|(fi, t)| fi == i && t.elapsed().as_millis() < 900).unwrap_or(false);
+                    let flashed = matches!(state.clip_copied_flash, Some((fi, _)) if fi == i);
                     draw_horology_pusher(rt, rc, 5.0 * s, s, &hpal, flashed, is_btn_hov(i as u8), flashed);
-                    let (label, len) = state
-                        .clip_items
-                        .get(i)
-                        .map(|(t, l)| (truncate_str(t, 22), *l))
-                        .unwrap_or_else(|| ("Empty vault slot".to_string(), 0));
-                    draw_txt(rt, &format!("#{}  {}", i + 1, label), &tf_body, D2D_RECT_F { left: rc.left + 6.0 * s, top: rc.top, right: rc.right - 34.0 * s, bottom: rc.bottom }, if state.clip_items.get(i).is_some() { &br_txt } else { &br_sub });
-                    if len > 0 {
-                        draw_txt(rt, &format!("{}c", len), &tf_micro, D2D_RECT_F { left: rc.right - 32.0 * s, top: rc.top, right: rc.right - 4.0 * s, bottom: rc.bottom }, &br_hdr);
+                    if flashed {
+                        draw_txt(rt, "✓ Copied to clipboard!", &tf_body, D2D_RECT_F { left: rc.left + 6.0 * s, top: rc.top, right: rc.right - 6.0 * s, bottom: rc.bottom }, &br_lume);
+                    } else {
+                        let (label, len) = state
+                            .clip_items
+                            .get(i)
+                            .map(|(t, l)| {
+                                let d = if wcfg.feats[4] && t.len() >= 20 && !t.contains(' ') {
+                                    "••••••••••••••••".to_string()
+                                } else {
+                                    truncate_str(t, 22)
+                                };
+                                (d, *l)
+                            })
+                            .unwrap_or_else(|| ("Empty vault slot".to_string(), 0));
+                        draw_txt(rt, &format!("#{}  {}", i + 1, label), &tf_body, D2D_RECT_F { left: rc.left + 6.0 * s, top: rc.top, right: rc.right - 34.0 * s, bottom: rc.bottom }, if state.clip_items.get(i).is_some() { &br_txt } else { &br_sub });
+                        if len > 0 && wcfg.feats[2] && wcfg.show_footer {
+                            draw_txt(rt, &format!("{}c", len), &tf_micro, D2D_RECT_F { left: rc.right - 32.0 * s, top: rc.top, right: rc.right - 4.0 * s, bottom: rc.bottom }, &br_hdr);
+                        }
                     }
                 }
                 end_elem_xf_slot(rt, g);
@@ -1268,6 +1325,84 @@ pub unsafe fn draw_ext_horology_widget(
                 let g = begin_elem_xf_slot(rt, 4, wcfg.elem_transforms[4], (brc.left, brc.top, brc.right, brc.bottom), s, &mut slice_opt);
                 draw_crown_pill(brc.left, brc.top, brc.right, brc.bottom, "Empty", false, is_btn_hov(1));
                 end_elem_xf_slot(rt, g);
+            }
+        }
+
+        // =====================================================================
+        // 15. 365-DOT YEAR MATRIX — PERPETUAL ANNUAL CHRONOGRAPH
+        // =====================================================================
+        ExtWidgetId::YearMatrix => {
+            let now = chrono_local();
+            let now_m = month_name_to_num_pub(now.month_name);
+            let (doy, total) = crate::dot_matrix_widgets::day_of_year_info(now.year, now_m, now.day);
+            let frac = (doy as f32 / total as f32).clamp(0.0, 1.0);
+            if wcfg.is_slot_visible(0) {
+                draw_txt(rt, &format!("ANNUAL MATRIX • {}", now.year), &tf_hdr, D2D_RECT_F { left: x0, top: y_cur, right: x1, bottom: y_cur + 17.0 * s }, &br_hdr);
+                y_cur += 20.0 * s;
+            }
+            let r = 34.0 * s;
+            let cx = x0 + r + 8.0 * s;
+            let cy = (y_cur + y + h - pad) * 0.5;
+            if wcfg.is_slot_visible(3) {
+                draw_horology_subdial(rt, d2d, cx, cy, r, s, &hpal, frac, Some(0.90), Some(hpal.jewel_rgb));
+            }
+            let tx0 = cx + r + 14.0 * s;
+            if wcfg.is_slot_visible(1) {
+                draw_txt(rt, &format!("{:.0}%", frac * 100.0), &tf_big, D2D_RECT_F { left: tx0, top: cy - 26.0 * s, right: x1, bottom: cy + 4.0 * s }, &br_txt);
+            }
+            if wcfg.is_slot_visible(2) {
+                draw_txt(rt, &format!("Day {} of {}", doy, total), &tf_body, D2D_RECT_F { left: tx0, top: cy + 6.0 * s, right: x1, bottom: cy + 26.0 * s }, &br_sub);
+            }
+        }
+
+        // =====================================================================
+        // 16. LUNAR DIAL — ASTRONOMICAL MOONPHASE COMPLICATION
+        // =====================================================================
+        ExtWidgetId::LunarDial => {
+            let now = chrono_local();
+            let lunar = lunar_phase_0_to_1(now.year, month_name_to_num_pub(now.month_name), now.day);
+            let illum = ((1.0 - (lunar * std::f32::consts::TAU).cos()) * 0.5 * 100.0).round() as u32;
+            if wcfg.is_slot_visible(0) {
+                draw_txt(rt, "LUNAR PHASE", &tf_hdr, D2D_RECT_F { left: x0, top: y_cur, right: x1, bottom: y_cur + 17.0 * s }, &br_hdr);
+                y_cur += 20.0 * s;
+            }
+            let r = 32.0 * s;
+            let cx = x + w * 0.5;
+            let cy = y_cur + r + 6.0 * s;
+            if wcfg.is_slot_visible(1) {
+                draw_horology_moonphase(rt, cx, cy, r, s, &hpal, lunar);
+            }
+            if wcfg.is_slot_visible(2) {
+                draw_txt(rt, &format!("{}% ILLUMINATED", illum), &tf_micro, D2D_RECT_F { left: x0, top: y + h - pad - 18.0 * s, right: x1, bottom: y + h - pad }, &br_sub);
+            }
+        }
+
+        // =====================================================================
+        // 17. BATTERY & BLUETOOTH DEVICES — POWER RESERVE & LINK CLUSTER
+        // =====================================================================
+        ExtWidgetId::PowerDevices => {
+            let (bat_pct, charging, _) = crate::dot_matrix_widgets::query_system_power();
+            if wcfg.is_slot_visible(0) {
+                draw_txt(rt, "POWER & BLUETOOTH", &tf_hdr, D2D_RECT_F { left: x0, top: y_cur, right: x1, bottom: y_cur + 17.0 * s }, &br_hdr);
+                y_cur += 20.0 * s;
+            }
+            let r = 32.0 * s;
+            let cy = (y_cur + y + h - pad) * 0.5;
+            let cx0 = x + w * 0.28;
+            let cx1 = x + w * 0.72;
+            if wcfg.is_slot_visible(1) {
+                draw_horology_subdial(rt, d2d, cx0, cy, r, s, &hpal, bat_pct as f32 / 100.0, Some(0.25), Some(hpal.jewel_rgb));
+                draw_txt(rt, &format!("{}%{}", bat_pct, if charging { " ⚡" } else { "" }), &tf_micro, D2D_RECT_F { left: cx0 - r, top: cy + r - 12.0 * s, right: cx0 + r, bottom: cy + r + 8.0 * s }, &br_txt);
+            }
+            if wcfg.is_slot_visible(2) {
+                let bt_lbl = cc_snap
+                    .bt_devices
+                    .iter()
+                    .find(|d| d.connected)
+                    .map(|d| d.name.as_str())
+                    .unwrap_or(if cc_snap.bt_on { "BT Ready" } else { "BT Off" });
+                draw_horology_subdial(rt, d2d, cx1, cy, r, s, &hpal, if cc_snap.bt_on { 1.0 } else { 0.1 }, None, None);
+                draw_txt(rt, &truncate_str(bt_lbl, 12), &tf_micro, D2D_RECT_F { left: cx1 - r - 8.0 * s, top: cy + r - 12.0 * s, right: cx1 + r + 8.0 * s, bottom: cy + r + 8.0 * s }, &br_sub);
             }
         }
     }

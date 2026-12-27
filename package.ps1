@@ -59,11 +59,13 @@ try {
     if (Test-Path $cosmosSrc) {
         Copy-Item $cosmosSrc (Join-Path $stageDir "Cosmos") -Recurse -Force
     }
-    $audioSrc = Join-Path $PSScriptRoot "assets\audio"
-    if (Test-Path $audioSrc) {
-        $audioStage = Join-Path $stageDir "Audio"
-        New-Item -ItemType Directory -Path $audioStage | Out-Null
-        Copy-Item (Join-Path $audioSrc "*.wav") $audioStage
+    $modelsSrc = Join-Path $PSScriptRoot "Models"
+    if (Test-Path $modelsSrc) {
+        Copy-Item $modelsSrc (Join-Path $stageDir "Models") -Recurse -Force
+    }
+    $noticesSrc = Join-Path $PSScriptRoot "THIRD_PARTY_NOTICES.md"
+    if (Test-Path $noticesSrc) {
+        Copy-Item $noticesSrc $stageDir
     }
 
     $portableMarker = @"
@@ -73,7 +75,7 @@ You can also toggle Portable Mode inside AutumnDeck Studio -> Settings (desktop 
 "@
     Set-Content -Path (Join-Path $stageDir "portable.txt") -Value $portableMarker -Encoding UTF8
 
-    $appVersion = "2.2.3"
+    $appVersion = "2.2.9"
     $readme = @"
 AutumnDeck v$appVersion (True Portable Edition)
 =========================================
@@ -121,7 +123,7 @@ Helpful Commands:
         portable_url    = "https://github.com/Shreyas123g/AutumnDeck/releases/download/v$appVersion/AutumnDeck-$appVersion-Portable.zip"
         portable_sha256 = $portableHash
         release_url     = "https://github.com/Shreyas123g/AutumnDeck/releases/tag/v$appVersion"
-        notes           = "Free Observable Universe 3D wallpaper with 50 NASA/ESA photos, upgraded NASA Blue & Black Marble 3D Geo-Earth, instant wallpaper gallery previews with Light/Balanced/3D Heavy GPU labels, cleaner widget-free Setup Guide, dock maximized restore fix (#20), and live wallpaper stability improvements."
+        notes           = "Spotlight Search (Alt + Space & Dock icon with live image previews, Recent Launches & Auto-Match themes), expanded Dynamic Notch utilities & Drop Shelf Converter, Online Community Wallpapers & in-app Skin/Wallpaper submissions with review rules, Day-to-Night sky clock, widget/popup/corner fixes, and ~50% lower steady-state RAM with instant Spotlight open."
     }
     $latestJsonPath = Join-Path $distDir "latest.json"
     ($latestManifest | ConvertTo-Json -Depth 3) | Set-Content -Path $latestJsonPath -Encoding UTF8

@@ -4,7 +4,7 @@
 ; restoration + startup task cleanup on uninstall.
 
 #define MyAppName "AutumnDeck"
-#define MyAppVersion "2.2.3"
+#define MyAppVersion "2.2.9"
 #define MyAppPublisher "AutumnDeck"
 #define MyAppExeName "AutumnDeck.exe"
 #define MyAppDesc "Native Windows 11 Taskbar Styler, Interactive PBR Docks, Modular Desktop Widgets & Live Wallpaper Suite"
@@ -35,7 +35,7 @@ SolidCompression=yes
 WizardStyle=modern dynamic
 CloseApplications=no
 RestartIfNeededByRun=no
-VersionInfoVersion=2.2.3.0
+VersionInfoVersion=2.2.9.0
 VersionInfoProductName={#MyAppName}
 VersionInfoDescription={#MyAppName} Setup
 
@@ -53,7 +53,8 @@ Source: "..\AutumnXamlTap.dll"; DestDir: "{app}"; Flags: ignoreversion restartre
 Source: "..\assets\AutumnDeck.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\Autumn_Sanctuary_Starter.mp4"; DestDir: "{app}\Wallpapers"; Flags: ignoreversion
 Source: "..\Cosmos\*"; DestDir: "{app}\Cosmos"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\assets\audio\*.wav"; DestDir: "{app}\Audio"; Flags: ignoreversion
+Source: "..\Models\*"; DestDir: "{app}\Models"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\AutumnDeck.ico"

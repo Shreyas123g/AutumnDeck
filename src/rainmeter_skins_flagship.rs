@@ -629,8 +629,8 @@ pub(super) unsafe fn draw_flagship_skin(
                 }
             }
             // Crisp micro-date inside lower inner dial
-            let short_m = &t.month_name[..t.month_name.len().min(3)];
-            let short_d = &t.weekday_name[..t.weekday_name.len().min(3)];
+            let short_m: String = t.month_name.chars().take(3).collect();
+            let short_d: String = t.weekday_name.chars().take(3).collect();
             let date_tag = spaced_upper(&format!("{} {:02} • {}", short_m, t.day, short_d));
             if let Some(tf_dt) = make_resolved_tf(
                 dw,
@@ -1128,7 +1128,7 @@ pub(super) unsafe fn draw_flagship_skin(
                 }
             }
             // Crisp bottom date + live seconds bar
-            let m_abbr = &t.month_name[..t.month_name.len().min(3)];
+            let m_abbr: String = t.month_name.chars().take(3).collect();
             let caption = spaced_upper(&format!("{:02} {} {}  //  {:02}S", t.day, m_abbr, t.year, t.second));
             if let Some(tf_cap) = make_resolved_tf(
                 dw,

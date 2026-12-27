@@ -139,16 +139,23 @@ impl TaskbarHider {
         let mut result = Vec::new();
         unsafe {
             unsafe extern "system" fn enum_sec(hwnd: HWND, lparam: LPARAM) -> BOOL {
-                let vec = &mut *(lparam.0 as *mut Vec<HWND>);
-                let mut buf = [0u16; 128];
-                let len = GetClassNameW(hwnd, &mut buf);
-                if len > 0 {
-                    let cls = String::from_utf16_lossy(&buf[..len as usize]);
-                    if cls == "Shell_SecondaryTrayWnd" && !vec.contains(&hwnd) {
-                        vec.push(hwnd);
-                    }
-                }
-                BOOL(1)
+                crate::diagnostics::guard_ffi(
+                    "taskbar_hide::enum_sec_secondary",
+                    || BOOL(1),
+                    || {
+                        let vec = &mut *(lparam.0 as *mut Vec<HWND>);
+                        let mut buf = [0u16; 128];
+                        let len = GetClassNameW(hwnd, &mut buf);
+                        if len > 0 {
+                            let safe_len = (len as usize).min(buf.len());
+                            let cls = String::from_utf16_lossy(&buf[..safe_len]);
+                            if cls == "Shell_SecondaryTrayWnd" && !vec.contains(&hwnd) {
+                                vec.push(hwnd);
+                            }
+                        }
+                        BOOL(1)
+                    },
+                )
             }
             let _ = EnumWindows(Some(enum_sec), LPARAM((&mut result as *mut Vec<HWND>) as isize));
         }
@@ -299,16 +306,23 @@ impl TaskbarHider {
             }
 
             unsafe extern "system" fn enum_sec(hwnd: HWND, lparam: LPARAM) -> BOOL {
-                let vec = &mut *(lparam.0 as *mut Vec<HWND>);
-                let mut buf = [0u16; 128];
-                let len = GetClassNameW(hwnd, &mut buf);
-                if len > 0 {
-                    let cls = String::from_utf16_lossy(&buf[..len as usize]);
-                    if cls == "Shell_SecondaryTrayWnd" && !vec.contains(&hwnd) {
-                        vec.push(hwnd);
-                    }
-                }
-                BOOL(1)
+                crate::diagnostics::guard_ffi(
+                    "taskbar_hide::enum_sec_secondary",
+                    || BOOL(1),
+                    || {
+                        let vec = &mut *(lparam.0 as *mut Vec<HWND>);
+                        let mut buf = [0u16; 128];
+                        let len = GetClassNameW(hwnd, &mut buf);
+                        if len > 0 {
+                            let safe_len = (len as usize).min(buf.len());
+                            let cls = String::from_utf16_lossy(&buf[..safe_len]);
+                            if cls == "Shell_SecondaryTrayWnd" && !vec.contains(&hwnd) {
+                                vec.push(hwnd);
+                            }
+                        }
+                        BOOL(1)
+                    },
+                )
             }
             let _ = EnumWindows(Some(enum_sec), LPARAM((&mut result as *mut Vec<HWND>) as isize));
         }
@@ -369,15 +383,21 @@ impl TaskbarHider {
                 _rc: *mut RECT,
                 lp: LPARAM,
             ) -> BOOL {
-                let vec = &mut *(lp.0 as *mut Vec<MONITORINFO>);
-                let mut mi = MONITORINFO {
-                    cbSize: size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                    vec.push(mi);
-                }
-                BOOL(1)
+                crate::diagnostics::guard_ffi(
+                    "taskbar_hide::query_all_monitors_cb",
+                    || BOOL(1),
+                    || {
+                        let vec = &mut *(lp.0 as *mut Vec<MONITORINFO>);
+                        let mut mi = MONITORINFO {
+                            cbSize: size_of::<MONITORINFO>() as u32,
+                            ..Default::default()
+                        };
+                        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                            vec.push(mi);
+                        }
+                        BOOL(1)
+                    },
+                )
             }
             let _ = EnumDisplayMonitors(
                 None,
@@ -931,11 +951,12 @@ impl TaskbarHider {
 
     unsafe fn reveal_taskbar_windows() {
         Self::uncloak_taskbar_windows();
-        for hw in Self::collect_taskbar_hwnds() {
+        let hws = Self::collect_taskbar_hwnds();
+        for &hw in &hws {
             if IsHungAppWindow(hw).as_bool() {
                 continue;
             }
-            let _ = SetWindowRgn(hw, None, false);
+            let _ = SetWindowRgn(hw, None, true);
             let _ = ShowWindowAsync(hw, SW_SHOWNA);
             let _ = SetWindowPos(
                 hw,
@@ -971,6 +992,39 @@ impl TaskbarHider {
                     120,
                     Some(&mut res),
                 );
+                // `ShowWindowAsync` / `SWP_ASYNCWINDOWPOS` post to Explorer's queue and return
+                // BEFORE `IsWindowVisible(Shell_TrayWnd)` flips true! Wait briefly for Explorer
+                // to process the show (with synchronous `ShowWindow` fallback if still hidden
+                // and responsive) so `restore_on_exit` NEVER falsely restarts `explorer.exe` and
+                // closes the user's open File Explorer windows.
+                let wait_start = std::time::Instant::now();
+                let mut tried_sync = false;
+                while !IsWindowVisible(main_hw).as_bool()
+                    && wait_start.elapsed() < std::time::Duration::from_millis(240)
+                {
+                    if !tried_sync
+                        && wait_start.elapsed() >= std::time::Duration::from_millis(45)
+                        && !IsHungAppWindow(main_hw).as_bool()
+                    {
+                        tried_sync = true;
+                        for &hw in &hws {
+                            if !IsHungAppWindow(hw).as_bool() {
+                                let _ = ShowWindow(hw, SW_SHOWNA);
+                                let _ = SetWindowPos(
+                                    hw,
+                                    Some(HWND_TOPMOST),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                                );
+                            }
+                        }
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                }
             }
         }
     }
@@ -1048,6 +1102,13 @@ impl TaskbarHider {
         unsafe {
             let mut list: Vec<(HWND, RECT)> = Vec::new();
             unsafe extern "system" fn enum_zoomed(hwnd: HWND, lp: LPARAM) -> BOOL {
+                crate::diagnostics::guard_ffi(
+                    "taskbar_hide::enum_zoomed",
+                    || BOOL(1),
+                    || enum_zoomed_inner(hwnd, lp),
+                )
+            }
+            unsafe fn enum_zoomed_inner(hwnd: HWND, lp: LPARAM) -> BOOL {
                 let out = &mut *(lp.0 as *mut Vec<(HWND, RECT)>);
                 if !IsWindowVisible(hwnd).as_bool()
                     || IsIconic(hwnd).as_bool()
@@ -1260,10 +1321,52 @@ impl TaskbarHider {
 struct MaxCheckCtx {
     primary_mon: HMONITOR,
     mon_rect: RECT,
+    strict_desktop_cover: bool,
     found_maximized: bool,
 }
 
-pub fn has_maximized_or_fullscreen_on_monitor(target_mon_rect: RECT) -> bool {
+/// Pure classifier determining whether an opaque visible window rect covers a monitor.
+/// - When `strict_desktop_cover == false` (Taskbar Smart Auto-Hide): `IsZoomed`, full-monitor
+///   enclosure, or `>= 80%` intersection area triggers auto-hide.
+/// - When `strict_desktop_cover == true` (Desktop Widgets & Live Wallpaper — Issue #21):
+///   ONLY true maximized (`IsZoomed`) or near-total borderless coverage (`>= 95%` intersection
+///   area) counts as covering the desktop, so resizing a floating window to ~75%–90% NEVER
+///   freezes still-visible widgets or wallpapers!
+#[inline]
+pub(crate) fn window_covers_monitor_area(
+    win_rect: RECT,
+    mon_rect: RECT,
+    is_zoomed: bool,
+    strict_desktop_cover: bool,
+) -> bool {
+    if is_zoomed {
+        return true;
+    }
+    if win_rect.left <= mon_rect.left
+        && win_rect.top <= mon_rect.top
+        && win_rect.right >= mon_rect.right
+        && win_rect.bottom >= mon_rect.bottom
+    {
+        return true;
+    }
+    let il = win_rect.left.max(mon_rect.left);
+    let it = win_rect.top.max(mon_rect.top);
+    let ir = win_rect.right.min(mon_rect.right);
+    let ib = win_rect.bottom.min(mon_rect.bottom);
+    let iw = (ir - il).max(0) as i64;
+    let ih = (ib - it).max(0) as i64;
+    let inter_area = iw * ih;
+    let mon_w = (mon_rect.right - mon_rect.left).max(1) as i64;
+    let mon_h = (mon_rect.bottom - mon_rect.top).max(1) as i64;
+    let mon_area = mon_w * mon_h;
+    if strict_desktop_cover {
+        inter_area * 100 >= mon_area * 95
+    } else {
+        inter_area * 10 >= mon_area * 8
+    }
+}
+
+fn check_monitor_covered(target_mon_rect: RECT, strict_desktop_cover: bool) -> bool {
     unsafe {
         let cx = target_mon_rect.left + (target_mon_rect.right - target_mon_rect.left) / 2;
         let cy = target_mon_rect.top + (target_mon_rect.bottom - target_mon_rect.top) / 2;
@@ -1292,6 +1395,7 @@ pub fn has_maximized_or_fullscreen_on_monitor(target_mon_rect: RECT) -> bool {
         let mut ctx = MaxCheckCtx {
             primary_mon: target_mon,
             mon_rect: target_mon_rect,
+            strict_desktop_cover,
             found_maximized: false,
         };
         let _ = EnumWindows(
@@ -1300,6 +1404,18 @@ pub fn has_maximized_or_fullscreen_on_monitor(target_mon_rect: RECT) -> bool {
         );
         ctx.found_maximized
     }
+}
+
+pub fn has_maximized_or_fullscreen_on_monitor(target_mon_rect: RECT) -> bool {
+    check_monitor_covered(target_mon_rect, false)
+}
+
+/// Strict per-monitor desktop coverage check for Desktop Widgets & Live Wallpapers (Issue #21):
+/// uses visible DWM extended frame bounds (excluding invisible drop-shadow borders) and requires
+/// `IsZoomed` or `>= 95%` monitor area coverage so normal ~75%–90% resized windows never freeze
+/// visible desktop widgets or wallpapers.
+pub fn is_monitor_covered_for_desktop(target_mon_rect: RECT) -> bool {
+    check_monitor_covered(target_mon_rect, true)
 }
 
 pub fn has_maximized_or_fullscreen_window() -> bool {
@@ -1322,6 +1438,14 @@ pub fn has_maximized_or_fullscreen_window() -> bool {
 }
 
 unsafe extern "system" fn enum_max_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    crate::diagnostics::guard_ffi(
+        "taskbar_hide::enum_max_proc",
+        || BOOL(1),
+        || enum_max_proc_inner(hwnd, lparam),
+    )
+}
+
+unsafe fn enum_max_proc_inner(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let ctx = &mut *(lparam.0 as *mut MaxCheckCtx);
 
     if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
@@ -1370,6 +1494,10 @@ unsafe extern "system" fn enum_max_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
                 | "AutumnSettingsWnd"
                 | "AutumnDesktopWidgetsWnd"
                 | "AutumnVideoWallpaperWnd"
+                | "AutumnDeckDynamicNotchWnd"
+                | "AutumnTrayOverflowFrontWnd"
+                | "AutumnEdgeLightWnd"
+                | "AutumnPrivacyCloakWnd"
                 | "Windows.UI.Core.CoreWindow"
                 | "ForegroundStaging"
                 | "ApplicationManager_DesktopShellWindow"
@@ -1419,34 +1547,171 @@ unsafe extern "system" fn enum_max_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
 
-    if IsZoomed(hwnd).as_bool() {
+    let is_zoomed = IsZoomed(hwnd).as_bool();
+    if is_zoomed {
         ctx.found_maximized = true;
         return BOOL(0);
     }
 
     let mut r = RECT::default();
-    if GetWindowRect(hwnd, &mut r).is_ok() {
-        if r.left <= ctx.mon_rect.left
-            && r.top <= ctx.mon_rect.top
-            && r.right >= ctx.mon_rect.right
-            && r.bottom >= ctx.mon_rect.bottom
-        {
-            ctx.found_maximized = true;
-            return BOOL(0);
-        }
+    let got_rect = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        (&mut r as *mut RECT) as *mut _,
+        size_of::<RECT>() as u32,
+    )
+    .is_ok()
+        || GetWindowRect(hwnd, &mut r).is_ok();
+    if got_rect && window_covers_monitor_area(r, ctx.mon_rect, is_zoomed, ctx.strict_desktop_cover) {
+        ctx.found_maximized = true;
+        return BOOL(0);
+    }
 
-        let w = (r.right - r.left).max(0) as i64;
-        let h = (r.bottom - r.top).max(0) as i64;
-        let win_area = w * h;
-        let mon_w = (ctx.mon_rect.right - ctx.mon_rect.left).max(1) as i64;
-        let mon_h = (ctx.mon_rect.bottom - ctx.mon_rect.top).max(1) as i64;
-        let mon_area = mon_w * mon_h;
-        if win_area * 10 >= mon_area * 8 {
-            ctx.found_maximized = true;
-            return BOOL(0);
+    BOOL(1)
+}
+
+struct OverlapCheckCtx {
+    target: RECT,
+    found: bool,
+}
+
+/// Returns `true` when any visible, non-cloaked, non-minimized normal app window on the active
+/// Virtual Desktop actually overlaps `target_rect` (at least 16x12 px inside its DWM extended
+/// frame bounds). Maximized windows stopped cleanly above a reserved dock work area have 0px
+/// overlap and return `false`.
+pub fn has_app_window_overlapping_rect(target_rect: RECT) -> bool {
+    if target_rect.right - target_rect.left < 8 || target_rect.bottom - target_rect.top < 8 {
+        return false;
+    }
+    unsafe {
+        let mut ctx = OverlapCheckCtx {
+            target: target_rect,
+            found: false,
+        };
+        let _ = EnumWindows(
+            Some(enum_overlap_proc),
+            LPARAM((&mut ctx as *mut OverlapCheckCtx) as isize),
+        );
+        ctx.found
+    }
+}
+
+unsafe extern "system" fn enum_overlap_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    crate::diagnostics::guard_ffi(
+        "taskbar_hide::enum_overlap_proc",
+        || BOOL(1),
+        || enum_overlap_proc_inner(hwnd, lparam),
+    )
+}
+
+unsafe fn enum_overlap_proc_inner(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut OverlapCheckCtx);
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    let mut buf = [0u16; 128];
+    let len = GetClassNameW(hwnd, &mut buf);
+    if len > 0 {
+        let cls = String::from_utf16_lossy(&buf[..len as usize]);
+        if cls == "Progman" || cls == "WorkerW" {
+            let def_w = to_wide("SHELLDLL_DefView");
+            if let Ok(dv) = windows::Win32::UI::WindowsAndMessaging::FindWindowExW(
+                Some(hwnd),
+                None,
+                PCWSTR(def_w.as_ptr()),
+                PCWSTR::null(),
+            ) {
+                if !dv.0.is_null() {
+                    return BOOL(0);
+                }
+            }
+            if cls == "Progman" {
+                return BOOL(0);
+            }
+            return BOOL(1);
+        }
+        if matches!(
+            cls.as_str(),
+            "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "RainmeterMeterWindow"
+                | "AutumnDeckHiddenWnd"
+                | "AutumnDeckGlassWnd"
+                | "AutumnDeckBlurWnd"
+                | "AutumnDeckGlassAcrylicWnd"
+                | "AutumnCleanTopBarWnd"
+                | "AutumnTopPopoverWnd"
+                | "AutumnMacDockWnd"
+                | "AutumnDockThumbWnd"
+                | "AutumnTaskbarHiddenWnd"
+                | "AutumnTaskbarGlassWnd"
+                | "AutumnTaskbarBlurWnd"
+                | "AutumnDesktopWidgetsWnd"
+                | "AutumnVideoWallpaperWnd"
+                | "AutumnDeckDynamicNotchWnd"
+                | "AutumnTrayOverflowFrontWnd"
+                | "AutumnEdgeLightWnd"
+                | "AutumnPrivacyCloakWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "ForegroundStaging"
+                | "ApplicationManager_DesktopShellWindow"
+                | "DummyDwmListenerWindow"
+                | "XamlExplorerHostIslandWindow"
+                | "TopLevelWindowForOverflowXamlIsland"
+        ) {
+            return BOOL(1);
         }
     }
 
+    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+        return BOOL(1);
+    }
+    if (ex_style & (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0)) != 0 {
+        return BOOL(1);
+    }
+    if (ex_style & WS_EX_APPWINDOW.0) == 0 {
+        if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+            if !owner.0.is_null() {
+                return BOOL(1);
+            }
+        }
+    }
+
+    let mut cloaked: u32 = 0;
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        (&mut cloaked as *mut u32) as *mut _,
+        size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
+    {
+        return BOOL(1);
+    }
+    if GetWindowTextLengthW(hwnd) <= 0 {
+        return BOOL(1);
+    }
+
+    let mut r = RECT::default();
+    let got_rect = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        (&mut r as *mut RECT) as *mut _,
+        size_of::<RECT>() as u32,
+    )
+    .is_ok()
+        || GetWindowRect(hwnd, &mut r).is_ok();
+    if got_rect {
+        let ow = r.right.min(ctx.target.right) - r.left.max(ctx.target.left);
+        let oh = r.bottom.min(ctx.target.bottom) - r.top.max(ctx.target.top);
+        if ow >= 16 && oh >= 12 {
+            ctx.found = true;
+            return BOOL(0);
+        }
+    }
     BOOL(1)
 }
 
@@ -1530,6 +1795,13 @@ fn is_shell_or_desktop_class(cls: &str) -> bool {
             | "AutumnDesktopWidgetsWnd"
             | "AutumnVideoWallpaperWnd"
             | "AutumnMacDockWnd"
+            | "AutumnCleanTopBarWnd"
+            | "AutumnTopPopoverWnd"
+            | "AutumnDockThumbWnd"
+            | "AutumnDeckDynamicNotchWnd"
+            | "AutumnTrayOverflowFrontWnd"
+            | "AutumnEdgeLightWnd"
+            | "AutumnPrivacyCloakWnd"
             | "AutumnDeckSettingsWnd"
             | "AutumnDeckHiddenWnd"
             | "AutumnTaskbarSettingsWnd"
@@ -1716,5 +1988,28 @@ mod tests {
                 assert!(r.top >= mon.top && r.bottom <= mon.bottom);
             }
         }
+    }
+
+    #[test]
+    fn issue21_strict_desktop_cover_allows_75_to_90_pct_windows_and_blocks_zoomed_or_full() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        // ~75% window (1660x935 = 74.8%) and ~85% window (1770x995 = 84.9%) and ~90% window (1824x1026 = 90.3%)
+        let w75 = RECT { left: 130, top: 70, right: 1790, bottom: 1005 };
+        let w85 = RECT { left: 75, top: 40, right: 1845, bottom: 1035 };
+        let w90 = RECT { left: 48, top: 27, right: 1872, bottom: 1053 };
+        let w96 = RECT { left: 20, top: 10, right: 1900, bottom: 1070 }; // 1880*1060 / (1920*1080) = 96.1%
+
+        // Strict desktop cover (Widgets & Live Wallpapers): NEVER freezes on 75% / 85% / 90% floating windows!
+        assert!(!window_covers_monitor_area(w75, mon, false, true));
+        assert!(!window_covers_monitor_area(w85, mon, false, true));
+        assert!(!window_covers_monitor_area(w90, mon, false, true));
+        // True maximized (IsZoomed) or >= 95% borderless fullscreen DOES cover that monitor
+        assert!(window_covers_monitor_area(w75, mon, true, true));
+        assert!(window_covers_monitor_area(w96, mon, false, true));
+        assert!(window_covers_monitor_area(mon, mon, false, true));
+
+        // Taskbar auto-hide (strict=false) preserves >= 80% threshold while still ignoring 75%
+        assert!(!window_covers_monitor_area(w75, mon, false, false));
+        assert!(window_covers_monitor_area(w85, mon, false, false));
     }
 }

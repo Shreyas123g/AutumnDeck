@@ -26,7 +26,8 @@ use crate::config::{AppConfig, ClockElemTransform, MusicStyle, TaskbarVizStyle};
 use crate::desktop_widgets::{
     begin_elem_xf_slot, create_linear_grad, current_active_elem_tr, draw_shadowed_text,
     elem_col_rgba, end_elem_xf_slot, grad_endpoints_for_rect, make_elem_brush, make_resolved_tf,
-    make_resolved_tf_named, record_elem_box_slot, resolve_card_plate_colors,
+    make_resolved_tf_named, make_resolved_tf_single_line, record_elem_box_slot,
+    resolve_card_plate_colors,
     resolve_elem_grad_colors, rgba_u8, rim_gradient_stops, ClockElemBox, FgKeyHasher,
     WidgetFgCacheSlot, WidgetHitZone, PT_TO_PX,
 };
@@ -195,6 +196,17 @@ pub fn music_logical_size(cfg: &AppConfig) -> (f32, f32) {
         MusicStyle::CarbonSteelDeck => (416.0, 112.0),
         MusicStyle::GoldenHourAudio => (416.0, 112.0),
         MusicStyle::DynamicIslandCapsule => (444.0, 74.0),
+        s if s.kinetic_variant().is_some() => {
+            if let Some(kv) = s.kinetic_variant() { kv.logical_size() } else { (410.0, 92.0) }
+        }
+        s if s.flagship_theme().is_some() => {
+            if let Some(ft) = s.flagship_theme() {
+                crate::flagship_widgets::flagship_music_logical_size(ft)
+            } else {
+                (410.0, 92.0)
+            }
+        }
+        s if s.dot_matrix_finish().is_some() => (288.0, 178.0),
         s if s.horology_theme().is_some() => (424.0, 118.0),
         _ => (410.0, 92.0),
     }
@@ -226,6 +238,21 @@ fn music_button_layout(style: MusicStyle) -> [(f32, f32, f32); 3] {
         MusicStyle::GlacierIceAudio => [(304.0, 74.0, 13.0), (344.0, 74.0, 16.0), (384.0, 74.0, 13.0)],
         MusicStyle::CarbonSteelDeck => [(304.0, 74.0, 13.0), (344.0, 74.0, 16.0), (384.0, 74.0, 13.0)],
         MusicStyle::GoldenHourAudio => [(304.0, 74.0, 13.0), (344.0, 74.0, 16.0), (384.0, 74.0, 13.0)],
+        s if s.kinetic_variant().is_some() => {
+            if let Some(kv) = s.kinetic_variant() {
+                kv.button_layout_3()
+            } else {
+                [(308.0, 46.0, 16.0), (348.0, 46.0, 20.0), (388.0, 46.0, 16.0)]
+            }
+        }
+        s if s.flagship_theme().is_some() => {
+            if let Some(ft) = s.flagship_theme() {
+                crate::flagship_widgets::flagship_music_button_layout(ft)
+            } else {
+                [(308.0, 46.0, 16.0), (348.0, 46.0, 20.0), (388.0, 46.0, 16.0)]
+            }
+        }
+        s if s.dot_matrix_finish().is_some() => [(96.0, 148.0, 15.0), (144.0, 148.0, 19.0), (192.0, 148.0, 15.0)],
         s if s.horology_theme().is_some() => [(306.0, 82.0, 13.0), (346.0, 82.0, 16.5), (386.0, 82.0, 13.0)],
         _ => [(308.0, 46.0, 16.0), (348.0, 46.0, 20.0), (388.0, 46.0, 16.0)],
     }
@@ -758,15 +785,22 @@ unsafe fn draw_m_text(
 ) {
     let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     let h = (rect.bottom - rect.top).abs().max(8.0);
-    let clip_rc = D2D_RECT_F {
-        left: rect.left,
-        top: rect.top - h * 1.5,
-        right: rect.right,
-        bottom: rect.bottom + h * 1.5,
-    };
-    rt.PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    draw_shadowed_text(rt, txt, tf, rect, br, sh, sh_off, false);
-    rt.PopAxisAlignedClip();
+    let clip_ok = crate::desktop_widgets::current_active_elem_tr()
+        .map(|tr| tr.font_scale_pct <= 100 && tr.scale_pct <= 100 && tr.rot_deg == 0)
+        .unwrap_or(true);
+    if clip_ok {
+        let clip_rc = D2D_RECT_F {
+            left: rect.left,
+            top: rect.top - h * 1.5,
+            right: rect.right,
+            bottom: rect.bottom + h * 1.5,
+        };
+        rt.PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        draw_shadowed_text(rt, txt, tf, rect, br, sh, sh_off, false);
+        rt.PopAxisAlignedClip();
+    } else {
+        draw_shadowed_text(rt, txt, tf, rect, br, sh, sh_off, false);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -898,9 +932,10 @@ unsafe fn draw_music_custom_styles(
     let a_fs = fs * (tr2.font_scale_pct as f32 / 100.0).clamp(0.50, 2.20);
 
     let tf_badge = if cfg.music_show_badge {
-        make_resolved_tf(
+        make_resolved_tf_single_line(
             dw,
             custom_fonts,
+            "",
             &[w!("Cascadia Mono"), w!("SF Pro Display"), w!("Segoe UI")],
             7.5 * PT_TO_PX * s * fs,
             DWRITE_FONT_WEIGHT_BOLD,
@@ -911,7 +946,7 @@ unsafe fn draw_music_custom_styles(
         None
     };
     let tf_title = if cfg.music_show_title {
-        make_resolved_tf_named(
+        make_resolved_tf_single_line(
             dw,
             custom_fonts,
             t_fnt,
@@ -925,7 +960,7 @@ unsafe fn draw_music_custom_styles(
         None
     };
     let tf_art = if cfg.music_show_artist {
-        make_resolved_tf_named(
+        make_resolved_tf_single_line(
             dw,
             custom_fonts,
             a_fnt,
@@ -2834,8 +2869,12 @@ unsafe fn draw_music_custom_styles(
             draw_music_transport(rt, d2d, x, y, s, layout, sq_btn, pal, media, hover, br_cream.as_ref());
         }
 
+        dot_m if dot_m.dot_matrix_finish().is_some() || dot_m.flagship_theme().is_some() => {
+            return true;
+        }
+
         horo_m if horo_m.horology_theme().is_some() => {
-            let ht = horo_m.horology_theme().unwrap();
+            let Some(ht) = horo_m.horology_theme() else { return false; };
             let custom_acc = if cfg.music_use_custom_color || cfg.music_match_wallpaper {
                 Some(crate::theme::rgb_to_u32(pal.accent))
             } else {
@@ -3500,9 +3539,16 @@ pub unsafe fn draw_music_widget_with_viz_cached(
                 | MusicStyle::GoldenHourAudio
         );
 
+    let is_idle_motion = cfg.widgets_live_material && cfg.music_style.has_idle_motion();
     let is_decaying_tail = cfg.music_style == MusicStyle::DynamicIslandCapsule
         && raw_sum > 0.002;
-    if has_audio || media.is_playing || is_pbr_anim || is_decaying_tail {
+    let (lw, lh) = music_logical_size(cfg);
+    let w = lw * s;
+    let h = lh * s;
+    let max_elem_pad =
+        crate::desktop_widgets::widget_transform_margin(w, h, &cfg.music_elem_transforms, s)
+            + ((cfg.music_font_scale_pct as f32 / 100.0) - 1.0).max(0.0) * 44.0 * s;
+    if has_audio || media.is_playing || is_pbr_anim || is_idle_motion || is_decaying_tail || max_elem_pad > 72.0 * s {
         draw_music_widget_with_boxes_inner(
             rt, dw, d2d, custom_fonts, x, y, s, cfg, media, bands, cover_bmp, hover, fx_viz,
             None, false, true,
@@ -3511,10 +3557,8 @@ pub unsafe fn draw_music_widget_with_viz_cached(
     }
 
     let pal = music_effective_palette(cfg);
-    let (lw, lh) = music_logical_size(cfg);
-    let w = lw * s;
-    let h = lh * s;
     let key = music_fg_key(s, cfg, &pal, media, cover_bmp, hover, custom_fonts.is_some());
+    let music_pad = (if cfg.music_show_plate { 28.0 * s } else { 64.0 * s } + max_elem_pad).min(128.0 * s);
     let is_std = matches!(
         cfg.music_style,
         MusicStyle::Sanctuary
@@ -3557,7 +3601,7 @@ pub unsafe fn draw_music_widget_with_viz_cached(
             true,
         );
         end_elem_xf_slot(rt, g);
-        fg_cache.draw_cached(rt, cache_gen, key, x, y, w, h, 14.0 * s, |fg_rt| {
+        fg_cache.draw_cached(rt, cache_gen, key, x, y, w, h, music_pad, |fg_rt| {
             draw_music_widget_with_boxes_inner(
                 fg_rt, dw, d2d, custom_fonts, x, y, s, cfg, media, bands, cover_bmp, hover,
                 fx_viz, None, true, false,
@@ -3565,14 +3609,14 @@ pub unsafe fn draw_music_widget_with_viz_cached(
         });
     } else if is_std {
         draw_music_standard_plate(rt, d2d, x, y, s, cfg, &pal, fx_viz, true);
-        fg_cache.draw_cached(rt, cache_gen, key, x, y, w, h, 14.0 * s, |fg_rt| {
+        fg_cache.draw_cached(rt, cache_gen, key, x, y, w, h, music_pad, |fg_rt| {
             draw_music_widget_with_boxes_inner(
                 fg_rt, dw, d2d, custom_fonts, x, y, s, cfg, media, bands, cover_bmp, hover,
                 fx_viz, None, true, false,
             );
         });
     } else {
-        fg_cache.draw_cached(rt, cache_gen, key, x, y, w, h, 14.0 * s, |fg_rt| {
+        fg_cache.draw_cached(rt, cache_gen, key, x, y, w, h, music_pad, |fg_rt| {
             draw_music_widget_with_boxes_inner(
                 fg_rt, dw, d2d, custom_fonts, x, y, s, cfg, media, bands, cover_bmp, hover,
                 fx_viz, None, false, false,
@@ -3688,11 +3732,73 @@ unsafe fn draw_music_widget_with_boxes_inner(
         );
         return;
     }
-    let anim_t = if has_audio && media.is_playing {
+    let anim_t = if (has_audio && media.is_playing)
+        || (cfg.widgets_live_material && cfg.music_style.has_idle_motion())
+    {
         MUSIC_EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs_f32()
     } else {
         0.0
     };
+    if let Some(kv) = cfg.music_style.kinetic_variant() {
+        crate::kinetic_widgets::draw_kinetic_music(
+            rt,
+            dw,
+            custom_fonts,
+            x,
+            y,
+            s,
+            cfg,
+            kv,
+            media,
+            cover_bmp,
+            &eff_bands,
+            hover,
+            out_boxes,
+            fx_viz,
+        );
+        return;
+    }
+    if let Some(ft) = cfg.music_style.flagship_theme() {
+        crate::flagship_widgets::draw_flagship_music(
+            rt,
+            dw,
+            custom_fonts,
+            x,
+            y,
+            s,
+            cfg,
+            ft,
+            media,
+            cover_bmp,
+            &eff_bands,
+            hover,
+            out_boxes,
+            fx_viz,
+        );
+        return;
+    }
+    if let Some(fin) = cfg.music_style.dot_matrix_finish() {
+        crate::dot_matrix_widgets::draw_dot_matrix_music(
+            rt,
+            dw,
+            d2d,
+            custom_fonts,
+            x,
+            y,
+            s,
+            cfg,
+            fin,
+            media,
+            &eff_bands,
+            has_audio,
+            anim_t,
+            cover_bmp,
+            hover,
+            fx_viz,
+            out_boxes,
+        );
+        return;
+    }
     if draw_music_custom_styles(
         rt,
         dw,
@@ -4000,7 +4106,7 @@ unsafe fn draw_music_widget_with_boxes_inner(
         let t_fnt = if !cfg.music_elem_fonts[1].is_empty() { &cfg.music_elem_fonts[1] } else { &cfg.music_font_title };
         let t_fs = fs * (tr_tit.font_scale_pct as f32 / 100.0).clamp(0.50, 2.20);
         if show_bdg {
-            let tf_badge = make_resolved_tf_named(
+            let tf_badge = make_resolved_tf_single_line(
                 dw,
                 custom_fonts,
                 t_fnt,
@@ -4016,7 +4122,7 @@ unsafe fn draw_music_widget_with_boxes_inner(
             }
         }
         if show_tit {
-            let tf_title = make_resolved_tf_named(
+            let tf_title = make_resolved_tf_single_line(
                 dw,
                 custom_fonts,
                 t_fnt,
@@ -4047,7 +4153,7 @@ unsafe fn draw_music_widget_with_boxes_inner(
         );
         let a_fnt = if !cfg.music_elem_fonts[2].is_empty() { &cfg.music_elem_fonts[2] } else { &cfg.music_font_artist };
         let a_fs = fs * (tr_art.font_scale_pct as f32 / 100.0).clamp(0.50, 2.20);
-        let tf_art = make_resolved_tf_named(
+        let tf_art = make_resolved_tf_single_line(
             dw,
             custom_fonts,
             a_fnt,
@@ -4342,6 +4448,13 @@ fn cc_fg_key(
         _ => 0,
     };
     h.mix_u64(cc_hov_id as u64);
+    let cc_press_id: u32 = match crate::kinetic_widgets::kinetic_pressed_zone() {
+        WidgetHitZone::CcTile(i, sub) => 10 + (i as u32) * 2 + u32::from(sub),
+        WidgetHitZone::CcMuteBtn => 42,
+        _ => 0,
+    };
+    h.mix_u64(cc_press_id as u64);
+    h.mix_u64(crate::kinetic_widgets::kinetic_cc_optimistic_mask() as u64);
     h.mix_u64(bright_t_override.map(|v| (v.to_bits() as u64) | (1u64 << 32)).unwrap_or(0));
     h.mix_u64(
         vol_t_override
@@ -4376,20 +4489,28 @@ pub unsafe fn draw_control_center_widget_live_with_viz_cached(
     if cfg.is_cc_all_elements_off() {
         return;
     }
-    let has_live_fx = fx_viz
-        .map(|v| {
-            v.hover_mix > 0.004
-                || v.hover_active
-                || v.ripples.iter().any(|r| r.active)
-                || (cfg.widgets_live_material
-                    && v.phase > 0.0001
-                    && crate::config::cc_style_horology(cfg.cc_tile_style)
-                        .map(|ht| ht.has_idle_motion())
-                        .unwrap_or(false))
-        })
-        .unwrap_or(false);
-    let max_elem_pad = crate::desktop_widgets::elem_transforms_pad(&cfg.cc_elem_transforms, s);
-    if has_live_fx || max_elem_pad > 64.0 * s {
+    let has_idle_motion = cfg.widgets_live_material
+        && crate::config::cc_style_has_idle_motion(cfg.cc_tile_style);
+    let has_live_fx = has_idle_motion
+        || fx_viz
+            .map(|v| {
+                v.hover_mix > 0.004
+                    || v.hover_active
+                    || v.ripples.iter().any(|r| r.active)
+            })
+            .unwrap_or(false);
+    let has_switch_fx = crate::kinetic_widgets::has_active_kinetic_cc_anim()
+        || matches!(
+            crate::kinetic_widgets::kinetic_pressed_zone(),
+            WidgetHitZone::CcTile(_, _) | WidgetHitZone::CcMuteBtn
+        );
+    let max_elem_pad = crate::desktop_widgets::widget_transform_margin(
+        388.0 * s,
+        298.0 * s,
+        &cfg.cc_elem_transforms,
+        s,
+    ) + ((cfg.cc_font_scale_pct as f32 / 100.0) - 1.0).max(0.0) * 40.0 * s;
+    if has_live_fx || has_switch_fx || max_elem_pad > 72.0 * s {
         draw_control_center_widget_live_with_viz(
             rt,
             dw,
@@ -4420,7 +4541,7 @@ pub unsafe fn draw_control_center_widget_live_with_viz_cached(
         vol_t_override,
         custom_fonts.is_some(),
     );
-    let pad = (18.0 * s + max_elem_pad).min(80.0 * s);
+    let pad = (28.0 * s + max_elem_pad).min(128.0 * s);
     fg_cache.draw_cached(rt, cache_gen, key, x, y, 388.0 * s, 298.0 * s, pad, |fg_rt| {
         draw_control_center_widget_live_with_viz(
             fg_rt,
@@ -4478,6 +4599,67 @@ pub unsafe fn draw_control_center_widget_with_boxes(
         *boxes = [ClockElemBox::default(); 6];
     }
     if cfg.is_cc_all_elements_off() {
+        return;
+    }
+    if let Some(kv) = crate::config::cc_style_kinetic(cfg.cc_tile_style) {
+        crate::kinetic_widgets::draw_kinetic_cc(
+            rt,
+            dw,
+            custom_fonts,
+            x,
+            y,
+            s,
+            cfg,
+            kv,
+            cc,
+            scroll_y,
+            hover,
+            bright_t_override,
+            vol_t_override,
+            out_boxes,
+            fx_viz,
+        );
+        return;
+    }
+    if let Some(ft) = crate::config::cc_style_flagship(cfg.cc_tile_style) {
+        crate::flagship_widgets::draw_flagship_cc(
+            rt,
+            dw,
+            custom_fonts,
+            x,
+            y,
+            s,
+            cfg,
+            ft,
+            cc,
+            scroll_y,
+            hover,
+            bright_t_override,
+            vol_t_override,
+            out_boxes,
+            fx_viz,
+        );
+        return;
+    }
+    if let Some(fin) = crate::config::cc_style_dot_matrix(cfg.cc_tile_style) {
+        crate::dot_matrix_widgets::draw_dot_matrix_cc(
+            rt,
+            dw,
+            d2d,
+            custom_fonts,
+            x,
+            y,
+            s,
+            cfg,
+            fin,
+            cc,
+            scroll_y,
+            hover,
+            bright_t_override,
+            vol_t_override,
+            fx_viz,
+            out_boxes,
+        );
         return;
     }
     let w = 388.0 * s;
@@ -4725,7 +4907,7 @@ pub unsafe fn draw_control_center_widget_with_boxes(
 
     let lbl_fnt = if !cfg.cc_elem_fonts[0].is_empty() { &cfg.cc_elem_fonts[0] } else { &cfg.cc_font_label };
     let lbl_fs = fs * (tr_tiles.font_scale_pct as f32 / 100.0).clamp(0.50, 2.20);
-    let tf_lbl = make_resolved_tf_named(
+    let tf_lbl = make_resolved_tf_single_line(
         dw,
         custom_fonts,
         lbl_fnt,
@@ -4737,7 +4919,7 @@ pub unsafe fn draw_control_center_widget_with_boxes(
     );
     let brt_fnt = if !cfg.cc_elem_fonts[1].is_empty() { &cfg.cc_elem_fonts[1] } else { &cfg.cc_font_val };
     let brt_fs = fs * (tr_brt.font_scale_pct as f32 / 100.0).clamp(0.50, 2.20);
-    let tf_val_brt = make_resolved_tf_named(
+    let tf_val_brt = make_resolved_tf_single_line(
         dw,
         custom_fonts,
         brt_fnt,
@@ -4749,7 +4931,7 @@ pub unsafe fn draw_control_center_widget_with_boxes(
     );
     let vol_fnt = if !cfg.cc_elem_fonts[2].is_empty() { &cfg.cc_elem_fonts[2] } else { &cfg.cc_font_val };
     let vol_fs = fs * (tr_vol.font_scale_pct as f32 / 100.0).clamp(0.50, 2.20);
-    let tf_val_vol = make_resolved_tf_named(
+    let tf_val_vol = make_resolved_tf_single_line(
         dw,
         custom_fonts,
         vol_fnt,

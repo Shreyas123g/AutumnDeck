@@ -550,7 +550,8 @@ impl InteractiveThemeState {
             }
             LiveWallpaperTheme::InteractiveSolarOrrery
             | LiveWallpaperTheme::ConstellationStarAtlas
-            | LiveWallpaperTheme::LiveNightEarthGlobe => {
+            | LiveWallpaperTheme::LiveNightEarthGlobe
+            | LiveWallpaperTheme::MarsExplorer3D => {
                 let id_f = self.selected_id.map(|v| (v + 1) as f32).unwrap_or(0.0);
                 [self.focus_uv.0, self.focus_uv.1, id_f, self.focus_mix]
             }
@@ -755,6 +756,39 @@ impl InteractiveThemeState {
                     } else {
                         self.selected_id = Some(idx as u32);
                         self.focus_uv = (cu.clamp(0.30, 0.70), cv.clamp(0.28, 0.70));
+                        self.overlay_dirty = true;
+                    }
+                    return true;
+                }
+                if self.selected_id.is_some() {
+                    self.selected_id = None;
+                    return true;
+                }
+                false
+            }
+            #[cfg(feature = "store-plus")]
+            LiveWallpaperTheme::MarsExplorer3D => {
+                use crate::live_wallpaper_plus::{mars_landmark_screen_uv, MARS_LANDMARKS_16};
+                let a = aspect.max(1.0);
+                let mut hit: Option<(usize, f32, f32)> = None;
+                let mut best_d = 0.072f32;
+                for i in 0..MARS_LANDMARKS_16.len() {
+                    if let Some((lu, lv, _z)) =
+                        mars_landmark_screen_uv(i, elapsed_sec, aspect, cursor)
+                    {
+                        let d = (((u - lu) * a).powi(2) + (v - lv).powi(2)).sqrt();
+                        if d < best_d {
+                            best_d = d;
+                            hit = Some((i, lu, lv));
+                        }
+                    }
+                }
+                if let Some((idx, lu, lv)) = hit {
+                    if self.selected_id == Some(idx as u32) {
+                        self.selected_id = None;
+                    } else {
+                        self.selected_id = Some(idx as u32);
+                        self.focus_uv = (lu.clamp(0.30, 0.70), lv.clamp(0.28, 0.70));
                         self.overlay_dirty = true;
                     }
                     return true;
@@ -1466,6 +1500,87 @@ pub fn bake_interactive_overlay_rgba(
                 draw_metric_row(410.0 * s, "STANDARD TIME ZONE", &format!("{} (Live Sync)", tz_str), accent);
                 draw_metric_row(506.0 * s, "LOCAL SOLAR ILLUMINATION", if is_daytime { "Daylit Hemisphere" } else { "Night-Side City Lights" }, accent);
             }
+            #[cfg(feature = "store-plus")]
+            LiveWallpaperTheme::MarsExplorer3D => {
+                use crate::live_wallpaper_plus::MARS_LANDMARKS_16;
+                let idx = (selected_id as usize).min(MARS_LANDMARKS_16.len() - 1);
+                let lm = &MARS_LANDMARKS_16[idx];
+                let dust_storm = (variant & 1) == 1;
+                let accent = if dust_storm { 0xFFB85C } else { lm.accent_hex };
+                draw_bento_frame(accent, 0x1A0C08, 0x0A0504);
+
+                // Left 3D Raytraced MOLA Orbital Closeup Chamber (composited in 2x2 SSAA after D2D pass!)
+                let cx = w * 0.245;
+                let cy = h * 0.495;
+                let pr = 148.0 * s;
+                fill_radial_ellipse(
+                    rt,
+                    cx,
+                    cy,
+                    pr * 1.55,
+                    pr * 1.55,
+                    &[
+                        D2D1_GRADIENT_STOP { position: 0.0, color: rgb_f(accent, 0.22) },
+                        D2D1_GRADIENT_STOP { position: 0.65, color: rgb_f(0xD85C2A, 0.08) },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: rgb_f(0x0A0504, 0.0) },
+                    ],
+                );
+                if let Ok(ring_b) = rt.CreateSolidColorBrush(&rgb_f(accent, 0.34), None) {
+                    rt.DrawEllipse(
+                        &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: pr * 1.15, radiusY: pr * 1.15 },
+                        &ring_b,
+                        1.5 * s,
+                        None,
+                    );
+                }
+                let lat_str = format!("{:.2}° {}", lm.lat.abs(), if lm.lat >= 0.0 { "N" } else { "S" });
+                let lon_str = format!("{:.2}° {}", lm.lon.abs(), if lm.lon >= 0.0 { "E" } else { "W" });
+                let lon_e360 = lm.lon.rem_euclid(360.0);
+                if let Some(tf_cap) = make_tf(dw, w!("Cascadia Mono"), 19.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER) {
+                    draw_txt(
+                        rt,
+                        &format!("MOLA TARGET LOCK  •  {} / {}", lat_str, lon_str),
+                        &tf_cap,
+                        D2D_RECT_F { left: 42.0 * s, top: cy + pr * 1.24, right: w * 0.45, bottom: cy + pr * 1.24 + 34.0 * s },
+                        rgb_f(accent, 0.92),
+                    );
+                }
+
+                // Right NASA MOLA Planetary Telemetry
+                if let Some(tf_tag) = make_tf(dw, w!("Cascadia Mono"), 20.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING) {
+                    let mode_tag = if dust_storm { "DUST STORM TELEMETRY" } else { "NASA MOLA ORBITAL SCAN" };
+                    draw_txt(
+                        rt,
+                        &format!("{}  •  SITE {:02}", mode_tag, idx + 1),
+                        &tf_tag,
+                        D2D_RECT_F { left: w * 0.48, top: 80.0 * s, right: w - 58.0 * s, bottom: 116.0 * s },
+                        rgb_f(accent, 0.94),
+                    );
+                }
+                let title_sz = if lm.name.len() > 15 { 60.0 * s } else { 70.0 * s };
+                if let Some(tf_t) = make_tf(dw, w!("Segoe UI Variable Display"), title_sz, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING) {
+                    draw_txt(
+                        rt,
+                        &lm.name.to_uppercase(),
+                        &tf_t,
+                        D2D_RECT_F { left: w * 0.48, top: 118.0 * s, right: w - 58.0 * s, bottom: 208.0 * s },
+                        rgb_f(0xFFFFFF, 1.0),
+                    );
+                }
+                if let Some(tf_s) = make_tf(dw, w!("Segoe UI Variable Text"), 28.0 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING) {
+                    draw_txt(
+                        rt,
+                        lm.category,
+                        &tf_s,
+                        D2D_RECT_F { left: w * 0.48, top: 212.0 * s, right: w - 58.0 * s, bottom: 258.0 * s },
+                        rgb_f(0xF0C8AE, 0.94),
+                    );
+                }
+                draw_metric_row(296.0 * s, "AREOCENTRIC COORDINATES", &format!("{}  •  {} ({:.1}° E)", lat_str, lon_str, lon_e360), accent);
+                draw_metric_row(390.0 * s, "MOLA ELEVATION & SCALE", lm.elevation, accent);
+                draw_metric_row(484.0 * s, "EXPLORATION & MISSIONS", lm.mission, accent);
+                draw_metric_row(578.0 * s, "GEOLOGICAL PROFILE", lm.geology, accent);
+            }
             LiveWallpaperTheme::ObservableUniverse3D => {
                 use crate::live_wallpaper_cosmos::COSMOS_DISCOVERIES_48;
                 let idx = (selected_id as usize).min(COSMOS_DISCOVERIES_48.len() - 1);
@@ -1473,6 +1588,8 @@ pub fn bake_interactive_overlay_rgba(
                 let accent = d.accent_hex;
                 draw_bento_frame(accent, 0x0A1224, 0x040812);
 
+                // Left Circular NASA / JWST / Hubble / EHT / WMAP Plate Chamber
+                // (actual photograph or 3D procedural sphere composited after D2D pass!)
                 let cx = w * 0.245;
                 let cy = h * 0.485;
                 let pr = 166.0 * s;
@@ -1511,6 +1628,7 @@ pub fn bake_interactive_overlay_rgba(
                     );
                 }
 
+                // Right Column: Scientific Discovery Dossier (`x = w * 0.465 .. w - 52 * s`)
                 let rx0 = w * 0.465;
                 let rx1 = w - 52.0 * s;
                 let scale_exp = if d.log10_dist_m < 0.0 {
@@ -1587,6 +1705,7 @@ pub fn bake_interactive_overlay_rgba(
                 draw_cosmos_row(430.0 * s, "LIGHT-TRAVEL TIME", d.light_time);
                 draw_cosmos_row(520.0 * s, "SCIENTIFIC SIGNIFICANCE", d.scale_fact);
 
+                // Clean visible copyright-compliant agency attribution bar (no logos, no endorsement!)
                 if let Some(tf_cr) = make_tf(dw, w!("Cascadia Mono"), 16.5 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING) {
                     draw_txt(
                         rt,
@@ -1613,12 +1732,20 @@ pub fn bake_interactive_overlay_rgba(
         composite_solar_planet_preview(&mut rgba, ow, oh, selected_id);
     } else if matches!(theme, LiveWallpaperTheme::ObservableUniverse3D) {
         crate::live_wallpaper_cosmos::composite_cosmos_discovery_preview(&mut rgba, ow, oh, selected_id);
+    } else {
+        #[cfg(feature = "store-plus")]
+        if matches!(theme, LiveWallpaperTheme::MarsExplorer3D) {
+            crate::live_wallpaper_plus::composite_mars_landmark_preview(&mut rgba, ow, oh, selected_id, variant);
+        }
     }
     Ok((rgba, ow, oh))
 }
 
 /// Bakes the ultra-minimalist Christopher Nolan / *Interstellar* IMAX 70mm film telemetry HUD
-/// (`tOverlay` when no Discovery Dossier modal is open).
+/// (`tOverlay` when no Discovery Dossier modal is open):
+/// - Top-Left Borderless Cinema Title Block (champagne-gold hairline + tracked uppercase epoch & scale)
+/// - Far-Right Whisper-Subtle Scale Ruler Milestone Labels (no boxes, warm gold active marker)
+/// - Hover-Only Target-Lock Callout (zero cluttered boxes obstructing the universe!)
 #[allow(clippy::too_many_arguments)]
 pub fn bake_cosmos_hud_rgba(
     zoom_z: f32,
@@ -1642,6 +1769,7 @@ pub fn bake_cosmos_hud_rgba(
     let rgba = render_d2d_to_rgba(hw, hh, |_d2d, rt, dw, w, h| unsafe {
         let s = h / 900.0;
         let draw_film_txt = |txt: &str, tf: &IDWriteTextFormat, rc: D2D_RECT_F, col: D2D1_COLOR_F| {
+            // Subtle 2-pass film drop shadow for 100% legibility over bright stars without any UI box!
             let sh = D2D_RECT_F {
                 left: rc.left + 1.4 * s,
                 top: rc.top + 1.4 * s,
@@ -1652,6 +1780,7 @@ pub fn bake_cosmos_hud_rgba(
             draw_txt(rt, txt, tf, rc, col);
         };
 
+        // 1. TOP-LEFT BORDERLESS IMAX FILM TELEMETRY (Optional via user setting `cosmos_show_info_hud` — Image 2!)
         if show_info_hud {
             let x_bar = w * 0.026;
             let y_top = h * 0.036;
@@ -1701,6 +1830,7 @@ pub fn bake_cosmos_hud_rgba(
             }
         }
 
+        // 2. FAR-RIGHT WHISPER-SUBTLE LOGARITHMIC SCALE MILESTONES (Optional via `cosmos_show_scale_ruler` — Image 3!)
         if show_scale_ruler {
             let ruler_short = [
                 "EARTH",
@@ -1749,6 +1879,7 @@ pub fn bake_cosmos_hud_rgba(
             }
         }
 
+        // 3. POETIC UNDERSTATED "EARTH" ORIGIN WHISPER (Only when zoomed out to cosmic distances >= 15.2)
         if zoom_z >= 15.2 {
             let hx = w * 0.50;
             let hy = h * 0.485;
@@ -1762,6 +1893,7 @@ pub fn bake_cosmos_hud_rgba(
             }
         }
 
+        // 4. HOVER-ONLY CINEMA TARGET LOCK (Clean unobstructed IMAX frame until cursor inspects a discovery!)
         if let Some(hid) = hover_id {
             let idx = (hid as usize).min(COSMOS_DISCOVERIES_48.len() - 1);
             if let Some((du, dv, _vis)) = cosmos_discovery_screen_uv(idx, zoom_z, elapsed_sec, aspect, cursor) {
@@ -2085,6 +2217,10 @@ pub fn bake_procedural_scene_pair(
         }
         LiveWallpaperTheme::LiveNightEarthGlobe => {
             Ok(Some(crate::live_wallpaper_geo_earth::bake_geo_earth_4k(high_res)?))
+        }
+        #[cfg(feature = "store-plus")]
+        LiveWallpaperTheme::MarsExplorer3D => {
+            Ok(Some(crate::live_wallpaper_plus::bake_mars_4k(high_res)?))
         }
         LiveWallpaperTheme::ObservableUniverse3D => {
             Ok(Some(crate::live_wallpaper_cosmos::bake_cosmos_4k(high_res)?))

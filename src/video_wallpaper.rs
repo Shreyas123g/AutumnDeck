@@ -394,17 +394,23 @@ enum HostPlacement {
 unsafe fn find_toplevel_worker_behind_defview() -> Option<HWND> {
     let mut found_worker = HWND::default();
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
-        if let Ok(dv) = FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), PCWSTR::null()) {
-            if !dv.0.is_null() {
-                if let Ok(worker) = FindWindowExW(None, Some(hwnd), w!("WorkerW"), PCWSTR::null()) {
-                    if !worker.0.is_null() {
-                        *(lparam.0 as *mut HWND) = worker;
-                        return windows::core::BOOL(0);
+        crate::diagnostics::guard_ffi(
+            "video_wallpaper::find_worker_enum_cb",
+            || windows::core::BOOL(1),
+            || {
+                if let Ok(dv) = FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), PCWSTR::null()) {
+                    if !dv.0.is_null() {
+                        if let Ok(worker) = FindWindowExW(None, Some(hwnd), w!("WorkerW"), PCWSTR::null()) {
+                            if !worker.0.is_null() {
+                                *(lparam.0 as *mut HWND) = worker;
+                                return windows::core::BOOL(0);
+                            }
+                        }
                     }
                 }
-            }
-        }
-        windows::core::BOOL(1)
+                windows::core::BOOL(1)
+            },
+        )
     }
     let _ = EnumWindows(Some(enum_cb), LPARAM(&mut found_worker as *mut _ as isize));
     if found_worker.0.is_null() {
@@ -457,8 +463,20 @@ unsafe fn find_worker_behind_defview() -> HostPlacement {
         .unwrap_or_default();
     let mut worker_after = FindWindowExW(Some(progman), None, w!("WorkerW"), PCWSTR::null())
         .unwrap_or_default();
+    // On fresh Windows 11 24H2/26H2 cold boot, Explorer can take ~50-200ms after `0x052C(0xD, 1)`
+    // to materialize Progman's child `WorkerW`. Poll briefly before falling back to legacy `0x052C(0, 0)`.
     if !defview_after.0.is_null() && worker_after.0.is_null() && find_toplevel_worker_behind_defview().is_none() {
-        // Retry with legacy 0x052C(0, 0) and short poll if Explorer hasn't finalized the split yet.
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_millis(20));
+            worker_after = FindWindowExW(Some(progman), None, w!("WorkerW"), PCWSTR::null())
+                .unwrap_or_default();
+            if !worker_after.0.is_null() || find_toplevel_worker_behind_defview().is_some() {
+                break;
+            }
+        }
+    }
+    if !defview_after.0.is_null() && worker_after.0.is_null() && find_toplevel_worker_behind_defview().is_none() {
+        // Retry with legacy 0x052C(0, 0) and poll if Explorer hasn't finalized the split yet.
         let _ = SendMessageTimeoutW(
             progman,
             0x052C,
@@ -468,13 +486,13 @@ unsafe fn find_worker_behind_defview() -> HostPlacement {
             250,
             Some(&mut result),
         );
-        for _ in 0..4 {
+        for _ in 0..8 {
             worker_after = FindWindowExW(Some(progman), None, w!("WorkerW"), PCWSTR::null())
                 .unwrap_or_default();
             if !worker_after.0.is_null() || find_toplevel_worker_behind_defview().is_some() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(25));
         }
         defview_after = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), PCWSTR::null())
             .unwrap_or_default();
@@ -767,6 +785,108 @@ fn decode_image_via_wic_bgra(path: &str, out_w: u32, out_h: u32) -> Option<Vec<u
     }
 }
 
+/// Decodes a static image into premultiplied `32bppBGRA` while strictly preserving its native
+/// aspect ratio (zero center-cropping), downscaling only if larger than `max_w x max_h`.
+/// Used for Online Catalog `696x246` skin previews and custom submission cover previews.
+pub fn decode_image_aspect_fit_bgra(path: &str, max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>)> {
+    if max_w == 0 || max_h == 0 || !Path::new(path).is_file() {
+        return None;
+    }
+    unsafe {
+        let _com = ComInitGuard::enter();
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let wide = to_wide(path);
+        let dec = wic
+            .CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .ok()?;
+        let frame = dec.GetFrame(0).ok()?;
+
+        let mut orient_opt: Option<WICBitmapTransformOptions> = None;
+        if let Ok(reader) = frame.GetMetadataQueryReader() {
+            for query in [w!("/app1/ifd/{ushort=274}"), w!("/ifd/{ushort=274}")] {
+                let mut pv = PROPVARIANT::default();
+                if reader.GetMetadataByName(query, &mut pv).is_ok() {
+                    if let Ok(v) = PropVariantToUInt16(&pv) {
+                        orient_opt = exif_orientation_to_wic_transform(v);
+                    }
+                    let _ = PropVariantClear(&mut pv);
+                    if orient_opt.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        let oriented_src: IWICBitmapSource = if let Some(xform) = orient_opt {
+            if let Ok(rot) = wic.CreateBitmapFlipRotator() {
+                if rot.Initialize(&frame, xform).is_ok() {
+                    rot.cast().ok()?
+                } else {
+                    frame.cast().ok()?
+                }
+            } else {
+                frame.cast().ok()?
+            }
+        } else {
+            frame.cast().ok()?
+        };
+
+        let conv = wic.CreateFormatConverter().ok()?;
+        conv.Initialize(
+            &oriented_src,
+            &GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+        .ok()?;
+        let bgra_src: IWICBitmapSource = conv.cast().ok()?;
+
+        let mut iw = 0u32;
+        let mut ih = 0u32;
+        bgra_src.GetSize(&mut iw, &mut ih).ok()?;
+        if iw == 0 || ih == 0 {
+            return None;
+        }
+        let (out_w, out_h) = if iw <= max_w && ih <= max_h {
+            (iw, ih)
+        } else {
+            let sc = (max_w as f32 / iw as f32).min(max_h as f32 / ih as f32);
+            (
+                ((iw as f32 * sc).round() as u32).clamp(1, max_w),
+                ((ih as f32 * sc).round() as u32).clamp(1, max_h),
+            )
+        };
+        let final_src: IWICBitmapSource = if out_w != iw || out_h != ih {
+            let scaler = wic.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(&bgra_src, out_w, out_h, WICBitmapInterpolationModeFant)
+                .ok()?;
+            scaler.cast().ok()?
+        } else {
+            bgra_src
+        };
+        let stride = out_w * 4;
+        let mut buf = vec![0u8; (stride * out_h) as usize];
+        final_src.CopyPixels(std::ptr::null(), stride, &mut buf).ok()?;
+        for px in buf.chunks_exact_mut(4) {
+            let a = px[3] as u32;
+            if a < 255 {
+                px[0] = ((px[0] as u32 * a) / 255) as u8;
+                px[1] = ((px[1] as u32 * a) / 255) as u8;
+                px[2] = ((px[2] as u32 * a) / 255) as u8;
+            }
+        }
+        Some((out_w, out_h, buf))
+    }
+}
+
 /// Decodes a Windows Shell thumbnail/image via `IShellItemImageFactory` into top-down BGRA pixels.
 fn decode_via_shell_thumb_raw(path: &str, max_dim: i32, thumb_only: bool) -> Option<(Vec<u8>, u32, u32)> {
     if !Path::new(path).is_file() {
@@ -978,7 +1098,7 @@ impl Drop for StaticDib {
     }
 }
 
-fn load_static_image_bgra(path: &str, target_w: u32, target_h: u32) -> Option<(Vec<u8>, u32, u32)> {
+pub(crate) fn load_static_image_bgra(path: &str, target_w: u32, target_h: u32) -> Option<(Vec<u8>, u32, u32)> {
     let w = target_w.clamp(2, 3840);
     let h = target_h.clamp(2, 2160);
     if let Some(bgra) = decode_image_via_wic_bgra(path, w, h) {
@@ -1161,6 +1281,7 @@ struct SecWallpaperPane {
     swap_chain_buffers: u32,
     swap_chain_has_frame: bool,
     has_presented_frame: bool,
+    paused_by_cover: bool,
     cached_crop: Option<(i32, i32, u32, u32, MFVideoNormalizedRect)>,
 }
 
@@ -1336,6 +1457,7 @@ pub struct VideoWallpaperEngine {
     video_hwnd: HWND,
     sec_panes: Vec<SecWallpaperPane>,
     secondary_enabled: bool,
+    wallpaper_span_monitors: bool,
     screen_rect: RECT,
     backdrop_dib: Option<StaticDib>,
     static_mode: bool,
@@ -1378,6 +1500,7 @@ pub struct VideoWallpaperEngine {
     pause_when_covered: bool,
     trim_on_pause: bool,
     paused_by_cover: bool,
+    primary_paused_by_cover: bool,
     pending_cover_pause: bool,
     pause_trimmed: bool,
     pause_started_at: Option<Instant>,
@@ -1408,6 +1531,8 @@ pub struct VideoWallpaperEngine {
     secondary_shader_renderer: Option<LiveShaderRenderer>,
     active_theme: LiveWallpaperTheme,
     secondary_active_theme: LiveWallpaperTheme,
+    secondary_theme_variant: u8,
+    secondary_active_path: String,
     theme_variant: u8,
     theme_speed_pct: u8,
     mouse_react: bool,
@@ -1415,8 +1540,14 @@ pub struct VideoWallpaperEngine {
     cosmos_show_info_hud: bool,
     cosmos_show_scale_ruler: bool,
     last_cosmos_jump_seq: u32,
+    spatial_ctrl: crate::spatial_photo_engine::SpatialUserControls,
+    spatial_use_24h: bool,
+    spatial_now_playing: String,
+    ai_depth_notify_hwnd: HWND,
+    ai_depth_notify_msg: u32,
     audio_bands: [f32; 4],
     last_shader_tick: Option<Instant>,
+    last_host_verify: Option<Instant>,
     shader_err: bool,
     last_device_reset: Option<Instant>,
 }
@@ -1434,6 +1565,7 @@ impl VideoWallpaperEngine {
             video_hwnd: HWND::default(),
             sec_panes: Vec::new(),
             secondary_enabled: true,
+            wallpaper_span_monitors: false,
             screen_rect: RECT {
                 left: 0,
                 top: 0,
@@ -1481,6 +1613,7 @@ impl VideoWallpaperEngine {
             pause_when_covered: true,
             trim_on_pause: false,
             paused_by_cover: false,
+            primary_paused_by_cover: false,
             pending_cover_pause: false,
             pause_trimmed: false,
             pause_started_at: None,
@@ -1511,6 +1644,8 @@ impl VideoWallpaperEngine {
             secondary_shader_renderer: None,
             active_theme: LiveWallpaperTheme::None,
             secondary_active_theme: LiveWallpaperTheme::None,
+            secondary_theme_variant: 0,
+            secondary_active_path: String::new(),
             theme_variant: 0,
             theme_speed_pct: 100,
             mouse_react: true,
@@ -1518,8 +1653,14 @@ impl VideoWallpaperEngine {
             cosmos_show_info_hud: true,
             cosmos_show_scale_ruler: true,
             last_cosmos_jump_seq: 0,
+            spatial_ctrl: crate::spatial_photo_engine::SpatialUserControls::default(),
+            spatial_use_24h: false,
+            spatial_now_playing: String::new(),
+            ai_depth_notify_hwnd: HWND::default(),
+            ai_depth_notify_msg: 0,
             audio_bands: [0.0; 4],
             last_shader_tick: None,
+            last_host_verify: None,
             shader_err: false,
             last_device_reset: None,
         }
@@ -1574,6 +1715,73 @@ impl VideoWallpaperEngine {
     pub fn set_state_notify(&mut self, hwnd: HWND, msg: u32) {
         self.state_notify_hwnd = hwnd;
         self.state_notify_msg = msg;
+    }
+
+    pub fn set_ai_depth_notify(&mut self, hwnd: HWND, msg: u32) {
+        self.ai_depth_notify_hwnd = hwnd;
+        self.ai_depth_notify_msg = msg;
+        if let Some(ref mut sr) = self.shader_renderer {
+            sr.set_spatial_ai_notify(hwnd, msg);
+        }
+        if let Some(ref mut ssr) = self.secondary_shader_renderer {
+            ssr.set_spatial_ai_notify(hwnd, msg);
+        }
+    }
+
+    pub fn set_spatial_now_playing(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if self.spatial_now_playing == trimmed {
+            return;
+        }
+        self.spatial_now_playing.clear();
+        self.spatial_now_playing.push_str(trimmed);
+        if let Some(ref mut sr) = self.shader_renderer {
+            sr.set_spatial_now_playing(&self.spatial_now_playing);
+        }
+        if let Some(ref mut ssr) = self.secondary_shader_renderer {
+            ssr.set_spatial_now_playing(&self.spatial_now_playing);
+        }
+        if self.enabled && self.active_theme == LiveWallpaperTheme::SpatialPhotoStudio && !self.paused_by_cover {
+            self.pump_shader_frame(true);
+        }
+    }
+
+    /// Handles asynchronous AI Depth completion events:
+    /// - `wparam == 1`: optional 26 MB Depth Anything V2 model download just finished & warmed up
+    /// - `wparam == 2`: background neural depth map for the active Spatial photo just finished
+    pub fn handle_ai_depth_event(&mut self, wparam: usize) -> bool {
+        if !self.enabled || self.active_theme != LiveWallpaperTheme::SpatialPhotoStudio {
+            let _ = crate::ai_depth::take_completed_neural_depth();
+            return false;
+        }
+        if wparam == 2 {
+            let Some(completed) = crate::ai_depth::take_completed_neural_depth() else {
+                return false;
+            };
+            let Some(dev) = self.d3d_device.clone() else {
+                return false;
+            };
+            let mut applied = false;
+            if let Some(ref mut sr) = self.shader_renderer {
+                applied |= sr.apply_completed_neural_depth(&dev, &completed);
+            }
+            if let Some(ref mut ssr) = self.secondary_shader_renderer {
+                applied |= ssr.apply_completed_neural_depth(&dev, &completed);
+            }
+            if applied {
+                self.sample_dirty = true;
+                self.pump_frame(true);
+            }
+            return applied;
+        }
+        if wparam == 1 && self.spatial_ctrl.ai_depth_enabled && crate::ai_depth::is_model_installed() {
+            let p = self.active_path.clone();
+            self.sync_shader_custom_backdrop_ex(&p, true);
+            self.sample_dirty = true;
+            self.pump_frame(true);
+            return true;
+        }
+        false
     }
 
     fn post_state_notify(&self) {
@@ -1689,6 +1897,66 @@ impl VideoWallpaperEngine {
             }
             true
         }
+    }
+
+    /// True when the active live shader / Spatial Photo 3D surface is genuinely presented,
+    /// visible, and seated directly behind `SHELLDLL_DefView` AFTER Win11 `WorkerW` has split.
+    pub fn is_shader_surface_healthy(&self) -> bool {
+        if !self.enabled || !self.active_theme.is_shader() {
+            return true;
+        }
+        if !self.worker_split_ready || !self.has_presented_frame || !self.swap_chain_has_frame {
+            return false;
+        }
+        if self.video_hwnd.0.is_null() || self.swap_chain.is_none() {
+            return false;
+        }
+        unsafe {
+            IsWindow(Some(self.video_hwnd)).as_bool()
+                && IsWindowVisible(self.video_hwnd).as_bool()
+                && self.is_behind_defview()
+        }
+    }
+
+    /// Cold-boot & Explorer self-healer for live shader / Spatial Photo 3D wallpapers:
+    /// if Explorer split `WorkerW` after initial startup (common on Win11 24H2/26H2 cold boot)
+    /// or `video_hwnd` got hidden/buried behind `WorkerW`, re-seats it cleanly behind
+    /// `SHELLDLL_DefView`, recreates the Flip-Model swap chain when reparented/newly split
+    /// (preserving `shader_renderer` & `spatial_analysis`), and presents immediately.
+    pub fn ensure_shader_surface_healthy(&mut self) -> bool {
+        if !self.enabled || !self.active_theme.is_shader() {
+            return true;
+        }
+        if self.is_shader_surface_healthy() {
+            return true;
+        }
+        self.last_host_verify = Some(Instant::now());
+        self.ensure_window();
+        let was_split = self.worker_split_ready;
+        let reparented = self.place_behind_icons_tracked();
+        let newly_split = !was_split && self.worker_split_ready;
+        if newly_split || reparented || self.swap_chain.is_none() {
+            // Rebind Flip-Model swap chain cleanly to the newly-split/reparented child HWND
+            // without discarding `d3d_device`, `shader_renderer`, or cached AI depth!
+            self.drop_swap_chain();
+            for pane in &mut self.sec_panes {
+                pane.drop_swap_chain();
+            }
+            self.swap_chain_has_frame = false;
+            self.has_presented_frame = false;
+            let _ = self.ensure_d3d_device_and_swap_chain();
+            self.place_behind_icons();
+        }
+        unsafe {
+            if !self.video_hwnd.0.is_null() && IsWindow(Some(self.video_hwnd)).as_bool() {
+                let _ = ShowWindow(self.video_hwnd, SW_SHOW);
+            }
+        }
+        if !self.paused_by_cover {
+            self.pump_shader_frame(true);
+            self.set_frame_timer(true);
+        }
+        self.is_shader_surface_healthy()
     }
 
     /// True when the active static wallpaper surface is genuinely presented, visible, and attached
@@ -1868,6 +2136,23 @@ impl VideoWallpaperEngine {
         }
     }
 
+    pub fn status_text_display(&self) -> String {
+        if self.enabled
+            && self.active_theme == LiveWallpaperTheme::SpatialPhotoStudio
+            && !self.shader_err
+            && !self.paused_by_cover
+        {
+            if let Some(lbl) = self
+                .shader_renderer
+                .as_ref()
+                .and_then(|sr| sr.spatial_detected_label())
+            {
+                return format!("Active • Spatial 3D ({})", lbl);
+            }
+        }
+        self.status_text().to_string()
+    }
+
     pub fn apply_config(&mut self, cfg: &AppConfig) {
         self.apply_config_ex(cfg, false);
     }
@@ -1899,16 +2184,27 @@ impl VideoWallpaperEngine {
         let path_changed = !self.active_path.eq_ignore_ascii_case(&cfg.wallpaper_path);
         let theme_changed = self.active_theme != cfg.wallpaper_theme;
         let variant_changed = self.theme_variant != cfg.wallpaper_theme_variant.min(1);
+        let sec_variant_changed =
+            self.secondary_theme_variant != cfg.secondary_wallpaper_variant.min(1);
         let was_enabled = self.enabled;
         let prev_pause_max = self.pause_when_covered;
-        let sec_changed = self.secondary_enabled != cfg.secondary_display_enabled;
-        self.secondary_enabled = cfg.secondary_display_enabled;
+        let want_span = cfg.wallpaper_span_monitors && !cfg.secondary_wallpaper_off;
+        let span_changed = self.wallpaper_span_monitors != want_span;
+        let want_sec_enabled = (cfg.secondary_display_enabled || want_span) && !cfg.secondary_wallpaper_off;
+        let sec_changed = self.secondary_enabled != want_sec_enabled;
+        let sec_path_changed = !self
+            .secondary_active_path
+            .eq_ignore_ascii_case(&cfg.secondary_wallpaper_path);
+        self.wallpaper_span_monitors = want_span;
+        self.secondary_enabled = want_sec_enabled;
+        self.secondary_active_path = cfg.secondary_wallpaper_path.clone();
         self.enabled = want_enabled;
         self.mute = cfg.wallpaper_mute;
         self.volume_pct = cfg.wallpaper_volume_pct;
         self.pause_when_covered = cfg.wallpaper_pause_maximized;
         self.trim_on_pause = cfg.wallpaper_trim_memory;
         self.theme_variant = cfg.wallpaper_theme_variant.min(1);
+        self.secondary_theme_variant = cfg.secondary_wallpaper_variant.min(1);
         self.theme_speed_pct = cfg.wallpaper_theme_speed_pct.clamp(25, 200);
         self.mouse_react = cfg.wallpaper_mouse_react;
         self.audio_react = cfg.wallpaper_audio_react;
@@ -1917,6 +2213,12 @@ impl VideoWallpaperEngine {
             || self.last_cosmos_jump_seq != cfg.cosmos_jump_seq;
         self.cosmos_show_info_hud = cfg.cosmos_show_info_hud;
         self.cosmos_show_scale_ruler = cfg.cosmos_show_scale_ruler;
+        let next_spatial = crate::spatial_photo_engine::SpatialUserControls::from_app_config(cfg);
+        let spatial_ai_toggled = self.spatial_ctrl.ai_depth_enabled != next_spatial.ai_depth_enabled;
+        let spatial_changed =
+            self.spatial_ctrl != next_spatial || self.spatial_use_24h != cfg.widgets_24h;
+        self.spatial_ctrl = next_spatial;
+        self.spatial_use_24h = cfg.widgets_24h;
         let pending_jump = if self.last_cosmos_jump_seq != cfg.cosmos_jump_seq {
             self.last_cosmos_jump_seq = cfg.cosmos_jump_seq;
             if (cfg.cosmos_jump_epoch as usize) < 7 {
@@ -1934,11 +2236,17 @@ impl VideoWallpaperEngine {
         }
         self.sync_pacer_cadence();
 
-        let want_sec_theme = resolve_secondary_shader_theme(
-            cfg.secondary_display_enabled,
-            cfg.wallpaper_theme,
-            cfg.secondary_wallpaper_theme,
-        );
+        let want_sec_theme = if want_span {
+            None
+        } else {
+            resolve_secondary_shader_theme_ex(
+                want_sec_enabled,
+                cfg.wallpaper_theme,
+                cfg.secondary_wallpaper_theme,
+                &cfg.wallpaper_path,
+                &cfg.secondary_wallpaper_path,
+            )
+        };
         let sec_theme_changed =
             self.secondary_active_theme != want_sec_theme.unwrap_or(LiveWallpaperTheme::None);
 
@@ -1970,27 +2278,48 @@ impl VideoWallpaperEngine {
                     ssr.set_cosmos_options(self.cosmos_show_info_hud, self.cosmos_show_scale_ruler, pending_jump);
                 }
             } else {
-                if sec_changed {
+                if sec_changed || span_changed || sec_theme_changed {
                     self.ensure_window();
+                    let _ = self.ensure_video_child_window();
                 }
                 self.sync_secondary_shader_renderer(cfg);
                 if let Some(ref mut sr) = self.shader_renderer {
                     sr.set_cosmos_options(self.cosmos_show_info_hud, self.cosmos_show_scale_ruler, pending_jump);
+                    sr.set_spatial_ai_notify(self.ai_depth_notify_hwnd, self.ai_depth_notify_msg);
+                    sr.set_spatial_options(self.spatial_ctrl, self.spatial_use_24h);
+                    sr.set_spatial_now_playing(&self.spatial_now_playing);
                 }
                 if let Some(ref mut ssr) = self.secondary_shader_renderer {
                     ssr.set_cosmos_options(self.cosmos_show_info_hud, self.cosmos_show_scale_ruler, pending_jump);
+                    ssr.set_spatial_ai_notify(self.ai_depth_notify_hwnd, self.ai_depth_notify_msg);
+                    ssr.set_spatial_options(self.spatial_ctrl, self.spatial_use_24h);
+                    ssr.set_spatial_now_playing(&self.spatial_now_playing);
                 }
-                if cfg.wallpaper_theme.uses_custom_photo_backdrop() && path_changed {
-                    self.sync_shader_custom_backdrop(&cfg.wallpaper_path);
+                if cfg.wallpaper_theme.uses_custom_photo_backdrop() && (path_changed || spatial_ai_toggled) {
+                    self.sync_shader_custom_backdrop_ex(&cfg.wallpaper_path, spatial_ai_toggled);
+                }
+                if self.secondary_active_theme.uses_custom_photo_backdrop()
+                    && (sec_path_changed || sec_theme_changed || sec_changed || spatial_ai_toggled)
+                {
+                    let sec_p = if !cfg.secondary_wallpaper_path.is_empty() {
+                        cfg.secondary_wallpaper_path.clone()
+                    } else {
+                        cfg.wallpaper_path.clone()
+                    };
+                    self.sync_secondary_custom_backdrop(&sec_p, spatial_ai_toggled);
                 }
                 if prev_pause_max && !self.pause_when_covered && self.paused_by_cover {
                     self.update_pause_for_cover(false);
                 }
                 if variant_changed
+                    || sec_variant_changed
                     || cosmos_changed
+                    || spatial_changed
                     || path_changed
+                    || sec_path_changed
                     || sec_theme_changed
                     || sec_changed
+                    || span_changed
                     || force_static_refresh
                 {
                     self.sample_dirty = true;
@@ -2683,6 +3012,7 @@ impl VideoWallpaperEngine {
                         swap_chain_buffers: 2,
                         swap_chain_has_frame: false,
                         has_presented_frame: false,
+                        paused_by_cover: false,
                         cached_crop: None,
                     });
                 }
@@ -3009,6 +3339,9 @@ impl VideoWallpaperEngine {
             if self.place_behind_icons_tracked() {
                 // SwapChain HWND was reparented (e.g. Explorer restart): recreate swapchains cleanly.
                 self.drop_swap_chain();
+                for pane in &mut self.sec_panes {
+                    pane.drop_swap_chain();
+                }
             } else if need_place {
                 self.place_behind_icons();
             }
@@ -4081,13 +4414,58 @@ impl VideoWallpaperEngine {
         self.release_backend_resources();
     }
 
-    /// Pauses/resumes video playback when the desktop is covered (`should_pause` already reflects
-    /// `(has_max && wallpaper_pause_maximized) || game_mode_active`).
+    /// Returns the primary display bounds currently tracked by the wallpaper engine.
+    pub fn primary_mon_rect(&self) -> RECT {
+        self.screen_rect
+    }
+
+    /// Returns the screen bounds of all active secondary wallpaper panes in deterministic order.
+    pub fn secondary_mon_rects(&self) -> Vec<RECT> {
+        self.sec_panes.iter().map(|p| p.mon_rect).collect()
+    }
+
+    /// Per-monitor cover/fullscreen pause: each display pauses independently so focusing or
+    /// maximizing an app/game on Monitor 1 NEVER freezes Live Wallpaper on an uncovered Monitor 2.
+    /// Only stops the shared frame timer / decoder when *every* active wallpaper display is covered.
+    pub fn update_pause_for_monitors(&mut self, pause_primary: bool, pause_sec: &[bool]) {
+        if !self.enabled {
+            return;
+        }
+        let prev_pri = self.primary_paused_by_cover;
+        self.primary_paused_by_cover = pause_primary;
+        let mut any_pane_resumed = prev_pri && !pause_primary;
+        for (i, pane) in self.sec_panes.iter_mut().enumerate() {
+            let next_p = pause_sec.get(i).copied().unwrap_or(pause_primary);
+            if pane.paused_by_cover && !next_p {
+                any_pane_resumed = true;
+            }
+            pane.paused_by_cover = next_p;
+        }
+        let all_paused = compute_all_monitors_paused(
+            self.primary_paused_by_cover,
+            &self.sec_panes.iter().map(|p| p.paused_by_cover).collect::<Vec<_>>(),
+        );
+        self.update_pause_for_cover_global(all_paused);
+        if any_pane_resumed && !all_paused && !self.paused_by_cover {
+            self.pump_frame(true);
+        }
+    }
+
+    /// Pauses/resumes video playback when all active desktop displays are covered.
     /// Never blanks or closes the desktop wallpaper: captures the last video frame to the GDI
     /// `backdrop_hwnd` before reclaiming Media Foundation / DXVA / D3D11 commit memory.
     /// In static mode, when the desktop uncovers (`!should_pause`), immediately retries any
     /// occluded Flip-Model present so photos applied while covered snap into view immediately.
+    pub fn is_paused_by_cover(&self) -> bool {
+        self.paused_by_cover
+    }
+
     pub fn update_pause_for_cover(&mut self, should_pause: bool) {
+        let sec_flags = vec![should_pause; self.sec_panes.len()];
+        self.update_pause_for_monitors(should_pause, &sec_flags);
+    }
+
+    fn update_pause_for_cover_global(&mut self, should_pause: bool) {
         if !self.enabled {
             return;
         }
@@ -4357,6 +4735,9 @@ impl VideoWallpaperEngine {
             }
         }
         if let Some(ref mut sr) = self.shader_renderer {
+            sr.set_spatial_ai_notify(self.ai_depth_notify_hwnd, self.ai_depth_notify_msg);
+            sr.set_spatial_options(self.spatial_ctrl, self.spatial_use_24h);
+            sr.set_spatial_now_playing(&self.spatial_now_playing);
             if sr.ensure_theme(&dev, cfg.wallpaper_theme, self.theme_variant).is_err() {
                 self.shader_err = true;
                 return;
@@ -4375,11 +4756,17 @@ impl VideoWallpaperEngine {
     }
 
     fn sync_secondary_shader_renderer(&mut self, cfg: &AppConfig) {
-        let want_sec = resolve_secondary_shader_theme(
-            self.secondary_enabled && !self.sec_panes.is_empty(),
-            self.active_theme,
-            cfg.secondary_wallpaper_theme,
-        );
+        let want_sec = if self.wallpaper_span_monitors {
+            None
+        } else {
+            resolve_secondary_shader_theme_ex(
+                self.secondary_enabled && !self.sec_panes.is_empty(),
+                self.active_theme,
+                cfg.secondary_wallpaper_theme,
+                &cfg.wallpaper_path,
+                &cfg.secondary_wallpaper_path,
+            )
+        };
         let Some(sec_theme) = want_sec else {
             self.secondary_shader_renderer = None;
             self.secondary_active_theme = LiveWallpaperTheme::None;
@@ -4406,29 +4793,174 @@ impl VideoWallpaperEngine {
         };
         if created || self.secondary_active_theme != sec_theme {
             if let Some(ref mut sec_sr) = self.secondary_shader_renderer {
-                if sec_sr.ensure_theme(&dev, sec_theme, self.theme_variant).is_err() {
+                sec_sr.set_spatial_ai_notify(self.ai_depth_notify_hwnd, self.ai_depth_notify_msg);
+                sec_sr.set_spatial_options(self.spatial_ctrl, self.spatial_use_24h);
+                sec_sr.set_spatial_now_playing(&self.spatial_now_playing);
+                if sec_sr
+                    .ensure_theme(&dev, sec_theme, self.secondary_theme_variant)
+                    .is_err()
+                {
                     self.secondary_shader_renderer = None;
                     self.secondary_active_theme = LiveWallpaperTheme::None;
                     return;
                 }
             }
             self.secondary_active_theme = sec_theme;
+            if sec_theme.uses_custom_photo_backdrop() {
+                let sec_p = if !cfg.secondary_wallpaper_path.is_empty() {
+                    cfg.secondary_wallpaper_path.clone()
+                } else {
+                    cfg.wallpaper_path.clone()
+                };
+                self.sync_secondary_custom_backdrop(&sec_p, false);
+            }
+        }
+    }
+
+    fn sync_secondary_custom_backdrop(&mut self, path: &str, force_reload: bool) {
+        if self.secondary_active_theme != LiveWallpaperTheme::SpatialPhotoStudio
+            && !self.secondary_active_theme.uses_custom_photo_backdrop()
+        {
+            return;
+        }
+        let (pw, ph) = self
+            .sec_panes
+            .first()
+            .map(|p| p.swap_dims())
+            .unwrap_or_else(|| self.swap_dims());
+        let (max_w, max_h) = (pw.clamp(1080, 3840), ph.clamp(1080, 3840));
+        let (Some(dev), Some(ref mut ssr)) = (self.d3d_device.clone(), &mut self.secondary_shader_renderer)
+        else {
+            return;
+        };
+        if is_static_image_wallpaper_path(path) && Path::new(path).is_file() {
+            if !force_reload && ssr.custom_backdrop_path().eq_ignore_ascii_case(path) {
+                return;
+            }
+            if let Some((bgra, w, h)) = load_static_image_bgra(path, max_w, max_h) {
+                ssr.set_custom_backdrop_bgra(&dev, path, &bgra, w, h);
+                return;
+            }
+        }
+        if self.secondary_active_theme == LiveWallpaperTheme::SpatialPhotoStudio {
+            if let Some(win_wp) = crate::spatial_photo_engine::detect_windows_current_wallpaper_path() {
+                if !force_reload && ssr.custom_backdrop_path().eq_ignore_ascii_case(&win_wp) {
+                    return;
+                }
+                if let Some((bgra, w, h)) = load_static_image_bgra(&win_wp, max_w, max_h) {
+                    ssr.set_custom_backdrop_bgra(&dev, &win_wp, &bgra, w, h);
+                }
+            }
         }
     }
 
     fn sync_shader_custom_backdrop(&mut self, path: &str) {
+        self.sync_shader_custom_backdrop_ex(path, false);
+    }
+
+    /// Returns the exact BGRA decode dimensions used for Spatial Photo 3D so background AI Depth
+    /// pre-warming computes a bit-identical content hash for instant cache hits on Frame 1.
+    #[cfg_attr(not(feature = "store-plus"), allow(dead_code))]
+    pub fn spatial_decode_dims(&self) -> (u32, u32) {
         let (sw, sh) = self.swap_dims();
+        (sw.clamp(1280, 3840), sh.clamp(720, 2160))
+    }
+
+    /// Replays the chosen Spatial Photo 3D transition effect immediately live on desktop.
+    pub fn preview_spatial_transition(&mut self, style: u8) -> bool {
+        let Some(dev) = self.d3d_device.clone() else {
+            return false;
+        };
+        let mut triggered = false;
+        if let Some(ref mut sr) = self.shader_renderer {
+            if sr.trigger_spatial_transition_preview(&dev, style) {
+                triggered = true;
+            }
+        }
+        if let Some(ref mut ssr) = self.secondary_shader_renderer {
+            if ssr.trigger_spatial_transition_preview(&dev, style) {
+                triggered = true;
+            }
+        }
+        if triggered {
+            self.pump_frame(true);
+        }
+        triggered
+    }
+
+    fn sync_shader_custom_backdrop_ex(&mut self, path: &str, force_reload: bool) {
+        let (sw, sh) = self.swap_dims();
+        let is_spatial = self.active_theme == LiveWallpaperTheme::SpatialPhotoStudio;
+        let (max_w, max_h) = if is_spatial {
+            (sw.clamp(1280, 3840), sh.clamp(720, 2160))
+        } else {
+            (sw.min(1920), sh.min(1200))
+        };
         let (Some(dev), Some(ref mut sr)) = (self.d3d_device.clone(), &mut self.shader_renderer) else {
             return;
         };
+        let sec_sr = &mut self.secondary_shader_renderer;
+        let sec_spatial = self.secondary_active_theme == LiveWallpaperTheme::SpatialPhotoStudio
+            && self.secondary_active_path.trim().is_empty();
         if is_static_image_wallpaper_path(path) && Path::new(path).is_file() {
-            if sr.custom_backdrop_path().eq_ignore_ascii_case(path) {
+            let need_pri = force_reload || !sr.custom_backdrop_path().eq_ignore_ascii_case(path);
+            let need_sec = sec_spatial
+                && sec_sr
+                    .as_ref()
+                    .map(|s| force_reload || !s.custom_backdrop_path().eq_ignore_ascii_case(path))
+                    .unwrap_or(false);
+            if !need_pri && !need_sec {
                 return;
             }
-            if let Some((bgra, w, h)) = load_static_image_bgra(path, sw.min(1920), sh.min(1200)) {
-                sr.set_custom_backdrop_bgra(&dev, path, &bgra, w, h);
+            if let Some((bgra, w, h)) = load_static_image_bgra(path, max_w, max_h) {
+                if need_pri {
+                    sr.set_custom_backdrop_bgra(&dev, path, &bgra, w, h);
+                }
+                if need_sec {
+                    if let Some(ref mut ssr) = *sec_sr {
+                        ssr.set_custom_backdrop_bgra(&dev, path, &bgra, w, h);
+                    }
+                }
                 return;
             }
+        }
+        // For Spatial Photo 3D, if the user hasn't picked a custom photo yet, bring their current
+        // Windows desktop wallpaper to life automatically (zero blank black screen!).
+        if is_spatial {
+            if let Some(win_wp) = crate::spatial_photo_engine::detect_windows_current_wallpaper_path() {
+                let need_pri = force_reload || !sr.custom_backdrop_path().eq_ignore_ascii_case(&win_wp);
+                let need_sec = sec_spatial
+                    && sec_sr
+                        .as_ref()
+                        .map(|s| force_reload || !s.custom_backdrop_path().eq_ignore_ascii_case(&win_wp))
+                        .unwrap_or(false);
+                if !need_pri && !need_sec {
+                    return;
+                }
+                if let Some((bgra, w, h)) = load_static_image_bgra(&win_wp, max_w, max_h) {
+                    if need_pri {
+                        sr.set_custom_backdrop_bgra(&dev, &win_wp, &bgra, w, h);
+                    }
+                    if need_sec {
+                        if let Some(ref mut ssr) = *sec_sr {
+                            ssr.set_custom_backdrop_bgra(&dev, &win_wp, &bgra, w, h);
+                        }
+                    }
+                    return;
+                }
+            }
+            if force_reload {
+                let (fw, fh) = (1280u32, 720u32);
+                let fallback =
+                    crate::spatial_photo_engine::synthesize_fallback_twilight_photo_bgra(fw, fh);
+                sr.set_custom_backdrop_bgra(&dev, "__spatial_fallback__", &fallback, fw, fh);
+                if sec_spatial {
+                    if let Some(ref mut ssr) = *sec_sr {
+                        ssr.set_custom_backdrop_bgra(&dev, "__spatial_fallback__", &fallback, fw, fh);
+                    }
+                }
+            }
+            return;
         }
         sr.clear_custom_backdrop();
     }
@@ -4450,6 +4982,7 @@ impl VideoWallpaperEngine {
         ) else {
             return false;
         };
+        sr.set_display_span([0.0, 0.0, 1.0, 1.0], None);
         if sr.render_display_only(&dev, &rt_tex, SW, SH).is_err() {
             return false;
         }
@@ -4482,6 +5015,44 @@ impl VideoWallpaperEngine {
                         WPARAM(0),
                         LPARAM(0),
                     );
+                }
+            }
+        }
+
+        // Cold-boot & Explorer self-healing guard: if Win11 24H2/26H2 finished splitting `WorkerW`
+        // after startup or DWM buried/hid `video_hwnd`, re-seat & rebind cleanly with zero manual toggle!
+        let verify_interval = if !self.worker_split_ready || !self.is_behind_defview() {
+            Duration::from_millis(450)
+        } else {
+            Duration::from_millis(2500)
+        };
+        let due_verify = self
+            .last_host_verify
+            .map(|t| t.elapsed() >= verify_interval)
+            .unwrap_or(true);
+        if due_verify {
+            self.last_host_verify = Some(Instant::now());
+            if !self.is_shader_surface_healthy() && self.has_presented_frame {
+                let was_split = self.worker_split_ready;
+                let reparented = self.place_behind_icons_tracked();
+                if (!was_split && self.worker_split_ready) || reparented {
+                    self.drop_swap_chain();
+                    for pane in &mut self.sec_panes {
+                        pane.drop_swap_chain();
+                    }
+                    self.swap_chain_has_frame = false;
+                    self.has_presented_frame = false;
+                    let _ = self.ensure_d3d_device_and_swap_chain();
+                    self.place_behind_icons();
+                } else {
+                    unsafe {
+                        if !self.video_hwnd.0.is_null()
+                            && IsWindow(Some(self.video_hwnd)).as_bool()
+                            && !IsWindowVisible(self.video_hwnd).as_bool()
+                        {
+                            let _ = ShowWindow(self.video_hwnd, SW_SHOW);
+                        }
+                    }
                 }
             }
         }
@@ -4519,6 +5090,16 @@ impl VideoWallpaperEngine {
         let mouse_react = self.mouse_react;
 
         let sec_active_theme = self.secondary_active_theme;
+        let span_active = self.wallpaper_span_monitors && !self.sec_panes.is_empty();
+        let (input_rect, primary_span_uv, sec_span_uvs, span_virt_dims) = if span_active {
+            let sec_rects: Vec<RECT> = self.sec_panes.iter().map(|p| p.mon_rect).collect();
+            let (vrect, p_uv, s_uvs) = compute_virtual_span_layout(mon_rect, &sec_rects);
+            let vw = (vrect.right - vrect.left).max(1) as u32;
+            let vh = (vrect.bottom - vrect.top).max(1) as u32;
+            (vrect, p_uv, s_uvs, Some((vw, vh)))
+        } else {
+            (mon_rect, [0.0, 0.0, 1.0, 1.0], Vec::new(), None)
+        };
 
         let presented = {
             let (Some(dev), Some(sc), Some(ref mut sr)) = (
@@ -4529,40 +5110,51 @@ impl VideoWallpaperEngine {
                 return;
             };
             let sec_sr_opt = &mut self.secondary_shader_renderer;
-            sr.poll_desktop_input(mon_rect, dt, mouse_react);
+            let skip_primary = self.primary_paused_by_cover && !force_current;
             let mut primary_ok = false;
+            let mut any_presented = false;
             let mut device_lost = false;
-            match unsafe { sc.GetBuffer::<ID3D11Texture2D>(0) } {
-                Err(_) => {
-                    device_lost = unsafe { dev.GetDeviceRemovedReason().is_err() };
-                }
-                Ok(back_buf) => {
-                    if sr
-                        .step_and_render(&dev, &back_buf, sw, sh, dt, step_cfg)
-                        .is_err()
-                    {
+            if !skip_primary {
+                sr.poll_desktop_input(input_rect, dt, mouse_react);
+                sr.set_display_span(primary_span_uv, span_virt_dims);
+                match unsafe { sc.GetBuffer::<ID3D11Texture2D>(0) } {
+                    Err(_) => {
                         device_lost = unsafe { dev.GetDeviceRemovedReason().is_err() };
-                    } else {
-                        let ready = if !waitable_h.0.is_null() {
-                            let wait_ms = if force_current { 16 } else { 4 };
-                            unsafe { WaitForSingleObject(waitable_h, wait_ms) == WAIT_OBJECT_0 }
+                    }
+                    Ok(back_buf) => {
+                        if sr
+                            .step_and_render(&dev, &back_buf, sw, sh, dt, step_cfg)
+                            .is_err()
+                        {
+                            device_lost = unsafe { dev.GetDeviceRemovedReason().is_err() };
                         } else {
-                            true
-                        };
-                        if ready {
-                            let present_hr = unsafe { sc.Present(0, DXGI_PRESENT(0)) };
-                            primary_ok = present_hr.is_ok();
-                            device_lost = is_dxgi_device_lost_hr(present_hr.0);
+                            let ready = if !waitable_h.0.is_null() {
+                                let wait_ms = if force_current { 16 } else { 4 };
+                                unsafe { WaitForSingleObject(waitable_h, wait_ms) == WAIT_OBJECT_0 }
+                            } else {
+                                true
+                            };
+                            if ready {
+                                let present_hr = unsafe { sc.Present(0, DXGI_PRESENT(0)) };
+                                primary_ok = present_hr.is_ok();
+                                any_presented |= primary_ok;
+                                device_lost = is_dxgi_device_lost_hr(present_hr.0);
+                            }
                         }
                     }
                 }
             }
-            if primary_ok && !device_lost && !self.sec_panes.is_empty() {
+            if !device_lost && !self.sec_panes.is_empty() && (primary_ok || skip_primary) {
                 let sec_step_cfg = LiveShaderStepConfig {
                     theme: sec_active_theme,
+                    variant: self.secondary_theme_variant,
                     ..step_cfg
                 };
-                for pane in &mut self.sec_panes {
+                let mut primary_sim_stepped = primary_ok;
+                for (pane_idx, pane) in self.sec_panes.iter_mut().enumerate() {
+                    if pane.paused_by_cover && !force_current {
+                        continue;
+                    }
                     if pane.video_hwnd.0.is_null()
                         || unsafe { !IsWindow(Some(pane.video_hwnd)).as_bool() }
                     {
@@ -4585,14 +5177,40 @@ impl VideoWallpaperEngine {
                     }
                     if let Some(ref sec_sc) = pane.swap_chain {
                         if let Ok(sec_bb) = unsafe { sec_sc.GetBuffer::<ID3D11Texture2D>(0) } {
-                            let rendered = if let (true, Some(ref mut sec_sr)) =
-                                (sec_active_theme.is_shader(), sec_sr_opt.as_mut())
-                            {
+                            let pane_span_uv = if span_active {
+                                sec_span_uvs
+                                    .get(pane_idx)
+                                    .copied()
+                                    .unwrap_or([0.0, 0.0, 1.0, 1.0])
+                            } else {
+                                [0.0, 0.0, 1.0, 1.0]
+                            };
+                            let rendered = if let (false, true, Some(ref mut sec_sr)) = (
+                                span_active,
+                                sec_active_theme.is_shader(),
+                                sec_sr_opt.as_mut(),
+                            ) {
+                                sec_sr.set_display_span([0.0, 0.0, 1.0, 1.0], None);
                                 sec_sr.poll_desktop_input(pane.mon_rect, dt, mouse_react);
                                 sec_sr
                                     .step_and_render(&dev, &sec_bb, pw, ph, dt, sec_step_cfg)
                                     .is_ok()
+                            } else if !primary_sim_stepped {
+                                // Primary monitor is covered/paused while this mirrored/spanned secondary
+                                // monitor is uncovered: step the simulation directly onto this pane!
+                                sr.poll_desktop_input(
+                                    if span_active { input_rect } else { pane.mon_rect },
+                                    dt,
+                                    mouse_react,
+                                );
+                                sr.set_display_span(pane_span_uv, span_virt_dims);
+                                let ok = sr
+                                    .step_and_render(&dev, &sec_bb, pw, ph, dt, step_cfg)
+                                    .is_ok();
+                                primary_sim_stepped = ok;
+                                ok
                             } else {
+                                sr.set_display_span(pane_span_uv, span_virt_dims);
                                 sr.render_display_only(&dev, &sec_bb, pw, ph).is_ok()
                             };
                             if rendered {
@@ -4604,6 +5222,7 @@ impl VideoWallpaperEngine {
                                 if sec_hr.is_ok() {
                                     pane.swap_chain_has_frame = true;
                                     pane.has_presented_frame = true;
+                                    any_presented = true;
                                     unsafe {
                                         if !IsWindowVisible(pane.video_hwnd).as_bool() {
                                             let _ = ShowWindow(pane.video_hwnd, SW_SHOW);
@@ -4618,7 +5237,7 @@ impl VideoWallpaperEngine {
                     }
                 }
             }
-            (primary_ok, device_lost)
+            (any_presented, device_lost)
         };
 
         if presented.1 {
@@ -4696,6 +5315,9 @@ impl VideoWallpaperEngine {
             return;
         };
         if let Ok(mut sr) = LiveShaderRenderer::new(&dev) {
+            sr.set_spatial_ai_notify(self.ai_depth_notify_hwnd, self.ai_depth_notify_msg);
+            sr.set_spatial_options(self.spatial_ctrl, self.spatial_use_24h);
+            sr.set_spatial_now_playing(&self.spatial_now_playing);
             if sr.ensure_theme(&dev, self.active_theme, self.theme_variant).is_ok() {
                 sr.set_cosmos_options(self.cosmos_show_info_hud, self.cosmos_show_scale_ruler, None);
                 self.shader_renderer = Some(sr);
@@ -4708,8 +5330,11 @@ impl VideoWallpaperEngine {
         }
         if self.secondary_active_theme.is_shader() && self.secondary_enabled && !self.sec_panes.is_empty() {
             if let Ok(mut sec_sr) = LiveShaderRenderer::new(&dev) {
+                sec_sr.set_spatial_ai_notify(self.ai_depth_notify_hwnd, self.ai_depth_notify_msg);
+                sec_sr.set_spatial_options(self.spatial_ctrl, self.spatial_use_24h);
+                sec_sr.set_spatial_now_playing(&self.spatial_now_playing);
                 if sec_sr
-                    .ensure_theme(&dev, self.secondary_active_theme, self.theme_variant)
+                    .ensure_theme(&dev, self.secondary_active_theme, self.secondary_theme_variant)
                     .is_ok()
                 {
                     sec_sr.set_cosmos_options(
@@ -4718,6 +5343,14 @@ impl VideoWallpaperEngine {
                         None,
                     );
                     self.secondary_shader_renderer = Some(sec_sr);
+                    if self.secondary_active_theme.uses_custom_photo_backdrop() {
+                        let sec_p = if !self.secondary_active_path.is_empty() {
+                            self.secondary_active_path.clone()
+                        } else {
+                            self.active_path.clone()
+                        };
+                        self.sync_secondary_custom_backdrop(&sec_p, true);
+                    }
                 }
             }
         }
@@ -4795,30 +5428,32 @@ impl VideoWallpaperEngine {
                     }
                     return;
                 }
-                let Ok(back_buf) = sc.GetBuffer::<ID3D11Texture2D>(0) else {
-                    return;
-                };
-                let dst = RECT {
-                    left: 0,
-                    top: 0,
-                    right: sw as i32,
-                    bottom: sh as i32,
-                };
-                if eng.TransferVideoFrame(&back_buf, Some(&crop), &dst, None).is_err() {
-                    return;
-                }
-                // Wait strictly 1:1 right before Present() so the waitable swapchain semaphore
-                // can never leak if TransferVideoFrame returns an error on a seek frame.
-                // Wait strictly 1:1 right before Present() so the waitable swapchain semaphore
-                // can never leak if TransferVideoFrame returns an error on a seek frame.
-                if !waitable_h.0.is_null() {
-                    let wait_ms = if force_current { 16 } else { 4 };
-                    if WaitForSingleObject(waitable_h, wait_ms) != WAIT_OBJECT_0 {
+                let skip_primary = self.primary_paused_by_cover && !force_current;
+                let mut any_ok = false;
+                if !skip_primary {
+                    let Ok(back_buf) = sc.GetBuffer::<ID3D11Texture2D>(0) else {
+                        return;
+                    };
+                    let dst = RECT {
+                        left: 0,
+                        top: 0,
+                        right: sw as i32,
+                        bottom: sh as i32,
+                    };
+                    if eng.TransferVideoFrame(&back_buf, Some(&crop), &dst, None).is_err() {
                         return;
                     }
+                    // Wait strictly 1:1 right before Present() so the waitable swapchain semaphore
+                    // can never leak if TransferVideoFrame returns an error on a seek frame.
+                    if !waitable_h.0.is_null() {
+                        let wait_ms = if force_current { 16 } else { 4 };
+                        if WaitForSingleObject(waitable_h, wait_ms) != WAIT_OBJECT_0 {
+                            return;
+                        }
+                    }
+                    any_ok = sc.Present(0, DXGI_PRESENT(0)).is_ok();
                 }
-                let primary_ok = sc.Present(0, DXGI_PRESENT(0)).is_ok();
-                if primary_ok && !self.sec_panes.is_empty() {
+                if (any_ok || skip_primary) && !self.sec_panes.is_empty() {
                     let mut vw = self.native_video_size.0;
                     let mut vh = self.native_video_size.1;
                     if vw == 0 || vh == 0 {
@@ -4829,6 +5464,9 @@ impl VideoWallpaperEngine {
                     }
                     if let Some(ref dev) = self.d3d_device {
                         for pane in &mut self.sec_panes {
+                            if pane.paused_by_cover && !force_current {
+                                continue;
+                            }
                             if pane.video_hwnd.0.is_null()
                                 || !IsWindow(Some(pane.video_hwnd)).as_bool()
                             {
@@ -4888,11 +5526,13 @@ impl VideoWallpaperEngine {
                                         .TransferVideoFrame(&sec_bb, Some(&sec_crop), &sec_dst, None)
                                         .is_ok()
                                     {
-                                        let _ = sec_sc.Present(0, DXGI_PRESENT(0));
-                                        pane.swap_chain_has_frame = true;
-                                        pane.has_presented_frame = true;
-                                        if !IsWindowVisible(pane.video_hwnd).as_bool() {
-                                            let _ = ShowWindow(pane.video_hwnd, SW_SHOW);
+                                        if sec_sc.Present(0, DXGI_PRESENT(0)).is_ok() {
+                                            pane.swap_chain_has_frame = true;
+                                            pane.has_presented_frame = true;
+                                            any_ok = true;
+                                            if !IsWindowVisible(pane.video_hwnd).as_bool() {
+                                                let _ = ShowWindow(pane.video_hwnd, SW_SHOW);
+                                            }
                                         }
                                     }
                                 }
@@ -4900,7 +5540,7 @@ impl VideoWallpaperEngine {
                         }
                     }
                 }
-                primary_ok
+                any_ok
             }
         };
         if presented {
@@ -5288,6 +5928,34 @@ unsafe extern "system" fn wp_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    crate::diagnostics::guard_ffi(
+        "wp_wnd_proc",
+        || DefWindowProcW(hwnd, msg, wparam, lparam),
+        || wp_wnd_proc_inner(hwnd, msg, wparam, lparam),
+    )
+}
+
+unsafe fn wp_wnd_proc_inner(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // Re-entrancy guard: DestroyWindow / SetParent / CreateWindowExW on primary or secondary
+    // monitor panes synchronously re-enters wp_wnd_proc (WM_DESTROY, WM_SIZE, etc.) while
+    // `&mut VideoWallpaperEngine` is already borrowed on the stack.
+    thread_local! {
+        static IN_WP_WNDPROC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    struct WpReentryReset;
+    impl Drop for WpReentryReset {
+        fn drop(&mut self) {
+            IN_WP_WNDPROC.with(|c| c.set(false));
+        }
+    }
+    if IN_WP_WNDPROC.with(|c| c.get()) {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut VideoWallpaperEngine;
     let wp = if !ptr.is_null() {
         &mut *ptr
@@ -5296,6 +5964,8 @@ unsafe extern "system" fn wp_wnd_proc(
     } else {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
+    IN_WP_WNDPROC.with(|c| c.set(true));
+    let _reentry_guard = WpReentryReset;
 
     match msg {
         WM_WP_PUMP => {
@@ -5374,7 +6044,9 @@ unsafe extern "system" fn wp_wnd_proc(
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
-            if !WP_OS_EXIT.load(Ordering::Acquire) {
+            // Only handle WM_DISPLAYCHANGE on primary `wp.hwnd` — secondary `AutumnSecWallpaperWnd`
+            // panes may be destroyed inside `ensure_window()` during display topology changes.
+            if hwnd == wp.hwnd && !WP_OS_EXIT.load(Ordering::Acquire) {
                 wp.handle_display_change();
             }
             LRESULT(0)
@@ -5456,21 +6128,72 @@ unsafe extern "system" fn wp_surface_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match msg {
-        0x000F => {
-            let mut ps = PAINTSTRUCT::default();
-            let _ = BeginPaint(hwnd, &mut ps);
-            let _ = EndPaint(hwnd, &ps);
-            LRESULT(0)
-        }
-        WM_ERASEBKGND => LRESULT(1),
-        0x0010 => LRESULT(0),
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
+    crate::diagnostics::guard_ffi(
+        "wp_surface_wnd_proc",
+        || DefWindowProcW(hwnd, msg, wparam, lparam),
+        || match msg {
+            0x000F => {
+                let mut ps = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut ps);
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            0x0010 => LRESULT(0),
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        },
+    )
+}
+
+/// Returns `true` only when EVERY active wallpaper display (Primary + all secondary panes) is
+/// covered/paused, so an app or game on Monitor 1 never freezes an uncovered Monitor 2.
+pub fn compute_all_monitors_paused(primary_paused: bool, sec_paused: &[bool]) -> bool {
+    primary_paused && sec_paused.iter().all(|&p| p)
 }
 
 /// Resolves whether secondary displays should allocate an independent 3D shader renderer
 /// or mirror Display 1 (`None` = mirror Display 1 at zero extra GPU simulation cost).
+/// Computes the virtual desktop bounding rect and exact normalized UV sub-rectangles
+/// `[u0, v0, du, dv]` for Primary + every Secondary monitor so Ultrawide Span stretches
+/// a single Spatial Photo 3D or Live Shader seamlessly across arbitrary multi-monitor layouts.
+pub fn compute_virtual_span_layout(
+    primary: RECT,
+    secondaries: &[RECT],
+) -> (RECT, [f32; 4], Vec<[f32; 4]>) {
+    let mut vx0 = primary.left;
+    let mut vy0 = primary.top;
+    let mut vx1 = primary.right;
+    let mut vy1 = primary.bottom;
+    for r in secondaries {
+        vx0 = vx0.min(r.left);
+        vy0 = vy0.min(r.top);
+        vx1 = vx1.max(r.right);
+        vy1 = vy1.max(r.bottom);
+    }
+    let vw = (vx1 - vx0).max(1) as f32;
+    let vh = (vy1 - vy0).max(1) as f32;
+    let to_uv = |r: RECT| -> [f32; 4] {
+        [
+            (r.left - vx0) as f32 / vw,
+            (r.top - vy0) as f32 / vh,
+            (r.right - r.left).max(1) as f32 / vw,
+            (r.bottom - r.top).max(1) as f32 / vh,
+        ]
+    };
+    let primary_uv = to_uv(primary);
+    let sec_uvs = secondaries.iter().copied().map(to_uv).collect();
+    (
+        RECT {
+            left: vx0,
+            top: vy0,
+            right: vx1,
+            bottom: vy1,
+        },
+        primary_uv,
+        sec_uvs,
+    )
+}
+
 pub fn resolve_secondary_shader_theme(
     secondary_enabled: bool,
     primary_theme: LiveWallpaperTheme,
@@ -5481,6 +6204,30 @@ pub fn resolve_secondary_shader_theme(
     } else {
         None
     }
+}
+
+/// Extended resolver that ALSO allows Display 2+ to run an independent `SpatialPhotoStudio`
+/// instance when the user selects a distinct 4K photo for Monitor 2.
+pub fn resolve_secondary_shader_theme_ex(
+    secondary_enabled: bool,
+    primary_theme: LiveWallpaperTheme,
+    secondary_theme: LiveWallpaperTheme,
+    primary_photo_path: &str,
+    secondary_photo_path: &str,
+) -> Option<LiveWallpaperTheme> {
+    if !secondary_enabled || !secondary_theme.is_shader() {
+        return None;
+    }
+    if secondary_theme != primary_theme {
+        return Some(secondary_theme);
+    }
+    if secondary_theme.uses_custom_photo_backdrop()
+        && !secondary_photo_path.is_empty()
+        && !secondary_photo_path.eq_ignore_ascii_case(primary_photo_path)
+    {
+        return Some(secondary_theme);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -5924,5 +6671,64 @@ mod tests {
                 assert!(us > 0 && us <= 100_000);
             }
         }
+    }
+
+    #[test]
+    fn per_monitor_cover_pause_isolates_uncovered_secondary_display() {
+        // Monitor 1 fullscreen game or maximized browser MUST NOT pause uncovered Monitor 2!
+        assert!(!compute_all_monitors_paused(true, &[false]));
+        assert!(!compute_all_monitors_paused(false, &[true]));
+        assert!(!compute_all_monitors_paused(true, &[true, false]));
+        // Only pause shared frame timer when EVERY monitor is covered
+        assert!(compute_all_monitors_paused(true, &[true]));
+        assert!(compute_all_monitors_paused(true, &[true, true]));
+        assert!(compute_all_monitors_paused(true, &[]));
+        assert!(!compute_all_monitors_paused(false, &[]));
+
+        // Secondary Spatial Photo 3D with distinct 4K photo gets its own independent shader renderer
+        assert_eq!(
+            resolve_secondary_shader_theme_ex(
+                true,
+                LiveWallpaperTheme::SpatialPhotoStudio,
+                LiveWallpaperTheme::SpatialPhotoStudio,
+                r"C:\Walls\landscape.jpg",
+                r"C:\Walls\portrait_m2.jpg",
+            ),
+            Some(LiveWallpaperTheme::SpatialPhotoStudio)
+        );
+        // Same photo on both monitors mirrors at zero extra GPU cost
+        assert_eq!(
+            resolve_secondary_shader_theme_ex(
+                true,
+                LiveWallpaperTheme::SpatialPhotoStudio,
+                LiveWallpaperTheme::SpatialPhotoStudio,
+                r"C:\Walls\landscape.jpg",
+                r"C:\Walls\landscape.jpg",
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn ultrawide_span_layout_handles_dual_left_and_mixed_portrait_monitors() {
+        // 1. Standard dual side-by-side 1920x1080
+        let m1 = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let m2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        let (vr, p_uv, s_uvs) = compute_virtual_span_layout(m1, &[m2]);
+        assert_eq!((vr.left, vr.top, vr.right, vr.bottom), (0, 0, 3840, 1080));
+        assert!((p_uv[0] - 0.0).abs() < 1e-5 && (p_uv[2] - 0.5).abs() < 1e-5);
+        assert!((s_uvs[0][0] - 0.5).abs() < 1e-5 && (s_uvs[0][2] - 0.5).abs() < 1e-5);
+        assert!((p_uv[0] + p_uv[2] - s_uvs[0][0]).abs() < 1e-5, "Zero bezel seam discontinuity");
+
+        // 2. Left-placed secondary with negative X coordinates + right vertical portrait monitor
+        let left_m = RECT { left: -1920, top: 200, right: 0, bottom: 1280 };
+        let port_m = RECT { left: 1920, top: 0, right: 3000, bottom: 1920 };
+        let (vr2, p2, s2) = compute_virtual_span_layout(m1, &[left_m, port_m]);
+        assert_eq!((vr2.left, vr2.top, vr2.right, vr2.bottom), (-1920, 0, 3000, 1920));
+        // Left monitor starts at u=0.0, Primary starts exactly where Left ends, Portrait starts where Primary ends
+        assert!((s2[0][0] - 0.0).abs() < 1e-5);
+        assert!((s2[0][0] + s2[0][2] - p2[0]).abs() < 1e-5);
+        assert!((p2[0] + p2[2] - s2[1][0]).abs() < 1e-5);
+        assert!((s2[1][0] + s2[1][2] - 1.0).abs() < 1e-5);
     }
 }

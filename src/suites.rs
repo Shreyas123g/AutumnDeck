@@ -580,7 +580,7 @@ pub fn apply_suite_ini_overrides(ini: &str, cfg: &mut AppConfig) {
     }
 }
 
-fn clear_all_canvas_overrides(cfg: &mut AppConfig) {
+pub(crate) fn clear_all_canvas_overrides(cfg: &mut AppConfig) {
     cfg.dt_elem_transforms = [ClockElemTransform::default(); 8];
     cfg.dt_elem_fonts = std::array::from_fn(|_| String::new());
     cfg.dt_horology = crate::horology_pbr::HorologyPartConfig::default();
@@ -618,6 +618,7 @@ fn is_light_surface_dock(tb_theme: TaskbarTheme) -> bool {
 pub fn apply_suite_to_config(suite: &SuitePreset, cfg: &mut AppConfig) {
     // Strictly preserve user's chosen wallpaper & video engine settings!
     cfg.active_suite = suite.id.to_string();
+    cfg.taskbar_enabled = true;
     cfg.widgets_enabled = true;
     // Always clear previously enabled Custom Rainmeter skins before applying a suite so switching
     // away from a Custom-Pack suite (or manual Custom skins) NEVER leaves old skins overlapping!

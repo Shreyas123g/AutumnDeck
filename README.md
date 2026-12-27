@@ -37,9 +37,24 @@
   </tr>
 </table>
 
+<p align="center">
+  <img src="assets/screenshots/showcase-notch-ai-agents.jpg" alt="Dynamic Notch Live Media and One-Click AI Coding Agent Local Hooks" width="76%" /><br/>
+  <sub><b>Live Media &amp; AI Coding Agent Hooks (<code>127.0.0.1:47831</code>)</b> — One-click local status hooks for <b>Antigravity</b>, <b>Claude Code</b>, <b>Gemini CLI</b> &amp; <b>Cursor</b>, plus notification mirroring, Night Light Guard, Per-App rules &amp; Export Watcher</sub>
+</p>
+
 ---
 
-## Showcase
+## Interactive 3D Worlds &amp; Showcase
+
+<p align="center">
+  <img src="assets/screenshots/preview-cosmos-tour.webp" alt="Observable Universe 3D Live Cosmic Zoom Preview" width="84%" /><br/>
+  <sub><b>Observable Universe 3D (Live Recording)</b> — Smoothly zoom from Earth &amp; Low Orbit out to Voyager, nebulae, and the Virgo Cluster with a real-time glass dock underneath</sub>
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/showcase-3d-worlds.jpg" alt="AutumnDeck 3D Worlds, Quantum Periodic Lab and 78 Curated Suites" width="100%" /><br/>
+  <sub><b>Built-in 3D Worlds &amp; Suites</b> — Earth &amp; Low Orbit, Virgo Cluster &amp; Black Hole, Quantum Periodic Lab (118 interactive elements) &amp; 78 curated desktop setups across 9 collections</sub>
+</p>
 
 <table>
   <tr>
@@ -109,6 +124,16 @@ Search across all **19 Desktop Widgets** and filter every widget's **Clock (40)*
 <p align="center">
   <img src="assets/screenshots/widgets-horology-pbr.png" alt="AutumnDeck Haute Horlogerie, PBR Materials and Physics Widget Themes" width="100%" /><br/>
   <sub><b>Haute Horlogerie (10), True Realism PBR Materials (12) &amp; Interactive Physics (6)</b> — Octagonal steel, Carrara marble, brushed titanium, carbon fiber, saddle leather, walnut brass, glacial ice, sakura breeze &amp; liquid water across every widget</sub>
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/widgets-flagship-suites.jpg" alt="6 New Free Flagship Desktop Widget Suites" width="100%" /><br/>
+  <sub><b>New Flagship Widget Suites (All 6 Free)</b> — Expressive Tonal, Liquid Glass, Overdrop Minimal, Clean Modular Bento, Field Console &amp; Chrono LCD across every widget</sub>
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/widgets-dot-matrix-suite.jpg" alt="New Free Dot Matrix Widget Suite in Obsidian, Chalk and Frosted" width="100%" /><br/>
+  <sub><b>New Dot Matrix Widget Suite (Free)</b> — Obsidian, Chalk &amp; Frosted dot-matrix styling across Clock, Weather, Music, Vitals, Calendar, Controls &amp; Utilities</sub>
 </p>
 
 ---

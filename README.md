@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/showcase-hero-torii.jpg" alt="AutumnDeck Dynamic Notch, Spatial Photo 3D behind-subject clock, and Liquid Glass Dock over a sunset Torii gate" width="100%" />
+  <img src="assets/screenshots/banner-autumndeck-v229.webp" alt="AutumnDeck v2.2.9 — Sunset Torii 3D Depth Clock, Dynamic Notch, Spotlight Search, and Observable Universe 3D live zoom" width="100%" />
 </p>
 
 ---

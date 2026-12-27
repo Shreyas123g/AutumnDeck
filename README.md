@@ -56,28 +56,15 @@
   <sub><b>Built-in 3D Worlds &amp; Suites</b> — Earth &amp; Low Orbit, Virgo Cluster &amp; Black Hole, Quantum Periodic Lab (118 interactive elements) &amp; 78 curated desktop setups across 9 collections</sub>
 </p>
 
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="assets/screenshots/showcase-alpine-topbar.jpg" alt="Paired Top Menu Bar and Pure Dock on Windows 11" width="100%" /><br/>
-      <sub><b>Top Menu Bar &amp; Pure Dock</b> — Paired Liquid Glass top bar, system tray, floating clock &amp; dock</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="assets/screenshots/showcase-custom-rainmeter.jpg" alt="Frameless Rainmeter Ageo Script Clock and Ocean Wave Visualizer" width="100%" /><br/>
-      <sub><b>Custom Rainmeter Skins</b> — Frameless Ageo calligraphy clock, Ocean Wave ribbon, Top Bar &amp; dock</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="assets/screenshots/showcase-zen-water-widgets.jpg" alt="Interactive Live Water PBR Desktop Widgets and Dock" width="100%" /><br/>
-      <sub><b>Interactive Water PBR Widgets</b> — Live water ripples across clock, quote, weather, calendar, Pomodoro &amp; player</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="assets/screenshots/showcase-glacial-snow-widgets.jpg" alt="Glacial Snowfall Physics Desktop Widgets and Dynamic Island Player" width="100%" /><br/>
-      <sub><b>Glacial Snow Physics Suite</b> — Snowfall frost across clock, weather, Dynamic Island player &amp; calendar</sub>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <img src="assets/screenshots/showcase-spatial-photo-3d.jpg" alt="Spatial Photo 3D Behind-Subject Clocks and Auto-Match Liquid Clock Art" width="100%" /><br/>
+  <sub><b>Spatial Photo 3D (Offline Depth AI)</b> — Turn any 4K photo into a 3D wallpaper with behind-subject clocks, Auto-Match Liquid Clock Art (Marble, Liquid Chrome, Fluted Glass) &amp; floating docks</sub>
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/showcase-desktop-setups.jpg" alt="AutumnDeck Desktop Setups Showcase" width="100%" /><br/>
+  <sub><b>Full Desktop Setups</b> — Liquid Glass Dock &amp; Search, Paired Top Menu Bar &amp; Pure Dock, Custom Rainmeter Calligraphy &amp; Wave Skins, and Glacial Snowfall Physics Suite</sub>
+</p>
 
 ---
 

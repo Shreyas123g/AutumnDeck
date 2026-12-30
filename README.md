@@ -3,19 +3,21 @@
 <p align="center">
   <a href="https://apps.microsoft.com/detail/9P6NTH74WSMD"><img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Get it from Microsoft Store" height="52" /></a>
   &nbsp;
+  <a href="https://discord.gg/cCJAwYrPtz"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join AutumnDeck Discord" height="36" /></a>
+  &nbsp;
   <a href="https://alternativeto.net/software/autumndeck/"><img src="https://img.shields.io/badge/AlternativeTo-AutumnDeck-007ACC?style=for-the-badge" alt="AutumnDeck on AlternativeTo" height="36" /></a>
 </p>
 
 <p align="center">
-  <strong>Dynamic Notch, Spotlight Search, Spatial Photo 3D Live Wallpapers, Native Windows 11 Taskbar Styler, Interactive PBR Docks, Community Skins &amp; Wallpapers, and Modular Desktop Widgets</strong><br/>
-  Turn Windows 11/10 into a cohesive desktop studio with a native Dynamic Notch, instant Spotlight Search (<code>Alt + Space</code>), 3D depth wallpapers with behind-subject clocks, Liquid Glass docks, and 19 modular widgets — built natively in <strong>Rust + Win32 + Direct2D + Direct3D 11</strong> with zero Electron/Chromium bloat.
+  <strong>Autumn Files Explorer, Capsule Glass Docks &amp; Side Pills, Dynamic Notch, Spotlight Search, Spatial Photo 3D Live Wallpapers, Native Windows 11 Taskbar Styler, Community Skins &amp; Modular Widgets</strong><br/>
+  Turn Windows 11/10 into a cohesive desktop studio with an integrated glass file explorer, Capsule Glass floating docks with customizable telemetry pills, a native Dynamic Notch, instant Spotlight Search (<code>Alt + Space</code>), 3D depth wallpapers, and 19 modular widgets — built natively in <strong>Rust + Win32 + Direct2D + Direct3D 11</strong> with zero Electron bloat or DLL injection.
 </p>
 
 <p align="center">
   <strong>GPL-3.0</strong> &nbsp;·&nbsp;
   <strong>Zero Electron / Zero Telemetry</strong> &nbsp;·&nbsp;
-  <strong><code>19.7 MB</code> native exe</strong> (<code>8.5 MB</code> zipped) &nbsp;·&nbsp;
-  <strong><code>34.9 MB</code> Portable ZIP</strong> (incl. offline <code>27 MB</code> Depth AI model + Cosmos pack)<br/>
+  <strong>Zero DLL Injection</strong> &nbsp;·&nbsp;
+  <strong><code>34.5 MB</code> Portable ZIP</strong> (incl. offline <code>27 MB</code> Depth AI model + Cosmos pack)<br/>
   <sub><b>Safe try:</b> extract the <a href="https://github.com/Shreyas123g/AutumnDeck/releases/latest">Portable ZIP</a> and run <code>AutumnDeck.exe</code> — keeps settings in <code>.\Data\</code> via <code>portable.txt</code>, modifies no Windows system files, and exits cleanly.</sub>
 </p>
 
@@ -25,7 +27,21 @@
 
 ---
 
-## Dynamic Notch &amp; Spotlight Search (New in v2.2.9)
+## Autumn Files &amp; Capsule Glass Docks (New in v2.3.0)
+
+<p align="center">
+  <img src="assets/screenshots/themes-autumn-files.png" alt="Autumn Files — Built-in Glass File Explorer Themes (Obsidian Coral, Porcelain Light, Smooth Indigo, Arctic Frost &amp; Auto-Match Wallpaper)" width="100%" /><br/>
+  <sub><b>Autumn Files (Built-in File Explorer · 5 Glass Themes + Custom Colors &amp; Background Photos)</b> — Smooth Obsidian Coral, Porcelain Light, Smooth Indigo, Arctic Frost &amp; Auto-Match Wallpaper</sub>
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/themes-capsule-glass-docks.png" alt="AutumnDeck Capsule Glass Docks — 6 Smoked Glass Themes and Live Side Pills" width="100%" /><br/>
+  <sub><b>Capsule Glass Docks (6 New Themes) &amp; 16 Standalone Side Pills</b> — Smoked Obsidian Coral, Adaptive Wallpaper Glass, Porcelain Frost Light, Twilight Indigo Mist, Arctic Slate Frost &amp; Carbon Emerald Calm with drop-in left/right telemetry, media, clipboard, weather &amp; AI agent pills</sub>
+</p>
+
+---
+
+## Dynamic Notch &amp; Spotlight Search
 
 <p align="center">
   <img src="assets/screenshots/themes-dynamic-notch-free.png" alt="All 8 Free Dynamic Notch Themes in AutumnDeck" width="100%" /><br/>
@@ -76,9 +92,9 @@
 
 ---
 
-## Theme Previews (102 Taskbar &amp; Dock Themes)
+## Theme Previews (108 Taskbar &amp; Dock Themes)
 
-Browse and filter all **102 themes** across **10 folders** instantly in-app using the built-in **Live Theme Search** bar in Taskbar Studio, Desktop Widgets, and Suite Gallery.
+Browse and filter all **108 themes** across **11 folders** instantly in-app using the built-in **Live Theme Search** bar in Taskbar Studio, Desktop Widgets, and Suite Gallery.
 
 <p align="center">
   <img src="assets/screenshots/themes-liquid-glass-docks.png" alt="AutumnDeck Liquid Glass Docks — 6 Refractive Glass Themes" width="100%" /><br/>
@@ -150,8 +166,12 @@ Search across all **19 Desktop Widgets** and filter every widget's **Clock (40)*
   - Instant offline 3D depth separation with behind-subject clock &amp; date, Smart Auto-Match &amp; 1-Click Remix, and smooth GPU transitions (*Subject Sketch*, *Katana Slice*, *Prism Shatter*, and more).
 - **41+ Interactive Live Worlds, Video Loops &amp; Ambient Soundscapes:**
   - Built-in interactive 3D worlds (*Observable Universe 3D*, *Quantum Periodic Lab*, *Aurora Cliffside Beacon*, and 40+ anime, cozy, nature &amp; physics scenes), `.mp4`/`.mkv`/`.webm` video loops, and 10 built-in Ambient Soundscapes with improved Auto-Mute that ignores loopback capture tools like **FxSound** and **HasteClip** (plus a user-editable ignore list &amp; `0x80040154` SMTC retry — fixes [#30](https://github.com/Shreyas123g/AutumnDeck/issues/30)).
-- **Free Direct Multi-Monitor Studio, Window Minimize FX, Native Taskbar Styler &amp; 102 Dock Themes:**
-  - Per-monitor Dock/Wallpaper/Widget customization (Sync All or Independent), GPU **Genie / Paper Fold / Vortex / CRT Snap / Scale / Fade** minimize &amp; restore animations, native Windows 11 XAML taskbar styling, **102 Dock &amp; Taskbar themes**, **32 pinned apps**, locale-independent **Show Hidden Icons (`^`)**, **19 modular widgets**, **38 custom skins**, **78 suites**, and **True Portable Mode** (`portable.txt`).
+- **Autumn Files (Built-in File Explorer, Zero DLL Injection):**
+  - **5 Built-in Glass Themes + Custom Backgrounds:** *Auto-Match Wallpaper*, *Smooth Obsidian Coral*, *Porcelain Light*, *Smooth Indigo*, and *Arctic Frost*, plus custom accent/tint colors, custom wallpaper photos (opacity, blur &amp; dim controls), corner radius, and density.
+  - **Complete Workflow:** Tabs (with tear-out to new windows), Dual-Pane Split View (`Ctrl+Shift+S`), inline Preview/Details pane (`Alt+P`), List/Grid/Column views, persistent drag-to-reorder sidebar, Home dashboard with Recent Files, whole-PC instant search, faster local Recycle Bin deletes, OneDrive sync badges, and native Explorer integration for both Dock themes and normal Windows Taskbar (`Win+E` option &amp; pinned shortcut).
+  - **Quick Peek (`Space`), Archives &amp; Phone QR Share:** Preview images, portrait &amp; landscape videos with audio, FLAC/audio formats, large PDFs (scrubber + Fit Width + jump-to-page), Markdown, CSV/XLSX tables, code, and Recycle Bin items; browse inside `.zip`/`.7z`/`.rar`/`.tar.*` archives without extracting; compress with **ZIP, 7Z, TAR.GZ, TAR.ZST, TAR.XZ, TAR** (AES-256 password &amp; split volumes); and right-click to send files/folders to your phone via Wi-Fi QR.
+- **Free Direct Multi-Monitor Studio, Window Minimize FX, Native Taskbar Styler, Capsule Glass &amp; 108 Dock Themes:**
+  - Per-monitor Dock/Wallpaper/Widget customization (Sync All or Independent), GPU **Genie / Paper Fold / Vortex / CRT Snap / Scale / Fade** minimize &amp; restore animations, native Windows 11 XAML taskbar styling, **108 Dock &amp; Taskbar themes** (including **6 Capsule Glass** themes &amp; **16 optional Side Pills**), **32 pinned apps**, locale-independent **Show Hidden Icons (`^`)**, **19 modular widgets**, **38 custom skins**, **78 suites**, and **True Portable Mode** (`portable.txt`).
 
 ---
 
@@ -167,13 +187,12 @@ Both **Online Skins** and **Online Wallpapers** support community submissions di
 
 ---
 
-## What's New in v2.2.9
+## What's New in v2.3.0
 
-- **Dynamic Notch Complete Suite:** Added all 8 Free themes across 3 shapes, live Camera &amp; Mic privacy dots (including Windows 11 26H2 WASAPI mic capture detection), `← Back` dismiss controls on saved Screen/Voice Recorder cards, global Mic Mute (`eConsole` + `eCommunications`), Snips tab polish, `Pin Top` external fallback, expanded single/batch File Converter, Drop Shelf OCR search, Quick Snippets, Phone QR Drop/Remote, and Studio tools.
-- **Spotlight Search (`Alt + Space`):** Added 6 glass themes with live Auto-Match taskbar sync, Recent Launches, live image previews, expanded Windows app/file discovery, and zero-lag boot/open responsiveness.
-- **Online Community Wallpapers &amp; Skin Submissions:** Added Online Wallpapers tab alongside Online Skins with GitHub Device Flow PR submission and enforced community rules.
-- **Issue #30 Fixed:** Resolved the Ambient Soundscape pause/resume loop with audio loopback tools (**FxSound**, **HasteClip**), added SMTC `0x80040154` retry handling, and added a user-editable Auto-Mute ignore list.
-- **Stability &amp; Performance:** Audited memory, handles, GDI/USER objects, and corner/border rendering across Notch and Spotlight.
+- **Autumn Files (New Built-in File Explorer):** 5 glass themes plus custom colors &amp; background photos, tabs, dual-pane split view, inline Preview/Details pane (`Alt+P`), persistent sidebar reordering, Whole-PC instant search, faster local Recycle Bin deletes, Chrome/Edge drag-and-drop, isolated Windows shell menus, and Dock/Taskbar icon integration with zero DLL injection.
+- **Quick Peek (`Space`), Archives &amp; Phone QR Share:** Rebuilt PDF viewer with page scrubber &amp; jump-to-page, fixed portrait `9:16` video playback, expanded audio formats (including FLAC), conditional scrollbars, in-window archive browsing, fast multi-GB extraction, Create Archive modal (`ZIP/7Z/TAR` + AES-256 &amp; split volumes), and right-click Wi-Fi/Direct Wi-Fi phone QR sharing with auto-resume.
+- **Capsule Glass Docks (6) &amp; Standalone Side Pills (16):** New smoked glass dock themes (`108` total themes) and 16 drop-in telemetry, media, clipboard, weather, and AI agent pills on either side of the dock.
+- **Dynamic Notch, Quick Settings &amp; Game Mode:** Expanded AI agent monitoring (Codex, Antigravity, Claude, T3 Code, Cursor, Windsurf, OpenCode, Gemini CLI) with optional post-task usage readout, Game Slim FPS HUD, lower gaming overhead, faster Quick Settings, and Dock border/bar fixes.
 
 ---
 
@@ -194,13 +213,14 @@ Both **Online Skins** and **Online Wallpapers** support community submissions di
 
 ### Free Edition vs. Optional AutumnDeck Plus (Microsoft Store Add-On)
 
-Every core customization feature—all **102 taskbar/dock themes**, **8 Dynamic Notch themes &amp; all Notch tools**, **Spotlight Search (6 themes)**, **Online Community Skins &amp; Wallpapers**, **19 desktop widgets**, **38 custom skins**, **78 suites**, **full multi-monitor controls**, **window minimize animations**, **41 live worlds**, and **Spatial Photo 3D** with transitions—is **100% free** on both GitHub and Microsoft Store.
+Every core customization feature—**Autumn Files Explorer (5 themes + Quick Peek)**, **108 taskbar/dock themes (incl. Capsule Glass &amp; 16 Side Pills)**, **8 Dynamic Notch themes &amp; all Notch tools**, **Spotlight Search (6 themes)**, **Online Community Skins &amp; Wallpapers**, **19 desktop widgets**, **38 custom skins**, **78 suites**, **full multi-monitor controls**, **window minimize animations**, **41 live worlds**, and **Spatial Photo 3D** with transitions—is **100% free** on both GitHub and Microsoft Store.
 
 Inside the Microsoft Store edition, you can optionally purchase **AutumnDeck Plus** (a one-time add-on with 20-second live in-app previews) to support ongoing development and unlock extra visual/audio content (proprietary Plus shaders and paid assets are kept out of the public Free repository):
 
 | Feature | Free Edition (GitHub &amp; Store) | AutumnDeck Plus (Optional Store Add-On) |
 | :--- | :---: | :---: |
-| **102 Taskbar &amp; Dock Themes (incl. Liquid Glass Docks)** | Included | Included |
+| **Autumn Files Explorer (5 Themes, Quick Peek, Archives, QR Share)** | Included | Included |
+| **108 Taskbar &amp; Dock Themes (incl. Capsule Glass &amp; Liquid Glass)** | Included | Included |
 | **Dynamic Notch (8 Free Themes, 3 Shapes &amp; Full Tool Suite)** | Included | Included |
 | **Spotlight Search (`Alt + Space`, 6 Auto-Match Themes)** | Included | Included |
 | **Online Community Skins, Wallpapers &amp; In-App Submissions** | Included | Included |
@@ -224,8 +244,8 @@ Inside the Microsoft Store edition, you can optionally purchase **AutumnDeck Plu
 > Standalone GitHub builds are **unsigned**, so Windows SmartScreen may show an *"Unknown publisher"* prompt on first run (click **More info → Run anyway**). If you prefer an officially signed build with zero SmartScreen warnings, use **[Option 1: Microsoft Store](https://apps.microsoft.com/detail/9P6NTH74WSMD)**.
 
 1. Download from **[GitHub Releases](https://github.com/Shreyas123g/AutumnDeck/releases)**:
-   - **Installer (Recommended Standalone):** `AutumnDeck-Setup-2.2.9.exe` (updates Setup `.exe` → Setup `.exe` in-app).
-   - **Portable Edition:** `AutumnDeck-2.2.9-Portable.zip` (extract anywhere and run `AutumnDeck.exe` — includes `portable.txt` to store settings inside `.\Data\`, and updates Portable → Portable in-app).
+   - **Installer (Recommended Standalone):** `AutumnDeck-Setup-2.3.0.exe` (updates Setup `.exe` → Setup `.exe` in-app).
+   - **Portable Edition:** `AutumnDeck-2.3.0-Portable.zip` (extract anywhere and run `AutumnDeck.exe` — includes `portable.txt` to store settings inside `.\Data\`, and updates Portable → Portable in-app).
 2. Right-click the **AutumnDeck** tray icon (or press `Ctrl + Alt + T`) to open **AutumnDeck Studio**.
 3. Press **`Alt + Space`** anytime for **Spotlight Search**, or hover the top edge for **Dynamic Notch**.
 4. Open **`⚙` App Settings** in the top-right header to toggle **Start with Windows**, configure **Auto-Updates**, or **Export / Import Setup**.
@@ -236,7 +256,12 @@ Standalone GitHub releases are **unsigned**; the Microsoft Store edition is digi
 ---
 
 ## Community &amp; Sponsorship
-If you love AutumnDeck and want to support ongoing development, new presets, and features:
+
+<p align="center">
+  <a href="https://discord.gg/cCJAwYrPtz"><img src="assets/screenshots/discord-banner-autumndeck.png" alt="Join AutumnDeck on Discord — Show your desktop, suggest themes, get help" width="92%" /></a>
+</p>
+
+Join the Discord community to share your desktop setups, suggest themes, or report bugs — and if you want to support ongoing development:
 
 <p align="center">
   <a href="https://ko-fi.com/autumndeck"><img src="https://img.shields.io/badge/Ko--fi-Tip%20a%20Coffee-F16061?style=for-the-badge&logo=ko-fi&logoColor=white" alt="Tip on Ko-fi" /></a>
@@ -245,6 +270,7 @@ If you love AutumnDeck and want to support ongoing development, new presets, and
   <a href="https://github.com/sponsors/Shreyas123g"><img src="https://img.shields.io/badge/GitHub%20Sponsors-Sponsor-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors" /></a>
 </p>
 
+- **Discord Community:** [discord.gg/cCJAwYrPtz](https://discord.gg/cCJAwYrPtz) — Setups showcase, theme requests, bug reports &amp; updates.
 - **Ko-fi (One-time tips — Card / PayPal):** [ko-fi.com/autumndeck](https://ko-fi.com/autumndeck) — Tip any custom amount once via PayPal or Card.
 - **Razorpay (India — UPI / Cards / NetBanking):** [razorpay.me/@AutumnDeck](https://razorpay.me/@AutumnDeck) — One-time support in INR (`₹`) via UPI, RuPay/cards, or netbanking.
 - **Patreon:** [patreon.com/c/AutumnDeck](https://www.patreon.com/c/AutumnDeck)
